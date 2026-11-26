@@ -23,6 +23,7 @@ use super::clause_index::is_structural_predicate;
 use super::engine::{HeadOutcome, HyperTableauEngine};
 use super::matcher::{self, Binding, Term};
 use super::seeding::RangeDecl;
+use super::support;
 use crate::Result;
 use crate::core::tableau::executor::TableauExecutor;
 use crate::core::tableau::node::{ConceptLabel, NodeId, NodeType, RoleLabel};
@@ -115,62 +116,77 @@ pub(crate) fn apply_head(
         {
             continue;
         }
-        if matcher::is_equality_atom(atom) {
-            match apply_equality(engine, &atom.predicate, &extended)? {
-                HeadOutcome::Ok => continue,
-                other => return Ok(other),
-            }
+        match apply_atom(engine, atom, &extended)? {
+            HeadOutcome::Ok => {}
+            other => return Ok(other),
         }
-        match atom.arguments.len() {
-            1 => {
-                let Some(term) = resolve(&atom.arguments[0], &extended, engine) else {
-                    continue;
-                };
-                match term {
-                    Term::Node(node) => {
-                        if let Some(clash) = add_class(engine, node, &atom.predicate)? {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
+    }
+    Ok(HeadOutcome::Ok)
+}
+
+/// Apply one ordinary head atom under `extended` (M2a factorisation shared by
+/// [`apply_head`] and [`apply_head_atoms`]).
+///
+/// Covers equality, arity-1 class/data labels, arity-2 role/data edges and the
+/// `Unsupported` returns for unbound/exotic terms; leftovers raised by nested
+/// expansion are swept off [`HyperTableauEngine::pending_clash`]. Atoms that
+/// cannot be applied (unbound terms) are no-ops — the caller decides whether
+/// to skip or fail.
+pub(crate) fn apply_atom(
+    engine: &mut HyperTableauEngine,
+    atom: &crate::dl_clauses::DLAtom,
+    extended: &Binding,
+) -> Result<HeadOutcome> {
+    if matcher::is_equality_atom(atom) {
+        return apply_equality(engine, &atom.predicate, extended);
+    }
+    match atom.arguments.len() {
+        1 => {
+            let Some(term) = resolve(&atom.arguments[0], extended, engine) else {
+                return Ok(HeadOutcome::Ok);
+            };
+            match term {
+                Term::Node(node) => {
+                    if let Some(clash) = add_class(engine, node, &atom.predicate)? {
+                        return Ok(HeadOutcome::Clash(clash));
                     }
-                    Term::Value(value) => {
-                        if let Some(clash) = range_head_check(engine, &atom.predicate, &value) {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
+                }
+                Term::Value(value) => {
+                    if let Some(clash) = range_head_check(engine, &atom.predicate, &value) {
+                        return Ok(HeadOutcome::Clash(clash));
                     }
                 }
             }
-            2 => {
-                let from = resolve(&atom.arguments[0], &extended, engine);
-                let to = resolve(&atom.arguments[1], &extended, engine);
-                match (from, to) {
-                    (Some(Term::Node(from)), Some(Term::Node(to))) => {
-                        add_role(engine, from, to, &atom.predicate)?;
-                    }
-                    (Some(Term::Node(from)), Some(Term::Value(value))) => {
-                        if let Some(clash) = add_data(engine, from, &atom.predicate, &value)? {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
-                    }
-                    // Unbound or exotic head terms are outside the M1 Horn
-                    // fragment — reported as `Unknown` by the engine.
-                    _ => {
-                        return Ok(HeadOutcome::Unsupported(format!(
-                            "unresolvable head atom {atom} in clause {}",
-                            clause.id
-                        )));
+        }
+        2 => {
+            let from = resolve(&atom.arguments[0], extended, engine);
+            let to = resolve(&atom.arguments[1], extended, engine);
+            match (from, to) {
+                (Some(Term::Node(from)), Some(Term::Node(to))) => {
+                    add_role(engine, from, to, &atom.predicate)?;
+                }
+                (Some(Term::Node(from)), Some(Term::Value(value))) => {
+                    if let Some(clash) = add_data(engine, from, &atom.predicate, &value)? {
+                        return Ok(HeadOutcome::Clash(clash));
                     }
                 }
-            }
-            _ => {
-                return Ok(HeadOutcome::Unsupported(format!(
-                    "head atom {atom} of clause {} has arity ≥ 3",
-                    clause.id
-                )));
+                // Unbound or exotic head terms are outside the implemented
+                // fragment — reported as `Unknown` by the engine.
+                _ => {
+                    return Ok(HeadOutcome::Unsupported(format!(
+                        "unresolvable head atom {atom}"
+                    )));
+                }
             }
         }
-        if let Some(clash) = engine.pending_clash.take() {
-            return Ok(HeadOutcome::Clash(clash));
+        _ => {
+            return Ok(HeadOutcome::Unsupported(format!(
+                "head atom {atom} has arity ≥ 3"
+            )));
         }
+    }
+    if let Some(clash) = engine.pending_clash.take() {
+        return Ok(HeadOutcome::Clash(clash));
     }
     Ok(HeadOutcome::Ok)
 }
@@ -193,10 +209,11 @@ pub(crate) fn apply_head_atoms(
             .find(|a| a.arguments.contains(&ev.name))
             .and_then(|a| a.arguments.iter().find(|x| **x != ev.name))
             .and_then(|arg| resolve(arg, binding, engine));
-        if let Some(Term::Node(source)) = source {
-            if let Some(witness) = create_witness(engine, source, &ev.role, ev.inverse, &ev.filler.predicate)? {
-                extended.insert(ev.name.clone(), Term::Node(witness));
-            }
+        if let Some(Term::Node(source)) = source
+            && let Some(witness) =
+                create_witness(engine, source, &ev.role, ev.inverse, &ev.filler.predicate)?
+        {
+            extended.insert(ev.name.clone(), Term::Node(witness));
         }
         if let Some(clash) = engine.pending_clash.take() {
             return Ok(HeadOutcome::Clash(clash));
@@ -204,63 +221,16 @@ pub(crate) fn apply_head_atoms(
     }
 
     for atom in atoms {
-        if atom.arguments.iter().any(|a| a.starts_with("?e_") && !extended.contains_key(a)) {
+        if atom
+            .arguments
+            .iter()
+            .any(|a| a.starts_with("?e_") && !extended.contains_key(a))
+        {
             continue;
         }
-        if matcher::is_equality_atom(atom) {
-            match apply_equality(engine, &atom.predicate, &extended)? {
-                HeadOutcome::Ok => {}
-                other => return Ok(other),
-            }
-            continue;
-        }
-        match atom.arguments.len() {
-            1 => {
-                let Some(term) = resolve(&atom.arguments[0], &extended, engine) else {
-                    continue;
-                };
-                match term {
-                    Term::Node(node) => {
-                        if let Some(clash) = add_class(engine, node, &atom.predicate)? {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
-                    }
-                    Term::Value(value) => {
-                        if let Some(clash) = range_head_check(engine, &atom.predicate, &value) {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
-                    }
-                }
-            }
-            2 => {
-                let from = resolve(&atom.arguments[0], &extended, engine);
-                let to = resolve(&atom.arguments[1], &extended, engine);
-                match (from, to) {
-                    (Some(Term::Node(from)), Some(Term::Node(to))) => {
-                        add_role(engine, from, to, &atom.predicate)?;
-                    }
-                    (Some(Term::Node(from)), Some(Term::Value(value))) => {
-                        if let Some(clash) = add_data(engine, from, &atom.predicate, &value)? {
-                            return Ok(HeadOutcome::Clash(clash));
-                        }
-                    }
-                    _ => {
-                        return Ok(HeadOutcome::Unsupported(format!(
-                            "unresolvable disjunctive head atom {atom} in clause {}",
-                            clause.id
-                        )));
-                    }
-                }
-            }
-            _ => {
-                return Ok(HeadOutcome::Unsupported(format!(
-                    "disjunctive head atom {atom} of clause {} has arity ≥ 3",
-                    clause.id
-                )));
-            }
-        }
-        if let Some(clash) = engine.pending_clash.take() {
-            return Ok(HeadOutcome::Clash(clash));
+        match apply_atom(engine, atom, &extended)? {
+            HeadOutcome::Ok => {}
+            other => return Ok(other),
         }
     }
     Ok(HeadOutcome::Ok)
@@ -293,8 +263,22 @@ pub(crate) fn add_class(
     node: NodeId,
     predicate: &str,
 ) -> Result<Option<String>> {
+    // Soundness-first fragment guard: an unsupported class label (cardinality
+    // restriction) is *not* derived — record why and let the loop surface
+    // `Unknown` for the traditional fallback.
+    if let Some(reason) = support::unsupported_class_predicate(predicate) {
+        engine.unsupported = Some(reason);
+        return Ok(None);
+    }
     let node = engine.store.rep(node);
     let _ = engine.store.insert_class(node, predicate);
+
+    // A top-level `⊔` label is queued for the *top-level* split pre-pass. Never
+    // split here: this function runs inside clause-head application, where a
+    // choice point would drop the remaining conjunctive head atoms.
+    if support::split_union(predicate).is_some() {
+        engine.queue_union_split(node, predicate);
+    }
 
     // Label (I1): map back to the ontology class when possible.
     let label = class_label(engine, predicate);
@@ -488,6 +472,10 @@ fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<
         _ => (a.min(b), a.max(b)),
     };
     TableauExecutor::merge_nodes(&mut engine.tableau, survivor, away)?;
+    // The hyper loop does not run the traditional completion rules, so the
+    // `pending_queue` merge_nodes just populated would only accumulate. Drop
+    // it immediately (the engine seeds nothing else onto it).
+    engine.tableau.pending_queue_mut().clear();
     engine.store.merge(away, survivor);
     Ok(())
 }
@@ -564,7 +552,15 @@ pub(crate) fn expand_label(
         }
         return Ok(());
     }
-    if predicate.starts_with('(') && predicate.ends_with(')') && predicate.contains('⊓') {
+    // Only a *non-union* parenthesised group is an intersection. `⊓` may appear
+    // inside a disjunct (`((B1 ⊓ B2) ⊔ C)`); that label's top-level operator is
+    // `⊔`, so it is queued for the top-level split pre-pass and must not be
+    // split on `" ⊓ "` here (which would fabricate `(B1` / `B2) ⊔ C` labels).
+    if predicate.starts_with('(')
+        && predicate.ends_with(')')
+        && predicate.contains('⊓')
+        && support::split_union(predicate).is_none()
+    {
         let inner = &predicate[1..predicate.len() - 1];
         for conjunct in inner.split(" ⊓ ") {
             let conjunct = conjunct.trim();

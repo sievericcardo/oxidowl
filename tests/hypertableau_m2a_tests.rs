@@ -82,7 +82,11 @@ fn three_way(unsat: [bool; 3], disjoint_with_a: bool) -> Result<()> {
     } else {
         !(unsat[0] && unsat[1] && unsat[2])
     };
-    assert_parity(&ont, expected, &format!("three_way unsat={unsat:?} disjoint={disjoint_with_a}"))
+    assert_parity(
+        &ont,
+        expected,
+        &format!("three_way unsat={unsat:?} disjoint={disjoint_with_a}"),
+    )
 }
 
 #[test]
@@ -111,6 +115,30 @@ fn first_branch_clashes_second_succeeds() -> Result<()> {
 #[test]
 fn all_branches_clash() -> Result<()> {
     three_way([true, true, true], false)
+}
+
+/// Regression for the clash discarded inside `backtrack`: the union has an
+/// explicit `owl:Nothing` disjunct in addition to two bottom subclasses, so
+/// the third alternative raises its clash *inside* backtracking. Every branch
+/// is closed, hence the ontology is inconsistent in both engines.
+#[test]
+fn union_with_explicit_bottom_disjunct_all_branches_clash() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            df.union_of(vec![c.clone(), d.clone(), df.owl_nothing()]),
+        ),
+        df.sub_class_of(c, df.owl_nothing()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, false, "union with explicit owl:Nothing disjunct")
 }
 
 #[test]
@@ -144,7 +172,10 @@ fn cyclic_disjunctive_tbox_terminates() -> Result<()> {
     let d = df.class_ce(format!("{EX}D"));
     let i = df.named(format!("{EX}i"));
     let mut ont = df.build_ontology(vec![
-        df.sub_class_of(a.clone(), df.union_of(vec![b.clone(), c.clone(), d.clone()])),
+        df.sub_class_of(
+            a.clone(),
+            df.union_of(vec![b.clone(), c.clone(), d.clone()]),
+        ),
         df.sub_class_of(b, a.clone()),
         df.sub_class_of(c, a.clone()),
         df.sub_class_of(d, a.clone()),

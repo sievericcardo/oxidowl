@@ -13,12 +13,19 @@
 //! (`OXIDOWL_HYPER=1` or [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]);
 //! the factory default is unchanged.
 //!
-//! Deferred to M2 (see `docs/HYPERTABLEAU.md` §9): disjunction backtracking
-//! and choice points, equality disjunction heads, full negative ABox facts,
-//! RBox characteristic/chain clauses as seeds (role clauses from the existing
-//! compiler are already resolved), datatype facets/`DatatypeDefinition`
-//! head-level ranges, cardinality (`≥n`/`≤n`) expansion, witness *reuse*,
-//! and undo/trailing for backtracking.
+//! M2a ships disjunctive branching with snapshot choice points and undo
+//! (see `src/core/tableau/hyper/branching.rs`); M2b adds real **union-label
+//! branching**: a top-level `⊔` label (binary or n-ary, seeded or derived) is
+//! split by a dedicated pre-pass in the saturation loop
+//! (`engine::process_pending_unions`), never inside head application, so the
+//! normal choice-point machinery handles it uniformly. Still deferred (see
+//! `docs/HYPERTABLEAU.md` §9): equality disjunction heads, full negative ABox
+//! facts, RBox characteristic/chain clauses as seeds (role clauses from the
+//! existing compiler are already resolved), datatype facets/`DatatypeDefinition`
+//! head-level ranges, cardinality (`≥n`/`≤n`) expansion, witness *reuse*, and
+//! grounded per-disjunct clauses for free-variable subclass/equivalence union
+//! heads (those clauses still yield `Unknown`). A union that only appears on an
+//! anonymous existential witness also declines to `Unknown` (default-deny).
 
 mod branching;
 mod clause_index;
@@ -28,6 +35,7 @@ mod heads;
 mod matcher;
 mod model;
 mod seeding;
+mod support;
 
 pub use engine::{HyperConfig, HyperResult, HyperStats, HyperTableauEngine};
 

@@ -215,6 +215,8 @@ const CASES: &[Case] = &[
                SubClassOf(:C :D) SubClassOf(:D :C) ClassAssertion(:C :a)",
         consistent: true,
     },
+    // Cardinality expansion is M2c: the hyper engine declines with `Unknown`
+    // (see `FRAGMENT_DECLINED`), the traditional oracle decides it consistent.
     Case {
         name: "min_cardinality_consistent",
         body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
@@ -581,8 +583,17 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Fixtures whose TBox uses a construct the hyper engine deliberately declines
+/// under the soundness-first fragment guard (`≤n`/`≥n` expansion is M2c —
+/// ISSUE.md E22): the hyper engine must answer `Unknown`, while the traditional
+/// oracle still has to decide the fixture.
+const FRAGMENT_DECLINED: &[&str] = &["min_cardinality_consistent"];
+
 /// **Differential parity** — every scenario must produce the same verdict in
-/// both engines *and* the expected verdict.
+/// both engines *and* the expected verdict. The one declared
+/// [`FRAGMENT_DECLINED`] fixture is the exception: there the hyper engine must
+/// answer `Unknown` (soundness-first) and only the traditional verdict is
+/// asserted.
 #[test]
 fn hypertableau_m1_differential_parity() {
     assert!(
@@ -594,6 +605,26 @@ fn hypertableau_m1_differential_parity() {
     for case in CASES {
         let onto = parse(case.body);
         let traditional = traditional_verdict(&onto);
+        if FRAGMENT_DECLINED.contains(&case.name) {
+            match HyperTableauEngine::check_consistency(&onto).expect("hyper run") {
+                HyperResult::Unknown(reason) => assert!(
+                    !reason.trim().is_empty(),
+                    "{}: Unknown reason must be non-empty and actionable",
+                    case.name
+                ),
+                other => panic!(
+                    "{}: construct is outside the implemented fragment; expected Unknown, got {other:?}",
+                    case.name
+                ),
+            }
+            assert_eq!(
+                traditional, case.consistent,
+                "unexpected traditional verdict on {}",
+                case.name
+            );
+            parity += 1;
+            continue;
+        }
         let hyper = hyper_verdict(&onto);
         assert_eq!(
             hyper, traditional,

@@ -29,7 +29,10 @@ fn named_chain_two_deep_to_bottom_is_inconsistent() {
     ont.add_axiom(df.class_assertion(a, i));
     df.auto_declare(&mut ont);
 
-    assert!(!is_consistent(ont), "A ⊑ B ⊑ owl:Nothing with A(i) is inconsistent");
+    assert!(
+        !is_consistent(ont),
+        "A ⊑ B ⊑ owl:Nothing with A(i) is inconsistent"
+    );
 }
 
 #[test]
@@ -50,6 +53,50 @@ fn named_chain_three_deep_to_bottom_is_inconsistent() {
     assert!(
         !is_consistent(ont),
         "A ⊑ B ⊑ C ⊑ owl:Nothing with A(i) is inconsistent"
+    );
+}
+
+#[test]
+fn cyclic_named_chain_terminates_consistent() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b = df.class_ce("http://ex.org/B");
+    let i = df.named("http://ex.org/i");
+
+    let mut ont = oxidowl::ontology::Ontology::new();
+    ont.add_axiom(df.sub_class_of(a.clone(), b.clone()));
+    ont.add_axiom(df.sub_class_of(b, a.clone()));
+    ont.add_axiom(df.class_assertion(a, i));
+    df.auto_declare(&mut ont);
+
+    assert!(
+        is_consistent(ont),
+        "the cyclic chain A ⊑ B, B ⊑ A with A(i) must terminate and stay consistent"
+    );
+}
+
+/// MAJOR-3 (E20): the `visited`-guarded walk must chase a *complex* superclass
+/// target at depth ≥ 2, not just named ones. `A ⊑ B`, `B ⊑ ¬C`, `A(i)`, `C(i)`
+/// is inconsistent (B reaches the node, then `¬C` clashes with `C`).
+#[test]
+fn complex_superclass_at_depth_two_clashes() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b = df.class_ce("http://ex.org/B");
+    let c = df.class_ce("http://ex.org/C");
+    let not_c = df.complement_of(c.clone());
+    let i = df.named("http://ex.org/i");
+
+    let mut ont = oxidowl::ontology::Ontology::new();
+    ont.add_axiom(df.sub_class_of(a.clone(), b.clone()));
+    ont.add_axiom(df.sub_class_of(b, not_c));
+    ont.add_axiom(df.class_assertion(a, i.clone()));
+    ont.add_axiom(df.class_assertion(c, i));
+    df.auto_declare(&mut ont);
+
+    assert!(
+        !is_consistent(ont),
+        "A ⊑ B, B ⊑ ¬C, A(i), C(i) is inconsistent"
     );
 }
 
@@ -154,8 +201,5 @@ fn union_one_branch_open_still_consistent() {
     ont.add_axiom(df.class_assertion(a, i));
     df.auto_declare(&mut ont);
 
-    assert!(
-        is_consistent(ont),
-        "A ⊑ B⊔C⊔D with D open is consistent"
-    );
+    assert!(is_consistent(ont), "A ⊑ B⊔C⊔D with D open is consistent");
 }

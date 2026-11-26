@@ -412,21 +412,19 @@ impl Tableau {
     }
 
     /// Iteratively unfold a named class on `node_id` into its transitive
-    /// named-superclass closure, seeding each target label and queueing its
-    /// expansion rule.
+    /// superclass closure (named and complex, cardinality excluded), seeding
+    /// each target label and queueing its expansion rule.
     ///
     /// This is the ABox counterpart of the TBox clause machinery: a
     /// `ClassAssertion(A, i)` must make *every* named superclass of `A` (not
     /// just the immediate one) reach the individual's node, otherwise
-    /// `A ⊑ B, B ⊑ owl:Nothing, A(i)` stays satisfiable. The walk is
+    /// `A ⊑ B, B ⊑ owl:Nothing, A(i)` stays satisfiable, and a complex target
+    /// such as `¬C` beyond the root must reach it too (`A ⊑ B, B ⊑ ¬C`).
+    /// The walk is
     /// iterative (never recursive) so deep subclass chains cannot overflow the
     /// stack, and `visited` — pre-seeded with the root class — makes cyclic
     /// subclass axioms (`A ⊑ B, B ⊑ A`) terminate.
-    fn unfold_named_superclasses(
-        &mut self,
-        node_id: NodeId,
-        root: &ClassExpression,
-    ) -> Result<()> {
+    fn unfold_named_superclasses(&mut self, node_id: NodeId, root: &ClassExpression) -> Result<()> {
         let ClassExpression::Class(named_class) = root else {
             return Ok(());
         };
@@ -455,19 +453,19 @@ impl Tableau {
                     }
                     self.seed_concept(node_id, ConceptLabel::Complex(Box::new(expr.clone())));
                     self.queue_rule_for_concept(node_id, &expr)?;
-                    // Only chase *named* superclasses beyond the root. The root's
-                    // complex unfolding targets (existentials, cardinalities, …) are
-                    // already in `pending` and are seeded exactly as before, but a
-                    // named superclass's cardinality restrictions are not re-seeded
-                    // here: the ABox treats explicit anonymous individuals as
-                    // distinct successors, so eagerly imposing an inherited
-                    // `≤n` can produce a spurious clash on an otherwise consistent
-                    // ontology (e.g. the ORE fixture). E20 only requires the named
-                    // superclass chain to reach `owl:Nothing`.
+                    // Chase every complex superclass target transitively, not
+                    // only named ones, so `A ⊑ B, B ⊑ ¬C` reaches `¬C` on the
+                    // ABox node (E20). Cardinality restrictions are the one
+                    // exception: the ABox treats explicit anonymous individuals
+                    // as distinct successors, so eagerly imposing an inherited
+                    // `≤n` can produce a spurious clash on an otherwise
+                    // consistent ontology (the ORE fixture that motivated the
+                    // original narrowing). The root's own targets are seeded
+                    // exactly as before (they are already in `pending`).
                     if let Some(next) = self.concept_unfolding_rules.get(&super_iri) {
                         pending.extend(
                             next.iter()
-                                .filter(|target| matches!(target, ClassExpression::Class(_)))
+                                .filter(|target| !is_cardinality_restriction(target))
                                 .cloned(),
                         );
                     }
@@ -1690,6 +1688,24 @@ impl Tableau {
             }
         }
     }
+}
+
+/// Cardinality restrictions are deliberately excluded from the transitive ABox
+/// unfolding walk (E20): the ABox treats explicit anonymous individuals as
+/// distinct successors, so eagerly imposing an inherited `≤n`/`≥n`/`=n` can
+/// produce a spurious clash (the ORE fixture that motivated the original
+/// named-only filter). Every *other* complex superclass target — notably
+/// `ObjectComplementOf` — is chased, so `A ⊑ B, B ⊑ ¬C, A(i), C(i)` clashes.
+fn is_cardinality_restriction(expr: &ClassExpression) -> bool {
+    matches!(
+        expr,
+        ClassExpression::ObjectMinCardinality { .. }
+            | ClassExpression::ObjectMaxCardinality { .. }
+            | ClassExpression::ObjectExactCardinality { .. }
+            | ClassExpression::DataMinCardinality { .. }
+            | ClassExpression::DataMaxCardinality { .. }
+            | ClassExpression::DataExactCardinality { .. }
+    )
 }
 
 impl std::fmt::Debug for Tableau {

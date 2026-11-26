@@ -358,6 +358,16 @@ impl GroundFactStore {
         self.individual_nodes.get(name).map(|&n| self.rep(n))
     }
 
+    /// Whether `node` (or its representative) has a registered individual
+    /// name. Union splitting refuses to branch on nodes without one.
+    #[must_use]
+    pub fn has_individual(&self, node: NodeId) -> bool {
+        let node = self.rep(node);
+        self.individual_nodes
+            .values()
+            .any(|&registered| self.rep(registered) == node)
+    }
+
     /// Merge `source` into `target`: rewrite every fact mentioning `source`,
     /// then rebuild the indexes wholesale (M1 simplicity; the undo/trailing
     /// design of §3.1 lands in M2 together with backtracking).

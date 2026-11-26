@@ -11,13 +11,15 @@
 //!   fingerprint, so each instance resolves at most once;
 //! * a clash (constraint match, complementary labels, forced equality of
 //!   distinct individuals, unequal functional values, datatype range
-//!   violation) ends the run with [`HyperResult::Unsatisfiable`] (the M1
-//!   fragment is Horn: there is no backtracking);
+//!   violation) on a branch with no open choice point ends the run with
+//!   [`HyperResult::Unsatisfiable`]; with a live choice point the engine
+//!   backtracks to the next disjunct instead (M2a);
 //! * the loop terminates when a full sweep produces no new activations —
 //!   finite store + fingerprint dedup + finite branching (blocking bounds
 //!   witness creation) guarantee this;
-//! * budget overruns and non-Horn input yield [`HyperResult::Unknown`], which
-//!   the factory falls back from (soundness first).
+//! * budget overruns and non-Horn constructs outside the implemented fragment
+//!   yield [`HyperResult::Unknown`], which the factory falls back from
+//!   (soundness first).
 
 use super::clause_index::{ALWAYS_TRIGGER, ClauseIndex};
 use super::fact_store::GroundFactStore;
@@ -116,6 +118,18 @@ pub struct HyperTableauEngine {
     /// First unsupported-head reason (→ `Unknown`).
     pub(crate) unsupported: Option<String>,
     pub(crate) branch_stack: Vec<super::branching::BranchPoint>,
+    /// `⊔` labels discovered but not yet split (top-level pre-pass only).
+    /// Restored with branch snapshots so a union that still needs splitting
+    /// is re-queued when an outer choice point rewinds past it.
+    pub(crate) pending_unions: Vec<(NodeId, String)>,
+    /// Dedup companion for [`Self::pending_unions`].
+    pub(crate) pending_union_set: HashSet<(NodeId, String)>,
+    /// Monotone activation count. Unlike `fired`, this is **never** rolled
+    /// back by [`BranchSnapshot::restore`], so the activation budget bounds
+    /// the whole run — including infinite backtracking that re-fires
+    /// alternative branches. Incremented for the first alternative in
+    /// `process_clause` and for every alternative re-applied by `backtrack`.
+    pub(crate) total_activations: u64,
     started: Instant,
 }
 
@@ -136,6 +150,14 @@ impl HyperTableauEngine {
         clauses.extend(clause_set.disjunctive_clauses.clone());
         let index = ClauseIndex::build(&clauses);
 
+        // Soundness-first static fragment guard: if the seeded labels or the
+        // clause set mention a class shape the engine does not decide
+        // (cardinality restriction, ungrounded disjunctive clause), decline the
+        // whole run *before* the loop so the factory falls back to the
+        // traditional engine. The dynamic guard in `heads::add_class` covers
+        // labels that only appear through existential fillers.
+        let unsupported = super::support::scan_unsupported(&store, &clauses);
+
         let mut engine = Self {
             config,
             tableau,
@@ -151,8 +173,11 @@ impl HyperTableauEngine {
             fired: HashSet::new(),
             bucket_cursor: 0,
             branch_stack: Vec::new(),
+            pending_unions: Vec::new(),
+            pending_union_set: HashSet::new(),
             clash: None,
-            unsupported: None,
+            unsupported,
+            total_activations: 0,
             started: Instant::now(),
         };
 
@@ -181,8 +206,9 @@ impl HyperTableauEngine {
         }
 
         // Initial pseudo-label expansion for seeded structural labels
-        // (`ClassAssertion(∃R.C, a)` and friends).
-        if engine.clash.is_none() {
+        // (`ClassAssertion(∃R.C, a)` and friends). Skipped when the fragment
+        // guard already declined the run.
+        if engine.clash.is_none() && engine.unsupported.is_none() {
             let structural: Vec<(NodeId, String)> = engine
                 .store
                 .class_facts()
@@ -197,6 +223,31 @@ impl HyperTableauEngine {
                 }
             }
         }
+
+        // Seed the top-level union-split queue from every `⊔` label already in
+        // the store. A ground union fact (`ClassAssertion(ObjectUnionOf(…), a)`
+        // is seeded as a unary pseudo-atom by the clause layer) never reaches
+        // `heads::add_class`, so it must be queued here; labels derived during
+        // the run are queued by `heads::add_class`.
+        if engine.clash.is_none() && engine.unsupported.is_none() {
+            let mut unions: Vec<(NodeId, String)> = engine
+                .store
+                .class_facts()
+                .filter(|(_, predicate)| super::support::split_union(predicate).is_some())
+                .map(|(node, predicate)| (node, predicate.to_string()))
+                .collect();
+            // The store iterates a `HashSet`; sort for run-to-run determinism.
+            unions.sort();
+            for (node, predicate) in unions {
+                engine.queue_union_split(node, &predicate);
+            }
+        }
+        // The hyper loop drives expansion itself and never drains the
+        // traditional completion-rule `pending_queue`; ABox seeding (and
+        // hyper-side merging) push onto it, so drop the accumulated work here
+        // to keep the shared `Tableau` from carrying an unread, growing queue.
+        // `heads::merge_nodes` clears it again after every hyper merge.
+        engine.tableau.pending_queue_mut().clear();
 
         Ok(engine)
     }
@@ -223,21 +274,39 @@ impl HyperTableauEngine {
 
         'outer: loop {
             if self.clash.is_some() {
-                if super::branching::backtrack(&mut self)? {
-                    self.clash = None;
-                    self.pending_clash = None;
-                    self.unsupported = None;
-                    self.tableau.state = TableauState::Unknown;
-                    continue 'outer;
+                if let Some(result) = self.resolve_clash()? {
+                    return Ok(result);
                 }
-                self.tableau.state = TableauState::Unsatisfiable;
-                return Ok(HyperResult::Unsatisfiable);
+                continue 'outer;
             }
             if let Some(reason) = self.budget_reason() {
                 return Ok(HyperResult::Unknown(reason));
             }
 
             let mut progressed = false;
+
+            // ── Top-level union split pre-pass (M2b) ──────────────────────
+            // Splitting a `⊔` label is a *top-level* activity by design: a
+            // `BranchPoint` pushed while a clause head is being applied would
+            // restore to a state where the remaining conjunctive head atoms
+            // were never applied, and `backtrack` only re-applies the
+            // alternative — those atoms would be silently lost.
+            if self.process_pending_unions()? {
+                progressed = true;
+            }
+            if self.clash.is_some() {
+                if let Some(result) = self.resolve_clash()? {
+                    return Ok(result);
+                }
+                continue 'outer;
+            }
+            if let Some(reason) = self.unsupported.clone() {
+                return Ok(HyperResult::Unknown(reason));
+            }
+            if let Some(reason) = self.budget_reason() {
+                return Ok(HyperResult::Unknown(reason));
+            }
+
             let buckets = self.index.bucket_count();
             let start = self.bucket_cursor;
             for offset in 0..buckets {
@@ -252,15 +321,10 @@ impl HyperTableauEngine {
                         progressed = true;
                     }
                     if self.clash.is_some() {
-                        if super::branching::backtrack(&mut self)? {
-                            self.clash = None;
-                            self.pending_clash = None;
-                            self.unsupported = None;
-                            self.tableau.state = TableauState::Unknown;
-                            continue 'outer;
+                        if let Some(result) = self.resolve_clash()? {
+                            return Ok(result);
                         }
-                        self.tableau.state = TableauState::Unsatisfiable;
-                        return Ok(HyperResult::Unsatisfiable);
+                        continue 'outer;
                     }
                     if let Some(reason) = self.unsupported.clone() {
                         return Ok(HyperResult::Unknown(reason));
@@ -282,6 +346,143 @@ impl HyperTableauEngine {
         self.stats.activations = self.fired.len();
         let snapshot = model::snapshot(&self.tableau);
         Ok(HyperResult::Satisfiable(snapshot))
+    }
+
+    /// Consume a live clash: backtrack to the next disjunct when one exists,
+    /// otherwise report the run unsatisfiable.
+    ///
+    /// Clears the clash *before* backtracking: `backtrack` does not read it,
+    /// and on success it either leaves `clash`/`pending_clash` unset (an open
+    /// branch) or writes the clash/unsupported outcome of the next
+    /// alternative. Returning `Ok(None)` means "continue the outer loop".
+    fn resolve_clash(&mut self) -> Result<Option<HyperResult>> {
+        self.clash = None;
+        self.pending_clash = None;
+        if super::branching::backtrack(self)? {
+            if let Some(reason) = self.unsupported.take() {
+                return Ok(Some(HyperResult::Unknown(reason)));
+            }
+            self.tableau.state = TableauState::Unknown;
+            return Ok(None);
+        }
+        self.tableau.state = TableauState::Unsatisfiable;
+        Ok(Some(HyperResult::Unsatisfiable))
+    }
+
+    /// Queue a `⊔` label for the next top-level split (dedup on
+    /// `(representative node, predicate)`; queued from `heads::add_class` and
+    /// from the seeded-label scan in [`Self::new`]).
+    pub(crate) fn queue_union_split(&mut self, node: NodeId, predicate: &str) {
+        let key = (self.store.rep(node), predicate.to_string());
+        if self.pending_union_set.insert(key.clone()) {
+            self.pending_unions.push(key);
+        }
+    }
+
+    /// Split queued `⊔` labels, one choice point each, applying the first
+    /// alternative. Returns whether any split fired.
+    ///
+    /// **Design choice (B), dedicated top-level pre-pass.** Option (A) —
+    /// emitting synthetic ground disjunctive clauses only while seeding — is
+    /// insufficient: `A ⊑ B ⊔ C` derives the pseudo-atom `(B ⊔ C)` on a node
+    /// *during the run*, long after seeding, so a seeding-only pass would miss
+    /// every derived union. Queueing from `heads::add_class` (plus the
+    /// seeded-label scan in [`Self::new`]) and splitting here covers seeded and
+    /// derived labels with the same verified machinery.
+    ///
+    /// This is the **only** site that turns a union label into a choice point
+    /// (never `apply_head*`/`add_class`). Each split is deduplicated by
+    /// `union:<predicate>@n<node>` in [`Self::fired`], which is snapshot
+    /// state: a rewind past the split re-queues the label (the pending list is
+    /// snapshotted too), while a rewind to the split's own choice point keeps
+    /// the fingerprint (see [`super::branching::backtrack`]) and does not
+    /// re-split the same union on that branch.
+    fn process_pending_unions(&mut self) -> Result<bool> {
+        let mut progressed = false;
+        while let Some((queued_node, predicate)) = self.pending_unions.pop() {
+            self.pending_union_set
+                .remove(&(queued_node, predicate.clone()));
+            // A candidate may have been queued on a branch that was rewound
+            // away; the store is the source of truth.
+            let node = self.store.rep(queued_node);
+            if !self.store.node_has_class(node, &predicate) {
+                continue;
+            }
+            let fingerprint = format!("union:{predicate}@n{node}");
+            if self.fired.contains(&fingerprint) {
+                continue;
+            }
+            let Some(operands) = super::support::split_union(&predicate) else {
+                continue;
+            };
+            // Default-deny: a union on a node the engine cannot name (an
+            // existential witness filler such as `∃R.(C1 ⊔ C2)`) is not
+            // silently ignored — the run declines so the factory falls back.
+            if !self.store.has_individual(node) {
+                self.unsupported = Some(format!(
+                    "unsupported fragment: ObjectUnionOf label {predicate} on unnamed node {node} — cannot split a disjunction on an anonymous witness"
+                ));
+                return Ok(true);
+            }
+
+            // Synthetic ground clause over a single variable bound to `node`:
+            // the ordinary `backtrack` path re-applies an alternative through
+            // `heads::apply_head_atoms` exactly like a clause-driven choice
+            // point, so no constant-name resolution is needed.
+            let head: Vec<crate::dl_clauses::DLAtom> = operands
+                .iter()
+                .map(|operand| crate::dl_clauses::DLAtom::concept_assertion(operand, "X1"))
+                .collect();
+            let clause = DLClause::new(
+                head.clone(),
+                Vec::new(),
+                format!("union:{predicate}@n{node}"),
+            );
+            let mut binding = matcher::Binding::new();
+            binding.insert("X1".to_string(), matcher::Term::Node(node));
+            let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
+                head.iter().map(|atom| vec![atom.clone()]).collect();
+            // `split_union` guarantees ≥2 operands, so the synthetic clause
+            // always has a real choice point. Pin that here: `push_branch`
+            // returns `None` only for an empty alternative list, which would
+            // drop this queued entry without recording its fingerprint (it
+            // would then be re-queued on every rewind).
+            debug_assert!(
+                alternatives.len() >= 2,
+                "a split union must have at least two disjuncts"
+            );
+
+            let Some(first) = super::branching::push_branch(
+                self,
+                clause.clone(),
+                binding.clone(),
+                fingerprint.clone(),
+                alternatives,
+            )?
+            else {
+                // Unreachable per the assertion above; see the comment there.
+                continue;
+            };
+            self.fired.insert(fingerprint);
+            self.total_activations += 1;
+            progressed = true;
+            match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+                HeadOutcome::Ok => {}
+                HeadOutcome::Clash(reason) => {
+                    self.clash = Some(reason);
+                    return Ok(true);
+                }
+                HeadOutcome::Unsupported(reason) => {
+                    self.unsupported = Some(reason);
+                    return Ok(true);
+                }
+            }
+            if let Some(clash) = self.pending_clash.take() {
+                self.clash = Some(clash);
+                return Ok(true);
+            }
+        }
+        Ok(progressed)
     }
 
     /// Resolve one clause: match the body, dedup by fingerprint, apply the
@@ -310,6 +511,7 @@ impl HyperTableauEngine {
                     alternatives,
                 )? {
                     self.fired.insert(fp);
+                    self.total_activations += 1;
                     match heads::apply_head_atoms(self, &clause, &binding, &first)? {
                         HeadOutcome::Ok => {}
                         HeadOutcome::Clash(reason) => {
@@ -329,6 +531,7 @@ impl HyperTableauEngine {
                 continue;
             }
             self.fired.insert(fp);
+            self.total_activations += 1;
             match heads::apply_head(self, &clause, &binding)? {
                 HeadOutcome::Ok => {}
                 HeadOutcome::Clash(reason) => {
@@ -357,11 +560,10 @@ impl HyperTableauEngine {
                 self.config.max_facts
             ));
         }
-        if self.fired.len() > self.config.max_activations {
+        if self.total_activations > self.config.max_activations as u64 {
             return Some(format!(
                 "activation budget exceeded ({} > {})",
-                self.fired.len(),
-                self.config.max_activations
+                self.total_activations, self.config.max_activations
             ));
         }
         if let Some(timeout) = self.config.timeout

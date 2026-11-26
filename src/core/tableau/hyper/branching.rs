@@ -1,16 +1,16 @@
 //! Branch snapshots / choice points for disjunctive DL clauses (M2a).
 
-use super::engine::HyperTableauEngine;
 use super::engine::HeadOutcome;
-use super::heads;
+use super::engine::HyperTableauEngine;
 use super::fact_store::GroundFactStore;
+use super::heads;
 use super::matcher::Binding;
+use crate::Result;
 use crate::core::blocking::BlockingStrategy;
 use crate::core::tableau::node::NodeId;
 use crate::core::tableau::state::ClashDetector;
 use crate::core::tableau::{MergeRecord, TableauEdge, TableauNode};
 use crate::dl_clauses::{DLAtom, DLClause};
-use crate::Result;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,8 @@ pub(crate) struct BranchSnapshot {
     store: GroundFactStore,
     fired: HashSet<String>,
     expanded: HashSet<(NodeId, String)>,
+    pending_unions: Vec<(NodeId, String)>,
+    pending_union_set: HashSet<(NodeId, String)>,
     pending_clash: Option<String>,
     bucket_cursor: usize,
     clash: Option<String>,
@@ -46,6 +48,8 @@ impl BranchSnapshot {
             store: engine.store.clone(),
             fired: engine.fired.clone(),
             expanded: engine.expanded.clone(),
+            pending_unions: engine.pending_unions.clone(),
+            pending_union_set: engine.pending_union_set.clone(),
             pending_clash: engine.pending_clash.clone(),
             bucket_cursor: engine.bucket_cursor,
             clash: engine.clash.clone(),
@@ -65,6 +69,8 @@ impl BranchSnapshot {
         engine.store = self.store;
         engine.fired = self.fired;
         engine.expanded = self.expanded;
+        engine.pending_unions = self.pending_unions;
+        engine.pending_union_set = self.pending_union_set;
         engine.pending_clash = self.pending_clash;
         engine.bucket_cursor = self.bucket_cursor;
         engine.clash = self.clash;
@@ -117,6 +123,10 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
     }
     let next = point.alternatives.remove(0);
     engine.fired.insert(point.fingerprint.clone());
+    // Re-applying an alternative is another activation: count it against the
+    // monotone budget so an endlessly re-explored choice point cannot run
+    // until only the wall-clock timeout stops it.
+    engine.total_activations += 1;
     if !point.alternatives.is_empty() {
         engine.branch_stack.push(BranchPoint {
             clause: point.clause.clone(),

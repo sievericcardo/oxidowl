@@ -374,6 +374,21 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
             .filter(|&&(f, _)| f == node)
             .all(|&(_, t)| node_satisfies(store, t, filler));
     }
+    // A top-level union in a clause body is the per-disjunct reading:
+    // `(B ⊔ C)(x)` matches exactly when `B(x)` or `C(x)` already holds. This
+    // is sound and complete for monotone forward reasoning (a Horn clause
+    // with a union body is equivalent to one clause per disjunct), and it
+    // keeps the union definition/backward clauses the generator emits usable.
+    //
+    // Checked *before* the intersection branch: a body atom whose top-level
+    // operator is `⊔` must be read per disjunct even when a `⊓` appears inside
+    // a disjunct (`((A ⊓ B) ⊔ C)(x)`), and each such disjunct is then
+    // evaluated as an intersection below.
+    if let Some(operands) = super::support::split_union(pred) {
+        return operands
+            .iter()
+            .any(|operand| node_satisfies(store, node, operand));
+    }
     if pred.starts_with('(') && pred.ends_with(')') && pred.contains('⊓') {
         let inner = &pred[1..pred.len() - 1];
         return inner
