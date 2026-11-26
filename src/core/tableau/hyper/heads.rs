@@ -175,6 +175,97 @@ pub(crate) fn apply_head(
     Ok(HeadOutcome::Ok)
 }
 
+/// Apply only `atoms` from a disjunctive clause head (M2a).
+pub(crate) fn apply_head_atoms(
+    engine: &mut HyperTableauEngine,
+    clause: &crate::dl_clauses::DLClause,
+    binding: &Binding,
+    atoms: &[crate::dl_clauses::DLAtom],
+) -> Result<HeadOutcome> {
+    let mut extended = binding.clone();
+    for ev in &clause.existential_head_vars {
+        if !atoms.iter().any(|a| a.arguments.contains(&ev.name)) {
+            continue;
+        }
+        let source = clause
+            .head
+            .iter()
+            .find(|a| a.arguments.contains(&ev.name))
+            .and_then(|a| a.arguments.iter().find(|x| **x != ev.name))
+            .and_then(|arg| resolve(arg, binding, engine));
+        if let Some(Term::Node(source)) = source {
+            if let Some(witness) = create_witness(engine, source, &ev.role, ev.inverse, &ev.filler.predicate)? {
+                extended.insert(ev.name.clone(), Term::Node(witness));
+            }
+        }
+        if let Some(clash) = engine.pending_clash.take() {
+            return Ok(HeadOutcome::Clash(clash));
+        }
+    }
+
+    for atom in atoms {
+        if atom.arguments.iter().any(|a| a.starts_with("?e_") && !extended.contains_key(a)) {
+            continue;
+        }
+        if matcher::is_equality_atom(atom) {
+            match apply_equality(engine, &atom.predicate, &extended)? {
+                HeadOutcome::Ok => {}
+                other => return Ok(other),
+            }
+            continue;
+        }
+        match atom.arguments.len() {
+            1 => {
+                let Some(term) = resolve(&atom.arguments[0], &extended, engine) else {
+                    continue;
+                };
+                match term {
+                    Term::Node(node) => {
+                        if let Some(clash) = add_class(engine, node, &atom.predicate)? {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                    Term::Value(value) => {
+                        if let Some(clash) = range_head_check(engine, &atom.predicate, &value) {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                }
+            }
+            2 => {
+                let from = resolve(&atom.arguments[0], &extended, engine);
+                let to = resolve(&atom.arguments[1], &extended, engine);
+                match (from, to) {
+                    (Some(Term::Node(from)), Some(Term::Node(to))) => {
+                        add_role(engine, from, to, &atom.predicate)?;
+                    }
+                    (Some(Term::Node(from)), Some(Term::Value(value))) => {
+                        if let Some(clash) = add_data(engine, from, &atom.predicate, &value)? {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                    _ => {
+                        return Ok(HeadOutcome::Unsupported(format!(
+                            "unresolvable disjunctive head atom {atom} in clause {}",
+                            clause.id
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Ok(HeadOutcome::Unsupported(format!(
+                    "disjunctive head atom {atom} of clause {} has arity ≥ 3",
+                    clause.id
+                )));
+            }
+        }
+        if let Some(clash) = engine.pending_clash.take() {
+            return Ok(HeadOutcome::Clash(clash));
+        }
+    }
+    Ok(HeadOutcome::Ok)
+}
+
 /// Resolve a clause term: an activation binding wins first (this is how a
 /// head mention of an existential `?e_…` variable reaches its fresh
 /// witness), then ordinary variables (unbound ⇒ `None`), then ground

@@ -67,7 +67,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; all `tableau_algorithm` options (incl. `Hypertableau`) are served by the traditional engine — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
+| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the traditional engine is the default. The true clause-driven hypertableau engine (E19) is M1 opt-in (Horn fragment, 69/69 differential); M2–M4 pending — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
 | ABox consistency (functional / inverse-functional / data-functional) | **Stable** | Traditional RBox pass: distinct values on a functional/inverse-functional/data-functional property clash; equal/duplicate values stay consistent; sub-properties and `EquivalentDataProperties` covered |
 | Query-time inconsistency policy | **Stable** | `get_instances`/`get_types` (core + OWL API) return `Err("Inconsistent ontology: this query cannot be answered")` on an inconsistent ontology; `is_instance_of`/`is_entailed`/`has_type` stay vacuous; `explain_inconsistency` uses the unchecked path |
 | CLI (18 subcommands + HermiT-style flags) | **Stable** | See [Quick Start](#quick-start); there is **no** `swrl` or `benchmark` subcommand (SWRL materializes at load time; benchmarks run via `cargo bench`) |
@@ -224,19 +224,23 @@ Runnable examples: [examples/library_usage.rs](examples/library_usage.rs), [exam
 ## Algorithm Selection: Traditional vs Hypertableau
 
 `config.reasoning.tableau_algorithm` accepts `Traditional`, `Hypertableau` and
-`ProfileOptimised`. **All three are currently served by the traditional tableau
-engine.** The hypertableau adapter is experimental — it seeds only bare concept
-names, so it can neither expand complex class expressions nor detect ABox
-inconsistency — and is retained for future work: selecting `Hypertableau` logs a
-one-time warning and delegates to the traditional engine so the answers stay
-sound.
+`ProfileOptimised`. The complete, default engine is the traditional tableau.
+A true clause-driven hypertableau engine is under active implementation
+(`ISSUE.md` E19; design `docs/HYPERTABLEAU.md`): **M1** (existential-head
+clausification + Horn-fragment hyperresolution + ABox seeding) is available
+opt-in via `OXIDOWL_HYPER=1` / `create_for_consistency_hyper`, with 69/69
+differential cases against the traditional engine. M2–M4 (disjunction,
+full ABox/RBox/datatypes/cardinality, classification/realisation/queries,
+full corpus) are still in progress, so the factory default remains the
+traditional engine until the differential gate passes. The old
+`src/core/hypergraph/` prototype is deprecated.
 
 ```rust
 use oxidowl::config::{ReasonerConfig, TableauAlgorithm};
 
 let mut config = ReasonerConfig::default();
 config.reasoning.tableau_algorithm = TableauAlgorithm::Traditional; // the effective engine
-// config.reasoning.tableau_algorithm = TableauAlgorithm::Hypertableau; // experimental, delegates to Traditional
+// config.reasoning.tableau_algorithm = TableauAlgorithm::Hypertableau; // M1 opt-in: OXIDOWL_HYPER=1
 ```
 
 Historical benchmark figures comparing the two engines predate this delegation
@@ -317,7 +321,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **Full Kani verification is not in CI**: 103 `#[kani::proof]` harnesses compile and can be verified manually (`cargo kani list` / `cargo kani --harness …`), but running the full verification suite in CI is not wired up because of CBMC's cost.
 - **SWRL materializer**: DL-safe subset only — complex class predicates are exact-structural, no property chains as predicates, builtins are filters (no output binding), symmetric/transitive/domain/range not applied during matching, anonymous individuals excluded, negative assertions not derived.
 - **Realisation/query residuals**: anonymous-headed complex GCIs not evaluated; `getTypes` bounded defined-candidate policy; `getInstances` `direct` flag is accepted but ignored.
-- **Hypertableau delegates (2.1.1)**: `TableauAlgorithm::Hypertableau` is **not** a distinct performance engine — it always runs the traditional tableau (one-time warning at selection); the adapter seeds only bare concept names and is retained as experimental for future work.
+- **Hypertableau (E19)**: the old `src/core/hypergraph/` prototype is deprecated. A true clause-driven engine is under implementation: M1 (existential-head clauses + Horn-fragment hyperresolution + ABox seeding) is opt-in via `OXIDOWL_HYPER=1`/`create_for_consistency_hyper` and passes 69/69 differential cases; M2–M4 (disjunction, full ABox/RBox/datatypes/cardinality, classification/realisation/queries, full corpus + factory switch) are pending. The factory default remains the traditional engine until the differential gate passes.
 - **Query gate contract (2.1.1)**: on an inconsistent ontology `get_instances`/`get_types` fail with `Inconsistent ontology: this query cannot be answered` (HermiT-style) — CLI `query`, OWLlink, REST and `ReasoningService` surface the error, while `is_instance_of`/`is_entailed`/`has_type` remain vacuous and `explain_inconsistency` still answers.
 - **First-query consistency tableau + O(n²) blocking (R3)**: the first query per reasoner runs one memoised consistency tableau (published afterwards as the realisation snapshot — at most one tableau per reasoner); a pathological 2000-link subclass chain still costs ~8.8 s in debug builds (O(n²) blocking-signature rebuild) — a separate performance workstream.
 - **`≤n` data rule vs §8b race (R6)**: the `≤n` cardinality rule still merges value-distinct data successors, but the functional clash wins the race because role rules run before the queued rule on every expansion-loop iteration.

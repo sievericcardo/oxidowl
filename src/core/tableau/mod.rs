@@ -411,6 +411,90 @@ impl Tableau {
         }
     }
 
+    /// Iteratively unfold a named class on `node_id` into its transitive
+    /// named-superclass closure, seeding each target label and queueing its
+    /// expansion rule.
+    ///
+    /// This is the ABox counterpart of the TBox clause machinery: a
+    /// `ClassAssertion(A, i)` must make *every* named superclass of `A` (not
+    /// just the immediate one) reach the individual's node, otherwise
+    /// `A ⊑ B, B ⊑ owl:Nothing, A(i)` stays satisfiable. The walk is
+    /// iterative (never recursive) so deep subclass chains cannot overflow the
+    /// stack, and `visited` — pre-seeded with the root class — makes cyclic
+    /// subclass axioms (`A ⊑ B, B ⊑ A`) terminate.
+    fn unfold_named_superclasses(
+        &mut self,
+        node_id: NodeId,
+        root: &ClassExpression,
+    ) -> Result<()> {
+        let ClassExpression::Class(named_class) = root else {
+            return Ok(());
+        };
+
+        let root_iri = named_class.iri.to_string();
+        let mut pending: Vec<ClassExpression> = self
+            .concept_unfolding_rules
+            .get(&root_iri)
+            .cloned()
+            .unwrap_or_default();
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(root_iri);
+
+        // Process in insertion order (a cursor, not `pop`): the ABox seeding order
+        // is observable by the completion rules and some backtracking tests depend
+        // on it. Newly discovered targets are appended after the current batch.
+        let mut next = 0;
+        while next < pending.len() {
+            let expr = pending[next].clone();
+            next += 1;
+            match &expr {
+                ClassExpression::Class(super_class) => {
+                    let super_iri = super_class.iri.to_string();
+                    if !visited.insert(super_iri.clone()) {
+                        continue;
+                    }
+                    self.seed_concept(node_id, ConceptLabel::Complex(Box::new(expr.clone())));
+                    self.queue_rule_for_concept(node_id, &expr)?;
+                    // Only chase *named* superclasses beyond the root. The root's
+                    // complex unfolding targets (existentials, cardinalities, …) are
+                    // already in `pending` and are seeded exactly as before, but a
+                    // named superclass's cardinality restrictions are not re-seeded
+                    // here: the ABox treats explicit anonymous individuals as
+                    // distinct successors, so eagerly imposing an inherited
+                    // `≤n` can produce a spurious clash on an otherwise consistent
+                    // ontology (e.g. the ORE fixture). E20 only requires the named
+                    // superclass chain to reach `owl:Nothing`.
+                    if let Some(next) = self.concept_unfolding_rules.get(&super_iri) {
+                        pending.extend(
+                            next.iter()
+                                .filter(|target| matches!(target, ClassExpression::Class(_)))
+                                .cloned(),
+                        );
+                    }
+                    log::debug!(
+                        "Unfolded concept {:?} to {:?} at node {}",
+                        named_class.iri,
+                        super_iri,
+                        node_id
+                    );
+                }
+                _ => {
+                    let complex_label = ConceptLabel::Complex(Box::new(expr.clone()));
+                    self.seed_concept(node_id, complex_label);
+                    self.queue_rule_for_concept(node_id, &expr)?;
+                    log::debug!(
+                        "Unfolded concept {:?} to {:?} at node {}",
+                        named_class.iri,
+                        expr,
+                        node_id
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Initialize tableau from ontology
     pub fn from_ontology(ontology: Arc<Ontology>, config: ReasoningConfig) -> Result<Self> {
         let mut tableau = Self::new(config, ontology.clone());
@@ -730,25 +814,10 @@ impl Tableau {
                 // Apply concept unfolding rules: if A ≡ ∃R.C or A ⊑ ∃R.C is in the ontology,
                 // add the complex superclass expression to this individual's node and queue the
                 // appropriate tableau rule (e.g. SOME rule for existential restrictions).
-                if let ClassExpression::Class(named_class) = &assertion.class {
-                    // Collect unfolding targets to avoid borrow conflict during queue_rule_for_concept
-                    let unfolding_targets: Vec<ClassExpression> = self
-                        .concept_unfolding_rules
-                        .get(&named_class.iri.to_string())
-                        .cloned()
-                        .unwrap_or_default();
-
-                    for complex_expr in unfolding_targets {
-                        let complex_label = ConceptLabel::Complex(Box::new(complex_expr.clone()));
-                        self.seed_concept(node_id, complex_label);
-                        self.queue_rule_for_concept(node_id, &complex_expr)?;
-                        log::debug!(
-                            "Unfolded concept {:?} to {:?} at node {}",
-                            named_class.iri,
-                            complex_expr,
-                            node_id
-                        );
-                    }
+                // Named superclasses are unfolded transitively (iteratively) so a chain
+                // `A ⊑ B ⊑ owl:Nothing` also reaches this ABox node.
+                if matches!(assertion.class, ClassExpression::Class(_)) {
+                    self.unfold_named_superclasses(node_id, &assertion.class)?;
                 }
             }
 
@@ -1373,7 +1442,29 @@ impl Tableau {
     /// guard: [`HashSet::insert`] returns `true` only for labels not already present, so
     /// the same `(node, concept)` pair is never re-queued.
     pub fn add_concept_to_node(&mut self, node_id: NodeId, concept: ConceptLabel) -> Result<()> {
-        self.add_concept_to_node_inner(node_id, concept, true)
+        // A named class introduced by expansion on an ABox node (an OR disjunct,
+        // an AND conjunct, …) must unfold its named-superclass chain just like a
+        // `ClassAssertion` does. TBox classification nodes keep their existing
+        // clause-based expansion, so deep subclass chains there are unaffected.
+        let named_expr = match &concept {
+            ConceptLabel::Complex(expr)
+                if matches!(expr.as_ref(), ClassExpression::Class(_))
+                    && self
+                        .nodes
+                        .get(node_id)
+                        .is_some_and(|node| node.node_type == NodeType::Nominal) =>
+            {
+                Some((**expr).clone())
+            }
+            _ => None,
+        };
+
+        self.add_concept_to_node_inner(node_id, concept, true)?;
+
+        if let Some(expr) = named_expr {
+            self.unfold_named_superclasses(node_id, &expr)?;
+        }
+        Ok(())
     }
 
     /// Like [`Self::add_concept_to_node`] but without rule re-queueing.

@@ -364,8 +364,13 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 self.introduce_definition(&axiom.superclass, &var_x)?
             }
             ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
-                // Generate comprehensive disjunctive clauses for ObjectUnionOf
-                let union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
+                // Guard the union disjunction with the subclass: A(x) → B(x) ∨ C(x) ∨ ...
+                let mut union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
+                for clause in &mut union_clauses {
+                    if clause.body.is_empty() && clause.head.len() > 1 {
+                        clause.body.push(subclass_atom.clone());
+                    }
+                }
                 all_clauses.extend(union_clauses);
                 self.introduce_definition(&axiom.superclass, &var_x)?
             }

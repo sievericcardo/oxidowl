@@ -894,25 +894,25 @@ fn existential_witnesses_are_fresh_per_activation() {
     }
 }
 
-/// Non-Horn input (a disjunction) must yield `Unknown` — the M1 engine never
-/// guesses through disjunction; the factory falls back to the traditional
-/// engine in that case.
+/// Non-Horn input (a disjunction) is decided by the M2a engine — it must no
+/// longer report `Unknown`. `DisjointUnion(C C1 C2)` + `ClassAssertion(C1 a)`
+/// is consistent: `a` is in `C1`, so the `C2` disjunct is excluded.
 #[test]
-fn disjunctive_input_reports_unknown() {
+fn disjunctive_input_is_decided_not_unknown() {
     let onto = parse(
         "Declaration(Class(:C)) Declaration(Class(:C1)) Declaration(Class(:C2)) \
          Declaration(NamedIndividual(:a)) DisjointUnion(:C :C1 :C2) \
          ClassAssertion(:C1 :a)",
     );
-    match HyperTableauEngine::check_consistency(&onto).expect("hyper run") {
-        HyperResult::Unknown(reason) => {
-            assert!(
-                reason.contains("Horn"),
-                "Unknown must name the Horn-fragment limitation, got: {reason}"
-            );
-        }
-        other => panic!("expected Unknown for disjunctive input, got {other:?}"),
-    }
+    let result = HyperTableauEngine::check_consistency(&onto).expect("hyper run");
+    assert!(
+        !matches!(result, HyperResult::Unknown(_)),
+        "M2a must decide disjunctive input, got {result:?}"
+    );
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "DisjointUnion(C C1 C2) + C1(a) is consistent, got {result:?}"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -997,28 +997,34 @@ fn factory_explicit_hyper_constructor_agrees_with_engine() -> Result<()> {
     Ok(())
 }
 
-/// On non-Horn input the explicit constructor fails (so the factory can fall
-/// back) while the default factory path still answers via the traditional
+/// The explicit hyper constructor now accepts non-Horn (disjunctive) input and
+/// decides it, while the default factory path still selects the traditional
 /// engine.
 #[test]
-fn factory_hyper_constructor_falls_back_on_non_horn() -> Result<()> {
+fn factory_hyper_constructor_decides_non_horn() -> Result<()> {
     let onto = parse(
         "Declaration(Class(:C)) Declaration(Class(:C1)) Declaration(Class(:C2)) \
          Declaration(NamedIndividual(:a)) DisjointUnion(:C :C1 :C2) \
          ClassAssertion(:C1 :a)",
     );
     let factory = TableauFactory::new(ReasonerConfig::default())?;
-    assert!(
-        factory.create_for_consistency_hyper(&onto).is_err(),
-        "non-Horn input must be declined by the M1 engine"
+    let mut runner = factory.create_for_consistency_hyper(&onto)?;
+    assert_eq!(
+        runner.engine_name(),
+        "hyper",
+        "disjunctive input must be accepted by the M2a engine"
     );
-    let mut runner = factory.create_for_consistency(&onto)?;
+    assert!(
+        runner.is_consistent(),
+        "DisjointUnion(C C1 C2) + C1(a) is consistent"
+    );
+    let _ = runner.run()?;
+
+    let runner = factory.create_for_consistency(&onto)?;
     assert_eq!(
         runner.engine_name(),
         "traditional",
-        "the default path stays traditional and decides the case"
+        "the default path stays traditional"
     );
-    let _ = runner.run()?;
-    assert!(runner.is_consistent());
     Ok(())
 }

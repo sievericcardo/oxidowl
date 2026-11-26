@@ -63,7 +63,7 @@ pub enum InsertOutcome {
 
 /// Ground fact store with per-functor indexes, equality representatives and
 /// inequality records.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct GroundFactStore {
     /// Source of truth — every mutation goes through [`Self::insert`] /
     /// [`Self::merge`], which keep the indexes in sync.

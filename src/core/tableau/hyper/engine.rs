@@ -108,13 +108,14 @@ pub struct HyperTableauEngine {
     clauses: Vec<DLClause>,
     index: ClauseIndex,
     /// `(clause_id, binding)` fingerprints already resolved.
-    fired: HashSet<String>,
+    pub(crate) fired: HashSet<String>,
     /// Fairness cursor over trigger buckets.
-    bucket_cursor: usize,
+    pub(crate) bucket_cursor: usize,
     /// First clash reason derived (Horn: first clash decides).
-    clash: Option<String>,
+    pub(crate) clash: Option<String>,
     /// First unsupported-head reason (→ `Unknown`).
-    unsupported: Option<String>,
+    pub(crate) unsupported: Option<String>,
+    pub(crate) branch_stack: Vec<super::branching::BranchPoint>,
     started: Instant,
 }
 
@@ -131,7 +132,8 @@ impl HyperTableauEngine {
 
         let blocking = BlockingStrategy::create_checker(tableau.blocking_strategy)?;
 
-        let clauses = clause_set.deterministic_clauses.clone();
+        let mut clauses = clause_set.deterministic_clauses.clone();
+        clauses.extend(clause_set.disjunctive_clauses.clone());
         let index = ClauseIndex::build(&clauses);
 
         let mut engine = Self {
@@ -148,20 +150,11 @@ impl HyperTableauEngine {
             index,
             fired: HashSet::new(),
             bucket_cursor: 0,
+            branch_stack: Vec::new(),
             clash: None,
             unsupported: None,
             started: Instant::now(),
         };
-
-        // Non-Horn input: the M1 fragment has no disjunction backtracking —
-        // report `Unknown` so the factory falls back to the traditional
-        // engine (soundness first).
-        if !clause_set.disjunctive_clauses.is_empty() {
-            engine.unsupported = Some(format!(
-                "{} disjunctive clause(s) — the M1 hypertableau is Horn-only",
-                clause_set.disjunctive_clauses.len()
-            ));
-        }
 
         // Seeded clashes recorded by the traditional axiom processing
         // (`SameIndividual` vs `DifferentIndividuals`, ill-typed literals).
@@ -228,7 +221,18 @@ impl HyperTableauEngine {
             return Ok(HyperResult::Unknown(reason));
         }
 
-        loop {
+        'outer: loop {
+            if self.clash.is_some() {
+                if super::branching::backtrack(&mut self)? {
+                    self.clash = None;
+                    self.pending_clash = None;
+                    self.unsupported = None;
+                    self.tableau.state = TableauState::Unknown;
+                    continue 'outer;
+                }
+                self.tableau.state = TableauState::Unsatisfiable;
+                return Ok(HyperResult::Unsatisfiable);
+            }
             if let Some(reason) = self.budget_reason() {
                 return Ok(HyperResult::Unknown(reason));
             }
@@ -240,7 +244,7 @@ impl HyperTableauEngine {
                 let bucket = (start + offset) % buckets.max(1);
                 let (trigger, positions) = self.index.bucket(bucket);
                 if trigger != ALWAYS_TRIGGER && !self.store.has_predicate(trigger) {
-                    continue; // no facts for the trigger functor — skip
+                    continue;
                 }
                 let positions = positions.to_vec();
                 for pos in positions {
@@ -248,6 +252,13 @@ impl HyperTableauEngine {
                         progressed = true;
                     }
                     if self.clash.is_some() {
+                        if super::branching::backtrack(&mut self)? {
+                            self.clash = None;
+                            self.pending_clash = None;
+                            self.unsupported = None;
+                            self.tableau.state = TableauState::Unknown;
+                            continue 'outer;
+                        }
                         self.tableau.state = TableauState::Unsatisfiable;
                         return Ok(HyperResult::Unsatisfiable);
                     }
@@ -259,12 +270,11 @@ impl HyperTableauEngine {
                     }
                 }
             }
-            // Fairness: advance the round-robin cursor one bucket per sweep.
             self.bucket_cursor = (start + 1) % buckets.max(1);
             self.stats.sweeps += 1;
 
             if !progressed {
-                break; // fixpoint — no new activations in a full sweep
+                break;
             }
         }
 
@@ -282,12 +292,43 @@ impl HyperTableauEngine {
         };
         let bindings = matcher::match_clause(&clause, &self.store);
         let mut progressed = false;
+        let disjunctive = clause.head.len() > 1;
         for binding in bindings {
             let fp = matcher::fingerprint(&clause.id, &binding);
-            if !self.fired.insert(fp) {
+            if self.fired.contains(&fp) {
                 continue;
             }
             progressed = true;
+            if disjunctive {
+                let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
+                    clause.head.iter().map(|a| vec![a.clone()]).collect();
+                if let Some(first) = super::branching::push_branch(
+                    self,
+                    clause.clone(),
+                    binding.clone(),
+                    fp.clone(),
+                    alternatives,
+                )? {
+                    self.fired.insert(fp);
+                    match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+                        HeadOutcome::Ok => {}
+                        HeadOutcome::Clash(reason) => {
+                            self.clash = Some(reason);
+                            return Ok(true);
+                        }
+                        HeadOutcome::Unsupported(reason) => {
+                            self.unsupported = Some(reason);
+                            return Ok(true);
+                        }
+                    }
+                }
+                if let Some(clash) = self.pending_clash.take() {
+                    self.clash = Some(clash);
+                    return Ok(true);
+                }
+                continue;
+            }
+            self.fired.insert(fp);
             match heads::apply_head(self, &clause, &binding)? {
                 HeadOutcome::Ok => {}
                 HeadOutcome::Clash(reason) => {

@@ -76,13 +76,13 @@ impl DLClauseGenerator {
             }
 
             for clause in clauses {
-                if clause.is_fact() {
+                if clause.is_disjunctive() {
+                    disjunctive_clauses.push(clause);
+                } else if clause.is_fact() {
                     // Convert single-head facts to ABox facts
                     if !clause.head.is_empty() {
                         abox_facts.extend(clause.head);
                     }
-                } else if clause.is_disjunctive() {
-                    disjunctive_clauses.push(clause);
                 } else {
                     deterministic_clauses.push(clause);
                 }

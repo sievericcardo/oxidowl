@@ -41,7 +41,7 @@ pub enum Priority {
 }
 
 /// Clash detection and management
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClashDetector {
     /// Currently detected clashes
     clashes: Vec<Clash>,

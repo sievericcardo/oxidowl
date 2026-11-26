@@ -20,6 +20,7 @@
 //! head-level ranges, cardinality (`≥n`/`≤n`) expansion, witness *reuse*,
 //! and undo/trailing for backtracking.
 
+mod branching;
 mod clause_index;
 mod engine;
 mod fact_store;
