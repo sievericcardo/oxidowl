@@ -182,6 +182,7 @@ fn build_shortcut_clause(
     };
 
     DLClause {
+        existential_head_vars: Vec::new(),
         body: first_body,
         head: vec![head_atom],
         id: format!("shortcut_{common_concept}"),
@@ -205,6 +206,7 @@ mod tests {
 
     fn make_clause(body: Vec<DLAtom>, head: Vec<DLAtom>, id: &str) -> DLClause {
         DLClause {
+            existential_head_vars: Vec::new(),
             body,
             head,
             id: id.to_string(),

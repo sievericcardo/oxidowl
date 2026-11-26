@@ -183,6 +183,7 @@ mod tests {
     #[test]
     fn test_lexicographic_sort() {
         let mut clause = DLClause {
+            existential_head_vars: Vec::new(),
             body: vec![],
             head: vec![atom("Zebra"), atom("Animal"), atom("Mammal")],
             id: "t".to_string(),
@@ -212,6 +213,7 @@ mod tests {
             },
         );
         let mut clause = DLClause {
+            existential_head_vars: Vec::new(),
             body: vec![],
             head: vec![atom("Expensive"), atom("Cheap")],
             id: "t".to_string(),

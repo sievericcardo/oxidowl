@@ -243,6 +243,14 @@ pub trait TableauRunner: Send + Sync {
     fn completed_snapshot(&self) -> Option<TableauSnapshot> {
         None
     }
+
+    /// Which engine this runner actually executes — `"traditional"` for the
+    /// default path, `"hyper"` for the opt-in hypertableau M1 engine
+    /// (`OXIDOWL_HYPER=1`). Additive default method: existing implementors
+    /// keep compiling unchanged; used by the factory env-switch tests.
+    fn engine_name(&self) -> &'static str {
+        "traditional"
+    }
 }
 
 /// Factory for creating and configuring tableau algorithms
@@ -287,20 +295,64 @@ impl TableauFactory {
         self.config.reasoning.tableau_algorithm == TableauAlgorithm::Hypertableau
     }
 
+    /// Opt-in switch for the clause-driven hypertableau M1 engine
+    /// (`docs/HYPERTABLEAU.md`): the factory builds the hyper runner **only**
+    /// when `OXIDOWL_HYPER=1` is set. The default path (no env var) is byte
+    /// for byte the traditional behaviour, with no extra warnings.
+    #[inline]
+    fn hyper_env_enabled() -> bool {
+        std::env::var("OXIDOWL_HYPER").is_ok_and(|v| v == "1")
+    }
+
     /// Create a tableau runner for consistency checking.
     ///
-    /// Always the traditional tableau, whatever [`TableauAlgorithm`] says:
-    /// the experimental hypertableau adapter passes only bare concept names
-    /// to its expansion engine, so it can neither expand AND/OR/SOME rules
-    /// nor detect ABox inconsistency. It is retained (and still covered by
-    /// its own tests) but never selected for reasoning.
+    /// Default: always the traditional tableau, whatever [`TableauAlgorithm`]
+    /// says — the experimental hypertableau *adapter* passes only bare concept
+    /// names to its expansion engine, so it can neither expand AND/OR/SOME
+    /// rules nor detect ABox inconsistency (it is retained and still covered
+    /// by its own tests, but never selected for reasoning).
+    ///
+    /// Opt-in: with `OXIDOWL_HYPER=1` (or via
+    /// [`Self::create_for_consistency_hyper`]) the new clause-driven
+    /// hypertableau engine is selected instead; if that engine declines the
+    /// input (non-Horn fragment, budget) the factory falls back to the
+    /// traditional runner — soundness first.
     pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
+        if Self::hyper_env_enabled() {
+            match HyperTableauRunner::build(ontology) {
+                Ok(runner) => {
+                    log::info!(
+                        "Creating hypertableau (hyperresolution) runner for consistency checking \
+                         (OXIDOWL_HYPER=1)"
+                    );
+                    return Ok(Box::new(runner));
+                }
+                Err(err) => {
+                    log::warn!(
+                        "hypertableau M1 engine declined this ontology ({err}); falling back to \
+                         the traditional tableau"
+                    );
+                }
+            }
+        }
         if self.hypertableau_selected() {
             Self::warn_hypertableau_delegation();
         }
         log::info!("Creating traditional tableau runner for consistency checking");
         let tableau = self.tableau_builder.build_for_consistency(ontology)?;
         Ok(Box::new(TraditionalTableauRunner::new(tableau)))
+    }
+
+    /// Test/advanced-API constructor: run the **hypertableau M1 engine**
+    /// explicitly (no env var required). Fails with an error when the engine
+    /// reports `Unknown` (non-Horn fragment or budget exceeded) — callers are
+    /// expected to fall back to [`Self::create_for_consistency`].
+    pub fn create_for_consistency_hyper(
+        &self,
+        ontology: &Ontology,
+    ) -> Result<Box<dyn TableauRunner>> {
+        log::info!("Creating hypertableau (hyperresolution) runner for consistency checking");
+        Ok(Box::new(HyperTableauRunner::build(ontology)?))
     }
 
     /// Create a tableau runner for subsumption checking.
@@ -460,6 +512,81 @@ impl TableauRunner for TraditionalTableauRunner {
 
     fn completed_snapshot(&self) -> Option<TableauSnapshot> {
         Some(TableauSnapshot::from_tableau(&self.tableau))
+    }
+}
+
+/// Consistency runner backed by the **opt-in** hypertableau M1 engine
+/// (`docs/HYPERTABLEAU.md`): clause-driven hyperresolution over a
+/// `Tableau`-shaped state. Selected by [`TableauFactory::create_for_consistency`]
+/// only when `OXIDOWL_HYPER=1`, or explicitly through
+/// [`TableauFactory::create_for_consistency_hyper`].
+///
+/// The engine decides during construction (seeding + saturation), so `run()`
+/// replays the decided state and the runner is idempotent. On
+/// `Unknown` (non-Horn fragment / budget) construction fails and the factory
+/// falls back to the traditional engine.
+pub struct HyperTableauRunner {
+    state: TableauState,
+    snapshot: Option<TableauSnapshot>,
+    node_count: usize,
+}
+
+impl HyperTableauRunner {
+    /// Run the hyper engine to a decision.
+    pub(crate) fn build(ontology: &Ontology) -> Result<Self> {
+        use crate::core::tableau::hyper::{HyperResult, HyperTableauEngine};
+        match HyperTableauEngine::check_consistency(ontology)? {
+            HyperResult::Satisfiable(snapshot) => {
+                let node_count = snapshot.node_concepts.len();
+                Ok(Self {
+                    state: TableauState::Satisfiable,
+                    snapshot: Some(snapshot),
+                    node_count,
+                })
+            }
+            HyperResult::Unsatisfiable => Ok(Self {
+                state: TableauState::Unsatisfiable,
+                snapshot: None,
+                node_count: 0,
+            }),
+            HyperResult::Unknown(reason) => Err(crate::Error::reasoning(format!(
+                "hypertableau M1 engine cannot decide this ontology: {reason}"
+            ))),
+        }
+    }
+}
+
+impl TableauRunner for HyperTableauRunner {
+    fn run(&mut self) -> Result<TableauState> {
+        Ok(self.state)
+    }
+
+    fn get_node_count(&self) -> usize {
+        self.node_count
+    }
+
+    fn get_backtrack_count(&self) -> usize {
+        0
+    }
+
+    fn get_max_depth(&self) -> usize {
+        0
+    }
+
+    fn is_consistent(&self) -> bool {
+        !matches!(self.state, TableauState::Unsatisfiable)
+    }
+
+    fn is_completed(&self) -> bool {
+        true
+    }
+
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        self.snapshot.clone()
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "hyper"
     }
 }
 

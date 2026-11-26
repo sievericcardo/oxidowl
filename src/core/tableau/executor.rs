@@ -4647,6 +4647,7 @@ mod phase_e_tests {
 
         // Clause: B(x) ← A(x) — violated as soon as A is present without B.
         let clause = DLClause {
+            existential_head_vars: Vec::new(),
             head: vec![DLAtom::concept_assertion("http://ex.org/B", "x")],
             body: vec![DLAtom::concept_assertion("http://ex.org/A", "x")],
             variables: HashSet::from(["x".to_string()]),

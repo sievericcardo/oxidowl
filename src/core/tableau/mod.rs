@@ -11,6 +11,7 @@ pub mod disjointness;
 pub mod edge;
 pub mod equivalence;
 pub mod executor;
+pub mod hyper;
 pub mod incremental_checker;
 pub mod node;
 pub mod state;

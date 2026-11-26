@@ -497,6 +497,7 @@ mod tests {
         }
 
         DLClause {
+            existential_head_vars: Vec::new(),
             body,
             head,
             variables,

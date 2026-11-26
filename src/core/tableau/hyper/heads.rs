@@ -1,0 +1,541 @@
+//! Head application for the hypertableau engine (design §4.2).
+//!
+//! `apply_head` dispatches one clause activation onto the shared state:
+//!
+//! * **class atoms** → store fact + `ConceptLabel` on the node + clash check
+//!   (`owl:Nothing`, `C ∧ ¬C`) + pseudo-label expansion (`∃`/`∀`/`⊓`);
+//! * **role atoms** → store fact + tableau edge (idempotent ensure);
+//! * **data atoms** → store fact + data-successor node (value-equal
+//!   successors are reused) + declared-range clash check;
+//! * **equality atoms** → `merge_nodes` (union-find + tableau), a clash on
+//!   known-distinct nodes or unequal literals;
+//! * **existential head vars** → a **fresh** individual (M1 fresh-only, no
+//!   witness reuse), the generating edge and the filler label/fact —
+//!   skipped when the source node is blocked, mirroring the traditional
+//!   engine's refusal to expand blocked nodes.
+//!
+//! Every mutation routes through the store, which normalises node ids via the
+//! union-find (invariant I3), and every derived fact carries its label
+//! (invariant I1). Clashes raised deep inside expansion are parked on
+//! [`HyperTableauEngine::pending_clash`] and surfaced by the engine loop.
+
+use super::clause_index::is_structural_predicate;
+use super::engine::{HeadOutcome, HyperTableauEngine};
+use super::matcher::{self, Binding, Term};
+use super::seeding::RangeDecl;
+use crate::Result;
+use crate::core::tableau::executor::TableauExecutor;
+use crate::core::tableau::node::{ConceptLabel, NodeId, NodeType, RoleLabel};
+use crate::ontology::{Class, ClassExpression, Literal};
+
+/// Whether `value` satisfies the declared range(s) of data property `role`.
+///
+/// Literals without a datatype tag cannot be decided here and pass (the
+/// clause layer renders values value-only; deciding on an untagged identity
+/// would invent clashes the traditional engine does not raise).
+pub(crate) fn data_range_satisfied(
+    validator: &crate::core::reasoner::datatype_validation::DatatypeValidator,
+    ranges: &[RangeDecl],
+    role: &str,
+    value: &Literal,
+) -> bool {
+    if value.datatype.is_none() {
+        return true;
+    }
+    ranges
+        .iter()
+        .filter(|decl| decl.role.as_deref() == Some(role))
+        .all(|decl| {
+            validator
+                .literal_satisfies_data_range(value, &decl.range)
+                .unwrap_or(true)
+        })
+}
+
+/// Apply `clause`'s head under `binding` (existential vars first, then the
+/// ordinary head atoms).
+pub(crate) fn apply_head(
+    engine: &mut HyperTableauEngine,
+    clause: &crate::dl_clauses::DLClause,
+    binding: &Binding,
+) -> Result<HeadOutcome> {
+    // ── Constraint clause (empty head): a satisfied body is a clash ────────
+    if clause.head.is_empty() {
+        debug_assert!(
+            clause.existential_head_vars.is_empty(),
+            "clause {}: existential head vars without an ordinary head",
+            clause.id
+        );
+        let grounded: Vec<String> = binding
+            .iter()
+            .map(|(var, term)| format!("{var}={}", term.repr()))
+            .collect();
+        return Ok(HeadOutcome::Clash(format!(
+            "constraint clause {} satisfied with {}",
+            clause.id,
+            if grounded.is_empty() {
+                "a ground body".to_string()
+            } else {
+                grounded.join(", ")
+            }
+        )));
+    }
+
+    // ── Existential head vars: fresh individuals (M1 fresh-only) ───────────
+    let mut extended = binding.clone();
+    for ev in &clause.existential_head_vars {
+        let source = clause
+            .head
+            .iter()
+            .find(|a| a.arguments.contains(&ev.name))
+            .and_then(|a| a.arguments.iter().find(|x| **x != ev.name))
+            .and_then(|arg| resolve(arg, binding, engine));
+        let Some(Term::Node(source)) = source else {
+            continue; // unresolvable source — nothing to witness
+        };
+        let witness = create_witness(engine, source, &ev.role, ev.inverse, &ev.filler.predicate)?;
+        if let Some(witness) = witness {
+            extended.insert(ev.name.clone(), Term::Node(witness));
+        }
+        if let Some(clash) = engine.pending_clash.take() {
+            return Ok(HeadOutcome::Clash(clash));
+        }
+    }
+
+    // ── Ordinary head atoms (conjunctive) ──────────────────────────────────
+    for atom in &clause.head {
+        // An existential head variable without a witness (its source node was
+        // blocked — the traditional engine does not expand blocked nodes
+        // either) makes the whole atom inapplicable: skip it, never misread
+        // `?e_…` as a literal.
+        if atom
+            .arguments
+            .iter()
+            .any(|a| a.starts_with("?e_") && !extended.contains_key(a))
+        {
+            continue;
+        }
+        if matcher::is_equality_atom(atom) {
+            match apply_equality(engine, &atom.predicate, &extended)? {
+                HeadOutcome::Ok => continue,
+                other => return Ok(other),
+            }
+        }
+        match atom.arguments.len() {
+            1 => {
+                let Some(term) = resolve(&atom.arguments[0], &extended, engine) else {
+                    continue;
+                };
+                match term {
+                    Term::Node(node) => {
+                        if let Some(clash) = add_class(engine, node, &atom.predicate)? {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                    Term::Value(value) => {
+                        if let Some(clash) = range_head_check(engine, &atom.predicate, &value) {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                }
+            }
+            2 => {
+                let from = resolve(&atom.arguments[0], &extended, engine);
+                let to = resolve(&atom.arguments[1], &extended, engine);
+                match (from, to) {
+                    (Some(Term::Node(from)), Some(Term::Node(to))) => {
+                        add_role(engine, from, to, &atom.predicate)?;
+                    }
+                    (Some(Term::Node(from)), Some(Term::Value(value))) => {
+                        if let Some(clash) = add_data(engine, from, &atom.predicate, &value)? {
+                            return Ok(HeadOutcome::Clash(clash));
+                        }
+                    }
+                    // Unbound or exotic head terms are outside the M1 Horn
+                    // fragment — reported as `Unknown` by the engine.
+                    _ => {
+                        return Ok(HeadOutcome::Unsupported(format!(
+                            "unresolvable head atom {atom} in clause {}",
+                            clause.id
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Ok(HeadOutcome::Unsupported(format!(
+                    "head atom {atom} of clause {} has arity ≥ 3",
+                    clause.id
+                )));
+            }
+        }
+        if let Some(clash) = engine.pending_clash.take() {
+            return Ok(HeadOutcome::Clash(clash));
+        }
+    }
+    Ok(HeadOutcome::Ok)
+}
+
+/// Resolve a clause term: an activation binding wins first (this is how a
+/// head mention of an existential `?e_…` variable reaches its fresh
+/// witness), then ordinary variables (unbound ⇒ `None`), then ground
+/// constants — individual names resolve to nodes, everything else is a
+/// literal. A `?e_…` name that is *not* in the binding (its witness was
+/// skipped, e.g. blocked) resolves to `None` so the atom is skipped rather
+/// than misread as a literal.
+fn resolve(arg: &str, binding: &Binding, engine: &HyperTableauEngine) -> Option<Term> {
+    if let Some(term) = binding.get(arg) {
+        return Some(term.clone());
+    }
+    if matcher::is_variable(arg) || arg.starts_with("?e_") {
+        return None;
+    }
+    if let Some(node) = engine.store.individual(arg) {
+        return Some(Term::Node(node));
+    }
+    Some(Term::Value(Literal::new(arg.to_string())))
+}
+
+/// Derive `predicate(node)`: store fact + label + clash checks + pseudo
+/// expansion. Returns `Some(reason)` on clash.
+pub(crate) fn add_class(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+    predicate: &str,
+) -> Result<Option<String>> {
+    let node = engine.store.rep(node);
+    let _ = engine.store.insert_class(node, predicate);
+
+    // Label (I1): map back to the ontology class when possible.
+    let label = class_label(engine, predicate);
+    engine.tableau.add_concept_to_node_no_queue(node, label)?;
+
+    // Clash: bottom.
+    if predicate == "owl:Nothing" || predicate == "http://www.w3.org/2002/07/owl#Nothing" {
+        return Ok(Some(format!("individual at node {node} is in owl:Nothing")));
+    }
+    // Clash: complementary labels C ∧ ¬C (string-level duality — the clause
+    // layer renders complements with the `¬` prefix).
+    if let Some(base) = predicate.strip_prefix('¬') {
+        if engine.store.node_has_class(node, base) {
+            return Ok(Some(format!("node {node} carries both {base} and ¬{base}")));
+        }
+    } else if engine.store.node_has_class(node, &format!("¬{predicate}")) {
+        return Ok(Some(format!(
+            "node {node} carries both {predicate} and ¬{predicate}"
+        )));
+    }
+
+    // Pseudo-label expansion (∃/∀/⊓ …).
+    if is_structural_predicate(predicate) {
+        expand_label(engine, node, predicate)?;
+    }
+    Ok(None)
+}
+
+/// Derive `R(from, to)`: store fact + tableau edge (idempotent).
+pub(crate) fn add_role(
+    engine: &mut HyperTableauEngine,
+    from: NodeId,
+    to: NodeId,
+    predicate: &str,
+) -> Result<()> {
+    let (from, to) = (engine.store.rep(from), engine.store.rep(to));
+    let _ = engine.store.insert_role(from, to, predicate);
+    let present = engine.tableau.nodes.get(from).is_some_and(|n| {
+        n.role_successors
+            .get(predicate)
+            .is_some_and(|s| s.contains(&to))
+    });
+    if !present {
+        engine
+            .tableau
+            .add_edge(from, to, RoleLabel::parse(predicate))?;
+    }
+    Ok(())
+}
+
+/// Derive `p(node, value)`: store fact + data-successor node (a value-equal
+/// successor of *any* role is reused, mirroring the traditional dedup) +
+/// declared-range clash check.
+pub(crate) fn add_data(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+    predicate: &str,
+    value: &Literal,
+) -> Result<Option<String>> {
+    let node = engine.store.rep(node);
+    if !data_range_satisfied(
+        &engine.tableau.datatype_validator,
+        &engine.ranges,
+        predicate,
+        value,
+    ) {
+        return Ok(Some(format!(
+            "value {value} of data property {predicate} at node {node} is outside its declared range"
+        )));
+    }
+    let _ = engine.store.insert_data(node, predicate, value.clone());
+
+    // Reuse an existing value-equal data successor if one exists.
+    let successors: Vec<NodeId> = engine
+        .tableau
+        .nodes
+        .get(node)
+        .map(|n| n.role_successors.values().flatten().copied().collect())
+        .unwrap_or_default();
+    let existing = successors.into_iter().find(|&succ| {
+        engine.tableau.nodes.get(succ).is_some_and(|sn| {
+            sn.concepts
+                .iter()
+                .any(|c| matches!(c, ConceptLabel::DataValue(lit) if literal_matches(lit, value)))
+        })
+    });
+    let target = match existing {
+        Some(succ) => succ,
+        None => {
+            let succ = engine.tableau.add_node(NodeType::Generated)?;
+            engine.store.ensure_node(succ);
+            engine
+                .tableau
+                .add_concept_to_node_no_queue(succ, ConceptLabel::DataValue(value.clone()))?;
+            succ
+        }
+    };
+    // Tableau edge only — a data predicate must NOT land in the store's
+    // *role* index (the matcher joins `p(x, v)` against the data index; a
+    // role fact under the same functor would bind `v` to the successor node
+    // and turn functional-data equality into a mixed Node/Value clash).
+    let present = engine.tableau.nodes.get(node).is_some_and(|n| {
+        n.role_successors
+            .get(predicate)
+            .is_some_and(|s| s.contains(&target))
+    });
+    if !present {
+        engine
+            .tableau
+            .add_edge(node, target, RoleLabel::parse(predicate))?;
+    }
+    Ok(None)
+}
+
+/// Datatype-aware value equality (untagged sides match any tagging).
+fn literal_matches(a: &Literal, b: &Literal) -> bool {
+    a.value == b.value
+        && (a.language.is_none() || b.language.is_none() || a.language == b.language)
+        && (a.datatype.is_none() || b.datatype.is_none() || a.datatype == b.datatype)
+}
+
+/// Apply an equality head atom `[t₁ == t₂]` (or `[t₁ != t₂]`).
+fn apply_equality(
+    engine: &mut HyperTableauEngine,
+    predicate: &str,
+    binding: &Binding,
+) -> Result<HeadOutcome> {
+    let inner = predicate
+        .strip_prefix('[')
+        .and_then(|p| p.strip_suffix(']'));
+    let Some(inner) = inner else {
+        return Ok(HeadOutcome::Ok);
+    };
+    let (negated, (lhs, rhs)) = if let Some((a, b)) = inner.split_once("!=") {
+        (true, (a.trim(), b.trim()))
+    } else if let Some((a, b)) = inner.split_once("==") {
+        (false, (a.trim(), b.trim()))
+    } else {
+        return Ok(HeadOutcome::Ok);
+    };
+
+    let left = resolve(lhs, binding, engine);
+    let right = resolve(rhs, binding, engine);
+    match (left, right) {
+        (Some(Term::Node(a)), Some(Term::Node(b))) => {
+            let equal = engine.store.rep(a) == engine.store.rep(b);
+            if negated {
+                if equal {
+                    return Ok(HeadOutcome::Clash(format!(
+                        "inequality required but nodes {a} and {b} are equal"
+                    )));
+                }
+                engine.store.add_neq(a, b);
+                return Ok(HeadOutcome::Ok);
+            }
+            if !equal {
+                if engine.store.is_neq(a, b) || engine.tableau.are_inequal(a, b) {
+                    return Ok(HeadOutcome::Clash(format!(
+                        "equality forced between known-distinct individuals (nodes {a} and {b})"
+                    )));
+                }
+                merge_nodes(engine, a, b)?;
+            }
+        }
+        (Some(Term::Value(a)), Some(Term::Value(b))) => {
+            if !literal_matches(&a, &b) {
+                return Ok(HeadOutcome::Clash(format!(
+                    "functional value clash: {a} ≠ {b}"
+                )));
+            }
+        }
+        _ => {
+            return Ok(HeadOutcome::Unsupported(format!(
+                "mixed or unresolvable equality head {predicate}"
+            )));
+        }
+    }
+    Ok(HeadOutcome::Ok)
+}
+
+/// Merge two nodes through the traditional machinery (journal, edge
+/// redirection, label union), preferring a nominal survivor, then rewrite the
+/// store.
+fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<()> {
+    let (survivor, away) = match (
+        engine.tableau.node_nominal(a).is_some(),
+        engine.tableau.node_nominal(b).is_some(),
+    ) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => (a.min(b), a.max(b)),
+    };
+    TableauExecutor::merge_nodes(&mut engine.tableau, survivor, away)?;
+    engine.store.merge(away, survivor);
+    Ok(())
+}
+
+/// Create a fresh individual witnessing `source --role--> e` with the filler
+/// predicate. Returns `None` when the source node is blocked (M1 reuses the
+/// traditional blocking checker; no witness *reuse* — fresh-only).
+pub(crate) fn create_witness(
+    engine: &mut HyperTableauEngine,
+    source: NodeId,
+    role: &str,
+    inverse: bool,
+    filler_predicate: &str,
+) -> Result<Option<NodeId>> {
+    let source = engine.store.rep(source);
+    if engine
+        .blocking
+        .is_blocked(&engine.tableau.nodes[source], &engine.tableau.nodes)
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let witness = engine.tableau.add_node(NodeType::Generated)?;
+    engine.store.ensure_node(witness);
+    engine.stats.fresh_individuals += 1;
+
+    let predicate = if inverse {
+        format!("inv({role})")
+    } else {
+        role.to_string()
+    };
+    add_role(engine, source, witness, &predicate)?;
+
+    if let Some(clash) = add_class(engine, witness, filler_predicate)? {
+        engine.pending_clash = Some(clash);
+    }
+    Ok(Some(witness))
+}
+
+/// Expand a structural pseudo label on `node`:
+/// `∃R.C` → fresh witness, `∀R.C` → push `C` to every `R`-successor,
+/// `(C ⊓ D)` → conjuncts. Fired at most once per `(node, predicate)`
+/// (termination).
+pub(crate) fn expand_label(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+    predicate: &str,
+) -> Result<()> {
+    if !engine.expanded.insert((node, predicate.to_string())) {
+        return Ok(());
+    }
+    if let Some(rest) = predicate.strip_prefix('∃') {
+        let (role, filler) = matcher::split_restriction(rest, &engine.store);
+        if !role.is_empty() && !filler.is_empty() {
+            let _ = create_witness(engine, node, role, false, filler)?;
+        }
+        return Ok(());
+    }
+    if let Some(rest) = predicate.strip_prefix('∀') {
+        let (role, filler) = matcher::split_restriction(rest, &engine.store);
+        if !role.is_empty() && !filler.is_empty() {
+            let targets: Vec<NodeId> = engine
+                .store
+                .role_tuples(role)
+                .iter()
+                .filter(|&&(f, _)| f == node)
+                .map(|&(_, t)| t)
+                .collect();
+            for target in targets {
+                if let Some(clash) = add_class(engine, target, filler)? {
+                    engine.pending_clash = Some(clash);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if predicate.starts_with('(') && predicate.ends_with(')') && predicate.contains('⊓') {
+        let inner = &predicate[1..predicate.len() - 1];
+        for conjunct in inner.split(" ⊓ ") {
+            let conjunct = conjunct.trim();
+            if !conjunct.is_empty()
+                && let Some(clash) = add_class(engine, node, conjunct)?
+            {
+                engine.pending_clash = Some(clash);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Head-level data-range atom `Range(v)` with `v` bound to a literal —
+/// validated against the declared range with the matching range predicate.
+/// (The fact-level check in [`add_data`] is the primary path; this covers
+/// range heads whose property the fact check does not key on.)
+fn range_head_check(
+    engine: &mut HyperTableauEngine,
+    predicate: &str,
+    value: &Literal,
+) -> Option<String> {
+    if value.datatype.is_none() || !predicate.ends_with(')') {
+        return None;
+    }
+    let open = predicate.rfind('(')?;
+    let range_pred = &predicate[..open];
+    let declared = engine.ranges.iter().find(|d| d.pred == range_pred)?;
+    let ok = engine
+        .tableau
+        .datatype_validator
+        .literal_satisfies_data_range(value, &declared.range)
+        .unwrap_or(true);
+    if ok {
+        None
+    } else {
+        Some(format!(
+            "value {value} does not satisfy declared range {range_pred}"
+        ))
+    }
+}
+
+/// The `ConceptLabel` mirroring a class fact predicate (I1).
+fn class_label(engine: &HyperTableauEngine, predicate: &str) -> ConceptLabel {
+    if predicate == "owl:Thing" || predicate == "http://www.w3.org/2002/07/owl#Thing" {
+        return ConceptLabel::Complex(Box::new(ClassExpression::Class(Class::thing())));
+    }
+    if predicate == "owl:Nothing" || predicate == "http://www.w3.org/2002/07/owl#Nothing" {
+        return ConceptLabel::Complex(Box::new(ClassExpression::Class(Class::nothing())));
+    }
+    if let Some(base) = predicate.strip_prefix('¬') {
+        if let Some(iri) = engine.class_iris.get(base) {
+            return ConceptLabel::Complex(Box::new(ClassExpression::ObjectComplementOf(Box::new(
+                ClassExpression::Class(Class::new(iri.clone())),
+            ))));
+        }
+        return ConceptLabel::NegatedAtomic(base.to_string());
+    }
+    if let Some(iri) = engine.class_iris.get(predicate) {
+        return ConceptLabel::Complex(Box::new(ClassExpression::Class(Class::new(iri.clone()))));
+    }
+    // Pseudo-atoms (`∃R.C`, `(C ⊓ D)`, `def:N`, …) have no reverse mapping
+    // from their string form; they are carried as atomic labels.
+    ConceptLabel::Atomic(predicate.to_string())
+}

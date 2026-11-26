@@ -152,11 +152,17 @@ impl DLClauseGenerator {
     /// Check if two clauses can be absorbed
     fn can_absorb(&self, clause1: &DLClause, clause2: &DLClause) -> bool {
         // Can absorb if both have single positive body atom and same body
+        // (Hypertableau M1: clauses with existential head vars are never
+        // absorbed — merging them would drop `existential_head_vars` and
+        // silently change a fresh-individual clause into a plain disjunctive
+        // head.)
         clause1.body.len() == 1
             && clause2.body.len() == 1
             && clause1.body[0] == clause2.body[0]
             && clause1.head.len() == 1
             && clause2.head.len() == 1
+            && !clause1.has_existential_head()
+            && !clause2.has_existential_head()
     }
 
     /// Absorb two clauses into one

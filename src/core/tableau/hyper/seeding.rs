@@ -1,0 +1,402 @@
+//! ABox / RBox / datatype seeding for the hypertableau engine (design §3.3).
+//!
+//! The seed state is the *traditional* [`Tableau`] built by
+//! `Tableau::from_ontology` — that reuses the existing axiom processing
+//! (nominal node identity per whole `Individual`, E5; `SameIndividual`
+//! merges; `DifferentIndividuals` inequalities; data successors carrying
+//! [`ConceptLabel::DataValue`]; the `DatatypeValidator`) — plus the DL clause
+//! set of the same ontology. The fact store is then populated from:
+//!
+//! 1. the tableau's node labels, edges and data values (node-id based, so it
+//!    is independent of individual naming conventions);
+//! 2. the ground `DLClauseSet::abox_facts` (variable-free atoms only —
+//!    pseudo-facts like the functional `atMost(1,…)(X)` marker carry free
+//!    variables and are skipped); equality heads become immediate merges;
+//! 3. `DifferentIndividuals` / `SameIndividual` records already materialised
+//!    by the tableau (`inequalities`, nominal merges).
+//!
+//! The **root node is excluded**: it encodes TBox axioms as inert complex
+//! labels, and the traditional engine deliberately skips it in clash
+//! detection (root clash would fire on TBox encoding artifacts — see
+//! `TableauExecutor::detect_clashes`).
+
+use super::fact_store::GroundFactStore;
+use crate::Result;
+use crate::core::tableau::node::RoleLabel;
+use crate::core::tableau::{ConceptLabel, NodeType, Tableau};
+use crate::dl_clauses::{DLClauseGenerator, DLClauseSet};
+use crate::ontology::{Axiom, DataRange, IRI, Ontology};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A data range declared for a data property (or a `DatatypeDefinition`
+/// range), keyed both by the *data property* predicate (fact-level clash
+/// check) and by the *range predicate* its clause head atom uses (head-level
+/// check).
+#[derive(Debug, Clone)]
+pub(crate) struct RangeDecl {
+    /// Data property predicate (clause short form, e.g. `p`) — `None` for
+    /// `DatatypeDefinition` ranges.
+    pub role: Option<String>,
+    /// The range predicate exactly as `compile_data_range_to_constraint`
+    /// renders it (e.g. the full `xsd:string` IRI).
+    pub pred: String,
+    /// The declared range.
+    pub range: DataRange,
+}
+
+/// Everything the engine needs after seeding.
+pub(crate) struct SeededState {
+    /// The underlying traditional tableau (nodes/edges/labels/validator).
+    pub tableau: Tableau,
+    /// Ground fact store mirroring the tableau (invariant I1).
+    pub store: GroundFactStore,
+    /// class predicate → class IRI (label mapping in `heads.rs`)
+    pub class_iris: HashMap<String, IRI>,
+    /// data-property predicates and range-predicate heads → declared ranges
+    pub ranges: Vec<RangeDecl>,
+    /// The full DL clause set of the ontology (the engine drives the
+    /// deterministic clauses; the disjunctive list gates the M1 fragment).
+    pub clause_set: DLClauseSet,
+}
+
+/// Seed the hyper state from `ontology`.
+pub(crate) fn seed(
+    ontology: &Ontology,
+    config: crate::config::ReasoningConfig,
+) -> Result<SeededState> {
+    let mut tableau = Tableau::from_ontology(Arc::new(ontology.clone()), config)?;
+
+    // The same clause generation the tableau's `ClauseChecker` uses — one
+    // generator instance also provides the prefix-aware stringification
+    // (`iri_to_string`, `class_expression_to_simple_string`).
+    let mut generator = DLClauseGenerator::new();
+    let clause_set: DLClauseSet = generator.generate_clauses(ontology)?;
+
+    // ── 0. Normalise edge role labels to the clause layer's short form ─────
+    // `process_axiom` builds edges with `ObjectPropertyExpression::Display`
+    // (the full IRI), while every DL clause predicate is the prefix-shortened
+    // `iri_to_string` form. Without this pass, role/data facts extracted from
+    // the edge set would live under functors no clause can ever mention.
+    let short = |role: &RoleLabel| -> RoleLabel {
+        match role {
+            RoleLabel::Atomic(name) => RoleLabel::Atomic(generator.iri_to_string(&IRI::new(name))),
+            RoleLabel::Inverse(name) => {
+                RoleLabel::Inverse(generator.iri_to_string(&IRI::new(name)))
+            }
+            other => other.clone(),
+        }
+    };
+    for edge in tableau.edges.iter_mut() {
+        edge.role = short(&edge.role);
+    }
+    tableau.rebuild_role_successors();
+
+    let mut store = GroundFactStore::new();
+    let mut nominal_of: HashMap<String, usize> = HashMap::new();
+
+    // ── 1. Node labels (root excluded) ──────────────────────────────────────
+    for (id, node) in tableau.nodes().iter().enumerate() {
+        store.ensure_node(id);
+        if node.node_type == NodeType::Root {
+            continue;
+        }
+        for concept in &node.concepts {
+            match concept {
+                ConceptLabel::Nominal(name) => {
+                    store.register_individual(name.clone(), id);
+                    nominal_of.insert(name.clone(), id);
+                }
+                ConceptLabel::Atomic(name) => {
+                    let _ = store.insert_class(id, name.clone());
+                }
+                ConceptLabel::NegatedAtomic(name) => {
+                    let _ = store.insert_class(id, format!("¬{name}"));
+                }
+                ConceptLabel::Complex(expr) => {
+                    let pred = generator.class_expression_to_simple_string(expr);
+                    let _ = store.insert_class(id, pred);
+                }
+                // Data values are recorded through their incoming data edges
+                // below; other label variants (Existential/AtLeast/… markers)
+                // are M2 material.
+                _ => {}
+            }
+        }
+    }
+
+    // ── 2. Edges: role facts, data facts for data successors ───────────────
+    for edge in tableau.edges() {
+        if tableau
+            .nodes()
+            .get(edge.from)
+            .is_some_and(|n| n.node_type == NodeType::Root)
+        {
+            continue;
+        }
+        let role_pred = edge.role.to_string();
+        let target = tableau.nodes().get(edge.to);
+        let values: Vec<_> = target
+            .map(|n| {
+                n.concepts
+                    .iter()
+                    .filter_map(|c| match c {
+                        ConceptLabel::DataValue(lit) => Some(lit.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            let _ = store.insert_role(edge.from, edge.to, role_pred);
+        } else {
+            for value in values {
+                let _ = store.insert_data(edge.from, role_pred.clone(), value);
+            }
+        }
+    }
+
+    // ── 3. Individual name aliases (full IRI / `_:id` + clause short form) ──
+    for (iri, individual) in ontology.individuals() {
+        let key = individual.to_string();
+        let Some(&node) = nominal_of.get(&key) else {
+            continue;
+        };
+        store.register_individual(key, node);
+        store.register_individual(generator.iri_to_string(&iri), node);
+    }
+    // Nominal labels that are not in `Ontology::individuals()` (anonymous)
+    // keep their Display form, which equals the clause-layer `_:id` form.
+    for (name, &node) in &nominal_of {
+        store.register_individual(name.clone(), node);
+    }
+
+    // ── 4. Inequalities from `DifferentIndividuals` (node based) ────────────
+    for &(a, b) in &tableau.inequalities {
+        store.add_neq(a, b);
+    }
+
+    // ── 5. Ground ABox facts from the clause set ────────────────────────────
+    for fact in &clause_set.abox_facts {
+        // Free-variable pseudo facts (e.g. `atMost(1,R,owl:Thing)(X1)`) are
+        // not ground — skipped.
+        if fact
+            .arguments
+            .iter()
+            .any(|a| super::matcher::is_variable(a))
+        {
+            continue;
+        }
+        if super::matcher::is_equality_atom(fact) {
+            // SameIndividual-style equality fact → immediate merge.
+            if let Some((lhs, rhs, negated)) = super::matcher::parse_equality(&fact.predicate)
+                && !negated
+                && let (Some(super::matcher::Term::Node(a)), Some(super::matcher::Term::Node(b))) =
+                    (resolve_ground(&lhs, &store), resolve_ground(&rhs, &store))
+                && store.rep(a) != store.rep(b)
+            {
+                merge_with_clash_check(&mut store, a, b);
+            }
+            continue;
+        }
+        if fact.arguments.len() == 1 {
+            if let Some(super::matcher::Term::Node(node)) =
+                resolve_ground(&fact.arguments[0], &store)
+            {
+                // The conclusion of a fact atom is its predicate: the clause
+                // layer renders concept facts with a `not(...)` wrapper
+                // (`ClassAssertion(C,a) → not(C(a))`), which is the layer's
+                // head-position sign convention, not a negation.
+                let _ = store.insert_class(node, fact.predicate.clone());
+            }
+            continue;
+        }
+        if fact.arguments.len() == 2 {
+            let subject = resolve_ground(&fact.arguments[0], &store);
+            let object = resolve_ground(&fact.arguments[1], &store);
+            // Data atoms (a non-node object) are deliberately NOT re-seeded:
+            // the tableau extraction (step 2) already stores them with their
+            // *full* `Literal` (datatype tag included). The clause layer
+            // renders values value-only, so re-seeding here would mint a
+            // second, datatype-less identity for the same assertion and
+            // break functional-data equality.
+            if let (Some(super::matcher::Term::Node(from)), Some(super::matcher::Term::Node(to))) =
+                (subject, object)
+            {
+                let _ = store.insert_role(from, to, fact.predicate.clone());
+            }
+        }
+    }
+
+    // ── 6. Class predicate → IRI map (labels for derived facts) ─────────────
+    let mut class_iris = HashMap::new();
+    for (iri, _) in ontology.classes() {
+        class_iris.insert(generator.iri_to_string(&iri), iri);
+    }
+
+    // ── 7. Declared data ranges (clash checks on data-fact insertion) ───────
+    let mut ranges = Vec::new();
+    for axiom in ontology.axioms() {
+        match axiom {
+            Axiom::DataPropertyRange(ax) => {
+                let role = generator.data_property_expression_to_string_pub(&ax.property);
+                ranges.push(RangeDecl {
+                    role: Some(role),
+                    pred: range_head_predicate(&ax.range),
+                    range: ax.range.clone(),
+                });
+            }
+            Axiom::DatatypeDefinition(ax) => {
+                ranges.push(RangeDecl {
+                    role: None,
+                    pred: range_head_predicate(&ax.data_range),
+                    range: ax.data_range.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(SeededState {
+        tableau,
+        store,
+        class_iris,
+        ranges,
+        clause_set,
+    })
+}
+
+/// The predicate string `compile_data_range_to_constraint` puts on the head
+/// atom of a range clause: the full datatype IRI for a bare `Datatype`, the
+/// prefix-shortened display form for compound ranges.
+fn range_head_predicate(range: &DataRange) -> String {
+    match range {
+        DataRange::Datatype(dt) => format!("{dt}"),
+        other => data_range_display(other),
+    }
+}
+
+/// Mirror of `HelperMethods::data_range_to_string` (the trait is not
+/// reachable from this module, so the small display algebra is repeated
+/// here). A *bare* datatype range — the only shape M1 exercises — is
+/// byte-identical to the clause compiler (`full IRI`); compound ranges keep
+/// their structural display, with datatype leaves rendered as full IRIs
+/// rather than prefix-shortened names. Any mismatch only costs the
+/// *head-level* lookup: the role-keyed fact-level range check (the path the
+/// M1 datatype probes use) does not depend on this string.
+fn data_range_display(range: &DataRange) -> String {
+    match range {
+        DataRange::Datatype(dt) => dt.to_string(),
+        DataRange::DataIntersectionOf(operands) => {
+            let parts: Vec<String> = operands.iter().map(data_range_display).collect();
+            format!("({})", parts.join(" ⊓ "))
+        }
+        DataRange::DataUnionOf(operands) => {
+            let parts: Vec<String> = operands.iter().map(data_range_display).collect();
+            format!("({})", parts.join(" ⊔ "))
+        }
+        DataRange::DataComplementOf(operand) => format!("¬{}", data_range_display(operand)),
+        DataRange::DataOneOf(literals) => {
+            let parts: Vec<String> = literals
+                .iter()
+                .map(|lit| format!("\"{}\"", lit.value))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        DataRange::DatatypeRestriction {
+            datatype,
+            restrictions,
+        } => {
+            if restrictions.is_empty() {
+                datatype.to_string()
+            } else {
+                format!("{datatype}[restrictions]")
+            }
+        }
+    }
+}
+
+fn resolve_ground(arg: &str, store: &GroundFactStore) -> Option<super::matcher::Term> {
+    if let Some(node) = store.individual(arg) {
+        return Some(super::matcher::Term::Node(node));
+    }
+    None
+}
+
+/// Merge `source` into `target`, honouring known inequalities: a merge of two
+/// known-distinct individuals is a clash, but the traditional tableau's
+/// `process_axiom` has already recorded it (`SameIndividual` vs
+/// `DifferentIndividuals`), so the seeding merge is simply withheld — the
+/// engine reports the tableau's clash state right after seeding.
+fn merge_with_clash_check(store: &mut GroundFactStore, target: usize, source: usize) {
+    if store.is_neq(target, source) {
+        return;
+    }
+    store.merge(source, target);
+}
+
+/// Whether a stored data fact violates a declared range is checked through
+/// [`super::heads::data_range_satisfied`]; seeding itself only records the
+/// declarations (see [`store_range_violation`]).
+pub(crate) fn store_range_violation(
+    validator: &crate::core::reasoner::datatype_validation::DatatypeValidator,
+    ranges: &[RangeDecl],
+    store: &GroundFactStore,
+) -> Option<String> {
+    for decl in ranges {
+        let Some(role) = &decl.role else { continue };
+        for (node, lit) in store.data_tuples(role) {
+            if !super::heads::data_range_satisfied(validator, ranges, role, lit) {
+                return Some(format!(
+                    "value {lit} of data property {role} at node {node} is outside its declared range"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Helper trait surface: `data_property_expression_to_string` lives on the
+/// crate-private `HelperMethods` trait (unreachable from this module), so
+/// seeding uses this thin wrapper around the public `iri_to_string`.
+trait DataPropertyString {
+    fn data_property_expression_to_string_pub(
+        &self,
+        expr: &crate::ontology::DataPropertyExpression,
+    ) -> String;
+}
+
+impl DataPropertyString for DLClauseGenerator {
+    fn data_property_expression_to_string_pub(
+        &self,
+        expr: &crate::ontology::DataPropertyExpression,
+    ) -> String {
+        match expr {
+            crate::ontology::DataPropertyExpression::DataProperty(prop) => {
+                self.iri_to_string(&prop.iri)
+            }
+        }
+    }
+}
+
+/// Seeded facts that already contradict: `owl:Nothing` membership or a
+/// `C ∧ ¬C` pair on a single node. Both shapes exist as labels too (the
+/// traditional `detect_clashes` sees them), so reporting them here keeps the
+/// two engines aligned at seed time.
+pub(crate) fn seed_fact_clash(store: &GroundFactStore) -> Option<String> {
+    for node in store.all_nodes() {
+        for pred in store.node_classes(node) {
+            if pred == "owl:Nothing" || pred == "http://www.w3.org/2002/07/owl#Nothing" {
+                return Some(format!("seeded: node {node} is in owl:Nothing"));
+            }
+            if let Some(base) = pred.strip_prefix('¬')
+                && store.node_has_class(node, base)
+            {
+                return Some(format!(
+                    "seeded: node {node} carries both {base} and ¬{base}"
+                ));
+            }
+        }
+    }
+    None
+}

@@ -876,6 +876,7 @@ impl ClauseChecker {
 
                     return Some(ClauseViolation {
                         clause: DLClause {
+                            existential_head_vars: Vec::new(),
                             head: vec![],
                             body: vec![
                                 DLAtom::concept_assertion(&c1.0, "x"),
@@ -1463,6 +1464,7 @@ mod tests {
     fn test_negative_clause_violation() {
         // Create a negative clause: ⊥ ← A(x), B(x)
         let clause = DLClause {
+            existential_head_vars: Vec::new(),
             head: vec![], // Empty head = derives contradiction
             body: vec![
                 DLAtom::concept_assertion("A", "x"),
