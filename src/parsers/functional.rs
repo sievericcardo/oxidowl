@@ -235,7 +235,14 @@ impl FunctionalParser {
         Ok(ontology)
     }
 
-    /// Tokenize the functional syntax content
+    /// Tokenize the functional syntax content.
+    ///
+    /// `,` outside `<...>` IRIs and quoted strings is a plain delimiter — it
+    /// flushes the current token and is dropped, exactly like whitespace, so
+    /// `ClassAssertion(:A, :x)` tokenizes to `ClassAssertion ( :A :x )`.
+    /// (It used to fall into the catch-all arm and glue onto the token, which
+    /// produced IRIs such as `http://ex.org/A,`.) Commas *inside* `<...>` and
+    /// `"..."` are ordinary characters and are preserved.
     #[inline(always)]
     pub fn tokenize(&self, content: &str) -> Result<Vec<String>> {
         let mut tokens = Vec::new();
@@ -375,7 +382,10 @@ impl FunctionalParser {
                         _paren_depth -= 1;
                     }
                 }
-                ' ' | '\t' | '\n' | '\r' if !in_iri && !in_string => {
+                ' ' | '\t' | '\n' | '\r' | ',' if !in_iri && !in_string => {
+                    // Whitespace and (outside `<...>` / strings) `,` are plain
+                    // delimiters: flush the current token and drop the
+                    // separator itself — a comma must never glue onto an IRI.
                     if !current_token.is_empty() {
                         push_token(
                             current_token.clone(),

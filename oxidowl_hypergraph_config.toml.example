@@ -1,5 +1,9 @@
 # Oxidowl Configuration - Force Hypergraph Tableau Usage
-# This configuration ensures oxidowl uses hypertableau algorithm instead of standard tableau
+# NOTE: the hypertableau option is experimental and currently delegates to the
+# traditional tableau engine for soundness (the adapter seeds only concept
+# names, so it cannot detect ABox inconsistency); selecting it logs a one-time
+# warning. Options: Traditional, Hypertableau, ProfileOptimised — all three run
+# the traditional engine today.
 #
 # Hypergraphs provide more efficient reasoning for certain OWL 2 DL patterns
 # and can improve performance for complex ontologies with many disjunctions,
@@ -19,7 +23,8 @@ sparql_port = 8082
 rest_api_port = 8083
 
 [reasoning]
-# Force use of hypertableau algorithm
+# Experimental hypertableau option — delegates to the traditional tableau
+# engine (one-time warning is logged); answers stay sound.
 # Options: Traditional, Hypertableau, ProfileOptimised
 tableau_algorithm = "Hypertableau"
 

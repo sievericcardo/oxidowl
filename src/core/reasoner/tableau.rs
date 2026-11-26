@@ -47,6 +47,52 @@ pub struct TableauSnapshot {
 }
 
 impl TableauSnapshot {
+    /// Build a snapshot from a completed [`Tableau`].
+    ///
+    /// Shared by [`TableauAlgorithmInstance::snapshot`] (realisation queries)
+    /// and [`TraditionalTableauRunner::completed_snapshot`] (publishing a
+    /// consistency run as the shared realisation snapshot): the two runs build
+    /// the *same* tableau, so one snapshot serves both.
+    pub(crate) fn from_tableau(tableau: &Tableau) -> Self {
+        let mut individual_nodes: HashMap<String, usize> = HashMap::new();
+        for (i, node) in tableau.nodes().iter().enumerate() {
+            for concept in &node.concepts {
+                if let ConceptLabel::Nominal(name) = concept {
+                    individual_nodes.insert(name.clone(), i);
+                }
+            }
+        }
+
+        let edges = tableau
+            .edges()
+            .iter()
+            .map(|e| (e.from, e.to, e.role.to_string()))
+            .collect();
+
+        let mut data_edges: Vec<(usize, String, Literal)> = Vec::new();
+        for edge in tableau.edges() {
+            if let Some(target) = tableau.nodes().get(edge.to) {
+                for concept in &target.concepts {
+                    if let ConceptLabel::DataValue(lit) = concept {
+                        data_edges.push((edge.from, edge.role.to_string(), lit.clone()));
+                    }
+                }
+            }
+        }
+
+        // Per-node label sets for the instance-query evaluator
+        // (`TableauSnapshot::node_labeled_as` / `Reasoner::snapshot_instance_of`).
+        let node_concepts = tableau.nodes().iter().map(|n| n.concepts.clone()).collect();
+
+        TableauSnapshot {
+            satisfiable: tableau.is_satisfiable(),
+            edges,
+            individual_nodes,
+            data_edges,
+            node_concepts,
+        }
+    }
+
     /// Whether the completed tableau contains an edge `from --role--> to`.
     #[must_use]
     pub fn has_edge(&self, from: usize, to: usize, role: &str) -> bool {
@@ -142,49 +188,7 @@ impl TableauAlgorithmInstance {
     /// carries the nominal labels of both merged nodes.
     #[must_use]
     pub fn snapshot(&self) -> TableauSnapshot {
-        let mut individual_nodes: HashMap<String, usize> = HashMap::new();
-        for (i, node) in self.tableau.nodes().iter().enumerate() {
-            for concept in &node.concepts {
-                if let ConceptLabel::Nominal(name) = concept {
-                    individual_nodes.insert(name.clone(), i);
-                }
-            }
-        }
-
-        let edges = self
-            .tableau
-            .edges()
-            .iter()
-            .map(|e| (e.from, e.to, e.role.to_string()))
-            .collect();
-
-        let mut data_edges: Vec<(usize, String, Literal)> = Vec::new();
-        for edge in self.tableau.edges() {
-            if let Some(target) = self.tableau.nodes().get(edge.to) {
-                for concept in &target.concepts {
-                    if let ConceptLabel::DataValue(lit) = concept {
-                        data_edges.push((edge.from, edge.role.to_string(), lit.clone()));
-                    }
-                }
-            }
-        }
-
-        // Per-node label sets for the instance-query evaluator
-        // (`TableauSnapshot::node_labeled_as` / `Reasoner::snapshot_instance_of`).
-        let node_concepts = self
-            .tableau
-            .nodes()
-            .iter()
-            .map(|n| n.concepts.clone())
-            .collect();
-
-        TableauSnapshot {
-            satisfiable: self.tableau.is_satisfiable(),
-            edges,
-            individual_nodes,
-            data_edges,
-            node_concepts,
-        }
+        TableauSnapshot::from_tableau(&self.tableau)
     }
 
     /// Whether the node carries a concept label equal to the given class
@@ -226,9 +230,26 @@ pub trait TableauRunner: Send + Sync {
 
     /// Check if the tableau is completed (no more expansions possible)
     fn is_completed(&self) -> bool;
+
+    /// A read-only snapshot of the *completed* tableau, when the runner owns
+    /// one.
+    ///
+    /// The consistency tableau and the realisation tableau are the same build
+    /// (`TableauBuilder::build_for_consistency`), so a completed consistency
+    /// run can be published as the reasoner's one-shot realisation snapshot
+    /// and reused by every later instance/type query — at most one tableau per
+    /// reasoner instead of one per concern. Runners that do not own a tableau
+    /// (the experimental hypertableau adapter) keep the default `None`.
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        None
+    }
 }
 
 /// Factory for creating and configuring tableau algorithms
+///
+/// Every runner it hands out is a [`TraditionalTableauRunner`]: the
+/// experimental hypertableau adapter is never selected for reasoning (see
+/// [`TableauFactory::create_for_consistency`]).
 #[derive(Debug)]
 pub struct TableauFactory {
     /// Builder for creating tableau instances
@@ -245,77 +266,83 @@ impl TableauFactory {
         })
     }
 
-    /// Create a tableau runner for consistency checking
-    pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for consistency checking");
-                let runner =
-                    super::hypertableau_adapter::HypertableauRunner::for_consistency(ontology)?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for consistency checking");
-                let tableau = self.tableau_builder.build_for_consistency(ontology)?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
-        }
+    /// One-time warning: the hypertableau adapter is experimental and every
+    /// reasoning task is delegated to the traditional engine for soundness.
+    fn warn_hypertableau_delegation() {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            log::warn!(
+                "TableauAlgorithm::Hypertableau is experimental: the hypertableau adapter \
+                 cannot seed ABoxes (no individuals, assertions or functionality), so all \
+                 consistency/subsumption/satisfiability checks are delegated to the \
+                 traditional tableau engine for soundness"
+            );
+        });
     }
 
-    /// Create a tableau runner for subsumption checking
+    /// Whether the configuration asked for the (experimental) hypertableau
+    /// adapter, which is delegated to the traditional engine.
+    #[inline]
+    fn hypertableau_selected(&self) -> bool {
+        self.config.reasoning.tableau_algorithm == TableauAlgorithm::Hypertableau
+    }
+
+    /// Create a tableau runner for consistency checking.
+    ///
+    /// Always the traditional tableau, whatever [`TableauAlgorithm`] says:
+    /// the experimental hypertableau adapter passes only bare concept names
+    /// to its expansion engine, so it can neither expand AND/OR/SOME rules
+    /// nor detect ABox inconsistency. It is retained (and still covered by
+    /// its own tests) but never selected for reasoning.
+    pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
+        }
+        log::info!("Creating traditional tableau runner for consistency checking");
+        let tableau = self.tableau_builder.build_for_consistency(ontology)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
+    }
+
+    /// Create a tableau runner for subsumption checking.
+    ///
+    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
     pub fn create_for_subsumption(
         &self,
         ontology: &Ontology,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
     ) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for subsumption checking");
-                let runner = super::hypertableau_adapter::HypertableauRunner::for_subsumption(
-                    ontology, subclass, superclass,
-                )?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for subsumption checking");
-                // Convert ClassExpression to string for the current tableau builder interface
-                let subclass_str = &format!("{subclass}");
-                let superclass_str = &format!("{superclass}");
-                let tableau = self.tableau_builder.build_for_subsumption(
-                    ontology,
-                    subclass_str,
-                    superclass_str,
-                )?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
         }
+        log::info!("Creating traditional tableau runner for subsumption checking");
+        // Convert ClassExpression to string for the current tableau builder interface
+        let subclass_str = &format!("{subclass}");
+        let superclass_str = &format!("{superclass}");
+        let tableau =
+            self.tableau_builder
+                .build_for_subsumption(ontology, subclass_str, superclass_str)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
-    /// Create a tableau runner for satisfiability checking
+    /// Create a tableau runner for satisfiability checking.
+    ///
+    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
     pub fn create_for_satisfiability(
         &self,
         ontology: &Ontology,
         class_expr: &ClassExpression,
     ) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for satisfiability checking");
-                let runner = super::hypertableau_adapter::HypertableauRunner::for_satisfiability(
-                    ontology, class_expr,
-                )?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for satisfiability checking");
-                // Convert ClassExpression to string for the current tableau builder interface
-                let class_str = &format!("{class_expr}");
-                let tableau = self
-                    .tableau_builder
-                    .build_for_satisfiability(ontology, class_str)?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
         }
+        log::info!("Creating traditional tableau runner for satisfiability checking");
+        // Convert ClassExpression to string for the current tableau builder interface
+        let class_str = &format!("{class_expr}");
+        let tableau = self
+            .tableau_builder
+            .build_for_satisfiability(ontology, class_str)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
     /// Create a tableau runner for instance checking
@@ -429,6 +456,10 @@ impl TableauRunner for TraditionalTableauRunner {
             self.tableau.get_state(),
             TableauState::Satisfiable | TableauState::Unsatisfiable
         )
+    }
+
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        Some(TableauSnapshot::from_tableau(&self.tableau))
     }
 }
 

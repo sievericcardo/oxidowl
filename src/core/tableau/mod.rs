@@ -906,12 +906,39 @@ impl Tableau {
                 // `DataValue` label for value-space matching.
                 let node_id = self.get_or_create_nominal_node(&assertion.individual)?;
                 let role_name = assertion.property.to_string();
-                let data_node_id = self.add_node(NodeType::Generated)?;
-                self.add_edge(node_id, data_node_id, RoleLabel::Atomic(role_name))?;
-                self.add_concept_to_node(
-                    data_node_id,
-                    ConceptLabel::DataValue(assertion.value.clone()),
-                )?;
+                // Dedup: an identical `(individual, property, value)` assertion must not
+                // mint a *second* data successor — `≤1 P` and `FunctionalDataProperty(P)`
+                // counting would otherwise see one value as two. Same value-space test and
+                // same dedup the DATATYPE rule already applies for `DataHasValue`.
+                use crate::core::reasoner::datatype_validation::DatatypeValidator;
+                let already_present = self
+                    .nodes
+                    .get(node_id)
+                    .and_then(|n| n.role_successors.get(role_name.as_str()))
+                    .is_some_and(|succs| {
+                        succs.iter().any(|&s| {
+                            self.nodes.get(s).is_some_and(|sn| {
+                                sn.concepts.iter().any(|c| {
+                                    matches!(
+                                        c,
+                                        ConceptLabel::DataValue(v)
+                                            if DatatypeValidator::literal_values_equal(
+                                                v,
+                                                &assertion.value
+                                            )
+                                    )
+                                })
+                            })
+                        })
+                    });
+                if !already_present {
+                    let data_node_id = self.add_node(NodeType::Generated)?;
+                    self.add_edge(node_id, data_node_id, RoleLabel::Atomic(role_name))?;
+                    self.add_concept_to_node(
+                        data_node_id,
+                        ConceptLabel::DataValue(assertion.value.clone()),
+                    )?;
+                }
             }
 
             // Other axioms can be added as needed

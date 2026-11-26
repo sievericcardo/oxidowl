@@ -36,8 +36,8 @@ pub struct TableauExecutor;
 /// value the per-sweep extraction produced for the same axiom, so `RBox`
 /// semantics — role inclusions, transitivity, symmetry, reflexivity, inverse
 /// pairs, property chains, domain/range, data-property `RBox`, functional /
-/// inverse-functional merging, `HasKey`, and the role-constraint clashes — are
-/// unchanged.
+/// inverse-functional merging, functional data-property value clashes,
+/// `HasKey`, and the role-constraint clashes — are unchanged.
 #[derive(Debug, Default)]
 pub struct RBoxCache {
     /// `TransitiveObjectProperty(P)` role names.
@@ -54,6 +54,10 @@ pub struct RBoxCache {
     pub functional: Vec<String>,
     /// `InverseFunctionalObjectProperty(P)` role names.
     pub inverse_functional: Vec<String>,
+    /// `FunctionalDataProperty(P)` data-role names. Enforced in
+    /// `TableauExecutor::apply_role_rules` (§8b): a node whose two data
+    /// successors for `P` carry distinct literal values is a clash.
+    pub functional_data: Vec<String>,
     /// `(sub, super)` role inclusions from `SubObjectPropertyOf` (simple) and
     /// `EquivalentObjectProperties` (both directions).
     pub inclusions: Vec<(String, String)>,
@@ -65,7 +69,8 @@ pub struct RBoxCache {
     pub domains: Vec<(String, ClassExpression)>,
     /// `(role, class)` from `ObjectPropertyRange`.
     pub ranges: Vec<(String, ClassExpression)>,
-    /// `(sub, super)` from `SubDataPropertyOf`.
+    /// `(sub, super)` data-role inclusions from `SubDataPropertyOf` and
+    /// `EquivalentDataProperties` (both directions).
     pub data_inclusions: Vec<(String, String)>,
     /// `(role, class)` from `DataPropertyDomain`.
     pub data_domains: Vec<(String, ClassExpression)>,
@@ -102,6 +107,9 @@ impl RBoxCache {
                 }
                 Axiom::ReflexiveObjectProperty(a) => cache.reflexive.push(a.property.to_string()),
                 Axiom::FunctionalObjectProperty(a) => cache.functional.push(a.property.to_string()),
+                Axiom::FunctionalDataProperty(a) => {
+                    cache.functional_data.push(a.property.to_string());
+                }
                 Axiom::InverseFunctionalObjectProperty(a) => {
                     cache.inverse_functional.push(a.property.to_string());
                 }
@@ -121,6 +129,29 @@ impl RBoxCache {
                         for j in (i + 1)..names.len() {
                             cache.inclusions.push((names[i].clone(), names[j].clone()));
                             cache.inclusions.push((names[j].clone(), names[i].clone()));
+                        }
+                    }
+                }
+                Axiom::EquivalentDataProperties(a) => {
+                    // Equivalent data properties are bidirectional *data*-role
+                    // inclusions (the data twin of `EquivalentObjectProperties`
+                    // above): every asserted value of one property counts under
+                    // the other through §7b's `data_inclusions` materialisation,
+                    // so `FunctionalDataProperty(P)` + `EquivalentDataProperties(P,Q)`
+                    // clashes on two distinct `Q` values for one individual.
+                    let names: Vec<String> = a
+                        .properties
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect();
+                    for i in 0..names.len() {
+                        for j in (i + 1)..names.len() {
+                            cache
+                                .data_inclusions
+                                .push((names[i].clone(), names[j].clone()));
+                            cache
+                                .data_inclusions
+                                .push((names[j].clone(), names[i].clone()));
                         }
                     }
                 }
@@ -3238,6 +3269,7 @@ impl TableauExecutor {
             reflexive,
             functional,
             inverse_functional,
+            functional_data,
             inclusions,
             inverse_pairs,
             chains,
@@ -3475,6 +3507,31 @@ impl TableauExecutor {
             // inverse-functional P is functional on inv(P): merge the P-predecessors of a
             // shared target. We reuse the same machinery over the predecessor sets.
             if Self::merge_forced_equal_predecessors(tableau, p)? {
+                changed = true;
+            }
+        }
+
+        // ── 8b. Functional *data* properties: two distinct values on one node clash. ──
+        // `FunctionalDataProperty(P)` forces `P(x, v1) ∧ P(x, v2) ⇒ v1 = v2` in the
+        // literal value space. Data successors are value nodes and are never merged, so
+        // the enforcement is a *clash*: a node with two `P` successors whose literals
+        // differ (`DatatypeValidator::literal_values_equal`) makes the ontology
+        // inconsistent. Value-equal successors — a repeated assertion or a `hasValue`
+        // that restates an asserted value — do **not** clash.
+        //
+        // Sub-data-properties are covered by §7b: `Q ⊑ P` materialises the `P` edge
+        // onto the very same data successor, so `Q`-asserted values are counted under
+        // `P` here. Successors without a concrete literal (range witnesses minted by
+        // `∃P.D`) carry no value to compare and are skipped: incomplete, never unsound.
+        //
+        // Phase E gating as in §8: `multi_successor_roles` only ever *over*-approximates,
+        // so a role that never reached a second successor per node is skipped outright
+        // (the common case: one value per individual).
+        for p in functional_data {
+            if !tableau.multi_successor_roles.contains(p.as_str()) {
+                continue;
+            }
+            if Self::check_functional_data_property(tableau, p)? {
                 changed = true;
             }
         }
@@ -4110,6 +4167,63 @@ impl TableauExecutor {
                         live.len()
                     );
                     return Ok(true);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Enforce `FunctionalDataProperty(role)`: register a datatype clash at every node
+    /// that has two data successors for `role` carrying *value-distinct* literals.
+    ///
+    /// Data successors are never merged (they denote literal values, not individuals),
+    /// so functionality over a data property is decided by clashing instead of by the
+    /// forced-equality merge used for object properties. Returns `Ok(true)` when at
+    /// least one clash was registered, so the caller re-enters the expansion loop and
+    /// clash detection / backtracking see it.
+    fn check_functional_data_property(tableau: &mut super::Tableau, role: &str) -> Result<bool> {
+        use crate::core::reasoner::datatype_validation::DatatypeValidator;
+
+        let mut changed = false;
+        let node_count = tableau.nodes.len();
+        for n in 0..node_count {
+            if tableau.nodes[n].status.clashed {
+                continue;
+            }
+            // (successor, literal) pairs of *concrete* values, collected first so the
+            // clash registration below can borrow the tableau mutably. Sorted by node id
+            // so the reported pair is deterministic.
+            let mut values: Vec<(NodeId, crate::ontology::Literal)> = Vec::new();
+            if let Some(succs) = tableau.nodes[n].role_successors.get(role) {
+                let mut successors: Vec<NodeId> = succs.iter().copied().collect();
+                successors.sort_unstable();
+                for s in successors {
+                    if let Some(lit) = tableau.nodes.get(s).and_then(Self::data_value_of) {
+                        values.push((s, lit.clone()));
+                    }
+                }
+            }
+            let mut node_clashed = false;
+            for i in 0..values.len() {
+                for j in (i + 1)..values.len() {
+                    if DatatypeValidator::literal_values_equal(&values[i].1, &values[j].1) {
+                        continue;
+                    }
+                    Self::add_datatype_clash(
+                        tableau,
+                        n,
+                        format!(
+                            "FunctionalDataProperty({role}) violated at node {n}: values \
+                             {} (data node {}) and {} (data node {}) are distinct",
+                            values[i].1, values[i].0, values[j].1, values[j].0
+                        ),
+                    );
+                    changed = true;
+                    node_clashed = true;
+                    break;
+                }
+                if node_clashed {
+                    break;
                 }
             }
         }

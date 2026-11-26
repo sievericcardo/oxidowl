@@ -521,6 +521,15 @@ fn get_types_direct_filters_without_index_rebuild() {
     let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("core reasoner");
     reasoner.load_ontology(ont).expect("load ontology");
 
+    // Warm the query-time consistency gate (HermiT parity): the *first* query
+    // of a reasoner runs one memoised consistency tableau (re-used afterwards
+    // as the realisation snapshot — see `Reasoner::ensure_consistent_for_query`).
+    // That one-off cost is not what this budget guards: CR-011 M1 is about the
+    // direct-type *filter* path, which must not fall back to per-type
+    // `build_index()` rebuilds on **every** call (pre-fix ≈2.7 s per call here,
+    // independent of the gate — a regression still trips the 1 s gate below).
+    reasoner.is_consistent().expect("consistent fixture");
+
     let start = Instant::now();
     let direct = reasoner
         .get_types(&x, true)
