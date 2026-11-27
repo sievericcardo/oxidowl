@@ -27,6 +27,7 @@ use super::heads;
 use super::matcher;
 use super::model;
 use super::seeding::{self, RangeDecl, SeededState};
+use super::trail::{Trail, TrailRecord};
 use crate::Result;
 use crate::config::ReasoningConfig;
 use crate::core::blocking::{BlockingChecker, BlockingStrategy};
@@ -124,8 +125,14 @@ pub struct HyperTableauEngine {
     pub(crate) pending_unions: Vec<(NodeId, String)>,
     /// Dedup companion for [`Self::pending_unions`].
     pub(crate) pending_union_set: HashSet<(NodeId, String)>,
+    /// E24 undo journal. **Inactive until the first `push_branch`** (design
+    /// §11.4): seeding and the initial structural pass record nothing.
+    pub(crate) trail: Trail,
+    /// Debug-only count of dual-run comparisons (E24 Phase C instrumentation).
+    #[cfg(debug_assertions)]
+    pub(crate) debug_dual_run_checks: u64,
     /// Monotone activation count. Unlike `fired`, this is **never** rolled
-    /// back by [`BranchSnapshot::restore`], so the activation budget bounds
+    /// back by the trail undo, so the activation budget bounds
     /// the whole run — including infinite backtracking that re-fires
     /// alternative branches. Incremented for the first alternative in
     /// `process_clause` and for every alternative re-applied by `backtrack`.
@@ -175,6 +182,9 @@ impl HyperTableauEngine {
             branch_stack: Vec::new(),
             pending_unions: Vec::new(),
             pending_union_set: HashSet::new(),
+            trail: Trail::inactive(),
+            #[cfg(debug_assertions)]
+            debug_dual_run_checks: 0,
             clash: None,
             unsupported,
             total_activations: 0,
@@ -288,6 +298,13 @@ impl HyperTableauEngine {
 
     /// Run the hyperresolution loop to saturation (or clash / budget).
     pub fn run(mut self) -> Result<HyperResult> {
+        self.run_in_place()
+    }
+
+    /// [`Self::run`] over a borrow. The public API keeps consuming `self`; the
+    /// debug-only test bridge uses this form so it can read instrumented
+    /// counters (e.g. `debug_dual_run_checks`) after the loop finishes.
+    pub(crate) fn run_in_place(&mut self) -> Result<HyperResult> {
         if self.clash.is_some() {
             self.tableau.state = TableauState::Unsatisfiable;
             return Ok(HyperResult::Unsatisfiable);
@@ -358,7 +375,14 @@ impl HyperTableauEngine {
                     }
                 }
             }
-            self.bucket_cursor = (start + 1) % buckets.max(1);
+            let next_cursor = (start + 1) % buckets.max(1);
+            // A single-bucket sweep leaves the cursor unchanged; a no-op write
+            // must not be journaled (an undo would then look like a change).
+            if next_cursor != start {
+                self.bucket_cursor = next_cursor;
+                self.trail
+                    .push(TrailRecord::BucketCursorMoved { old: start });
+            }
             self.stats.sweeps += 1;
 
             if !progressed {
@@ -399,7 +423,10 @@ impl HyperTableauEngine {
     pub(crate) fn queue_union_split(&mut self, node: NodeId, predicate: &str) {
         let key = (self.store.rep(node), predicate.to_string());
         if self.pending_union_set.insert(key.clone()) {
-            self.pending_unions.push(key);
+            self.pending_unions.push(key.clone());
+            // Inactive before the first checkpoint (seeding/structural pass) →
+            // `push` drops the record; no queue entry existed to undo anyway.
+            self.trail.push(TrailRecord::PendingUnionQueued { key });
         }
     }
 
@@ -426,6 +453,13 @@ impl HyperTableauEngine {
         while let Some((queued_node, predicate)) = self.pending_unions.pop() {
             self.pending_union_set
                 .remove(&(queued_node, predicate.clone()));
+            // §11.6 mark alignment: the pop record is written **before**
+            // `push_branch`, so it sits below the split's own mark. A rewind to
+            // the split's mark keeps the entry out; a rewind past it restores
+            // the entry.
+            self.trail.push(TrailRecord::PendingUnionPopped {
+                key: (queued_node, predicate.clone()),
+            });
             // A candidate may have been queued on a branch that was rewound
             // away; the store is the source of truth.
             let node = self.store.rep(queued_node);
@@ -487,7 +521,9 @@ impl HyperTableauEngine {
                 // Unreachable per the assertion above; see the comment there.
                 continue;
             };
-            self.fired.insert(fingerprint);
+            if self.fired.insert(fingerprint.clone()) {
+                self.trail.push(TrailRecord::FiredInserted { fingerprint });
+            }
             self.total_activations += 1;
             progressed = true;
             match heads::apply_head_atoms(self, &clause, &binding, &first)? {
@@ -534,7 +570,10 @@ impl HyperTableauEngine {
                     fp.clone(),
                     alternatives,
                 )? {
-                    self.fired.insert(fp);
+                    if self.fired.insert(fp.clone()) {
+                        self.trail
+                            .push(TrailRecord::FiredInserted { fingerprint: fp });
+                    }
                     self.total_activations += 1;
                     match heads::apply_head_atoms(self, &clause, &binding, &first)? {
                         HeadOutcome::Ok => {}
@@ -554,7 +593,10 @@ impl HyperTableauEngine {
                 }
                 continue;
             }
-            self.fired.insert(fp);
+            if self.fired.insert(fp.clone()) {
+                self.trail
+                    .push(TrailRecord::FiredInserted { fingerprint: fp });
+            }
             self.total_activations += 1;
             match heads::apply_head(self, &clause, &binding)? {
                 HeadOutcome::Ok => {}
@@ -612,5 +654,24 @@ impl HyperTableauEngine {
     #[must_use]
     pub fn tableau_state(&self) -> TableauState {
         self.tableau.get_state()
+    }
+}
+
+/// Debug-only E24 memory instrumentation: set `OXIDOWL_TRAIL_PEAK=1` to print
+/// the journal's high-water mark when an engine is dropped. Run tests with
+/// `-- --nocapture` (or the printed line stays hidden); no-op in release (the
+/// whole impl is compiled out).
+#[cfg(debug_assertions)]
+impl Drop for HyperTableauEngine {
+    fn drop(&mut self) {
+        if std::env::var_os("OXIDOWL_TRAIL_PEAK").is_some() {
+            eprintln!(
+                "E24 trail peak: {} records (current len {}, active {}), dual-run checks {}",
+                self.trail.debug_peak_len(),
+                self.trail.len(),
+                self.trail.is_active(),
+                self.debug_dual_run_checks
+            );
+        }
     }
 }

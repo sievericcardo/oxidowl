@@ -13,8 +13,9 @@
 //! (`OXIDOWL_HYPER=1` or [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]);
 //! the factory default is unchanged.
 //!
-//! M2a ships disjunctive branching with snapshot choice points and undo
-//! (see `src/core/tableau/hyper/branching.rs`); M2b adds real **union-label
+//! M2a ships disjunctive branching with undo (E24 Phase C uses trail marks;
+//! a `debug_assertions`-only `BranchSnapshot` dual-run verifies every
+//! backtrack — see `src/core/tableau/hyper/branching.rs`); M2b adds real **union-label
 //! branching**: a top-level `⊔` label (binary or n-ary, seeded or derived) is
 //! split by a dedicated pre-pass in the saturation loop
 //! (`engine::process_pending_unions`), never inside head application, so the
@@ -37,6 +38,14 @@ mod model;
 mod seeding;
 mod support;
 pub(crate) mod trail;
+
+/// Hidden bridge that lets the E24 trail property integration test drive the
+/// journal from a separate crate. Test-only surface: no engine behaviour, no
+/// runtime call sites. Present in release builds because
+/// `cargo test --release --test hypertableau_trail_property_tests` builds the
+/// library without `cfg(test)`.
+#[doc(hidden)]
+pub mod test_support;
 
 pub use engine::{HyperConfig, HyperResult, HyperStats, HyperTableauEngine};
 

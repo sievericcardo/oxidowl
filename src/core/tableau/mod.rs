@@ -1380,8 +1380,43 @@ impl Tableau {
         Ok(id)
     }
 
+    /// [`Self::add_node`] with an E24 journal record (`E24 Phase C`).
+    pub(crate) fn add_node_trail(
+        &mut self,
+        node_type: NodeType,
+        trail: &mut hyper::trail::Trail,
+    ) -> Result<NodeId> {
+        let id = self.add_node(node_type)?;
+        trail.push(hyper::trail::TrailRecord::NodeAdded { id });
+        Ok(id)
+    }
+
     /// Add an edge between nodes
     pub fn add_edge(&mut self, from: NodeId, to: NodeId, role: RoleLabel) -> Result<()> {
+        self.add_edge_inner(from, to, role, None)
+    }
+
+    /// [`Self::add_edge`] with an E24 journal record (`E24 Phase C`).
+    pub(crate) fn add_edge_trail(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        role: RoleLabel,
+        trail: &mut hyper::trail::Trail,
+    ) -> Result<()> {
+        self.add_edge_inner(from, to, role, Some(trail))
+    }
+
+    /// Shared implementation of [`Self::add_edge`]. The trail-aware branch
+    /// pre-reads the two successor sub-effects the `EdgeAdded` record needs;
+    /// the traditional branch pays no extra work.
+    fn add_edge_inner(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        role: RoleLabel,
+        trail: Option<&mut hyper::trail::Trail>,
+    ) -> Result<()> {
         if from >= self.nodes.len() || to >= self.nodes.len() {
             return Err(Error::reasoning(format!(
                 "Invalid node id: {}",
@@ -1389,14 +1424,26 @@ impl Tableau {
             )));
         }
 
-        let edge = TableauEdge::new(from, to, role.clone(), Arc::new(DependencySet::new()));
-        self.edges.push(edge);
-
         // Phase E: canonical role-name key — the same string the successor
         // map uses (`RoleLabel`'s `Display`), so RBox functional names
         // (`ObjectPropertyExpression::to_string`) match it byte-wise.
         let role_str = role.to_string();
         let role_key = Arc::<str>::from(role_str.as_str());
+
+        // Journal pre-reads (only when a trail is active): whether this edge
+        // inserted a genuinely-new successor and whether it created the role
+        // bucket itself.
+        let (successor_inserted, successor_key_created) = if trail.is_some() {
+            match self.nodes[from].role_successors.get(role_key.as_ref()) {
+                Some(set) => (!set.contains(&to), false),
+                None => (true, true),
+            }
+        } else {
+            (false, false)
+        };
+
+        let edge = TableauEdge::new(from, to, role, Arc::new(DependencySet::new()));
+        self.edges.push(edge);
 
         // Update node connections
         if let Some(from_node) = self.nodes.get_mut(from) {
@@ -1418,14 +1465,23 @@ impl Tableau {
         {
             let count = self
                 .role_predecessor_counts
-                .entry((to, role_key))
+                .entry((to, role_key.clone()))
                 .or_insert(0);
             *count = count.saturating_add(1);
             if *count == 2 {
                 self.multi_successor_roles.insert(role_str);
             }
         }
-        // For predecessors, we'd need a separate tracking mechanism or traverse edges
+
+        if let Some(trail) = trail {
+            trail.push(hyper::trail::TrailRecord::EdgeAdded {
+                from,
+                to,
+                role_key,
+                successor_inserted,
+                successor_key_created,
+            });
+        }
 
         self.statistics.increment_edges();
         Ok(())
@@ -1477,6 +1533,37 @@ impl Tableau {
         concept: ConceptLabel,
     ) -> Result<()> {
         self.add_concept_to_node_inner(node_id, concept, false)
+    }
+
+    /// [`Self::add_concept_to_node_no_queue`] with an E24 journal record
+    /// (`E24 Phase C`): pushes `LabelAdded` only when the label was genuinely
+    /// new (the `_inner` insert returned true, which also pushes
+    /// `dirty_nodes` and bumps `label_version`).
+    pub(crate) fn add_concept_to_node_no_queue_trail(
+        &mut self,
+        node_id: NodeId,
+        concept: ConceptLabel,
+        trail: &mut hyper::trail::Trail,
+    ) -> Result<()> {
+        let label_version_old = self
+            .nodes
+            .get(node_id)
+            .map(|node| node.label_version)
+            .unwrap_or(0);
+        let was_new = self
+            .nodes
+            .get(node_id)
+            .is_some_and(|node| !node.concepts.contains(&concept));
+        self.add_concept_to_node_no_queue(node_id, concept.clone())?;
+        if was_new {
+            trail.push(hyper::trail::TrailRecord::LabelAdded {
+                node: node_id,
+                label: concept,
+                label_version_old,
+                dirty_pushed: true,
+            });
+        }
+        Ok(())
     }
 
     /// Shared implementation of the two `add_concept_to_node` variants.
@@ -1649,7 +1736,9 @@ impl Tableau {
     /// This mirrors the sequence `hyper::heads::merge_nodes` runs today
     /// (`TableauExecutor::merge_nodes` followed by the `pending_queue` clear);
     /// the store half is `GroundFactStore::merge_trail`, called by the caller.
-    /// The engine loop keeps using `BranchSnapshot` — this path is additive.
+    /// This is the live hyper path (E24 Phase C): the engine loop journals into
+    /// its trail and rolls back with `Trail::undo_to`; `BranchSnapshot` is a
+    /// `debug_assertions`-only dual-run oracle.
     ///
     /// `pending_queue` is **not journaled**: `pending_queue ≡ ∅` is the §11.4
     /// checkpoint invariant, and the queueing `add_concept_to_node` calls the

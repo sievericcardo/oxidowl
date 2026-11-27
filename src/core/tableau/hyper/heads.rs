@@ -25,7 +25,6 @@ use super::matcher::{self, Binding, Term};
 use super::seeding::RangeDecl;
 use super::support;
 use crate::Result;
-use crate::core::tableau::executor::TableauExecutor;
 use crate::core::tableau::node::{ConceptLabel, NodeId, NodeType, RoleLabel};
 use crate::ontology::{Class, ClassExpression, Literal};
 
@@ -271,7 +270,9 @@ pub(crate) fn add_class(
         return Ok(None);
     }
     let node = engine.store.rep(node);
-    let _ = engine.store.insert_class(node, predicate);
+    let _ = engine
+        .store
+        .insert_class_trail(node, predicate, &mut engine.trail);
 
     // A top-level `⊔` label is queued for the *top-level* split pre-pass. Never
     // split here: this function runs inside clause-head application, where a
@@ -282,7 +283,9 @@ pub(crate) fn add_class(
 
     // Label (I1): map back to the ontology class when possible.
     let label = class_label(engine, predicate);
-    engine.tableau.add_concept_to_node_no_queue(node, label)?;
+    engine
+        .tableau
+        .add_concept_to_node_no_queue_trail(node, label, &mut engine.trail)?;
 
     // Clash: bottom.
     if predicate == "owl:Nothing" || predicate == "http://www.w3.org/2002/07/owl#Nothing" {
@@ -315,7 +318,9 @@ pub(crate) fn add_role(
     predicate: &str,
 ) -> Result<()> {
     let (from, to) = (engine.store.rep(from), engine.store.rep(to));
-    let _ = engine.store.insert_role(from, to, predicate);
+    let _ = engine
+        .store
+        .insert_role_trail(from, to, predicate, &mut engine.trail);
     let present = engine.tableau.nodes.get(from).is_some_and(|n| {
         n.role_successors
             .get(predicate)
@@ -324,7 +329,7 @@ pub(crate) fn add_role(
     if !present {
         engine
             .tableau
-            .add_edge(from, to, RoleLabel::parse(predicate))?;
+            .add_edge_trail(from, to, RoleLabel::parse(predicate), &mut engine.trail)?;
     }
     Ok(())
 }
@@ -349,7 +354,9 @@ pub(crate) fn add_data(
             "value {value} of data property {predicate} at node {node} is outside its declared range"
         )));
     }
-    let _ = engine.store.insert_data(node, predicate, value.clone());
+    let _ = engine
+        .store
+        .insert_data_trail(node, predicate, value.clone(), &mut engine.trail);
 
     // Reuse an existing value-equal data successor if one exists.
     let successors: Vec<NodeId> = engine
@@ -368,11 +375,15 @@ pub(crate) fn add_data(
     let target = match existing {
         Some(succ) => succ,
         None => {
-            let succ = engine.tableau.add_node(NodeType::Generated)?;
-            engine.store.ensure_node(succ);
-            engine
+            let succ = engine
                 .tableau
-                .add_concept_to_node_no_queue(succ, ConceptLabel::DataValue(value.clone()))?;
+                .add_node_trail(NodeType::Generated, &mut engine.trail)?;
+            engine.store.ensure_node_trail(succ, &mut engine.trail);
+            engine.tableau.add_concept_to_node_no_queue_trail(
+                succ,
+                ConceptLabel::DataValue(value.clone()),
+                &mut engine.trail,
+            )?;
             succ
         }
     };
@@ -386,9 +397,12 @@ pub(crate) fn add_data(
             .is_some_and(|s| s.contains(&target))
     });
     if !present {
-        engine
-            .tableau
-            .add_edge(node, target, RoleLabel::parse(predicate))?;
+        engine.tableau.add_edge_trail(
+            node,
+            target,
+            RoleLabel::parse(predicate),
+            &mut engine.trail,
+        )?;
     }
     Ok(None)
 }
@@ -431,7 +445,7 @@ fn apply_equality(
                         "inequality required but nodes {a} and {b} are equal"
                     )));
                 }
-                engine.store.add_neq(a, b);
+                engine.store.add_neq_trail(a, b, &mut engine.trail);
                 return Ok(HeadOutcome::Ok);
             }
             if !equal {
@@ -462,7 +476,7 @@ fn apply_equality(
 /// Merge two nodes through the traditional machinery (journal, edge
 /// redirection, label union), preferring a nominal survivor, then rewrite the
 /// store.
-fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<()> {
+pub(crate) fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<()> {
     let (survivor, away) = match (
         engine.tableau.node_nominal(a).is_some(),
         engine.tableau.node_nominal(b).is_some(),
@@ -471,40 +485,13 @@ fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<
         (false, true) => (b, a),
         _ => (a.min(b), a.max(b)),
     };
-    TableauExecutor::merge_nodes(&mut engine.tableau, survivor, away)?;
-    // The hyper loop does not run the traditional completion rules, so the
-    // `pending_queue` merge_nodes just populated would only accumulate. Drop
-    // it immediately (the engine seeds nothing else onto it).
-    engine.tableau.pending_queue_mut().clear();
-    engine.store.merge(away, survivor);
-    Ok(())
-}
-
-/// Additive trail-path mirror of [`merge_nodes`] (E24 Phase B2, design
-/// `docs/HYPERTABLEAU.md` §11.3).
-///
-/// Mirrors the exact sequence of [`merge_nodes`] — survivor selection, the
-/// tableau-side merge with its `pending_queue` clear, then the store merge —
-/// but journals both halves into `trail` and re-asserts the §11.4 checkpoint
-/// invariants. The live loop keeps calling [`merge_nodes`] (`BranchSnapshot`);
-/// this function is **not** wired in and changes no behaviour.
-#[allow(dead_code)] // E24 Phase B2 additive path: tested now, wired later.
-pub(crate) fn merge_nodes_trail(
-    engine: &mut HyperTableauEngine,
-    a: NodeId,
-    b: NodeId,
-    trail: &mut super::trail::Trail,
-) -> Result<()> {
-    let (survivor, away) = match (
-        engine.tableau.node_nominal(a).is_some(),
-        engine.tableau.node_nominal(b).is_some(),
-    ) {
-        (true, false) => (a, b),
-        (false, true) => (b, a),
-        _ => (a.min(b), a.max(b)),
-    };
-    engine.tableau.merge_nodes_trail(survivor, away, trail)?;
-    engine.store.merge_trail(away, survivor, trail);
+    // E24 Phase C: the live merge journals both halves. The tableau half also
+    // clears the `pending_queue` growth from its queueing label copies
+    // (§11.4 invariant, not journaled), so no extra clear is needed here.
+    engine
+        .tableau
+        .merge_nodes_trail(survivor, away, &mut engine.trail)?;
+    engine.store.merge_trail(away, survivor, &mut engine.trail);
     engine.debug_assert_checkpoint_invariants();
     Ok(())
 }
@@ -527,8 +514,10 @@ pub(crate) fn create_witness(
     {
         return Ok(None);
     }
-    let witness = engine.tableau.add_node(NodeType::Generated)?;
-    engine.store.ensure_node(witness);
+    let witness = engine
+        .tableau
+        .add_node_trail(NodeType::Generated, &mut engine.trail)?;
+    engine.store.ensure_node_trail(witness, &mut engine.trail);
     engine.stats.fresh_individuals += 1;
 
     let predicate = if inverse {
@@ -553,9 +542,13 @@ pub(crate) fn expand_label(
     node: NodeId,
     predicate: &str,
 ) -> Result<()> {
-    if !engine.expanded.insert((node, predicate.to_string())) {
+    let key = (node, predicate.to_string());
+    if !engine.expanded.insert(key.clone()) {
         return Ok(());
     }
+    engine
+        .trail
+        .push(super::trail::TrailRecord::ExpandedInserted { node, key: key.1 });
     if let Some(rest) = predicate.strip_prefix('∃') {
         let (role, filler) = matcher::split_restriction(rest, &engine.store);
         if !role.is_empty() && !filler.is_empty() {

@@ -26,8 +26,15 @@
 //! [`TrailRecord::InequalitiesRemapped`], [`TrailRecord::LabelsCleared`] and
 //! [`TrailRecord::StatusChanged`], emitted by
 //! `TableauExecutor::merge_nodes_trail` in forward order (labels copied
-//! through the queueing `add_concept_to_node` variant included). The engine
-//! loop still uses `BranchSnapshot`; the path is additive.
+//! through the queueing `add_concept_to_node` variant included).
+//!
+//! **Phase C** wires the trail into the live loop: a `BranchPoint` is a trail
+//! mark and `backtrack` calls [`Trail::undo_to`]. The engine starts with an
+//! **inactive** trail ([`Trail::inactive`]) so seeding and the initial
+//! structural pass record nothing; `branching::push_branch` activates it at
+//! the first mark and backtracking clears it when the branch stack empties.
+//! `BranchSnapshot` survives only under `debug_assertions` as the dual-run
+//! oracle.
 //!
 //! **Never undo a fact by calling `insert_class`/`insert_role`/`insert_data`**:
 //! those normalise through `rep()`, which may still map the source node onto a
@@ -613,16 +620,56 @@ impl TrailRecord {
 }
 
 /// Append-only undo journal.
-#[derive(Debug, Default)]
+///
+/// `active` is the design §11.4 gate: the engine starts with an **inactive**
+/// trail so seeding and the initial structural pass record nothing (records
+/// written before the first mark could never be undone and are pure space).
+/// [`Self::activate`] is called by `branching::push_branch` just before the
+/// first mark; [`Self::clear`] deactivates again when the branch stack empties.
+///
+/// Standalone/test trails start active (`Trail::new()`), matching the additive
+/// merge unit tests; the engine uses [`Self::inactive`].
+#[derive(Debug)]
 pub(crate) struct Trail {
     records: Vec<TrailRecord>,
+    active: bool,
+    /// Debug-only high-water mark (E24 memory measurement).
+    #[cfg(debug_assertions)]
+    peak_len: usize,
+}
+
+impl Default for Trail {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Trail {
-    /// Create an empty trail.
+    /// Create an empty, **active** trail (tests and standalone use).
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            records: Vec::new(),
+            active: true,
+            #[cfg(debug_assertions)]
+            peak_len: 0,
+        }
+    }
+
+    /// Create an empty **inactive** trail (engine seeding / pre-first-mark).
+    #[must_use]
+    pub(crate) fn inactive() -> Self {
+        Self {
+            records: Vec::new(),
+            active: false,
+            #[cfg(debug_assertions)]
+            peak_len: 0,
+        }
+    }
+
+    /// Start journaling (called at the first choice point).
+    pub(crate) fn activate(&mut self) {
+        self.active = true;
     }
 
     /// The current checkpoint index (`records.len()`).
@@ -643,26 +690,53 @@ impl Trail {
         self.records.is_empty()
     }
 
-    /// Drop every record **without** undoing it.
+    /// Drop every record **without** undoing it and go inactive.
     ///
     /// Called when `branch_stack` becomes empty (design §11.4): no open mark
     /// remains, so no record can ever be undone again and the journal is pure
-    /// space.
+    /// space. Deactivating also means any later pre-first-mark work records
+    /// nothing, exactly like startup.
     pub(crate) fn clear(&mut self) {
         self.records.clear();
+        self.active = false;
+        // `peak_len` is a run-wide high-water mark and deliberately survives a
+        // clear (it is debug instrumentation, not journal state).
     }
 
     /// Append one record (forward mutation sites call this only on a real
-    /// state change — see [`TrailRecord`]).
+    /// state change — see [`TrailRecord`]). A no-op while inactive.
     pub(crate) fn push(&mut self, record: TrailRecord) {
+        if !self.active {
+            return;
+        }
         self.records.push(record);
+        #[cfg(debug_assertions)]
+        {
+            self.peak_len = self.peak_len.max(self.records.len());
+        }
+    }
+
+    /// Debug high-water mark of [`Self::len`] (E24 memory instrumentation).
+    #[cfg(debug_assertions)]
+    #[must_use]
+    pub(crate) fn debug_peak_len(&self) -> usize {
+        self.peak_len
+    }
+
+    /// Whether journaling is currently enabled.
+    #[must_use]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
     }
 
     /// Variant names in journal order (tests only: lets a fixture assert the
     /// exact forward record sequence, e.g. the growth merge's
     /// `RepAppended → StoreMergeUndo → ParentCell`).
-    #[cfg(test)]
-    pub(crate) fn debug_kinds(&self) -> Vec<&'static str> {
+    ///
+    /// Unconditional (not `cfg(test)`) because the E24 property integration
+    /// test drives the trail from a separate crate through
+    /// [`super::test_support`]; pure read-only introspection.
+    pub(crate) fn record_kinds(&self) -> Vec<&'static str> {
         self.records
             .iter()
             .map(|record| match record {
@@ -692,6 +766,12 @@ impl Trail {
                 TrailRecord::BucketCursorMoved { .. } => "BucketCursorMoved",
             })
             .collect()
+    }
+
+    /// In-crate alias kept for the existing `trail.rs` unit tests.
+    #[cfg(test)]
+    pub(crate) fn debug_kinds(&self) -> Vec<&'static str> {
+        self.record_kinds()
     }
 
     /// Undo every record above `mark`, newest first, then truncate.
@@ -1616,6 +1696,43 @@ mod tests {
         let mut state = TestState::new();
         let mut trail = Trail::new();
         trail.undo_to(&mut state.ctx(), 1);
+    }
+
+    #[test]
+    fn inactive_trail_records_nothing_until_activated() {
+        let mut state = TestState::new();
+        let mut trail = Trail::inactive();
+        ensure_store_nodes(&mut state, 2);
+
+        // Pre-first-checkpoint work: the mutation happens, no record is kept.
+        record_class(&mut state.store, &mut trail, 0, "A");
+        assert!(!trail.is_active());
+        assert_eq!(trail.len(), 0, "inactive trail records nothing");
+        assert_eq!(trail.mark(), 0);
+
+        // First checkpoint activates; subsequent work is journaled.
+        trail.activate();
+        record_class(&mut state.store, &mut trail, 1, "B");
+        assert_eq!(trail.len(), 1);
+
+        // Undoing to the first mark removes only the post-activation work; the
+        // pre-activation fact was never undoable and survives.
+        trail.undo_to(&mut state.ctx(), 0);
+        assert!(state.store.node_has_class(0, "A"));
+        assert!(!state.store.node_has_class(1, "B"));
+        assert!(trail.is_empty());
+
+        // `clear` drops records and deactivates again (no open mark).
+        record_class(&mut state.store, &mut trail, 1, "C");
+        trail.clear();
+        assert!(!trail.is_active());
+        record_class(&mut state.store, &mut trail, 1, "D");
+        assert!(
+            trail.is_empty(),
+            "post-clear pushes are dropped until re-activation"
+        );
+        assert!(state.store.node_has_class(1, "C"));
+        assert!(state.store.node_has_class(1, "D"));
     }
 
     #[test]
@@ -2728,11 +2845,12 @@ mod tests {
             )
             .expect("source exists");
         engine.store.insert_class(source, "A");
-        let mut trail = Trail::new();
-        let mark = trail.mark();
+        // The engine trail is inactive before the first checkpoint; this test
+        // drives the live merge directly, so activate it like `push_branch`.
+        engine.trail.activate();
+        let mark = engine.trail.mark();
 
-        super::super::heads::merge_nodes_trail(&mut engine, source, target, &mut trail)
-            .expect("trail merge");
+        super::super::heads::merge_nodes(&mut engine, source, target).expect("trail merge");
 
         // §11.4 point-of-checkpoint invariants: both clash slots `None`, the
         // clash detector empty, and `pending_queue` empty (cleared by the
@@ -2743,8 +2861,8 @@ mod tests {
         assert!(!engine.tableau.clash_detector().has_clashes());
         assert!(engine.tableau.pending_queue().is_empty());
 
-        trail.undo_to(
-            &mut UndoContext {
+        {
+            let mut ctx = UndoContext {
                 store: &mut engine.store,
                 tableau: &mut engine.tableau,
                 fired: &mut engine.fired,
@@ -2752,9 +2870,9 @@ mod tests {
                 pending_unions: &mut engine.pending_unions,
                 pending_union_set: &mut engine.pending_union_set,
                 bucket_cursor: &mut engine.bucket_cursor,
-            },
-            mark,
-        );
+            };
+            engine.trail.undo_to(&mut ctx, mark);
+        }
         assert_eq!(engine.store.rep(source), source);
         assert!(engine.store.node_has_class(source, "A"));
     }

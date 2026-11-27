@@ -1065,6 +1065,230 @@ impl GroundFactStore {
     }
 }
 
+/// Journaled forward insert helpers for the live hyper loop (E24 Phase C).
+///
+/// These mirror [`GroundFactStore::insert_class`] / `insert_role` /
+/// `insert_data` / `add_neq` / `ensure_node` exactly and push the matching
+/// [`TrailRecord`] **only when the forward call actually changed state**
+/// (design §11.2). The record order is the forward order: `RepAppended` (from
+/// `ensure_node` growth, which happens before the dedup check) precedes the
+/// fact record, so LIFO undo removes the fact first and truncates afterwards.
+impl GroundFactStore {
+    /// [`Self::ensure_node`], journaling parent-array growth.
+    pub(crate) fn ensure_node_trail(&mut self, node: NodeId, trail: &mut Trail) {
+        let old_len = self.rep.len();
+        self.ensure_node(node);
+        if self.rep.len() > old_len {
+            trail.push(TrailRecord::RepAppended { old_len });
+        }
+    }
+
+    /// [`Self::insert_class`], journaling growth and a genuinely-new fact.
+    pub(crate) fn insert_class_trail(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
+        let predicate = predicate.into();
+        let old_len = self.rep.len();
+        let first_pred_use = !self.predicates.contains(&predicate);
+        let outcome = self.insert_class(node, predicate.clone());
+        if self.rep.len() > old_len {
+            trail.push(TrailRecord::RepAppended { old_len });
+        }
+        if outcome == InsertOutcome::Inserted {
+            trail.push(TrailRecord::ClassFactAdded {
+                node: self.rep(node),
+                predicate,
+                first_pred_use,
+            });
+        }
+        outcome
+    }
+
+    /// [`Self::insert_role`], journaling growth and a genuinely-new fact.
+    pub(crate) fn insert_role_trail(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        predicate: impl Into<String>,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
+        let predicate = predicate.into();
+        let old_len = self.rep.len();
+        let first_pred_use = !self.predicates.contains(&predicate);
+        let outcome = self.insert_role(from, to, predicate.clone());
+        if self.rep.len() > old_len {
+            trail.push(TrailRecord::RepAppended { old_len });
+        }
+        if outcome == InsertOutcome::Inserted {
+            trail.push(TrailRecord::RoleFactAdded {
+                from: self.rep(from),
+                to: self.rep(to),
+                predicate,
+                first_pred_use,
+            });
+        }
+        outcome
+    }
+
+    /// [`Self::insert_data`], journaling growth and a genuinely-new fact.
+    pub(crate) fn insert_data_trail(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        value: Literal,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
+        let predicate = predicate.into();
+        let old_len = self.rep.len();
+        let first_pred_use = !self.predicates.contains(&predicate);
+        let outcome = self.insert_data(node, predicate.clone(), value.clone());
+        if self.rep.len() > old_len {
+            trail.push(TrailRecord::RepAppended { old_len });
+        }
+        if outcome == InsertOutcome::Inserted {
+            trail.push(TrailRecord::DataFactAdded {
+                node: self.rep(node),
+                predicate,
+                value,
+                first_pred_use,
+            });
+        }
+        outcome
+    }
+
+    /// [`Self::add_neq`], journaling growth and a genuinely-new normalised
+    /// pair. `pre_existed` is computed by a pre-query (P1); a duplicate is a
+    /// no-op and records nothing.
+    pub(crate) fn add_neq_trail(&mut self, a: NodeId, b: NodeId, trail: &mut Trail) {
+        let old_len = self.rep.len();
+        let pre_existed = self.is_neq(a, b);
+        self.add_neq(a, b);
+        if self.rep.len() > old_len {
+            trail.push(TrailRecord::RepAppended { old_len });
+        }
+        let (a, b) = (self.rep(a), self.rep(b));
+        if a != b && !pre_existed {
+            let pair = if a < b { (a, b) } else { (b, a) };
+            trail.push(TrailRecord::NeqAdded { pair, pre_existed });
+        }
+    }
+
+    /// Debug-only compact first-difference report for the E24 dual-run.
+    ///
+    /// Returns `None` when [`Self::debug_eq`] holds; otherwise names the first
+    /// differing field and, where cheap, a differing element. Called only on
+    /// mismatch, so the extra scans cost nothing on the happy path.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_first_diff(&self, other: &Self) -> Option<String> {
+        if self.facts != other.facts {
+            let only_live = self.facts.difference(&other.facts).next();
+            let only_snapshot = other.facts.difference(&self.facts).next();
+            return Some(format!(
+                "facts: live-only {only_live:?}, snapshot-only {only_snapshot:?}"
+            ));
+        }
+        for (predicate, bucket) in &self.class_by_pred {
+            match other.class_by_pred.get(predicate) {
+                None => return Some(format!("class_by_pred[{predicate:?}]: missing in snapshot")),
+                Some(other_bucket) if bucket != other_bucket => {
+                    return Some(format!(
+                        "class_by_pred[{predicate:?}]: live {bucket:?} vs snapshot {other_bucket:?}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for predicate in other.class_by_pred.keys() {
+            if !self.class_by_pred.contains_key(predicate) {
+                return Some(format!("class_by_pred[{predicate:?}]: missing in live"));
+            }
+        }
+        if self.class_by_node != other.class_by_node {
+            return Some("class_by_node: differs".to_string());
+        }
+        for (predicate, bucket) in &self.role_by_pred {
+            match other.role_by_pred.get(predicate) {
+                None => return Some(format!("role_by_pred[{predicate:?}]: missing in snapshot")),
+                Some(other_bucket) if bucket != other_bucket => {
+                    return Some(format!(
+                        "role_by_pred[{predicate:?}]: live {bucket:?} vs snapshot {other_bucket:?}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for predicate in other.role_by_pred.keys() {
+            if !self.role_by_pred.contains_key(predicate) {
+                return Some(format!("role_by_pred[{predicate:?}]: missing in live"));
+            }
+        }
+        for (predicate, bucket) in &self.data_by_pred {
+            match other.data_by_pred.get(predicate) {
+                None => return Some(format!("data_by_pred[{predicate:?}]: missing in snapshot")),
+                Some(other_bucket) if bucket != other_bucket => {
+                    return Some(format!(
+                        "data_by_pred[{predicate:?}]: live {bucket:?} vs snapshot {other_bucket:?}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for predicate in other.data_by_pred.keys() {
+            if !self.data_by_pred.contains_key(predicate) {
+                return Some(format!("data_by_pred[{predicate:?}]: missing in live"));
+            }
+        }
+        if self.predicates != other.predicates {
+            let only_live = self.predicates.difference(&other.predicates).next();
+            let only_snapshot = other.predicates.difference(&self.predicates).next();
+            return Some(format!(
+                "predicates: live-only {only_live:?}, snapshot-only {only_snapshot:?}"
+            ));
+        }
+        if self.rep != other.rep {
+            let index = self
+                .rep
+                .iter()
+                .zip(&other.rep)
+                .position(|(a, b)| a != b)
+                .unwrap_or(self.rep.len().min(other.rep.len()));
+            return Some(format!(
+                "rep: len {} vs {}, first diff at {index}: {:?} vs {:?}",
+                self.rep.len(),
+                other.rep.len(),
+                self.rep.get(index),
+                other.rep.get(index)
+            ));
+        }
+        if self.neq != other.neq {
+            let only_live = self.neq.difference(&other.neq).next();
+            let only_snapshot = other.neq.difference(&self.neq).next();
+            return Some(format!(
+                "neq: live-only {only_live:?}, snapshot-only {only_snapshot:?}"
+            ));
+        }
+        if self.individual_nodes != other.individual_nodes {
+            let key = self
+                .individual_nodes
+                .iter()
+                .find(|(key, node)| other.individual_nodes.get(*key) != Some(*node))
+                .map(|(key, _)| key.clone())
+                .or_else(|| {
+                    other
+                        .individual_nodes
+                        .keys()
+                        .find(|key| !self.individual_nodes.contains_key(*key))
+                        .cloned()
+                });
+            return Some(format!("individual_nodes: first diff at {key:?}"));
+        }
+        None
+    }
+}
+
 /// Raw, index-level undo helpers for the E24 trailing log (design
 /// `docs/HYPERTABLEAU.md` §11 / §10.3, invariants U3/U4).
 ///
