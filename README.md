@@ -14,7 +14,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 **Current status — v2.1.1** (Rust edition 2024, MSRV 1.88):
 
-- **2309 tests passing / 0 failed / 10 ignored** across 104 test targets (`cargo test --workspace --no-fail-fast`); `cargo fmt --all -- --check` and `cargo clippy --lib --bins -- -D warnings` are clean.
+- **2369 tests passing / 0 failed / 13 ignored** across 104 test targets (`cargo test --workspace --no-fail-fast`); `cargo fmt --all -- --check` and `cargo clippy --lib --bins -- -D warnings` are clean.
 - Feature builds verified: default, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
 ## Table of Contents
@@ -67,7 +67,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the traditional engine is the default. The true clause-driven hypertableau engine (E19) is opt-in at **M1 + M2a** — M2a adds disjunctive backtracking with real union-label splitting plus a **default-deny fragment guard** that declines what is not yet implemented (cardinalities, ungrounded free-variable disjunctions, witness unions) and falls back to the traditional engine; M2b/M2c and M3–M4 pending (no full-parity claim) — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
+| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the traditional engine is the default. The true clause-driven hypertableau engine (E19) is opt-in at **M1 + M2a** — M2a adds disjunctive backtracking with real union-label splitting plus a **default-deny fragment guard** that declines what is not yet implemented (cardinalities, ungrounded free-variable disjunctions, witness unions) and falls back to the traditional engine; choice-point cost was replaced by an undo/trailing log (E24) instead of whole-state snapshots, and disjunctive scaling is a known limit (E25: combinatorial growth on independent disjunctions, handled as budget → `Unknown` → traditional fallback); M2b/M2c and M3–M4 pending (no full-parity claim) — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
 | ABox consistency (functional / inverse-functional / data-functional) | **Stable** | Traditional RBox pass: distinct values on a functional/inverse-functional/data-functional property clash; equal/duplicate values stay consistent; sub-properties and `EquivalentDataProperties` covered |
 | Query-time inconsistency policy | **Stable** | `get_instances`/`get_types` (core + OWL API) return `Err("Inconsistent ontology: this query cannot be answered")` on an inconsistent ontology; `is_instance_of`/`is_entailed`/`has_type` stay vacuous; `explain_inconsistency` uses the unchecked path |
 | CLI (18 subcommands + HermiT-style flags) | **Stable** | See [Quick Start](#quick-start); there is **no** `swrl` or `benchmark` subcommand (SWRL materializes at load time; benchmarks run via `cargo bench`) |
@@ -235,7 +235,14 @@ yet implement — cardinality restrictions (`≤n`/`≥n`), ungrounded free-vari
 disjunctions from subclass/equivalence arms, and a union label on an anonymous
 (witness) node — is declined with `Unknown` and the factory falls back to the
 traditional engine, so the engine never answers a construct it cannot decide.
-No full-parity claim is made (M1's 69-case differential table now carries 1
+Choice-point cost was replaced by an undo/trailing log (E24): each choice point
+marks an append-only trail instead of cloning the whole mutable state, and
+`BranchSnapshot` survives only as a debug-build per-backtrack equality oracle
+(retained for the M4 soak; deletion is a post-M4 change). Disjunctive scaling is
+a known limit (E25): independent disjunctions multiply rather than add (4 → 40 →
+364 → 3280 → 22911 dual-run comparisons for N = 1…5) and from N = 6 the 60 s
+budget returns `Unknown(timeout)` → traditional fallback — sound, but not usable
+for real disjunctive ontologies yet. No full-parity claim is made (M1's 69-case differential table now carries 1
 fragment-declined case). M2b/M2c (equality-disjunction heads, full ABox/RBox
 clause atoms, per-disjunct forward union clauses, cardinalities,
 HasValue/HasSelf/nominals/datatypes, blocking and witness reuse),
@@ -288,7 +295,7 @@ Techniques used: single-tableau `get_instances` + snapshot cache; blocking signa
 
 ## Testing
 
-- **2309 tests passing, 0 failed, 10 ignored** (3 intentional tests + 7 doctests) across **104 test targets** (`cargo test --workspace --no-fail-fast`).
+- **2369 tests passing, 0 failed, 13 ignored** (13 ignored = 7 doctests + 3 trail-property scaling probes + 2 differential-parity + 1 other) across **104 test targets** (`cargo test --workspace --no-fail-fast`).
 - `cargo fmt --all -- --check` clean; `cargo clippy --lib --bins -- -D warnings` clean (0 warnings).
 
 Key suites: W3C OWL 2 conformance (`owl2_conformance_suite`, `owl2_conformance_extended_tests`), SWRL (`swrl_reasoning_tests`, `swrl_extended_tests`), imports (`imports_closure_tests`, `import_resolution_tests`), entailment (`check_entailment_tests`), instance queries (`instance_query_phase_a_tests`), plus RDF-star, SHACL, profile and format suites (JSON-LD, N3, RDFa, HDT, Binary RDF).
@@ -330,7 +337,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **Full Kani verification is not in CI**: 103 `#[kani::proof]` harnesses compile and can be verified manually (`cargo kani list` / `cargo kani --harness …`), but running the full verification suite in CI is not wired up because of CBMC's cost.
 - **SWRL materializer**: DL-safe subset only — complex class predicates are exact-structural, no property chains as predicates, builtins are filters (no output binding), symmetric/transitive/domain/range not applied during matching, anonymous individuals excluded, negative assertions not derived.
 - **Realisation/query residuals**: anonymous-headed complex GCIs not evaluated; `getTypes` bounded defined-candidate policy; `getInstances` `direct` flag is accepted but ignored.
-- **Hypertableau (E19)**: the old `src/core/hypergraph/` prototype is deprecated. A true clause-driven engine is under implementation: M1 (existential-head clauses + Horn-fragment hyperresolution + ABox seeding) and M2a (disjunctive backtracking, real union-label splitting, default-deny fragment guard) are opt-in via `OXIDOWL_HYPER=1`/`create_for_consistency_hyper`. The guard declines what is not yet implemented — cardinality restrictions (`≤n`/`≥n`), ungrounded free-variable disjunctions from subclass/equivalence arms, and a union label on an anonymous witness — and falls back to the traditional engine, so no full-parity claim is made (M1's 69-case differential table now has 1 fragment-declined case). M2b/M2c (equality-disjunction heads, full ABox/RBox clause atoms, per-disjunct forward union clauses, cardinalities, HasValue/HasSelf/nominals/datatypes, blocking/witness reuse), M3 (classification/realisation/queries) and M4 (full corpus + factory switch) are pending. The factory default remains the traditional engine until the differential gate passes.
+- **Hypertableau (E19)**: the old `src/core/hypergraph/` prototype is deprecated. A true clause-driven engine is under implementation: M1 (existential-head clauses + Horn-fragment hyperresolution + ABox seeding) and M2a (disjunctive backtracking, real union-label splitting, default-deny fragment guard) are opt-in via `OXIDOWL_HYPER=1`/`create_for_consistency_hyper`. The guard declines what is not yet implemented — cardinality restrictions (`≤n`/`≥n`), ungrounded free-variable disjunctions from subclass/equivalence arms, and a union label on an anonymous witness — and falls back to the traditional engine, so no full-parity claim is made (M1's 69-case differential table now has 1 fragment-declined case). Choice-point cost is an undo/trailing log (E24) — the whole-state `BranchSnapshot` is retained only as a debug-build per-backtrack equality oracle until after M4. Disjunctive scaling is a known limit (E25): independent disjunctions multiply rather than add, so the 60 s budget returns `Unknown(timeout)` → traditional fallback once the scaling probe reaches N ≥ 6 — sound, but not yet usable for real disjunctive ontologies. M2b/M2c (equality-disjunction heads, full ABox/RBox clause atoms, per-disjunct forward union clauses, cardinalities, HasValue/HasSelf/nominals/datatypes, blocking/witness reuse), M3 (classification/realisation/queries) and M4 (full corpus + factory switch) are pending. The factory default remains the traditional engine until the differential gate passes.
 - **Query gate contract (2.1.1)**: on an inconsistent ontology `get_instances`/`get_types` fail with `Inconsistent ontology: this query cannot be answered` (HermiT-style) — CLI `query`, OWLlink, REST and `ReasoningService` surface the error, while `is_instance_of`/`is_entailed`/`has_type` remain vacuous and `explain_inconsistency` still answers.
 - **First-query consistency tableau + O(n²) blocking (R3)**: the first query per reasoner runs one memoised consistency tableau (published afterwards as the realisation snapshot — at most one tableau per reasoner); a pathological 2000-link subclass chain still costs ~8.8 s in debug builds (O(n²) blocking-signature rebuild) — a separate performance workstream.
 - **`≤n` data rule vs §8b race (R6)**: the `≤n` cardinality rule still merges value-distinct data successors, but the functional clash wins the race because role rules run before the queued rule on every expansion-loop iteration.
