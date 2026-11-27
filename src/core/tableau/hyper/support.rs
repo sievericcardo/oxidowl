@@ -171,6 +171,57 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
     None
 }
 
+/// Whether `predicate` is a **bare named-class label** — the only shape the
+/// E25 unsatisfiable-disjunct filter may discard.
+///
+/// Deliberately conservative: anything that could be a complex expression
+/// (`(A ⊓ B)`, `∃R.C`, a nested `⊔`), a complement (`¬A`), a nominal (`{a}`),
+/// a cardinality or other functor pseudo-atom (`≤1R.C`, `xsd:string(X)`), an
+/// equality (`[a == b]`) or a role/data predicate is rejected. The caller also
+/// checks the atom is unary; a false negative here only loses pruning, while a
+/// false positive could discard a satisfiable branch (unsound).
+///
+/// Polarity is not part of the check: the clause layer writes head-position
+/// class atoms with a `not(...)` display convention, so the engine's applied
+/// semantics — not the flag — decides what a head atom asserts.
+#[must_use]
+pub(crate) fn is_bare_class_predicate(predicate: &str) -> bool {
+    let predicate = predicate.trim();
+    if predicate.is_empty() {
+        return false;
+    }
+    if predicate.starts_with('¬')
+        || predicate.starts_with('∃')
+        || predicate.starts_with('∀')
+        || predicate.starts_with('(')
+        || predicate.starts_with('[')
+        || predicate.starts_with('⊓')
+        || predicate.starts_with('⊔')
+        || predicate.starts_with('{')
+        || predicate.starts_with('≤')
+        || predicate.starts_with('≥')
+        || predicate.starts_with('=')
+        || predicate.starts_with("atLeast(")
+        || predicate.starts_with("atMost(")
+    {
+        return false;
+    }
+    // An inner operator or functor shape means this is not a plain name.
+    // Parentheses and spaces are rejected too: a real IRI may contain them
+    // (which only costs pruning), but an expression always does.
+    if predicate.contains('⊔')
+        || predicate.contains('⊓')
+        || predicate.contains(' ')
+        || predicate.contains('(')
+        || predicate.contains(')')
+    {
+        return false;
+    }
+    // Reuse the fragment classifier so the filter can never outrun the set of
+    // predicates the engine accepts as plain class labels.
+    unsupported_class_predicate(predicate).is_none()
+}
+
 /// Strip the label-layer complement prefix(es): `¬¬A` → `A`.
 fn strip_negation(mut predicate: &str) -> &str {
     while let Some(rest) = predicate.strip_prefix('¬') {
@@ -421,6 +472,49 @@ mod tests {
             scan_unsupported(&store, &[guarded]).is_none(),
             "a guarded disjunction is grounded by its body"
         );
+    }
+
+    #[test]
+    fn bare_class_filter_only_accepts_plain_named_labels() {
+        // E25: only these shapes may be discarded as provably-empty disjuncts.
+        for predicate in [
+            "A",
+            "ex:A",
+            "http://ex.org/A",
+            "owl:Nothing",
+            "def:1",
+            "truth",
+        ] {
+            assert!(
+                is_bare_class_predicate(predicate),
+                "{predicate} must be treated as a bare named class"
+            );
+        }
+
+        // Everything else — complements, structural expressions, nominals,
+        // cardinalities, range functors, equality/role-ish shapes — must be
+        // kept (a false negative only loses pruning; a false positive is
+        // unsound).
+        for predicate in [
+            "¬A",
+            "(A ⊓ B)",
+            "(A ⊔ B)",
+            "A ⊔ B",
+            "∃R.C",
+            "∀R.C",
+            "{a}",
+            "≤1R.C",
+            "≥2R.C",
+            "=1R.C",
+            "atLeast(1,R,C)",
+            "atMost(1,R,C)",
+            "[a == b]",
+        ] {
+            assert!(
+                !is_bare_class_predicate(predicate),
+                "{predicate} must be kept (not a bare named class)"
+            );
+        }
     }
 
     #[test]

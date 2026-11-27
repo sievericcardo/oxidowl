@@ -19,8 +19,10 @@ mod helpers;
 use std::time::Instant;
 
 use helpers::df::DF;
+#[cfg(debug_assertions)]
+use oxidowl::core::tableau::hyper::test_support::dual_run_checks_for_consistency;
 use oxidowl::{
-    Result,
+    OWLReasonerConfiguration, ReasonerFactory, Result, TableauReasonerFactory,
     config::ReasonerConfig,
     core::{
         reasoner::Reasoner,
@@ -651,11 +653,9 @@ fn fixture_four_disjuncts_fourth_is_direct_bottom() -> Ontology {
 }
 
 /// B2: `(B ⊔ C ⊔ D) ⊑ E`, `B(a)`, `¬E(a)` — logically inconsistent
-/// (`B(a)` forces `E(a)`, contradicting `¬E(a)`), but the union-in-subclass
-/// arm compiles to an ungrounded free-variable disjunctive clause, so the hyper
-/// engine must decline with `Unknown` (E23). The traditional engine is known
-/// to be wrong here (expected `consistent`); its verdict is reported, never
-/// asserted as correct.
+/// (`B(a)` forces `E(a)`, contradicting `¬E(a)`). E23 compiles the all-named
+/// union subclass to the per-disjunct forward clauses `B ⊑ E`, `C ⊑ E`,
+/// `D ⊑ E`, which both engines decide.
 fn fixture_b2_subclass_union_head() -> Ontology {
     let df = DF::new();
     let b = df.class_ce(format!("{EX}B"));
@@ -673,8 +673,8 @@ fn fixture_b2_subclass_union_head() -> Ontology {
 }
 
 /// B2b: `A ≡ B ⊔ C ⊔ D`, `B(a)`, `¬A(a)` — logically inconsistent
-/// (`B(a)` → union → `A(a)`, contradicting `¬A(a)`); equivalence union arm is
-/// also ungrounded → hyper must decline with `Unknown`; traditional reported.
+/// (`B(a)` → union → `A(a)`, contradicting `¬A(a)`); E23 emits per-disjunct
+/// `B ⊑ A`, `C ⊑ A`, `D ⊑ A` plus the guarded reverse direction.
 fn fixture_b2b_equivalence_union_head() -> Ontology {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
@@ -1021,24 +1021,24 @@ fn b1_four_disjuncts_direct_bottom_at_fourth_is_inconsistent() -> Result<()> {
     assert_parity(&ont, false, "b1_4disjuncts_fourth_direct_bottom")
 }
 
-/// B2: `(B ⊔ C ⊔ D) ⊑ E`, `B(a)`, `¬E(a)` — logically inconsistent, but the
-/// union-in-subclass arm is an ungrounded free-variable disjunctive clause →
-/// hyper must decline with `Unknown`. Traditional (expected wrong:
-/// `consistent`) is reported, not asserted.
+/// B2: `(B ⊔ C ⊔ D) ⊑ E`, `B(a)`, `¬E(a)` — logically inconsistent. E23's
+/// per-disjunct forward clauses (`B ⊑ E`, `C ⊑ E`, `D ⊑ E`) are grounded, so
+/// both engines must decide **inconsistent**.
 #[test]
-fn b2_subclass_union_head_declines_with_unknown() -> Result<()> {
+fn b2_subclass_union_head_is_inconsistent_in_both_engines() -> Result<()> {
     let ont = fixture_b2_subclass_union_head();
     report_disjunction(&ont, "b2")?;
-    assert_unknown_report_traditional(&ont, false, "b2_subclass_union_head")
+    assert_parity(&ont, false, "b2_subclass_union_head")
 }
 
 /// B2b: equivalence shape `A ≡ B ⊔ C ⊔ D`, `B(a)`, `¬A(a)` — logically
-/// inconsistent; hyper must decline with `Unknown`; traditional reported.
+/// inconsistent; per-disjunct `B ⊑ A` (plus the guarded `A ⊑ B ⊔ C ⊔ D`)
+/// makes both engines decide **inconsistent**.
 #[test]
-fn b2b_equivalence_union_head_declines_with_unknown() -> Result<()> {
+fn b2b_equivalence_union_head_is_inconsistent_in_both_engines() -> Result<()> {
     let ont = fixture_b2b_equivalence_union_head();
     report_disjunction(&ont, "b2b")?;
-    assert_unknown_report_traditional(&ont, false, "b2b_equivalence_union_head")
+    assert_parity(&ont, false, "b2b_equivalence_union_head")
 }
 
 /// B2c-1: `DisjointUnion(C C1 C2)` + `C1(a)` + `C2(a)` must NOT be declined —
@@ -2077,4 +2077,648 @@ fn qa_probe9_union_inside_conjunctive_disjunct_decides_both_variants() -> Result
         "[qa_probe9 open] traditional verdict"
     );
     Ok(())
+}
+
+// ── §E25 — provably-unsatisfiable disjunct filter (soundness probes) ─────────
+//
+// E25 narrows the disjunctive scaling wall by discarding a **bare named
+// class** disjunct whose *named-superclass closure* proves it equivalent to
+// `owl:Nothing`. The filter must be sound (never drop a satisfiable disjunct)
+// and conservative (never lose the decision). Every fixture below therefore
+// asserts THREE things through `assert_parity`: hyper == traditional == the
+// logical verdict, with no `Unknown`.
+
+/// `A ⊑ d1 ⊔ … ⊔ dn` with `A(i)`; every name in `closed` additionally gets
+/// `⊑ owl:Nothing`.
+fn fixture_e25_union(disjuncts: &[&str], closed: &[&str]) -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let operands: Vec<_> = disjuncts
+        .iter()
+        .map(|name| df.class_ce(format!("{EX}{name}")))
+        .collect();
+    let mut axioms = vec![df.sub_class_of(a.clone(), df.union_of(operands))];
+    for name in closed {
+        axioms.push(df.sub_class_of(df.class_ce(format!("{EX}{name}")), df.owl_nothing()));
+    }
+    axioms.push(df.class_assertion(a, i));
+    let mut ontology = df.build_ontology(axioms);
+    df.auto_declare(&mut ontology);
+    ontology
+}
+
+/// Same shape, but the **first** disjunct is the complement `¬d0`. The names
+/// listed in `closed` are still closed with `⊑ owl:Nothing` (including the
+/// complemented one), which is exactly the case a `¬`-stripping filter would
+/// get wrong: `¬B1` is satisfiable precisely *because* `B1` is empty.
+fn fixture_e25_union_with_complement(disjuncts: &[&str], closed: &[&str]) -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let mut operands = vec![df.complement_of(df.class_ce(format!("{EX}{}", disjuncts[0])))];
+    operands.extend(
+        disjuncts[1..]
+            .iter()
+            .map(|name| df.class_ce(format!("{EX}{name}"))),
+    );
+    let mut axioms = vec![df.sub_class_of(a.clone(), df.union_of(operands))];
+    for name in closed {
+        axioms.push(df.sub_class_of(df.class_ce(format!("{EX}{name}")), df.owl_nothing()));
+    }
+    axioms.push(df.class_assertion(a, i));
+    let mut ontology = df.build_ontology(axioms);
+    df.auto_declare(&mut ontology);
+    ontology
+}
+
+/// Debug witness that the E25 filter fired on **both** encodings of the same
+/// n-ary union (the explicit disjunctive clause *and* the union label): if
+/// either encoding still offered the closed disjunct first, that branch would
+/// clash and force a backtrack, i.e. `checks > 0`.
+#[cfg(debug_assertions)]
+fn assert_filtered_without_backtracking(ont: &Ontology, label: &str) {
+    let (result, checks) =
+        dual_run_checks_for_consistency(ont).expect("hyper run under the test bridge");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "[{label}] instrumented run: expected Satisfiable, got {result:?}"
+    );
+    assert_eq!(
+        checks, 0,
+        "[{label}] expected zero backtracks — the closed disjunct must be filtered \
+         before a choice point is created"
+    );
+    println!("[{label}] dual-run checks {checks}");
+}
+
+/// Brief §2.1a + §2.3 (one-survivor fast path): `A ⊑ B1 ⊔ B2 ⊔ B3` with two
+/// provably-empty operands (`B1`, `B2 ⊑ ⊥`) and `B3` open must decide
+/// **consistent**, and the single survivor must be applied with **no**
+/// backtracking (no time spent on the discarded branches).
+#[test]
+fn e25_two_closed_disjuncts_one_open_is_consistent_without_backtracking() -> Result<()> {
+    let ont = fixture_e25_union(&["B1", "B2", "B3"], &["B1", "B2"]);
+    report_disjunction(&ont, "e25_one_survivor")?;
+    assert_parity(&ont, true, "e25_two_closed_disjuncts_one_open")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&ont, "e25_two_closed_disjuncts_one_open");
+    Ok(())
+}
+
+/// Brief §2.1b: the same 3-way union with **all three** operands closed is
+/// logically **inconsistent** — a disjunction with no viable disjunct is
+/// false, so the activation must be a real clash, not `Unknown`.
+#[test]
+fn e25_all_three_closed_disjuncts_is_inconsistent() -> Result<()> {
+    let ont = fixture_e25_union(&["B1", "B2", "B3"], &["B1", "B2", "B3"]);
+    report_disjunction(&ont, "e25_zero_survivor")?;
+    assert_parity(&ont, false, "e25_all_three_closed_disjuncts")
+}
+
+/// Brief §2.1c: emptiness reached only through a **named chain**
+/// (`B1 ⊑ D`, `D ⊑ E`, `E ⊑ ⊥`) must still be in the closure, so `B1` is
+/// filtered and the run decides **consistent** with no backtrack.
+#[test]
+fn e25_named_chain_closed_disjunct_is_filtered() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let b2 = df.class_ce(format!("{EX}B2"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let i = df.named(format!("{EX}i"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(b1, d.clone()),
+        df.sub_class_of(d, e.clone()),
+        df.sub_class_of(e, df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    assert_parity(&ontology, true, "e25_named_chain_closed_disjunct")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&ontology, "e25_named_chain_closed_disjunct");
+    Ok(())
+}
+
+/// Brief §2.1d: emptiness that needs a **GCI** (`B1 ⊓ E ⊑ ⊥`) must NOT put
+/// `B1` in the filter set — `B1` is satisfiable on its own, and with `E(i)`
+/// present the first branch really does clash. The engine must therefore
+/// backtrack (the filter must leave `B1` in place) and still decide
+/// **consistent** through `B2`.
+#[test]
+fn e25_gci_only_closed_disjunct_is_not_filtered() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let b2 = df.class_ce(format!("{EX}B2"));
+    let e = df.class_ce(format!("{EX}E"));
+    let i = df.named(format!("{EX}i"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(df.intersection_of(vec![b1, e.clone()]), df.owl_nothing()),
+        df.class_assertion(a, i.clone()),
+        df.class_assertion(e, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    assert_parity(&ontology, true, "e25_gci_only_closed_disjunct")?;
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert!(
+            matches!(result, HyperResult::Satisfiable(_)),
+            "[e25_gci_only_closed_disjunct] instrumented run: {result:?}"
+        );
+        assert!(
+            checks > 0,
+            "[e25_gci_only_closed_disjunct] B1 must NOT be filtered: selecting it has \
+             to clash and backtrack, so the dual-run comparison count must be > 0"
+        );
+        println!("[e25_gci_only_closed_disjunct] dual-run checks {checks}");
+    }
+    Ok(())
+}
+
+/// Brief §2.1e: a disjunct under a **complement** (`A ⊑ ¬B1 ⊔ …`) must never
+/// be filtered even when the complemented class is provably empty — `¬B1` is
+/// satisfiable exactly *because* `B1` is empty. Both the binary (union-label
+/// only) and the ternary (union label + explicit disjunctive clause) shapes
+/// are checked; a filter that stripped the `¬` would turn the zero-survivor
+/// clash on and make these inconsistent.
+#[test]
+fn e25_complement_disjunct_is_never_filtered() -> Result<()> {
+    let binary = fixture_e25_union_with_complement(&["B1", "B2"], &["B1", "B2"]);
+    report_disjunction(&binary, "e25_complement_binary")?;
+    assert_parity(&binary, true, "e25_complement_binary")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&binary, "e25_complement_binary");
+
+    let ternary = fixture_e25_union_with_complement(&["B1", "B2", "B3"], &["B1", "B2", "B3"]);
+    report_disjunction(&ternary, "e25_complement_ternary")?;
+    assert_parity(&ternary, true, "e25_complement_ternary")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&ternary, "e25_complement_ternary");
+    Ok(())
+}
+
+/// Brief §2.1f: `owl:Nothing` **as a union operand** is itself provably empty
+/// and must be filtered (the open sibling keeps the fixture consistent); the
+/// all-empty variant (`Nothing ⊔ B2` with `B2 ⊑ ⊥`) must be a decided
+/// **inconsistent**, never `Unknown`.
+#[test]
+fn e25_nothing_operand_is_filtered_and_all_empty_union_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b2 = df.class_ce(format!("{EX}B2"));
+    let i = df.named(format!("{EX}i"));
+
+    let mut open = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![df.owl_nothing(), b2.clone()])),
+        df.class_assertion(a.clone(), i.clone()),
+    ]);
+    df.auto_declare(&mut open);
+    assert_parity(&open, true, "e25_nothing_operand_open_sibling")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&open, "e25_nothing_operand_open_sibling");
+
+    let mut closed = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![df.owl_nothing(), b2.clone()])),
+        df.sub_class_of(b2, df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut closed);
+    assert_parity(&closed, false, "e25_nothing_operand_all_empty")?;
+    Ok(())
+}
+
+/// Brief §2.4 (duplicate encoding): `A ⊑ B1 ⊔ B2 ⊔ B3` with exactly **one**
+/// unsatisfiable operand is carried by *two* encodings — the explicit
+/// disjunctive clause and the union label. Both must filter `B1`, so the
+/// verdict matches the traditional engine, and neither encoding may produce a
+/// different answer (witnessed by zero backtracks: an unfiltered encoding
+/// would try `B1` first, clash, and force at least one comparison). The
+/// binary union (union-label encoding only) is checked alongside the ternary
+/// one (both encodings) for the same reason.
+#[test]
+fn e25_single_closed_disjunct_agrees_across_both_encodings() -> Result<()> {
+    let ternary = fixture_e25_union(&["B1", "B2", "B3"], &["B1"]);
+    report_disjunction(&ternary, "e25_dup_encoding_ternary")?;
+    assert_parity(&ternary, true, "e25_single_closed_disjunct_ternary")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&ternary, "e25_single_closed_disjunct_ternary");
+
+    let binary = fixture_e25_union(&["B1", "B2"], &["B1"]);
+    report_disjunction(&binary, "e25_dup_encoding_binary")?;
+    assert_parity(&binary, true, "e25_single_closed_disjunct_binary")?;
+    #[cfg(debug_assertions)]
+    assert_filtered_without_backtracking(&binary, "e25_single_closed_disjunct_binary");
+    Ok(())
+}
+
+// ── §E23 — per-disjunct forward clauses: verdict matrix + adversarial ────────
+//
+// Independent QA of the E23 fix (all-named `⊔` in subclass / equivalence /
+// `DisjointClasses` position → one grounded forward clause per disjunct, plus
+// matching `concept_unfolding_rules` / `DisjointnessMap` entries for the
+// traditional engine). Rows marked **report** are deliberately not asserted:
+// the brief asks for the observed hyper / traditional / logical triple, and
+// the traditional engine is a known-wrong oracle on some of these shapes.
+
+/// Report-only matrix row: prints `hyper` / `traditional` / `logical` and
+/// returns the hyper verdict. Never asserts — used where the brief asks to
+/// *report* (fragment declines and known-wrong traditional fallbacks).
+fn report_e23_row(ont: &Ontology, logical: bool, label: &str) -> Result<Verdict> {
+    let hyper = hyper_verdict(ont)?;
+    let traditional = traditional_verdict(ont)?;
+    println!(
+        "[{label}] hyper={} traditional={} logical_expectation={} (report-only)",
+        hyper.label(),
+        traditional,
+        if logical {
+            "consistent"
+        } else {
+            "inconsistent"
+        },
+    );
+    Ok(hyper)
+}
+
+/// `DisjointClasses(B ⊔ C, D)`, `B(a)` **only** — logically consistent: `a`
+/// lands in the union, so it simply must not be in `D`, and no `D` fact
+/// exists. The per-disjunct constraints must not over-fire.
+#[test]
+fn e23_disjoint_union_operand_single_member_stays_consistent() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_classes(vec![df.union_of(vec![b.clone(), c]), d.clone()]),
+        df.class_assertion(b, a),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_disjoint_single_member")?;
+    assert_parity(&ont, true, "e23_disjoint_union_operand_single_member")
+}
+
+/// Nested shape: `(B ⊔ C ⊔ D) ⊑ E`, `A ⊑ B ⊔ C ⊔ D`, `A(a)`, `¬E(a)` —
+/// logically inconsistent. The nested union subclass is a *guarded*
+/// disjunctive clause (`B ∨ C ∨ D :- A`), so the engine has to pick a disjunct
+/// and then fire the per-disjunct `⊑ E` clause.
+#[test]
+fn e23_nested_union_subclass_chain_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), c.clone(), d.clone()]),
+            e.clone(),
+        ),
+        df.sub_class_of(
+            a_cls.clone(),
+            df.union_of(vec![b.clone(), c.clone(), d.clone()]),
+        ),
+        df.class_assertion(a_cls, i.clone()),
+        df.class_assertion(df.complement_of(e), i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_nested")?;
+    assert_parity(&ont, false, "e23_nested_union_subclass_chain")
+}
+
+/// 4-operand union subclass `(B ⊔ C ⊔ D ⊔ F) ⊑ E` — three variants, each
+/// reported *and* asserted: (a) one member asserted only → consistent;
+/// (b) one member asserted + `¬E(a)` → inconsistent; (c) one member closed with
+/// `⊑ owl:Nothing`, another asserted, `¬E(a)` → inconsistent (the closed
+/// member must be filtered, not chosen, and the surviving member still fires
+/// `⊑ E`).
+#[test]
+fn e23_four_operand_union_subclass_decides_all_variants() -> Result<()> {
+    let df = DF::new();
+    let cls = |n: &str| df.class_ce(format!("{EX}{n}"));
+    let (b, c, d, f, e) = (cls("B"), cls("C"), cls("D"), cls("F"), cls("E"));
+    let a = df.named(format!("{EX}a"));
+
+    // (a) control: one member asserted, no negative E fact.
+    let mut control = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), c.clone(), d.clone(), f.clone()]),
+            e.clone(),
+        ),
+        df.class_assertion(b.clone(), a.clone()),
+    ]);
+    df.auto_declare(&mut control);
+    report_e23_row(&control, true, "e23_four_operand_control")?;
+    assert_parity(&control, true, "e23_four_operand_control")?;
+
+    // (b) one member asserted + ¬E(a).
+    let mut closed = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), c.clone(), d.clone(), f.clone()]),
+            e.clone(),
+        ),
+        df.class_assertion(b.clone(), a.clone()),
+        df.class_assertion(df.complement_of(e.clone()), a.clone()),
+    ]);
+    df.auto_declare(&mut closed);
+    report_e23_row(&closed, false, "e23_four_operand_closed")?;
+    assert_parity(&closed, false, "e23_four_operand_closed")?;
+
+    // (c) one member provably empty, a different member asserted, ¬E(a).
+    let mut one_empty = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), c.clone(), d.clone(), f.clone()]),
+            e.clone(),
+        ),
+        df.sub_class_of(b, df.owl_nothing()),
+        df.class_assertion(c, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut one_empty);
+    report_e23_row(&one_empty, false, "e23_four_operand_one_empty")?;
+    assert_parity(&one_empty, false, "e23_four_operand_one_empty")
+}
+
+/// Fragment contract for a **complex** operand: the per-disjunct rewrite
+/// requires every operand to be a named class, so
+/// `(B ⊔ C ⊔ ∃R.C) ⊑ E` must keep the declinable ungrounded shape and the
+/// hyper engine must answer `Unknown`. The traditional verdict is reported
+/// only (known-wrong oracle on this shape).
+#[test]
+fn e23_complex_operand_ternary_union_is_fragment_declined() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), c, df.some_values_from(r, d)]),
+            e.clone(),
+        ),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_unknown_report_traditional(&ont, false, "e23_complex_operand_ternary")
+}
+
+/// Fragment contract for the **binary** complex-operand shape
+/// `(B ⊔ ∃R.C) ⊑ E` with `B(a)`, `¬E(a)`. The brief expects a fragment
+/// decline (`Unknown`); the shape actually falls through to a body-position
+/// union pseudo-atom the matcher evaluates per disjunct, so hyper **decides**
+/// `inconsistent` (sound — the brief's `Unknown` expectation is not met, which
+/// is reported as a contract deviation, not a defect). The traditional verdict
+/// is reported only: it answers `consistent`, which is wrong here.
+#[test]
+fn e23_complex_operand_binary_union_fragment_contract_reported() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), df.some_values_from(r, d)]),
+            e.clone(),
+        ),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut ont);
+    let hyper = report_e23_row(&ont, false, "e23_complex_operand_binary")?;
+    // Soundness floor regardless of the fragment contract: the hyper engine
+    // must never answer `consistent` on this logically inconsistent fixture.
+    assert_eq!(
+        hyper,
+        Verdict::Inconsistent,
+        "[e23_complex_operand_binary] hyper must not answer consistent on an \
+         inconsistent ontology (expected Unknown per the brief, observed a sound decision)"
+    );
+    Ok(())
+}
+
+/// Binary union in subclass position with the **second** disjunct asserted:
+/// `(B ⊔ C) ⊑ E`, `C(a)`, `¬E(a)` — logically inconsistent, and it exercises
+/// the `C ⊑ E` per-disjunct clause (the shipped fragment test only asserts the
+/// first disjunct `B(a)`).
+#[test]
+fn e23_binary_subclass_union_second_disjunct_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(df.union_of(vec![b, c.clone()]), e.clone()),
+        df.class_assertion(c, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_binary_second_disjunct")?;
+    assert_parity(&ont, false, "e23_binary_union_second_disjunct")
+}
+
+/// Equivalence with three named members where one member is itself a union:
+/// `EquivalentClasses(A, B, C ⊔ D)`, `C(a)`, `¬B(a)` — logically
+/// inconsistent (`C(a)` → `C ⊔ D(a)` → `A(a)` → `B(a)`), because pairwise
+/// equivalence gives `A ≡ B`. Asserted in both engines.
+#[test]
+fn e23_equivalence_with_union_member_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![
+            a_cls.clone(),
+            b.clone(),
+            df.union_of(vec![c.clone(), d]),
+        ]),
+        df.class_assertion(c, i.clone()),
+        df.class_assertion(df.complement_of(b), i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_equiv_union_member")?;
+    assert_parity(&ont, false, "e23_equiv_union_member")
+}
+
+/// Equivalence reverse direction: `A ≡ B ⊔ C ⊔ D`, `A(a)`, with
+/// `B`, `C`, `D` all below `owl:Nothing`. Logically **inconsistent**: the
+/// guarded `A ⊑ B ⊔ C ⊔ D` clause forces one disjunct, but every disjunct is
+/// empty. This pins the direction the shipped `B ⊑ A` fixture does not
+/// exercise.
+#[test]
+fn e23_equivalence_reverse_direction_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![
+            a_cls.clone(),
+            df.union_of(vec![b.clone(), c.clone(), d.clone()]),
+        ]),
+        df.sub_class_of(b, df.owl_nothing()),
+        df.sub_class_of(c, df.owl_nothing()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_equiv_reverse")?;
+    assert_parity(&ont, false, "e23_equivalence_reverse_direction")
+}
+
+/// Regression (over-derivation guard): `B ⊑ E`, `(B ⊔ C) ⊑ F`,
+/// `E ⊑ ⊥`, `B(a)` — logically **inconsistent** (`B(a)` → `E(a)` → `⊥`), and
+/// the per-disjunct `C ⊑ F` clause must not turn `C` into a subclass of `E`.
+#[test]
+fn e23_union_member_superclass_elsewhere_still_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(b.clone(), e.clone()),
+        df.sub_class_of(df.union_of(vec![b.clone(), c]), f),
+        df.sub_class_of(e, df.owl_nothing()),
+        df.class_assertion(b, a),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_shared_superclass")?;
+    assert_parity(&ont, false, "e23_union_member_superclass_elsewhere")
+}
+
+/// Over-derivation probe: the same TBox but the *other* union member asserted
+/// (`C(a)` instead of `B(a)`). Logically **consistent** — `B` is empty via
+/// `B ⊑ E ⊑ ⊥`, but nothing derives `C ⊑ E`, so `C(a)` must not reach `⊥`.
+/// A per-disjunct rule that wrongly broadcast `E` to every union member would
+/// answer inconsistent here.
+#[test]
+fn e23_per_disjunct_rules_do_not_over_derive() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(b.clone(), e.clone()),
+        df.sub_class_of(df.union_of(vec![b.clone(), c.clone()]), f),
+        df.sub_class_of(e.clone(), df.owl_nothing()),
+        df.class_assertion(c, a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, true, "e23_no_over_derivation_consistent")?;
+
+    // Direct entailment check through the OWL API surface: `C ⊑ E` must NOT
+    // follow from `B ⊑ E`, `(B ⊔ C) ⊑ F`, `E ⊑ ⊥`.
+    let onto_ref = df.onto_ref(ont);
+    let factory = TableauReasonerFactory;
+    let api = factory.create_reasoner(&onto_ref, &OWLReasonerConfiguration::default())?;
+    let c_sub_e = df.sub_class_of(df.class_ce(format!("{EX}C")), e);
+    let entailed = api.is_entailed(&c_sub_e)?;
+    println!(
+        "[e23_no_over_derivation] is_entailed(C ⊑ E)={} (must be false)",
+        entailed
+    );
+    assert!(
+        !entailed,
+        "C ⊑ E must not be entailed — that would be an over-deriving per-disjunct rule"
+    );
+    Ok(())
+}
+
+/// Cycle / termination regression: `A ≡ B ⊔ C`, `B ⊑ A`, `C ⊑ A`, `A(a)` —
+/// logically **consistent** and the run must terminate (the equivalence adds
+/// `B ⊑ A` / `C ⊑ A` unfolding rules while the TBox already asserts them).
+#[test]
+fn e23_cyclic_equivalence_union_terminates_consistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![a_cls.clone(), df.union_of(vec![b.clone(), c.clone()])]),
+        df.sub_class_of(b.clone(), a_cls.clone()),
+        df.sub_class_of(c.clone(), a_cls.clone()),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    let start = Instant::now();
+    report_e23_row(&ont, true, "e23_cycle")?;
+    assert_parity(&ont, true, "e23_cyclic_equivalence_union")?;
+    println!(
+        "[e23_cycle] both engines decided in {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+/// Removed-unsound-coverage-clause probe 1: `DisjointClasses(B ⊔ C, D)`,
+/// `B(a)`, `C ⊑ ⊥` — logically **consistent** (`a ∈ B ⊔ C`, `a ∉ D`; `C` being
+/// empty constrains nothing). The old coverage disjunction
+/// `B(x) ∨ C(x)` was *not* implied by disjointness and is gone; both engines
+/// are reported.
+#[test]
+fn e23_disjoint_union_no_coverage_entailment() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_classes(vec![df.union_of(vec![b.clone(), c.clone()]), d.clone()]),
+        df.class_assertion(b, a),
+        df.sub_class_of(c, df.owl_nothing()),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_disjoint_no_coverage")?;
+    report_e23_row(&ont, true, "e23_disjoint_no_coverage")?;
+    Ok(())
+}
+
+/// Removed-unsound-coverage-clause probe 2 — the shape **only** the removed
+/// clause could have decided: `DisjointClasses(B ⊔ C, D)`, `D(a)` and nothing
+/// else. Logically **consistent** (disjointness only forbids `a` from being in
+/// `B ⊔ C`; it does not force every individual into the union). The old
+/// unconditional `B(x) ∨ C(x)` coverage clause would have made `a` a member of
+/// `B ⊔ C` and then clashed with `D(a)` → `inconsistent`. Both engines must
+/// answer `consistent`; the traditional verdict is asserted here precisely so
+/// a regression that reinstates the coverage clause fails.
+#[test]
+fn e23_disjoint_union_coverage_clause_shape_stays_consistent() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_classes(vec![df.union_of(vec![b, c]), d.clone()]),
+        df.class_assertion(d, a),
+    ]);
+    df.auto_declare(&mut ont);
+    report_disjunction(&ont, "e23_coverage_shape")?;
+    report_e23_row(&ont, true, "e23_coverage_shape_report")?;
+    assert_parity(&ont, true, "e23_disjoint_union_coverage_shape")
 }

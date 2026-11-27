@@ -102,6 +102,11 @@ pub struct HyperTableauEngine {
     pub(crate) store: GroundFactStore,
     pub(crate) class_iris: HashMap<String, IRI>,
     pub(crate) ranges: Vec<RangeDecl>,
+    /// Named classes provably equivalent to `owl:Nothing` (E25), computed once
+    /// at construction by [`super::seeding`] and never mutated. Branching
+    /// discards a disjunct whose predicate is in this set (conservative
+    /// under-approximation; see [`Self::is_provably_unsatisfiable_disjunct`]).
+    pub(crate) unsatisfiable_classes: HashSet<String>,
     pub(crate) blocking: Box<dyn BlockingChecker>,
     pub(crate) stats: HyperStats,
     /// `(node, predicate)` pseudo labels already expanded (termination).
@@ -149,6 +154,7 @@ impl HyperTableauEngine {
             class_iris,
             ranges,
             clause_set,
+            unsatisfiable_classes,
         } = seeding::seed(ontology, ReasoningConfig::default())?;
 
         let blocking = BlockingStrategy::create_checker(tableau.blocking_strategy)?;
@@ -171,6 +177,7 @@ impl HyperTableauEngine {
             store,
             class_iris,
             ranges,
+            unsatisfiable_classes,
             blocking,
             stats: HyperStats::default(),
             expanded: HashSet::new(),
@@ -417,6 +424,27 @@ impl HyperTableauEngine {
         Ok(Some(HyperResult::Unsatisfiable))
     }
 
+    /// Whether `atom` is a disjunct the E25 filter may discard: a **single,
+    /// bare class atom** whose predicate is in [`Self::unsatisfiable_classes`].
+    ///
+    /// Equality atoms (arity 0), role/data atoms (arity ≥ 2) and complex
+    /// expressions (`∃…`, `∀…`, `(… ⊓ …)`, nested unions, nominals) are never
+    /// filtered, even if their predicate string happened to collide with the
+    /// set.
+    ///
+    /// The atom's `is_positive` flag is deliberately **not** consulted: the
+    /// clause layer writes head-position class atoms with the `not(...)`
+    /// display convention (see `seeding.rs`), and [`super::heads::apply_atom`]
+    /// asserts the predicate regardless of the flag. Filtering therefore has
+    /// to follow the applied semantics, not the display sign. Discarding a
+    /// provably empty class disjunct is sound because an empty class can never
+    /// satisfy the branch.
+    fn is_provably_unsatisfiable_disjunct(&self, atom: &crate::dl_clauses::DLAtom) -> bool {
+        atom.arguments.len() == 1
+            && self.unsatisfiable_classes.contains(&atom.predicate)
+            && super::support::is_bare_class_predicate(&atom.predicate)
+    }
+
     /// Queue a `⊔` label for the next top-level split (dedup on
     /// `(representative node, predicate)`; queued from `heads::add_class` and
     /// from the seeded-label scan in [`Self::new`]).
@@ -483,6 +511,33 @@ impl HyperTableauEngine {
                 return Ok(true);
             }
 
+            // E25: drop operands that are provably empty named classes. Only
+            // a bare class operand can be filtered; a complex operand
+            // (`(B ⊓ C)`, `∃R.C`, a nested union, a nominal) is never in the
+            // set and is also rejected by `is_bare_class_predicate`.
+            let operands: Vec<String> = operands
+                .into_iter()
+                .filter(|operand| {
+                    !(super::support::is_bare_class_predicate(operand)
+                        && self.unsatisfiable_classes.contains(operand))
+                })
+                .collect();
+            if operands.is_empty() {
+                // Every operand is provably empty, so the union label — and
+                // hence the node that carries it — is impossible. This is a
+                // real clash, attributable to this activation (a disjunction
+                // with no viable disjunct is false). It is sound: the filter
+                // only removes classes that entail `owl:Nothing`.
+                if self.fired.insert(fingerprint.clone()) {
+                    self.trail.push(TrailRecord::FiredInserted { fingerprint });
+                }
+                self.total_activations += 1;
+                self.clash = Some(format!(
+                    "union {predicate} at node {node} has no satisfiable disjunct (every operand is provably empty)"
+                ));
+                return Ok(true);
+            }
+
             // Synthetic ground clause over a single variable bound to `node`:
             // the ordinary `backtrack` path re-applies an alternative through
             // `heads::apply_head_atoms` exactly like a clause-driven choice
@@ -500,14 +555,14 @@ impl HyperTableauEngine {
             binding.insert("X1".to_string(), matcher::Term::Node(node));
             let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
                 head.iter().map(|atom| vec![atom.clone()]).collect();
-            // `split_union` guarantees ≥2 operands, so the synthetic clause
-            // always has a real choice point. Pin that here: `push_branch`
-            // returns `None` only for an empty alternative list, which would
-            // drop this queued entry without recording its fingerprint (it
-            // would then be re-queued on every rewind).
+            // `split_union` guarantees ≥2 operands and the empty case is
+            // handled above, so at least one alternative remains. A single
+            // remaining alternative (E25 filtered the rest) is applied
+            // directly by `push_branch` with **no** choice point, exactly like
+            // a one-disjunct clause head.
             debug_assert!(
-                alternatives.len() >= 2,
-                "a split union must have at least two disjuncts"
+                !alternatives.is_empty(),
+                "a split union must keep at least one disjunct"
             );
 
             let Some(first) = super::branching::push_branch(
@@ -561,8 +616,32 @@ impl HyperTableauEngine {
             }
             progressed = true;
             if disjunctive {
-                let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
-                    clause.head.iter().map(|a| vec![a.clone()]).collect();
+                // E25: discard provably empty named-class disjuncts. Only a
+                // single bare class atom can be filtered (see
+                // `is_provably_unsatisfiable_disjunct`); equality, role/data
+                // and complex alternatives always survive.
+                let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> = clause
+                    .head
+                    .iter()
+                    .filter(|atom| !self.is_provably_unsatisfiable_disjunct(atom))
+                    .map(|atom| vec![atom.clone()])
+                    .collect();
+                if alternatives.is_empty() {
+                    // Every disjunct is provably empty, so this activation is
+                    // false: a real clash attributable to it. Sound because
+                    // the filter only removes classes that entail
+                    // `owl:Nothing`.
+                    if self.fired.insert(fp.clone()) {
+                        self.trail
+                            .push(TrailRecord::FiredInserted { fingerprint: fp });
+                    }
+                    self.total_activations += 1;
+                    self.clash = Some(format!(
+                        "clause {} has no satisfiable disjunct (every head atom is provably empty)",
+                        clause.id
+                    ));
+                    return Ok(true);
+                }
                 if let Some(first) = super::branching::push_branch(
                     self,
                     clause.clone(),

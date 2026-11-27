@@ -58,6 +58,12 @@ pub(crate) struct SeededState {
     /// The full DL clause set of the ontology (the engine drives the
     /// deterministic clauses; the disjunctive list gates the M1 fragment).
     pub clause_set: DLClauseSet,
+    /// Named classes provably equivalent to `owl:Nothing` under the ontology's
+    /// **named-superclass closure** (E25). Conservative under-approximation:
+    /// a class is included only when `C ⊑ C'` and `C'` is included, starting
+    /// from `owl:Nothing`. Complex classes and paths through non-named
+    /// superclasses (GCIs such as `B1 ⊓ E ⊑ ⊥`) are never included.
+    pub unsatisfiable_classes: std::collections::HashSet<String>,
 }
 
 /// Seed the hyper state from `ontology`.
@@ -257,13 +263,77 @@ pub(crate) fn seed(
         }
     }
 
+    // ── 8. Provably unsatisfiable named classes (E25) ───────────────────────
+    let unsatisfiable_classes = compute_unsatisfiable_classes(ontology, &generator);
+
     Ok(SeededState {
         tableau,
         store,
         class_iris,
         ranges,
         clause_set,
+        unsatisfiable_classes,
     })
+}
+
+/// Conservative closure of named classes provably equivalent to `owl:Nothing`.
+///
+/// Only **direct named-superclass edges** `C ⊑ C'` participate: both sides
+/// must be `ClassExpression::Class`, and the name is rendered with the same
+/// `iri_to_string` the clause layer uses for its predicates. Starting from
+/// `owl:Nothing`, the fixpoint adds every `C` with an edge `C ⊑ C'` whose
+/// superclass `C'` is already known empty.
+///
+/// Under-approximation is a soundness requirement: a false positive would let
+/// branching discard a satisfiable disjunct. So a class whose emptiness needs
+/// a GCI (`B1 ⊓ E ⊑ ⊥`), a complex expression, an equivalence, or any path
+/// through a non-named superclass is deliberately left out.
+fn compute_unsatisfiable_classes(
+    ontology: &Ontology,
+    generator: &DLClauseGenerator,
+) -> std::collections::HashSet<String> {
+    use crate::ontology::ClassExpression;
+
+    // Inherits the clause layer's `iri_to_string` injectivity assumption: two
+    // distinct class IRIs must not render to the same short form. Every engine
+    // component treats that string as identity; this filter is the first place
+    // a collision would over-prune.
+    let mut edges: Vec<(String, String)> = Vec::new();
+    for axiom in ontology.axioms() {
+        let Axiom::SubClassOf(axiom) = axiom else {
+            continue;
+        };
+        let (ClassExpression::Class(subclass), ClassExpression::Class(superclass)) =
+            (&axiom.subclass, &axiom.superclass)
+        else {
+            continue;
+        };
+        edges.push((
+            generator.iri_to_string(&subclass.iri),
+            generator.iri_to_string(&superclass.iri),
+        ));
+    }
+
+    let mut unsatisfiable = std::collections::HashSet::new();
+    // `heads::add_class` recognises both the prefix-shortened and the full
+    // IRI form; seed both, plus whatever `iri_to_string` produces (a user
+    // prefix could shadow the built-in `owl` prefix).
+    unsatisfiable.insert("owl:Nothing".to_string());
+    unsatisfiable.insert("http://www.w3.org/2002/07/owl#Nothing".to_string());
+    unsatisfiable.insert(generator.iri_to_string(&IRI::owl_nothing()));
+
+    loop {
+        let mut changed = false;
+        for (subclass, superclass) in &edges {
+            if unsatisfiable.contains(superclass) && unsatisfiable.insert(subclass.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    unsatisfiable
 }
 
 /// The predicate string `compile_data_range_to_constraint` puts on the head

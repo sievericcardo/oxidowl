@@ -1,14 +1,19 @@
-//! Fragment-guard tests for union heads the engine cannot ground.
+//! E23: per-disjunct forward clauses for unions in subclass/equivalence
+//! position.
 //!
-//! `axiom_compilers` emits an empty-bodied, free-variable disjunctive clause
-//! for a `⊔` in **subclass** or **equivalence** position (and for the
-//! `DisjointClasses` union arm). Nothing grounds the head variable, so the
-//! engine must decline with `Unknown` (soundness first) rather than silently
-//! deriving nothing and answering `Satisfiable`.
+//! `axiom_compilers` used to emit an empty-bodied, free-variable disjunctive
+//! clause for a `⊔` in **subclass** or **equivalence** position (and for the
+//! `DisjointClasses` union arm). Nothing grounded the head variable, so the
+//! hyper engine declined with `Unknown` and the traditional engine silently
+//! answered `Satisfiable` on an inconsistent ontology.
 //!
-//! The traditional engine is also wrong on these shapes (a pre-existing defect
-//! logged as ISSUE.md E23), so its verdict is **reported**, never asserted.
-//! Per-disjunct forward clauses land in M2b.
+//! `(B ⊔ C ⊔ D) ⊑ E` is classically equivalent to `B ⊑ E ∧ C ⊑ E ∧ D ⊑ E`,
+//! so when every operand is a **named** class the compiler now emits one
+//! grounded unary forward clause per disjunct (plus, for equivalence, the
+//! guarded `A ⊑ B ⊔ C ⊔ D` disjunction). Complex operands keep the old shape:
+//! the **ternary** empty-bodied free-variable form still declines, while the
+//! **binary** shape never reached that arm (its main clause has a
+//! body-position union pseudo-atom that the matcher grounds per disjunct).
 
 mod helpers;
 
@@ -42,49 +47,56 @@ fn traditional_verdict(ont: &Ontology) -> Result<bool> {
     reasoner.is_consistent()
 }
 
-/// The hyper engine must return `Unknown` with a non-empty reason (it must not
-/// pretend to decide the ungrounded disjunction); the traditional verdict is
-/// only printed, because it is known to be wrong on this shape (E23).
-fn assert_unknown_and_report_traditional(
-    ont: &Ontology,
-    logical_expectation: bool,
-    label: &str,
-) -> Result<()> {
+fn label(verdict: Option<bool>) -> &'static str {
+    match verdict {
+        Some(true) => "consistent",
+        Some(false) => "inconsistent",
+        None => "UNKNOWN",
+    }
+}
+
+/// Both engines must decide the fixture with the expected verdict. This is the
+/// E23 acceptance shape: the per-disjunct clauses are grounded, so the hyper
+/// engine no longer declines. The traditional engine derives forward
+/// consequences from `Tableau::concept_unfolding_rules` — its per-node
+/// `ClauseChecker` only **validates** heads/violations, it does not derive
+/// them — and the matching per-disjunct unfolding rules are populated from the
+/// `⊑`/`≡` axioms.
+fn assert_parity(ont: &Ontology, expect_consistent: bool, test: &str) -> Result<()> {
     let hyper = hyper_verdict(ont)?;
     let traditional = traditional_verdict(ont)?;
     println!(
-        "[{label}] hyper={} traditional={} logical_expectation={}",
-        match hyper {
-            Some(true) => "consistent".to_string(),
-            Some(false) => "inconsistent".to_string(),
-            None => "UNKNOWN".to_string(),
-        },
+        "[{test}] hyper={} traditional={} logical_expectation={}",
+        label(hyper),
         if traditional {
             "consistent"
         } else {
             "inconsistent"
         },
-        if logical_expectation {
+        if expect_consistent {
             "consistent"
         } else {
             "inconsistent"
         }
     );
     assert_eq!(
-        hyper, None,
-        "[{label}] free-variable union head is outside the implemented fragment; \
-         the engine must decline rather than answer"
+        hyper,
+        Some(expect_consistent),
+        "[{test}] hyper engine must decide the grounded per-disjunct clauses"
+    );
+    assert_eq!(
+        traditional, expect_consistent,
+        "[{test}] traditional engine must decide the per-disjunct forward clauses"
     );
     Ok(())
 }
 
 /// `(B ⊔ C ⊔ D) ⊑ E`, `B(a)`, `¬E(a)` — logically inconsistent: `B(a)` makes
 /// the union true, the subclass forces `E(a)`, contradicting `¬E(a)`.
-/// The union-in-subclass arm compiles to an ungrounded disjunctive clause, so
-/// the hyper engine must answer `Unknown` (regression: it used to saturate to
-/// `Satisfiable`).
+/// The subclass union arm now compiles to `B ⊑ E`, `C ⊑ E`, `D ⊑ E`, so both
+/// engines must answer **inconsistent**.
 #[test]
-fn subclass_union_head_is_declined_not_satisfiable() -> Result<()> {
+fn subclass_union_head_is_inconsistent_in_both_engines() -> Result<()> {
     let df = DF::new();
     let b = df.class_ce(format!("{EX}B"));
     let c = df.class_ce(format!("{EX}C"));
@@ -98,15 +110,15 @@ fn subclass_union_head_is_declined_not_satisfiable() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_unknown_and_report_traditional(&ont, false, "subclass_union_head")
+    assert_parity(&ont, false, "subclass_union_head")
 }
 
-/// `A ≡ B ⊔ C ⊔ D`, `B(a)`, `¬A(a)` — logically inconsistent: `B(a)` implies
-/// the union, hence `A(a)` under the equivalence. The equivalence union arm
-/// also compiles to an ungrounded disjunctive clause → hyper must answer
-/// `Unknown`.
+/// `A ≡ B ⊔ C ⊔ D`, `B(a)`, `¬A(a)` — logically inconsistent: `B(a)` forces
+/// `A(a)` through the per-disjunct `B ⊑ A` clause, contradicting `¬A(a)`.
+/// Both engines must answer **inconsistent**; the reverse direction
+/// `A ⊑ B ⊔ C ⊔ D` is emitted as a guarded disjunctive clause.
 #[test]
-fn equivalence_union_head_is_declined_not_satisfiable() -> Result<()> {
+fn equivalence_union_head_is_inconsistent_in_both_engines() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let b = df.class_ce(format!("{EX}B"));
@@ -120,15 +132,161 @@ fn equivalence_union_head_is_declined_not_satisfiable() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_unknown_and_report_traditional(&ont, false, "equivalence_union_head")
+    assert_parity(&ont, false, "equivalence_union_head")
+}
+
+/// Binary union in subclass position: `(B ⊔ C) ⊑ E`, `B(a)`, `¬E(a)`.
+/// At HEAD the binary shape did **not** produce the empty-bodied free-variable
+/// clause (that arm is gated by `ops.len() > 2`): its main clause had a
+/// body-position union pseudo-atom `body=[(B ⊔ C)] → head=[E]`, which the hyper
+/// matcher classifies as supported and grounds per disjunct, so hyper already
+/// **decided** this fixture; only the ternary empty-bodied clause was declined.
+/// The per-disjunct rewrite simply extends arity ≥ 2 (so the traditional
+/// engine, whose forward derivation comes from `concept_unfolding_rules`, also
+/// decides it). Both engines must answer **inconsistent**.
+#[test]
+fn binary_subclass_union_derives_named_superclass() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(df.union_of(vec![b.clone(), c]), e.clone()),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_parity(&ont, false, "binary_subclass_union")
+}
+
+/// Consistent control: `(B ⊔ C ⊔ D) ⊑ E`, `B(a)` only. The per-disjunct
+/// clauses derive `E(a)`; there is no negative `E` fact, so both engines must
+/// answer **consistent** (the rewrite must not over-constrain).
+#[test]
+fn subclass_union_head_consistent_control() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(df.union_of(vec![b.clone(), c, d]), e),
+        df.class_assertion(b, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_parity(&ont, true, "subclass_union_head_consistent")
+}
+
+/// Complex operand with the `ops.len() > 2` gate that guards the
+/// ungrounded-clause fallback: `(B ⊔ C ⊔ ∃R.C) ⊑ E`. The per-disjunct rewrite
+/// requires every operand to be a named class, so this keeps the old clause
+/// shape and the hyper fragment guard must still decline it (`Unknown`,
+/// non-empty reason). The traditional verdict is reported, not asserted.
+///
+/// Note: the *binary* shape `(B ⊔ ∃R.C) ⊑ E` does not reach the ungrounded
+/// clause (it falls through to a body-position union pseudo-atom), which the
+/// hyper matcher already evaluates per disjunct; a probe reports it as
+/// soundly decided `inconsistent` on this fixture while the traditional engine
+/// stays `consistent` because it has no named-disjunct unfolding rule for a
+/// complex operand (reported, not asserted).
+#[test]
+fn complex_operand_subclass_union_still_declines() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![
+                b.clone(),
+                c,
+                df.some_values_from(r.clone(), d.clone()),
+            ]),
+            e.clone(),
+        ),
+        df.class_assertion(b.clone(), a.clone()),
+        df.class_assertion(df.complement_of(e.clone()), a.clone()),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let traditional = traditional_verdict(&ont)?;
+    match HyperTableauEngine::check_consistency(&ont)? {
+        HyperResult::Unknown(reason) => {
+            println!(
+                "[complex_operand_subclass_union] hyper=UNKNOWN reason={reason} traditional={}",
+                if traditional {
+                    "consistent"
+                } else {
+                    "inconsistent"
+                }
+            );
+            assert!(
+                !reason.trim().is_empty(),
+                "Unknown reason must be non-empty and actionable"
+            );
+        }
+        other => panic!(
+            "[complex_operand_subclass_union] complex operand must keep the declinable \
+             clause shape; got {other:?}"
+        ),
+    }
+
+    // Binary probe (reported only): body-position union the hyper engine
+    // already evaluates per disjunct.
+    let mut binary = df.build_ontology(vec![
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), df.some_values_from(r, d)]),
+            e.clone(),
+        ),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut binary);
+    println!(
+        "[complex_operand_binary_probe] hyper={} traditional={}",
+        label(hyper_verdict(&binary)?),
+        if traditional_verdict(&binary)? {
+            "consistent"
+        } else {
+            "inconsistent"
+        }
+    );
+    Ok(())
+}
+
+/// `DisjointClasses(B ⊔ C, D)`, `B(a)`, `D(a)` — logically inconsistent: the
+/// union operand is disjoint with `D`, so `B(a)` alone clashes with `D(a)`.
+/// The union arm now emits the per-disjunct constraints `B ⊓ D ⊑ ⊥` and
+/// `C ⊓ D ⊑ ⊥` instead of an ungrounded coverage disjunction.
+#[test]
+fn disjoint_classes_union_operand_is_per_disjunct() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_classes(vec![df.union_of(vec![b.clone(), c]), d.clone()]),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(d, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_parity(&ont, false, "disjoint_classes_union_operand")
 }
 
 /// Logical-expectation oracle for the subclass-union shape: replacing the
 /// union subclass by its per-disjunct forward implications (`B ⊑ E`,
-/// `C ⊑ E`, `D ⊑ E`) is classically equivalent for this fixture and stays
-/// inside the implemented fragment. Both engines must agree that the
-/// per-disjunct ontology — and therefore the union fixture's *logical*
-/// expectation — is inconsistent.
+/// `C ⊑ E`, `D ⊑ E`) is classically equivalent for this fixture. Both engines
+/// must agree that the per-disjunct ontology is inconsistent.
 #[test]
 fn subclass_union_logical_expectation_matches_per_disjunct_clauses() -> Result<()> {
     let df = DF::new();
@@ -146,14 +304,5 @@ fn subclass_union_logical_expectation_matches_per_disjunct_clauses() -> Result<(
     ]);
     df.auto_declare(&mut ont);
 
-    assert_eq!(
-        hyper_verdict(&ont)?,
-        Some(false),
-        "per-disjunct forward clauses are logically inconsistent"
-    );
-    assert!(
-        !traditional_verdict(&ont)?,
-        "traditional engine must decide the per-disjunct forward clauses"
-    );
-    Ok(())
+    assert_parity(&ont, false, "per_disjunct_logical_expectation")
 }

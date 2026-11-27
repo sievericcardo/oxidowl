@@ -46,6 +46,31 @@ use std::{
     sync::Arc,
 };
 
+/// E23: the named operand IRIs of an all-named union (`B ⊔ C ⊔ D`), or `None`
+/// when any operand is complex.
+///
+/// The traditional tableau derives named superclasses from
+/// [`Tableau::concept_unfolding_rules`], which are built from `⊑`/`≡` axioms
+/// whose *subclass* side is a named class. A union in subclass/equivalence
+/// position therefore needs one rule per named disjunct (`B ⊑ E`, `C ⊑ E`,
+/// …); complex operands are deliberately not expanded here so the CL clause
+/// layer keeps its declinable shape.
+fn named_union_disjunct_iris(expr: &ClassExpression) -> Option<Vec<String>> {
+    match expr {
+        ClassExpression::ObjectUnionOf(ops) if ops.len() >= 2 => {
+            let mut iris = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    ClassExpression::Class(class) => iris.push(class.iri.to_string()),
+                    _ => return None,
+                }
+            }
+            Some(iris)
+        }
+        _ => None,
+    }
+}
+
 /// Main tableau structure
 pub struct Tableau {
     /// All nodes in the tableau
@@ -544,6 +569,19 @@ impl Tableau {
                             .entry(named.iri.to_string())
                             .or_default()
                             .push(sub.superclass.clone());
+                    } else if let Some(disjuncts) = named_union_disjunct_iris(&sub.subclass) {
+                        // E23: `(B ⊔ C ⊔ D) ⊑ E` ⇒ `B ⊑ E`, `C ⊑ E`, `D ⊑ E`.
+                        // The CL clause layer emits the same per-disjunct
+                        // forward clauses; these unfolding rules give the
+                        // traditional forward-chaining path the same
+                        // consequences (its clause checker only *validates*
+                        // Horn heads, it does not derive them).
+                        for iri in disjuncts {
+                            self.concept_unfolding_rules
+                                .entry(iri)
+                                .or_default()
+                                .push(sub.superclass.clone());
+                        }
                     }
                 }
                 crate::ontology::Axiom::EquivalentClasses(equiv) => {
@@ -558,6 +596,24 @@ impl Tableau {
                                 if cj.is_complex_class_expression() {
                                     self.concept_unfolding_rules
                                         .entry(named.iri.to_string())
+                                        .or_default()
+                                        .push(cj.clone());
+                                }
+                            }
+                        }
+                    }
+                    // E23: `A ≡ B ⊔ C ⊔ D` ⇒ `B ⊑ A`, `C ⊑ A`, `D ⊑ A`
+                    // (the reverse `A ⊑ B ⊔ C ⊔ D` is the named→complex rule
+                    // above). Complex operands keep the declinable CL shape.
+                    for ci in &equiv.classes {
+                        if let Some(disjuncts) = named_union_disjunct_iris(ci) {
+                            for iri in disjuncts {
+                                for cj in &equiv.classes {
+                                    if std::ptr::eq(ci, cj) {
+                                        continue;
+                                    }
+                                    self.concept_unfolding_rules
+                                        .entry(iri.clone())
                                         .or_default()
                                         .push(cj.clone());
                                 }

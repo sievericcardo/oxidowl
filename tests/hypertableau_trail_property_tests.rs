@@ -790,8 +790,10 @@ fn assert_matches_helper_reports_no_difference_for_identical_states() {
 
 /// The Phase C dual-run must actually execute on a real backtracking run.
 ///
-/// Fixture: `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ ⊥`, `A(i)` — the first disjunct clashes
-/// and the engine backtracks to an open branch. Deleting the compare block, or
+/// Fixture: `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ C`, `B1 ⊑ D`, `DisjointClasses(C, D)`,
+/// `A(i)` — the first disjunct clashes through the disjointness constraint
+/// (it is **not** provably empty, so the E25 filter leaves it in place) and
+/// the engine backtracks to an open branch. Deleting the compare block, or
 /// compiling it out of a debug build, makes this test red.
 #[cfg(debug_assertions)]
 #[test]
@@ -801,10 +803,14 @@ fn engine_dual_run_compares_on_a_backtracking_fixture() {
     let b1 = df.class_ce("http://ex.org/B1");
     let b2 = df.class_ce("http://ex.org/B2");
     let b3 = df.class_ce("http://ex.org/B3");
+    let c = df.class_ce("http://ex.org/C");
+    let d = df.class_ce("http://ex.org/D");
     let i = df.named("http://ex.org/i");
     let mut ontology = df.build_ontology(vec![
         df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2, b3])),
-        df.sub_class_of(b1, df.owl_nothing()),
+        df.sub_class_of(b1.clone(), c.clone()),
+        df.sub_class_of(b1, d.clone()),
+        df.disjoint_classes(vec![c, d]),
         df.class_assertion(a, i),
     ]);
     df.auto_declare(&mut ontology);
@@ -860,8 +866,9 @@ fn assert_satisfiable(result: &HyperResult, label: &str) {
     );
 }
 
-/// `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ ⊥`, `n` individuals all in the **same** `A`
-/// (the shape whose backtrack count explodes — see the `#[ignore]`d fixture).
+/// `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ ⊥`, `n` individuals all in the **same** `A`.
+/// E25 filters the provably empty `B1` from both encodings, so the shape is
+/// now linear; the pre-E25 backtracking wall is gone.
 fn shared_class_choice_point_ontology(n: usize) -> Ontology {
     let df = DF::new();
     let a = df.class_ce(ex("A"));
@@ -883,10 +890,36 @@ fn shared_class_choice_point_ontology(n: usize) -> Ontology {
     ontology
 }
 
-/// Same backtracking demand (`n` choice points whose first alternative
-/// clashes), but each individual gets its **own** class `An` with
-/// `An ⊑ B1 ⊔ B2 ⊔ B3`, so the `n` choice points come from `n` distinct
-/// disjunctive clauses instead of one clause re-firing `n` times.
+/// `A ⊑ B1 ⊔ B2 ⊔ B3` with **all three** disjuncts `⊑ owl:Nothing`, `n`
+/// individuals in the shared `A`. E25 filters every disjunct, so the
+/// zero-survivor clash fires immediately without creating a branch point.
+fn shared_all_empty_choice_point_ontology(n: usize) -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let b3 = df.class_ce(ex("B3"));
+    let mut axioms = vec![
+        df.sub_class_of(
+            a.clone(),
+            df.union_of(vec![b1.clone(), b2.clone(), b3.clone()]),
+        ),
+        df.sub_class_of(b1, df.owl_nothing()),
+        df.sub_class_of(b2, df.owl_nothing()),
+        df.sub_class_of(b3, df.owl_nothing()),
+    ];
+    for index in 0..n {
+        axioms.push(df.class_assertion(a.clone(), df.named(ex(&format!("i{index}")))));
+    }
+    let mut ontology = df.build_ontology(axioms);
+    df.auto_declare(&mut ontology);
+    ontology
+}
+
+/// Same choice-point demand, but each individual gets its **own** class `An`
+/// with `An ⊑ B1 ⊔ B2 ⊔ B3`, so the demand comes from `n` distinct
+/// disjunctive clauses instead of one clause re-firing `n` times. E25 filters
+/// the empty `B1`, so this shape also runs without backtracking.
 fn per_class_choice_point_ontology(n: usize) -> Ontology {
     let df = DF::new();
     let b1 = df.class_ce(ex("B1"));
@@ -907,21 +940,37 @@ fn per_class_choice_point_ontology(n: usize) -> Ontology {
 }
 
 /// 20 choice points, one per individual, from 20 distinct disjunctive
-/// clauses: every first alternative (`B1`) clashes, so the engine must
-/// backtrack 20+ times and still answer `Satisfiable` through `B2`.
+/// clauses. `B1 ⊑ ⊥` makes the first disjunct provably empty, so E25 filters
+/// it out and the engine applies `B2` directly: no clash, no backtrack, and
+/// the run decides far inside the budget.
 ///
-/// **Known scaling wall (not an E24 regression).** The engine does not decide
-/// this shape: the backtrack count grows ~2.4× per individual (0.5 ms → 1.2 →
-/// 3.0 → 6.7 → 17 → 45 → 394 ms for N = 1…8) and N = 12 and N = 20 hit the
-/// budget. The pre-trail snapshot build at `09c1ea7` shows the same curve, so
-/// this is M2a behaviour, not the trail. Kept `#[ignore]` with the decidable
-/// N = 8 variant below as the active gate.
+/// Before E25 this shape hit the combinatorial wall (~2.4× per individual,
+/// `Unknown(timeout)` at N ≥ 12). The debug dual-run comparison count must
+/// stay well under 2000 at N = 20; a regression that reintroduces the
+/// backtracking cross-product blows it up by orders of magnitude. (The name
+/// is retained from the pre-E25 wall; the fixture no longer hits it.)
 #[test]
-#[ignore = "exponential backtrack wall at N>=12 (pre-existing, see doc)"]
 fn twenty_distinct_choice_points_hit_the_scaling_wall() {
     let ontology = per_class_choice_point_ontology(20);
     let (result, elapsed) = run_timed(&ontology);
     assert_satisfiable(&result, "20 distinct-clause choice points");
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert_satisfiable(
+            &result,
+            "20 distinct-clause choice points (instrumented run)",
+        );
+        assert!(
+            checks < 2000,
+            "dual-run comparisons exploded ({checks}); the E25 filter should remove the \
+             B1 clash and keep this shape off the exponential wall"
+        );
+        println!("[20 distinct clauses] dual-run checks {checks}");
+    }
+
     println!(
         "[20 choice points, distinct clauses] {} in {elapsed:?}",
         verdict_label(&result)
@@ -929,9 +978,10 @@ fn twenty_distinct_choice_points_hit_the_scaling_wall() {
 }
 
 /// Active "many choice points" gate: 8 distinct disjunctive clauses whose
-/// first alternative clashes every time — 8+ backtracks on one run, decided
-/// in well under a second in debug (see `choice_point_scaling_probe` for the
-/// curve past this point).
+/// first alternative (`B1 ⊑ ⊥`) is provably empty. E25 filters `B1`, so the
+/// engine applies `B2` directly and the run decides with no backtracking;
+/// `choice_point_scaling_probe` records the curve. (The name is retained from
+/// the pre-E25 behaviour.)
 #[test]
 fn eight_distinct_choice_points_backtrack_and_decide() {
     let ontology = per_class_choice_point_ontology(8);
@@ -943,26 +993,36 @@ fn eight_distinct_choice_points_backtrack_and_decide() {
     );
 }
 
-/// `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ ⊥` and 20 individuals in `A`: the first disjunct
-/// of **every** individual clashes, so the engine must unwind a choice point
-/// ~20 times before it can answer `Satisfiable` through `B2`.
+/// `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ ⊥` and 20 individuals in `A`. `B1` is provably
+/// empty, so E25 filters it from **both** encodings (the explicit disjunctive
+/// clause and the union label) and every individual takes `B2` directly.
 ///
-/// **Known scaling wall (not an E24 regression).** With a *shared* `A` this
-/// fixture does not decide: the disjunctive clause re-fires as the store
-/// grows, the backtrack count explodes ~9× per individual (4 → 40 → 364 →
-/// 3280 → 22911 dual-run comparisons for N = 1…5) and the run hits the 60 s
-/// default budget with `Unknown(timeout …)`. The pre-trail snapshot build at
-/// `09c1ea7` behaves the same way (it only gets one data point further, N=5
-/// in 2.80 s), so the wall is M2a behaviour, not the trail. Kept `#[ignore]`
-/// so the gate stays honest without a 60 s stall; run it explicitly with
-/// `-- --ignored --nocapture` and read the `E24 trail peak` line it prints.
+/// Before E25 this was the worst shape: the clause re-fired as the store grew,
+/// the backtrack count exploded ~9× per individual (4 → 40 → 364 → 3280 →
+/// 22911 dual-run comparisons for N = 1…5) and the run hit the 60 s budget
+/// with `Unknown(timeout …)`. The debug dual-run comparison count must now
+/// stay under 2000 at N = 20. (The name is retained from the pre-E25 wall; the
+/// engine now backtracks zero times on this shape.)
 #[test]
-#[ignore = "exponential backtrack wall on the shared-class shape (pre-existing, see doc)"]
 fn twenty_choice_points_backtrack_once_per_individual() {
     let ontology = shared_class_choice_point_ontology(20);
 
     let (result, elapsed) = run_timed(&ontology);
     assert_satisfiable(&result, "20 choice points");
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert_satisfiable(&result, "20 choice points (instrumented run)");
+        assert!(
+            checks < 2000,
+            "dual-run comparisons exploded ({checks}); the E25 filter should remove the \
+             B1 clash and keep this shape linear"
+        );
+        println!("[20 shared-class clauses] dual-run checks {checks}");
+    }
+
     println!(
         "[20 choice points] {} in {elapsed:?}",
         verdict_label(&result)
@@ -1049,15 +1109,18 @@ fn three_nested_choice_points_unwind_in_order() {
 /// `OXIDOWL_TRAIL_PEAK=1 cargo test --test hypertableau_trail_property_tests \
 ///  choice_point_scaling_probe -- --ignored --nocapture`.
 ///
-/// Two shapes, each `N` choice points whose first alternative (`B1`) clashes:
+/// Two shapes, each `N` choice points whose first alternative (`B1`) is
+/// provably empty and therefore E25-filtered:
 ///
 /// * `shared`  — one `A ⊑ B1 ⊔ B2 ⊔ B3` with `N` individuals in `A`;
 /// * `distinct` — `N` classes `An ⊑ B1 ⊔ B2 ⊔ B3`, one individual each.
 ///
 /// Every round runs the live engine under a 3 s wall-clock budget and prints
-/// verdict + elapsed, so the growth curve — and the `N` at which the budget
-/// starts deciding the run instead of the tableau — is auditable without a
-/// 60 s default-timeout wait per data point.
+/// verdict + elapsed. Run with `OXIDOWL_TRAIL_PEAK=1 --nocapture` to also see
+/// the journal high-water mark and dual-run comparison count per N. Before
+/// E25 the curve was combinatorial (shared: 4 → 40 → 364 → 3280 → 22911
+/// comparisons for N = 1…5, then timeout); the backtracking wall is gone and
+/// dual-run comparisons are now 0 because nothing clashes.
 #[test]
 #[ignore = "scaling probe: up to ~60 s of wall clock, run explicitly"]
 fn choice_point_scaling_probe() {
@@ -1084,9 +1147,241 @@ fn choice_point_scaling_probe() {
     }
 }
 
-/// 50 identical consistency checks over a 6-choice-point ontology (every
-/// first alternative clashes, so each round really backtracks): every run
-/// must answer `Satisfiable`, and the second half must not be systematically
+// ── 6. E25 unsatisfiable-disjunct filtering ────────────────────────────────
+//
+// These fixtures pin the first, deliberately narrow E25 layer: a disjunct
+// that is a **bare named class provably equivalent to `owl:Nothing`** is
+// discarded before a choice point is created. The filter must be sound
+// (never discard a satisfiable branch) and conservative (only the direct
+// named-superclass closure of `owl:Nothing`).
+
+/// `A ⊑ B1 ⊔ B2`, `B1 ⊑ ⊥`, `A(i)`: the only viable disjunct is `B2`, so the
+/// engine must decide `Satisfiable` **without ever selecting `B1`**.
+///
+/// In debug builds `dual_run_checks` counts backtracks. With the filter there
+/// is none (a single alternative is applied directly, no choice point). If
+/// `B1` were still offered first it would clash and force a backtrack, so
+/// `checks == 0` is a cheap witness that `B1` was never chosen.
+#[test]
+fn provably_empty_disjunct_is_filtered_without_a_choice_point() {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let i = df.named(ex("i"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(b1, df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, elapsed) = run_timed(&ontology);
+    assert_satisfiable(&result, "direct unsat disjunct");
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert_satisfiable(&result, "direct unsat disjunct (instrumented run)");
+        assert_eq!(
+            checks, 0,
+            "B1 must be filtered before branching: any selected B1 clashes and \
+             forces a backtrack (checks > 0)"
+        );
+    }
+
+    println!(
+        "[E25 direct unsat disjunct] {} in {elapsed:?}",
+        verdict_label(&result)
+    );
+}
+
+/// Same shape, but `B1` is empty only through a named chain
+/// (`B1 ⊑ D`, `D ⊑ ⊥`). The fixpoint over named-superclass edges must still
+/// include `B1`.
+#[test]
+fn indirectly_provably_empty_disjunct_is_filtered_through_named_chain() {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let d = df.class_ce(ex("D"));
+    let i = df.named(ex("i"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(b1, d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, elapsed) = run_timed(&ontology);
+    assert_satisfiable(&result, "indirect unsat disjunct");
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert_satisfiable(&result, "indirect unsat disjunct (instrumented run)");
+        assert_eq!(
+            checks, 0,
+            "B1 ⊑ D ⊑ ⊥ must be filtered through the named-superclass closure"
+        );
+    }
+
+    println!(
+        "[E25 indirect unsat disjunct] {} in {elapsed:?}",
+        verdict_label(&result)
+    );
+}
+
+/// `B1 ⊓ E ⊑ ⊥` does **not** make `B1` empty: emptiness needs the GCI and a
+/// second conjunct. The filter must leave `B1` alone, so with `E(i)` present
+/// choosing `B1` clashes and the engine must backtrack to `B2` — the verdict
+/// stays `Satisfiable`, and debug builds must observe a backtrack.
+#[test]
+fn gci_only_unsat_class_is_not_filtered() {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let e = df.class_ce(ex("E"));
+    let i = df.named(ex("i"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(df.intersection_of(vec![b1, e.clone()]), df.owl_nothing()),
+        df.class_assertion(a, i.clone()),
+        df.class_assertion(e, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, elapsed) = run_timed(&ontology);
+    assert_satisfiable(&result, "GCI-only unsat class");
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert_satisfiable(&result, "GCI-only unsat class (instrumented run)");
+        assert!(
+            checks > 0,
+            "B1 ⊓ E ⊑ ⊥ must not filter B1: selecting it has to clash and backtrack"
+        );
+    }
+
+    println!(
+        "[E25 GCI-only unsat class] {} in {elapsed:?}",
+        verdict_label(&result)
+    );
+}
+
+/// A disjunction whose **every** disjunct is provably empty is false, so the
+/// activation itself is a real clash: `A(i)` with `A ⊑ B1 ⊔ B2` and
+/// `B1, B2 ⊑ ⊥` must decide `Unsatisfiable` (not `Unknown`).
+#[test]
+fn all_disjuncts_provably_empty_clashes() {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let b3 = df.class_ce(ex("B3"));
+    let i = df.named(ex("i"));
+
+    // Binary union (split by the union-label pre-pass) and the n-ary union
+    // (which also carries an explicit disjunctive clause) both exercise a
+    // zero-remaining-alternative path.
+    for (label, alternatives, union) in [
+        (
+            "binary",
+            vec![b1.clone(), b2.clone()],
+            df.union_of(vec![b1.clone(), b2.clone()]),
+        ),
+        (
+            "ternary",
+            vec![b1.clone(), b2.clone(), b3.clone()],
+            df.union_of(vec![b1.clone(), b2.clone(), b3.clone()]),
+        ),
+    ] {
+        let mut ontology = df.build_ontology(vec![
+            df.sub_class_of(a.clone(), union),
+            df.sub_class_of(alternatives[0].clone(), df.owl_nothing()),
+            df.sub_class_of(alternatives[1].clone(), df.owl_nothing()),
+        ]);
+        // For the ternary case, close the third disjunct too.
+        if alternatives.len() == 3 {
+            ontology.add_axiom(df.sub_class_of(alternatives[2].clone(), df.owl_nothing()));
+        }
+        ontology.add_axiom(df.class_assertion(a.clone(), i.clone()));
+        df.auto_declare(&mut ontology);
+
+        let (result, elapsed) = run_timed(&ontology);
+        assert!(
+            matches!(result, HyperResult::Unsatisfiable),
+            "{label} all-empty disjunction: expected Unsatisfiable, got {}",
+            verdict_label(&result)
+        );
+        println!(
+            "[E25 all-empty {label} union] {} in {elapsed:?}",
+            verdict_label(&result)
+        );
+    }
+}
+
+/// E25 medium-N pin: 20 individuals share `A ⊑ B1 ⊔ B2 ⊔ B3` where **every**
+/// disjunct is `⊑ owl:Nothing`. Filtering leaves zero alternatives, so the
+/// zero-survivor clash must decide `Unsatisfiable` at scale, with no branch
+/// point and therefore no backtracking (`debug_dual_run_checks == 0`).
+///
+/// This pins the `Unknown(timeout)` → `Unsatisfiable` transition at medium N;
+/// `all_disjuncts_provably_empty_clashes` only covers N = 1.
+#[test]
+fn twenty_shared_all_empty_disjuncts_clash_without_branching() {
+    let ontology = shared_all_empty_choice_point_ontology(20);
+    let config = HyperConfig {
+        timeout: Some(Duration::from_secs(3)),
+        ..HyperConfig::default()
+    };
+    let started = Instant::now();
+    let result = HyperTableauEngine::check_consistency_with(&ontology, config).expect("hyper run");
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(result, HyperResult::Unsatisfiable),
+        "20 shared all-empty disjuncts: expected Unsatisfiable, got {}",
+        verdict_label(&result)
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the zero-survivor clash must decide well inside the 3 s budget, took {elapsed:?}"
+    );
+
+    #[cfg(debug_assertions)]
+    {
+        let (result, checks) =
+            dual_run_checks_for_consistency(&ontology).expect("hyper run under the test bridge");
+        assert!(
+            matches!(result, HyperResult::Unsatisfiable),
+            "20 shared all-empty disjuncts (instrumented run): expected Unsatisfiable, got {}",
+            verdict_label(&result)
+        );
+        assert_eq!(
+            checks, 0,
+            "the zero-survivor clash must fire without branching: any selected \
+             disjunct would clash and force a backtrack (checks > 0)"
+        );
+        println!("[E25 20 shared all-empty disjuncts] dual-run checks {checks}");
+    }
+
+    println!(
+        "[E25 20 shared all-empty disjuncts] {} in {elapsed:?}",
+        verdict_label(&result)
+    );
+}
+
+/// 50 identical consistency checks over a 6-choice-point ontology (E25
+/// filters the empty `B1`, so each round takes the viable disjunct directly):
+/// every run must answer `Satisfiable`, and the second half must not be systematically
 /// slower than the first (a growing trail / leaked global state would show up
 /// here). The 3× tolerance absorbs debug-build noise (allocation, page cache,
 /// other load); a real leak grows monotonically and by far more than that.
@@ -1121,4 +1416,45 @@ fn fifty_repeated_checks_keep_verdicts_and_timing_flat() {
          last-{quarter} mean={last_mean:?} slowest={slowest:?} total={:?}",
         durations.iter().sum::<Duration>()
     );
+}
+
+// ── 7. E25 scaling re-measurement (QA, requested sizes) ──────────────────────
+//
+// Independent sweep over exactly the sizes the QA brief asks for
+// (`N = 1, 2, 3, 5, 8, 20, 50`) for both shapes. Run it with
+// `OXIDOWL_TRAIL_PEAK=1 -- --nocapture` to also capture the journal
+// high-water mark; the returned dual-run comparison count is printed per
+// point. Debug-only: the dual-run oracle is compiled out of release builds.
+
+/// Report-only sweep: verdict + wall clock + dual-run comparisons for the
+/// shared and distinct E25 shapes at the requested sizes.
+#[cfg(debug_assertions)]
+#[test]
+fn e25_scaling_recheck_requested_sizes() {
+    let shapes: [(&str, fn(usize) -> Ontology); 2] = [
+        ("shared", shared_class_choice_point_ontology),
+        ("distinct", per_class_choice_point_ontology),
+    ];
+    for (shape, build) in shapes {
+        for individuals in [1usize, 2, 3, 5, 8, 20, 50] {
+            let ontology = build(individuals);
+            let started = Instant::now();
+            let (result, checks) = dual_run_checks_for_consistency(&ontology)
+                .expect("hyper run under the test bridge");
+            let elapsed = started.elapsed();
+            println!(
+                "[E25 recheck {shape} N={individuals:2}] {} in {elapsed:?} (dual-run checks {checks})",
+                verdict_label(&result)
+            );
+            assert!(
+                matches!(result, HyperResult::Satisfiable(_)),
+                "{shape} N={individuals}: expected Satisfiable, got {}",
+                verdict_label(&result)
+            );
+            assert!(
+                checks < 2000,
+                "{shape} N={individuals}: dual-run comparisons exploded ({checks})"
+            );
+        }
+    }
 }
