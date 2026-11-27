@@ -97,6 +97,10 @@ pub(crate) fn push_branch(
     if alternatives.is_empty() {
         return Ok(None);
     }
+    // §11.4: every choice point must be created from a checkpointable state.
+    // Debug-only and side-effect free (the snapshot path itself captures these
+    // fields; the trail path asserts them empty).
+    engine.debug_assert_checkpoint_invariants();
     let snapshot = BranchSnapshot::capture(engine);
     let first = alternatives.remove(0);
     if !alternatives.is_empty() {
@@ -128,6 +132,9 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
     // until only the wall-clock timeout stops it.
     engine.total_activations += 1;
     if !point.alternatives.is_empty() {
+        // Same invariant as `push_branch`: this direct `BranchPoint` push
+        // bypasses it, and it re-pushes at the restored snapshot's state.
+        engine.debug_assert_checkpoint_invariants();
         engine.branch_stack.push(BranchPoint {
             clause: point.clause.clone(),
             binding: point.binding.clone(),

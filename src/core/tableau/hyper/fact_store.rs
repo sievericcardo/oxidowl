@@ -11,6 +11,7 @@
 //! Inequality (`neq`) is stored as normalised pairs so an equality head that
 //! forces two known-distinct nodes together is a clash.
 
+use super::trail::{Trail, TrailRecord};
 use crate::core::tableau::node::NodeId;
 use crate::ontology::Literal;
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,104 @@ pub enum InsertOutcome {
     Inserted,
     /// The fact was already present (dedup).
     Duplicate,
+}
+
+/// One in-place edit of a `class_by_pred` bucket performed by
+/// [`GroundFactStore::merge_trail`].
+///
+/// `index` is the position **at the moment the forward edit ran**, so undoing
+/// the ops of one bucket in reverse order restores the bucket byte-for-byte
+/// (P4): a `Drop` inserts its old value back at `index`, a `Rewrite` assigns
+/// its old value back at `index`.
+#[derive(Debug, Clone)]
+pub(crate) enum ClassIndexOp {
+    /// Source entry rewritten to the target at `index`.
+    Rewrite { index: usize, old: NodeId },
+    /// Source entry dropped because the rewritten key already existed.
+    Drop { index: usize, old: NodeId },
+}
+
+/// The class edits of one functor bucket (at most one op today, grouped for
+/// symmetry with the multi-entry role/data buckets).
+#[derive(Debug, Clone)]
+pub(crate) struct ClassBucketUndo {
+    pub(crate) predicate: String,
+    pub(crate) ops: Vec<ClassIndexOp>,
+}
+
+/// One in-place edit of a `role_by_pred` bucket (see [`ClassIndexOp`] for the
+/// index contract).
+#[derive(Debug, Clone)]
+pub(crate) enum RoleIndexOp {
+    Rewrite { index: usize, old: (NodeId, NodeId) },
+    Drop { index: usize, old: (NodeId, NodeId) },
+}
+
+/// The role edits of one functor bucket.
+#[derive(Debug, Clone)]
+pub(crate) struct RoleBucketUndo {
+    pub(crate) predicate: String,
+    pub(crate) ops: Vec<RoleIndexOp>,
+}
+
+/// One in-place edit of a `data_by_pred` bucket (see [`ClassIndexOp`] for the
+/// index contract).
+#[derive(Debug, Clone)]
+pub(crate) enum DataIndexOp {
+    Rewrite {
+        index: usize,
+        old: (NodeId, Literal),
+    },
+    Drop {
+        index: usize,
+        old: (NodeId, Literal),
+    },
+}
+
+/// The data edits of one functor bucket.
+#[derive(Debug, Clone)]
+pub(crate) struct DataBucketUndo {
+    pub(crate) predicate: String,
+    pub(crate) ops: Vec<DataIndexOp>,
+}
+
+/// One `neq` rewrite: the old normalised pair, the rewritten pair
+/// (`None` when it collapsed to `a == b`), and whether the rewritten pair
+/// already existed pre-merge (so undo must leave it in place).
+#[derive(Debug, Clone)]
+pub(crate) struct NeqMergeOp {
+    pub(crate) old: (NodeId, NodeId),
+    pub(crate) new: Option<(NodeId, NodeId)>,
+    pub(crate) new_pre_existed: bool,
+}
+
+/// Exact pre-merge delta of [`GroundFactStore::merge_trail`] (design
+/// `docs/HYPERTABLEAU.md` §11.3, invariant U3).
+///
+/// Only the entries that actually changed are journaled: class/role/data
+/// entries mentioning the source (with their bucket positions), the two
+/// `class_by_node` sets that move, the source-mentioning `neq` pairs, and the
+/// `individual_nodes` names bound to the source. Everything else (facts and
+/// index entries not mentioning the source, `predicates`) is untouched by the
+/// forward merge and therefore needs no inverse.
+///
+/// Undo is rep-agnostic (U4): it never re-enters
+/// `insert_class`/`insert_role`/`insert_data`/`add_neq`/`register_individual`;
+/// it writes the recorded literal ids through raw field access.
+#[derive(Debug, Clone)]
+pub(crate) struct StoreMergeUndo {
+    pub(crate) source: NodeId,
+    pub(crate) target: NodeId,
+    pub(crate) class_ops: Vec<ClassBucketUndo>,
+    /// `class_by_node[source]` pre-merge (`None` when the key was absent).
+    pub(crate) source_classes: Option<HashSet<String>>,
+    /// `class_by_node[target]` pre-merge (`None` when the key was absent).
+    pub(crate) target_classes: Option<HashSet<String>>,
+    pub(crate) role_ops: Vec<RoleBucketUndo>,
+    pub(crate) data_ops: Vec<DataBucketUndo>,
+    pub(crate) neq_ops: Vec<NeqMergeOp>,
+    /// `individual_nodes` names whose value was `source` pre-merge.
+    pub(crate) individuals: Vec<String>,
 }
 
 /// Ground fact store with per-functor indexes, equality representatives and
@@ -431,6 +530,851 @@ impl GroundFactStore {
         }
         self.ensure_node(source);
         self.rep[source] = target;
+    }
+}
+
+/// Journaled merge path (E24 Phase B1, design `docs/HYPERTABLEAU.md` §11.3).
+impl GroundFactStore {
+    /// Merge `source` into `target` exactly like [`Self::merge`], but journal
+    /// the delta into `trail` so the operation is invertible.
+    ///
+    /// **Semantics are those of [`Self::merge`]**: every fact mentioning
+    /// `source` is re-keyed to `target`; a rewrite that lands on an already
+    /// present fact is dropped (dedup collision); `neq` pairs and
+    /// `individual_nodes` follow the representative; `rep[source] = target`.
+    /// The difference is mechanical: instead of clearing and rebuilding all
+    /// four indexes (which reorders every bucket and gives undo nothing to
+    /// invert), this path edits only source-mentioning entries **in place** and
+    /// records each edit with its bucket position. Buckets and facts that do
+    /// not mention `source` are never touched, so they need no record.
+    ///
+    /// Order restoration (P4): each `Class`/`Role`/`Data` record carries the
+    /// bucket `index` at the moment of the forward edit. [`Self::undo_merge`]
+    /// applies those edits in reverse, so `Drop` re-inserts at the recorded
+    /// index and `Rewrite` assigns the old value at the recorded index. The
+    /// resulting bucket is byte-identical to the pre-merge bucket, which is
+    /// what a below-merge `ClassFactAdded`/`RoleFactAdded`/`DataFactAdded`
+    /// undo's `bucket.last()` LIFO assertion relies on.
+    ///
+    /// **Journal space** is O(source-mentioning facts + pairs + individual
+    /// names) **plus a wholesale capture of both nodes' `class_by_node` sets**
+    /// (needed to restore a missing target key exactly), so there is an
+    /// O(|target_classes|) term on top of the source-sized delta.
+    ///
+    /// **Forward time is Θ(store), not O(source):** role discovery iterates
+    /// every `role_by_pred` bucket, data discovery every `data_by_pred` bucket,
+    /// and the `neq` / `individual_nodes` rewrites fully scan their
+    /// collections — the store has no per-node role/data index. The in-place
+    /// rewrite work is O(source-mentioning entries), but it is dominated by
+    /// those scans. This is the same order as the traditional
+    /// [`Self::merge`], which rebuilds all four indexes from the full fact set.
+    ///
+    /// No-op cases: if `source == target` after representative normalisation
+    /// nothing about the store's content changes, so only a possible
+    /// `ensure_node` growth (`RepAppended`) is journaled — the merge itself
+    /// records nothing and is exactly invertible.
+    #[allow(dead_code)] // Wired into the engine loop in E24 Phase B2; tested now.
+    pub(crate) fn merge_trail(&mut self, source: NodeId, target: NodeId, trail: &mut Trail) {
+        let rep_old_len = self.rep.len();
+        self.ensure_node(source);
+        self.ensure_node(target);
+        if self.rep.len() > rep_old_len {
+            // `ensure_node` growth is a real mutation even when the merge
+            // turns out to be a no-op (same trap as `RepAppended` on a
+            // duplicate fact insert, design §11.2).
+            trail.push(TrailRecord::RepAppended {
+                old_len: rep_old_len,
+            });
+        }
+
+        let (source, target) = (self.rep(source), self.rep(target));
+        if source == target {
+            return;
+        }
+
+        let source_classes = self.class_by_node.get(&source).cloned();
+        let target_classes = self.class_by_node.get(&target).cloned();
+
+        // ── class facts: one source entry per predicate, rewritten or dropped
+        // at its position ──────────────────────────────────────────────────
+        let mut class_ops = Vec::new();
+        if let Some(predicates) = &source_classes {
+            for predicate in predicates {
+                let old_fact = Fact::Class {
+                    node: source,
+                    predicate: predicate.clone(),
+                };
+                let new_fact = Fact::Class {
+                    node: target,
+                    predicate: predicate.clone(),
+                };
+                let removed = self.facts.remove(&old_fact);
+                debug_assert!(
+                    removed,
+                    "merge_trail: missing source class fact {old_fact:?}"
+                );
+                let inserted = self.facts.insert(new_fact);
+                let bucket = self
+                    .class_by_pred
+                    .get_mut(predicate)
+                    .expect("merge_trail: class_by_node/class_by_pred out of sync");
+                let index = bucket
+                    .iter()
+                    .position(|&node| node == source)
+                    .expect("merge_trail: missing class_by_pred entry for source");
+                let op = if inserted {
+                    bucket[index] = target;
+                    ClassIndexOp::Rewrite { index, old: source }
+                } else {
+                    bucket.remove(index);
+                    ClassIndexOp::Drop { index, old: source }
+                };
+                class_ops.push(ClassBucketUndo {
+                    predicate: predicate.clone(),
+                    ops: vec![op],
+                });
+            }
+        }
+
+        // `class_by_node[source]` moves to `target` (set union). Captured
+        // wholesale for the two nodes only — content-based, order-free.
+        if let Some(predicates) = &source_classes {
+            let target_set = self.class_by_node.entry(target).or_default();
+            for predicate in predicates {
+                target_set.insert(predicate.clone());
+            }
+        }
+        self.class_by_node.remove(&source);
+
+        // Completeness guard (debug only, O(F)): the class phase above is
+        // driven by `class_by_node`. If that key was *absent* while a
+        // `class_by_pred` bucket still mentions the source, the two indexes
+        // have desynced (a fact exists without its node key) and this merge
+        // would silently leave the fact under `source` — a missed join after
+        // undo. Fail loudly instead.
+        debug_assert!(
+            source_classes.is_some()
+                || !self
+                    .class_by_pred
+                    .values()
+                    .any(|bucket| bucket.contains(&source)),
+            "merge_trail: class_by_node[{source}] absent but class_by_pred contains it"
+        );
+
+        // ── role facts ──────────────────────────────────────────────────────
+        let mut role_ops = Vec::new();
+        let role_predicates: Vec<String> = self.role_by_pred.keys().cloned().collect();
+        for predicate in role_predicates {
+            let mut bucket = self
+                .role_by_pred
+                .remove(&predicate)
+                .expect("merge_trail: role bucket vanished while iterating");
+            let mut ops = Vec::new();
+            let mut index = 0;
+            while index < bucket.len() {
+                let (from, to) = bucket[index];
+                if from != source && to != source {
+                    index += 1;
+                    continue;
+                }
+                let new_from = if from == source { target } else { from };
+                let new_to = if to == source { target } else { to };
+                let old_fact = Fact::Role {
+                    from,
+                    to,
+                    predicate: predicate.clone(),
+                };
+                let new_fact = Fact::Role {
+                    from: new_from,
+                    to: new_to,
+                    predicate: predicate.clone(),
+                };
+                let removed = self.facts.remove(&old_fact);
+                debug_assert!(
+                    removed,
+                    "merge_trail: missing source role fact {old_fact:?}"
+                );
+                let inserted = self.facts.insert(new_fact);
+                if inserted {
+                    bucket[index] = (new_from, new_to);
+                    ops.push(RoleIndexOp::Rewrite {
+                        index,
+                        old: (from, to),
+                    });
+                    index += 1;
+                } else {
+                    bucket.remove(index);
+                    ops.push(RoleIndexOp::Drop {
+                        index,
+                        old: (from, to),
+                    });
+                }
+            }
+            debug_assert!(
+                !bucket.is_empty(),
+                "merge_trail: role bucket {predicate:?} would become an empty key"
+            );
+            if !ops.is_empty() {
+                role_ops.push(RoleBucketUndo {
+                    predicate: predicate.clone(),
+                    ops,
+                });
+            }
+            self.role_by_pred.insert(predicate, bucket);
+        }
+
+        // ── data facts ──────────────────────────────────────────────────────
+        let mut data_ops = Vec::new();
+        let data_predicates: Vec<String> = self.data_by_pred.keys().cloned().collect();
+        for predicate in data_predicates {
+            let mut bucket = self
+                .data_by_pred
+                .remove(&predicate)
+                .expect("merge_trail: data bucket vanished while iterating");
+            let mut ops = Vec::new();
+            let mut index = 0;
+            while index < bucket.len() {
+                let (node, value) = bucket[index].clone();
+                if node != source {
+                    index += 1;
+                    continue;
+                }
+                let old_fact = Fact::Data {
+                    node,
+                    predicate: predicate.clone(),
+                    value: value.clone(),
+                };
+                let new_fact = Fact::Data {
+                    node: target,
+                    predicate: predicate.clone(),
+                    value: value.clone(),
+                };
+                let removed = self.facts.remove(&old_fact);
+                debug_assert!(
+                    removed,
+                    "merge_trail: missing source data fact {old_fact:?}"
+                );
+                let inserted = self.facts.insert(new_fact);
+                if inserted {
+                    bucket[index] = (target, value.clone());
+                    ops.push(DataIndexOp::Rewrite {
+                        index,
+                        old: (node, value),
+                    });
+                    index += 1;
+                } else {
+                    bucket.remove(index);
+                    ops.push(DataIndexOp::Drop {
+                        index,
+                        old: (node, value),
+                    });
+                }
+            }
+            debug_assert!(
+                !bucket.is_empty(),
+                "merge_trail: data bucket {predicate:?} would become an empty key"
+            );
+            if !ops.is_empty() {
+                data_ops.push(DataBucketUndo {
+                    predicate: predicate.clone(),
+                    ops,
+                });
+            }
+            self.data_by_pred.insert(predicate, bucket);
+        }
+
+        // ── inequalities ────────────────────────────────────────────────────
+        // `new_pre_existed` is computed by pre-query against the live set
+        // (after removing the old pair, before inserting the rewritten one) —
+        // never supplied by a caller.
+        let source_pairs: Vec<(NodeId, NodeId)> = self
+            .neq
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a == source || b == source)
+            .collect();
+        let mut neq_ops = Vec::with_capacity(source_pairs.len());
+        for (a, b) in source_pairs {
+            let new_a = if a == source { target } else { a };
+            let new_b = if b == source { target } else { b };
+            let removed = self.neq.remove(&(a, b));
+            debug_assert!(removed, "merge_trail: missing neq pair ({a}, {b})");
+            let (new, new_pre_existed) = if new_a == new_b {
+                (None, false)
+            } else {
+                let pair = if new_a < new_b {
+                    (new_a, new_b)
+                } else {
+                    (new_b, new_a)
+                };
+                let pre_existed = self.neq.contains(&pair);
+                if !pre_existed {
+                    let inserted = self.neq.insert(pair);
+                    debug_assert!(inserted, "merge_trail: neq pair {pair:?} already present");
+                }
+                (Some(pair), pre_existed)
+            };
+            neq_ops.push(NeqMergeOp {
+                old: (a, b),
+                new,
+                new_pre_existed,
+            });
+        }
+
+        // ── individual bindings ─────────────────────────────────────────────
+        let mut individuals = Vec::new();
+        for (name, node) in &mut self.individual_nodes {
+            if *node == source {
+                *node = target;
+                individuals.push(name.clone());
+            }
+        }
+
+        let undo = StoreMergeUndo {
+            source,
+            target,
+            class_ops,
+            source_classes,
+            target_classes,
+            role_ops,
+            data_ops,
+            neq_ops,
+            individuals,
+        };
+        trail.push(TrailRecord::StoreMergeUndo(Box::new(undo)));
+
+        // The single parent-cell write (invariant U1). `source` is a root, so
+        // the generic old value happens to be `source`; recording it keeps the
+        // record correct if union-by-rank/path compression ever appears.
+        let old_parent = self.rep[source];
+        debug_assert_eq!(old_parent, source, "merge_trail: source cell is not a root");
+        self.rep[source] = target;
+        trail.push(TrailRecord::ParentCell {
+            index: source,
+            old: old_parent,
+        });
+    }
+
+    /// Exact inverse of [`Self::merge_trail`] (invariant U3).
+    ///
+    /// **Rep-agnostic (U4):** every write uses the literal ids recorded in
+    /// [`StoreMergeUndo`], never `rep()`. Re-entering
+    /// `insert_class`/`insert_role`/`insert_data`/`add_neq` here would re-key
+    /// restored source facts under the merge target.
+    ///
+    /// Bucket edits are undone newest-first with their recorded positions, so
+    /// every `Vec` bucket regains its pre-merge order exactly (P4).
+    pub(crate) fn undo_merge(&mut self, undo: &StoreMergeUndo) {
+        debug_assert_ne!(
+            undo.source, undo.target,
+            "merge undo: identity merge must not be journaled"
+        );
+        let StoreMergeUndo {
+            source,
+            target,
+            class_ops,
+            source_classes,
+            target_classes,
+            role_ops,
+            data_ops,
+            neq_ops,
+            individuals,
+        } = undo;
+
+        for group in class_ops.iter().rev() {
+            let predicate = &group.predicate;
+            let bucket = self
+                .class_by_pred
+                .get_mut(predicate)
+                .expect("merge undo: missing class_by_pred bucket");
+            for op in group.ops.iter().rev() {
+                match *op {
+                    ClassIndexOp::Rewrite { index, old } => {
+                        debug_assert_eq!(
+                            bucket[index], *target,
+                            "merge undo: class entry at {index} is not the rewrite"
+                        );
+                        bucket[index] = old;
+                        let new_fact = Fact::Class {
+                            node: *target,
+                            predicate: predicate.clone(),
+                        };
+                        let old_fact = Fact::Class {
+                            node: old,
+                            predicate: predicate.clone(),
+                        };
+                        let removed = self.facts.remove(&new_fact);
+                        debug_assert!(
+                            removed,
+                            "merge undo: missing rewritten class fact {new_fact:?}"
+                        );
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: restored class fact already present");
+                    }
+                    ClassIndexOp::Drop { index, old } => {
+                        let old_fact = Fact::Class {
+                            node: old,
+                            predicate: predicate.clone(),
+                        };
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: dropped class fact already present");
+                        bucket.insert(index, old);
+                    }
+                }
+            }
+        }
+
+        for group in role_ops.iter().rev() {
+            let predicate = &group.predicate;
+            let bucket = self
+                .role_by_pred
+                .get_mut(predicate)
+                .expect("merge undo: missing role_by_pred bucket");
+            for op in group.ops.iter().rev() {
+                match op {
+                    RoleIndexOp::Rewrite {
+                        index,
+                        old: (from, to),
+                    } => {
+                        let new_from = if *from == *source { *target } else { *from };
+                        let new_to = if *to == *source { *target } else { *to };
+                        debug_assert_eq!(
+                            bucket[*index],
+                            (new_from, new_to),
+                            "merge undo: role entry at {index} is not the rewrite"
+                        );
+                        bucket[*index] = (*from, *to);
+                        let new_fact = Fact::Role {
+                            from: new_from,
+                            to: new_to,
+                            predicate: predicate.clone(),
+                        };
+                        let old_fact = Fact::Role {
+                            from: *from,
+                            to: *to,
+                            predicate: predicate.clone(),
+                        };
+                        let removed = self.facts.remove(&new_fact);
+                        debug_assert!(
+                            removed,
+                            "merge undo: missing rewritten role fact {new_fact:?}"
+                        );
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: restored role fact already present");
+                    }
+                    RoleIndexOp::Drop {
+                        index,
+                        old: (from, to),
+                    } => {
+                        let old_fact = Fact::Role {
+                            from: *from,
+                            to: *to,
+                            predicate: predicate.clone(),
+                        };
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: dropped role fact already present");
+                        bucket.insert(*index, (*from, *to));
+                    }
+                }
+            }
+        }
+
+        for group in data_ops.iter().rev() {
+            let predicate = &group.predicate;
+            let bucket = self
+                .data_by_pred
+                .get_mut(predicate)
+                .expect("merge undo: missing data_by_pred bucket");
+            for op in group.ops.iter().rev() {
+                match op {
+                    DataIndexOp::Rewrite {
+                        index,
+                        old: (node, value),
+                    } => {
+                        let new_node = if *node == *source { *target } else { *node };
+                        debug_assert_eq!(
+                            bucket[*index],
+                            (new_node, value.clone()),
+                            "merge undo: data entry at {index} is not the rewrite"
+                        );
+                        bucket[*index] = (*node, value.clone());
+                        let new_fact = Fact::Data {
+                            node: new_node,
+                            predicate: predicate.clone(),
+                            value: value.clone(),
+                        };
+                        let old_fact = Fact::Data {
+                            node: *node,
+                            predicate: predicate.clone(),
+                            value: value.clone(),
+                        };
+                        let removed = self.facts.remove(&new_fact);
+                        debug_assert!(
+                            removed,
+                            "merge undo: missing rewritten data fact {new_fact:?}"
+                        );
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: restored data fact already present");
+                    }
+                    DataIndexOp::Drop {
+                        index,
+                        old: (node, value),
+                    } => {
+                        let old_fact = Fact::Data {
+                            node: *node,
+                            predicate: predicate.clone(),
+                            value: value.clone(),
+                        };
+                        let inserted = self.facts.insert(old_fact);
+                        debug_assert!(inserted, "merge undo: dropped data fact already present");
+                        bucket.insert(*index, (*node, value.clone()));
+                    }
+                }
+            }
+        }
+
+        for op in neq_ops.iter().rev() {
+            if let Some(pair) = op.new
+                && !op.new_pre_existed
+            {
+                self.remove_neq_raw(pair);
+            }
+            self.insert_neq_raw(op.old);
+        }
+
+        for name in individuals {
+            self.set_individual_raw(name, Some(*source));
+        }
+
+        match source_classes {
+            Some(set) => {
+                self.class_by_node.insert(*source, set.clone());
+            }
+            None => {
+                self.class_by_node.remove(source);
+            }
+        }
+        match target_classes {
+            Some(set) => {
+                self.class_by_node.insert(*target, set.clone());
+            }
+            None => {
+                self.class_by_node.remove(target);
+            }
+        }
+    }
+}
+
+/// Raw, index-level undo helpers for the E24 trailing log (design
+/// `docs/HYPERTABLEAU.md` §11 / §10.3, invariants U3/U4).
+///
+/// **Trail-only.** These methods deliberately bypass representative
+/// normalisation and dedup bookkeeping: the caller (a `TrailRecord` undo)
+/// guarantees the fact/index entry is present and uses ids from the recorded
+/// pre-state. Never call them from forward mutation paths — in particular,
+/// undo must **not** re-enter `insert_class`/`insert_role`/`insert_data`,
+/// because [`Self::rep`] may still map the restored node onto its merge target
+/// (invariant U4).
+///
+/// Phase A of E24 adds the helpers; the engine is not wired to the trail yet,
+/// so the block is `dead_code` until Phase B.
+#[allow(dead_code)]
+impl GroundFactStore {
+    /// Raw insertion of an already-normalised fact: no `rep` resolution and
+    /// no `ensure_node`. Dedups exactly like [`Self::insert`] and keeps the
+    /// per-functor indexes in sync. Used by merge undo (Phase B) and tests.
+    pub(crate) fn insert_raw(&mut self, fact: Fact) -> InsertOutcome {
+        if !self.facts.insert(fact.clone()) {
+            return InsertOutcome::Duplicate;
+        }
+        self.predicates.insert(fact.predicate().to_string());
+        match fact {
+            Fact::Class { node, predicate } => {
+                self.class_by_pred
+                    .entry(predicate.clone())
+                    .or_default()
+                    .push(node);
+                self.class_by_node
+                    .entry(node)
+                    .or_default()
+                    .insert(predicate);
+            }
+            Fact::Role {
+                from,
+                to,
+                predicate,
+            } => {
+                self.role_by_pred
+                    .entry(predicate)
+                    .or_default()
+                    .push((from, to));
+            }
+            Fact::Data {
+                node,
+                predicate,
+                value,
+            } => {
+                self.data_by_pred
+                    .entry(predicate)
+                    .or_default()
+                    .push((node, value));
+            }
+        }
+        InsertOutcome::Inserted
+    }
+
+    /// Remove a class fact and its index entries exactly as
+    /// `insert_class`/`insert` added them. The caller guarantees `node` is the
+    /// rep-normalised node and `(node, predicate)` is present.
+    ///
+    /// Empty index buckets are removed so a re-run from the checkpoint sees
+    /// the same keys (`entry().or_default()` would have created them only on
+    /// the first insert).
+    pub(crate) fn remove_class_raw(&mut self, node: NodeId, predicate: &str) {
+        let fact = Fact::Class {
+            node,
+            predicate: predicate.to_string(),
+        };
+        // Bind the mutation before asserting: `debug_assert!` is compiled out in
+        // release, and a mutation inside it would half-apply the undo.
+        let removed = self.facts.remove(&fact);
+        debug_assert!(removed, "trail: missing class fact {fact:?}");
+
+        match self.class_by_pred.get_mut(predicate) {
+            Some(bucket) => {
+                debug_assert_eq!(
+                    bucket.last().copied(),
+                    Some(node),
+                    "trail: class_by_pred[{predicate:?}] is not LIFO for node {node}"
+                );
+                bucket.pop();
+                if bucket.is_empty() {
+                    self.class_by_pred.remove(predicate);
+                }
+            }
+            None => debug_assert!(false, "trail: missing class_by_pred bucket {predicate:?}"),
+        }
+
+        match self.class_by_node.get_mut(&node) {
+            Some(set) => {
+                let removed = set.remove(predicate);
+                debug_assert!(
+                    removed,
+                    "trail: missing class_by_node[{node}] entry {predicate:?}"
+                );
+                if set.is_empty() {
+                    self.class_by_node.remove(&node);
+                }
+            }
+            None => debug_assert!(false, "trail: missing class_by_node entry for node {node}"),
+        }
+    }
+
+    /// Remove a role fact and its index entry. The caller guarantees the fact
+    /// is present and `from`/`to` are rep-normalised.
+    pub(crate) fn remove_role_raw(&mut self, from: NodeId, to: NodeId, predicate: &str) {
+        let fact = Fact::Role {
+            from,
+            to,
+            predicate: predicate.to_string(),
+        };
+        let removed = self.facts.remove(&fact);
+        debug_assert!(removed, "trail: missing role fact {fact:?}");
+
+        match self.role_by_pred.get_mut(predicate) {
+            Some(bucket) => {
+                debug_assert_eq!(
+                    bucket.last().copied(),
+                    Some((from, to)),
+                    "trail: role_by_pred[{predicate:?}] is not LIFO for ({from}, {to})"
+                );
+                bucket.pop();
+                if bucket.is_empty() {
+                    self.role_by_pred.remove(predicate);
+                }
+            }
+            None => debug_assert!(false, "trail: missing role_by_pred bucket {predicate:?}"),
+        }
+    }
+
+    /// Remove a data fact and its index entry. The caller guarantees the fact
+    /// is present and `node` is rep-normalised.
+    pub(crate) fn remove_data_raw(&mut self, node: NodeId, predicate: &str, value: &Literal) {
+        let fact = Fact::Data {
+            node,
+            predicate: predicate.to_string(),
+            value: value.clone(),
+        };
+        let removed = self.facts.remove(&fact);
+        debug_assert!(removed, "trail: missing data fact {fact:?}");
+
+        match self.data_by_pred.get_mut(predicate) {
+            Some(bucket) => {
+                debug_assert_eq!(
+                    bucket.last().map(|(n, v)| (*n, v.clone())),
+                    Some((node, value.clone())),
+                    "trail: data_by_pred[{predicate:?}] is not LIFO for ({node}, {value:?})"
+                );
+                bucket.pop();
+                if bucket.is_empty() {
+                    self.data_by_pred.remove(predicate);
+                }
+            }
+            None => debug_assert!(false, "trail: missing data_by_pred bucket {predicate:?}"),
+        }
+    }
+
+    /// Remove a functor from `predicates` (the `first_pred_use` undo step).
+    pub(crate) fn remove_predicate_raw(&mut self, predicate: &str) {
+        let removed = self.predicates.remove(predicate);
+        debug_assert!(removed, "trail: missing predicate {predicate:?}");
+    }
+
+    /// Truncate the union-find parent array back to `old_len` (`RepAppended`
+    /// undo). `ensure_node` only ever appends identity cells.
+    pub(crate) fn truncate_rep_raw(&mut self, old_len: usize) {
+        debug_assert!(
+            old_len <= self.rep.len(),
+            "trail: rep truncate target {old_len} exceeds len {}",
+            self.rep.len()
+        );
+        self.rep.truncate(old_len);
+    }
+
+    /// Restore one parent cell (`ParentCell` undo, Phase B) without any path
+    /// write-back (invariant U1).
+    pub(crate) fn set_rep_raw(&mut self, index: NodeId, old: NodeId) {
+        debug_assert!(
+            index < self.rep.len(),
+            "trail: parent cell {index} out of range"
+        );
+        self.rep[index] = old;
+    }
+
+    /// Remove a normalised inequality pair (`NeqAdded` undo).
+    pub(crate) fn remove_neq_raw(&mut self, pair: (NodeId, NodeId)) {
+        let removed = self.neq.remove(&pair);
+        debug_assert!(removed, "trail: missing neq pair {pair:?}");
+    }
+
+    /// Whether the literal normalised pair is present, without `rep` resolution.
+    pub(crate) fn contains_neq_raw(&self, pair: (NodeId, NodeId)) -> bool {
+        self.neq.contains(&pair)
+    }
+
+    /// Re-insert a normalised inequality pair exactly as recorded (merge undo,
+    /// Phase B / U4): no `rep` normalisation, so a literal pair `(0, 1)` is
+    /// restored even when `rep(1) == 0` today.
+    pub(crate) fn insert_neq_raw(&mut self, pair: (NodeId, NodeId)) {
+        debug_assert!(pair.0 < pair.1, "trail: neq pair must be normalised");
+        let inserted = self.neq.insert(pair);
+        debug_assert!(inserted, "trail: neq pair {pair:?} already present");
+    }
+
+    /// Restore an `individual_nodes` entry to its recorded old value
+    /// (`IndividualBound` undo): `Some(old)` re-inserts, `None` removes the
+    /// key that the forward bind created.
+    pub(crate) fn set_individual_raw(&mut self, name: &str, old: Option<NodeId>) {
+        match old {
+            Some(node) => {
+                self.individual_nodes.insert(name.to_string(), node);
+            }
+            None => {
+                let removed = self.individual_nodes.remove(name);
+                debug_assert!(
+                    removed.is_some(),
+                    "trail: missing individual binding {name:?}"
+                );
+            }
+        }
+    }
+
+    /// Field-by-field, order-sensitive equality for trail tests and the M2b
+    /// dual-run (`debug_state_eq`). Sets/maps are compared content-wise;
+    /// every order-carrying vec is compared order-sensitively.
+    ///
+    /// The destructure is deliberately exhaustive (no `..`): adding a store
+    /// field must fail compilation here rather than silently escape the
+    /// comparison.
+    pub(crate) fn debug_eq(&self, other: &Self) -> bool {
+        let Self {
+            facts,
+            class_by_pred,
+            class_by_node,
+            role_by_pred,
+            data_by_pred,
+            predicates,
+            rep,
+            neq,
+            individual_nodes,
+        } = self;
+        let Self {
+            facts: other_facts,
+            class_by_pred: other_class_by_pred,
+            class_by_node: other_class_by_node,
+            role_by_pred: other_role_by_pred,
+            data_by_pred: other_data_by_pred,
+            predicates: other_predicates,
+            rep: other_rep,
+            neq: other_neq,
+            individual_nodes: other_individual_nodes,
+        } = other;
+        facts == other_facts
+            && class_by_pred == other_class_by_pred
+            && class_by_node == other_class_by_node
+            && role_by_pred == other_role_by_pred
+            && data_by_pred == other_data_by_pred
+            && predicates == other_predicates
+            && rep == other_rep
+            && neq == other_neq
+            && individual_nodes == other_individual_nodes
+    }
+
+    /// Content-wise (order-insensitive) equality for the `merge` ≡
+    /// `merge_trail` equivalence test.
+    ///
+    /// `facts`, `class_by_node`, `predicates`, `rep`, `neq` and
+    /// `individual_nodes` are compared exactly; the three order-carrying index
+    /// vecs are compared as **sets per bucket**. Their order may legitimately
+    /// differ: [`Self::merge`] rebuilds every bucket by iterating the fact
+    /// `HashSet`, while [`Self::merge_trail`] edits source-mentioning entries
+    /// in place and preserves the order of everything else. The two paths must
+    /// agree on *which* entries exist, not on their order.
+    pub(crate) fn debug_set_eq(&self, other: &Self) -> bool {
+        let class_buckets_equal = self.class_by_pred.len() == other.class_by_pred.len()
+            && self.class_by_pred.iter().all(|(predicate, bucket)| {
+                other.class_by_pred.get(predicate).is_some_and(|other| {
+                    bucket.len() == other.len()
+                        && bucket.iter().copied().collect::<HashSet<_>>()
+                            == other.iter().copied().collect::<HashSet<_>>()
+                })
+            });
+        let role_buckets_equal = self.role_by_pred.len() == other.role_by_pred.len()
+            && self.role_by_pred.iter().all(|(predicate, bucket)| {
+                other.role_by_pred.get(predicate).is_some_and(|other| {
+                    bucket.len() == other.len()
+                        && bucket.iter().copied().collect::<HashSet<_>>()
+                            == other.iter().copied().collect::<HashSet<_>>()
+                })
+            });
+        let data_buckets_equal = self.data_by_pred.len() == other.data_by_pred.len()
+            && self.data_by_pred.iter().all(|(predicate, bucket)| {
+                other.data_by_pred.get(predicate).is_some_and(|other| {
+                    bucket.len() == other.len()
+                        && bucket.iter().cloned().collect::<HashSet<_>>()
+                            == other.iter().cloned().collect::<HashSet<_>>()
+                })
+            });
+
+        self.facts == other.facts
+            && class_buckets_equal
+            && self.class_by_node == other.class_by_node
+            && role_buckets_equal
+            && data_buckets_equal
+            && self.predicates == other.predicates
+            && self.rep == other.rep
+            && self.neq == other.neq
+            && self.individual_nodes == other.individual_nodes
     }
 }
 

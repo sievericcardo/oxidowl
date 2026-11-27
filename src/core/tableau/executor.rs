@@ -1282,9 +1282,46 @@ impl TableauExecutor {
         target: NodeId,
         source: NodeId,
     ) -> Result<()> {
+        Self::merge_nodes_inner(tableau, target, source, None)
+    }
+
+    /// Additive trail-aware sibling of [`Self::merge_nodes`] (E24 Phase B2,
+    /// design `docs/HYPERTABLEAU.md` §11.3).
+    ///
+    /// Runs the **same forward sequence** as [`Self::merge_nodes`] and journals
+    /// every mutation into `trail` in forward order, so the trail's LIFO undo
+    /// sees each record's own post-state. The traditional [`Self::merge_nodes`]
+    /// is a thin wrapper over the shared `merge_nodes_inner(..., None)`; its
+    /// signature and behaviour are unchanged.
+    ///
+    /// The store half is `GroundFactStore::merge_trail`; this function only
+    /// touches [`super::Tableau`]. `pending_queue` growth from the queueing
+    /// `add_concept_to_node` calls is **not journaled**: `pending_queue ≡ ∅`
+    /// is the §11.4 checkpoint invariant, and the caller clears it exactly like
+    /// `hyper::heads::merge_nodes` does.
+    #[allow(dead_code)] // E24 Phase B2 additive path: tested now, wired later.
+    pub(crate) fn merge_nodes_trail(
+        tableau: &mut super::Tableau,
+        target: NodeId,
+        source: NodeId,
+        trail: &mut super::hyper::trail::Trail,
+    ) -> Result<()> {
+        Self::merge_nodes_inner(tableau, target, source, Some(trail))
+    }
+
+    fn merge_nodes_inner(
+        tableau: &mut super::Tableau,
+        target: NodeId,
+        source: NodeId,
+        mut trail: Option<&mut super::hyper::trail::Trail>,
+    ) -> Result<()> {
         if target == source {
             return Ok(());
         }
+        debug_assert!(
+            trail.is_none() || (target < tableau.nodes.len() && source < tableau.nodes.len()),
+            "merge_nodes_trail: node id out of range"
+        );
 
         // Snapshot pre-merge state for the merge journal.
         let target_concepts = tableau
@@ -1333,43 +1370,176 @@ impl TableauExecutor {
             .map(|(i, e)| (i, e.from, e.to))
             .collect();
 
-        // Copy all concepts from source to target
+        // Copy all concepts from source to target. The forward call is the
+        // *queueing* variant (`add_concept_to_node`); on a nominal target it
+        // can also unfold named superclasses, so the journal diff records
+        // every label the call added, not just `concept` itself.
         for concept in source_concepts.iter().cloned() {
-            tableau.add_concept_to_node(target, concept)?;
+            if trail.is_none() {
+                tableau.add_concept_to_node(target, concept)?;
+                continue;
+            }
+            let label_version_old = tableau.nodes[target].label_version;
+            let concepts_before = tableau.nodes[target].concepts.clone();
+            let dirty_len_before = tableau.dirty_nodes.len();
+            tableau.add_concept_to_node(target, concept.clone())?;
+            let dirty_pushes = tableau.dirty_nodes.len() - dirty_len_before;
+            debug_assert!(
+                dirty_pushes <= 1,
+                "merge_nodes_trail: add_concept_to_node pushed {dirty_pushes} dirty entries"
+            );
+            let added: Vec<ConceptLabel> = tableau.nodes[target]
+                .concepts
+                .difference(&concepts_before)
+                .cloned()
+                .collect();
+            debug_assert_eq!(
+                dirty_pushes,
+                usize::from(added.contains(&concept)),
+                "merge_nodes_trail: dirty_nodes growth does not match the copied label"
+            );
+            let trail = trail.as_deref_mut().expect("trail checked above");
+            for label in added {
+                // The single dirty push (if any) belongs to the label passed
+                // to `add_concept_to_node`; labels added by named-superclass
+                // unfolding go through `seed_concept` and never touch
+                // `dirty_nodes`.
+                let dirty_pushed = dirty_pushes == 1 && label == concept;
+                trail.push(super::hyper::trail::TrailRecord::LabelAdded {
+                    node: target,
+                    label,
+                    label_version_old,
+                    dirty_pushed,
+                });
+            }
         }
 
         // Redirect all edges pointing to source to point to target instead
-        for edge in &mut tableau.edges {
-            if edge.to == source {
-                edge.to = target;
-            }
-            if edge.from == source {
-                edge.from = target;
-            }
-        }
-
-        // Update role successors in all nodes
-        for node in &mut tableau.nodes {
-            for successors in node.role_successors.values_mut() {
-                if successors.contains(&source) {
-                    successors.remove(&source);
-                    successors.insert(target);
+        for (idx, edge) in tableau.edges.iter_mut().enumerate() {
+            if edge.to == source || edge.from == source {
+                let (from_old, to_old) = (edge.from, edge.to);
+                if let Some(trail) = trail.as_deref_mut() {
+                    trail.push(super::hyper::trail::TrailRecord::EdgeRedirected {
+                        idx,
+                        from: from_old,
+                        to: to_old,
+                        source,
+                        target,
+                    });
+                }
+                if edge.to == source {
+                    edge.to = target;
+                }
+                if edge.from == source {
+                    edge.from = target;
                 }
             }
         }
 
-        // Keep the individual→node map consistent: any individual that pointed at the
-        // merged-away node now resolves to the surviving node.
-        for node_id in tableau.individual_map.values_mut() {
-            if *node_id == source {
-                *node_id = target;
+        // Update role successors in all nodes. The traditional (`trail = None`)
+        // path keeps the allocation-light pre-B2 body; only the journaled path
+        // snapshots role keys.
+        match trail.as_deref_mut() {
+            None => {
+                for node in &mut tableau.nodes {
+                    for successors in node.role_successors.values_mut() {
+                        if successors.contains(&source) {
+                            successors.remove(&source);
+                            successors.insert(target);
+                        }
+                    }
+                }
+            }
+            Some(trail) => {
+                for node_id in 0..tableau.nodes.len() {
+                    // Snapshot the role keys: the trail push needs
+                    // `&mut trail` while the successor set is mutably
+                    // borrowed.
+                    let roles: Vec<Arc<str>> = tableau.nodes[node_id]
+                        .role_successors
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for role in roles {
+                        let Some(successors) =
+                            tableau.nodes[node_id].role_successors.get_mut(&role)
+                        else {
+                            continue;
+                        };
+                        if !successors.contains(&source) {
+                            continue;
+                        }
+                        let target_already = successors.contains(&target);
+                        trail.push(super::hyper::trail::TrailRecord::SuccessorMoved {
+                            node: node_id,
+                            role: role.clone(),
+                            source,
+                            target,
+                            target_already,
+                        });
+                        successors.remove(&source);
+                        successors.insert(target);
+                    }
+                }
+            }
+        }
+
+        // Keep the individual→node map consistent: any individual that pointed
+        // at the merged-away node now resolves to the surviving node. The
+        // traditional path keeps the original `values_mut` walk; the journaled
+        // path collects the keys it must record.
+        match trail.as_deref_mut() {
+            None => {
+                for node_id in tableau.individual_map.values_mut() {
+                    if *node_id == source {
+                        *node_id = target;
+                    }
+                }
+            }
+            Some(trail) => {
+                let remapped_keys: Vec<String> = tableau
+                    .individual_map
+                    .iter()
+                    .filter(|(_, node_id)| **node_id == source)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in remapped_keys {
+                    let old = tableau.individual_map[&key];
+                    debug_assert_eq!(
+                        old, source,
+                        "merge_nodes_trail: individual_map value changed mid-remap"
+                    );
+                    trail.push(super::hyper::trail::TrailRecord::IndividualMapRemapped {
+                        key: key.clone(),
+                        old,
+                    });
+                    tableau.individual_map.insert(key, target);
+                }
             }
         }
 
         // Remap inequality atoms: `source` and `target` now denote the same individual.
-        Self::remap_inequalities(tableau, source, target);
+        Self::remap_inequalities_inner(tableau, source, target, trail.as_deref_mut());
 
-        // Mark source node as merged (by clearing its concepts and marking as clashed)
+        // Mark source node as merged (by clearing its concepts and marking as
+        // clashed). The pre-clear snapshot is journal-only: the traditional
+        // path pays no clone.
+        if let Some(trail) = trail.as_deref_mut()
+            && let Some(source_node) = tableau.nodes.get(source)
+        {
+            let labels: Vec<ConceptLabel> = source_node.concepts.iter().cloned().collect();
+            let label_version_old = source_node.label_version;
+            let status_old = source_node.status.clone();
+            trail.push(super::hyper::trail::TrailRecord::LabelsCleared {
+                node: source,
+                labels,
+                label_version_old,
+            });
+            trail.push(super::hyper::trail::TrailRecord::StatusChanged {
+                node: source,
+                old: status_old,
+            });
+        }
         if let Some(source_node) = tableau.nodes.get_mut(source) {
             source_node.concepts.clear();
             source_node.status.clashed = true;
@@ -1398,21 +1568,63 @@ impl TableauExecutor {
             source_status,
             edge_changes,
         });
+        if let Some(trail) = trail {
+            trail.push(super::hyper::trail::TrailRecord::MergeLogPushed);
+        }
 
         Ok(())
     }
 
-    /// Rewrite inequality atoms after merging `source` into `target`: any pair mentioning
-    /// `source` is redirected to `target`, and the (source, target) pair is dropped since
-    /// the two nodes now denote the same individual.
-    fn remap_inequalities(tableau: &mut super::Tableau, source: NodeId, target: NodeId) {
+    /// Rewrite inequality atoms after merging `source` into `target`: any pair
+    /// mentioning `source` is redirected to `target`, and the (source, target)
+    /// pair is dropped since the two nodes now denote the same individual.
+    /// Journals the source-mentioning rewrites when `trail` is active (E24
+    /// Phase B2).
+    ///
+    /// `new_pre_existed` is computed by a pre-query **inside** this helper
+    /// (never supplied by a caller, P1). Distinct canonical pairs that mention
+    /// `source` map to distinct pairs that do not, so the only possible
+    /// collisions are with pairs that never mention `source` and are therefore
+    /// present in the pre-merge set throughout: querying
+    /// `tableau.inequalities` before the hand-over is exact.
+    fn remap_inequalities_inner(
+        tableau: &mut super::Tableau,
+        source: NodeId,
+        target: NodeId,
+        trail: Option<&mut super::hyper::trail::Trail>,
+    ) {
+        // The journaled path is the only one that builds `changes` / pays the
+        // `contains` pre-query; the traditional path allocates nothing extra.
+        let journal = trail.is_some();
         let mut next = std::collections::HashSet::with_capacity(tableau.inequalities.len());
+        let mut changes = Vec::new();
         for &(a, b) in &tableau.inequalities {
             let na = if a == source { target } else { a };
             let nb = if b == source { target } else { b };
             if na != nb {
-                next.insert((na.min(nb), na.max(nb)));
+                let pair = (na.min(nb), na.max(nb));
+                if journal && (a == source || b == source) {
+                    let new_pre_existed = tableau.inequalities.contains(&pair);
+                    changes.push(super::hyper::trail::InequalityRewrite {
+                        old: (a, b),
+                        new: Some(pair),
+                        new_pre_existed,
+                    });
+                }
+                next.insert(pair);
+            } else if journal && (a == source || b == source) {
+                // Collapsed to `a == b`.
+                changes.push(super::hyper::trail::InequalityRewrite {
+                    old: (a, b),
+                    new: None,
+                    new_pre_existed: false,
+                });
             }
+        }
+        if !changes.is_empty()
+            && let Some(trail) = trail
+        {
+            trail.push(super::hyper::trail::TrailRecord::InequalitiesRemapped { changes });
         }
         tableau.inequalities = next;
     }

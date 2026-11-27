@@ -480,6 +480,35 @@ fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<
     Ok(())
 }
 
+/// Additive trail-path mirror of [`merge_nodes`] (E24 Phase B2, design
+/// `docs/HYPERTABLEAU.md` §11.3).
+///
+/// Mirrors the exact sequence of [`merge_nodes`] — survivor selection, the
+/// tableau-side merge with its `pending_queue` clear, then the store merge —
+/// but journals both halves into `trail` and re-asserts the §11.4 checkpoint
+/// invariants. The live loop keeps calling [`merge_nodes`] (`BranchSnapshot`);
+/// this function is **not** wired in and changes no behaviour.
+#[allow(dead_code)] // E24 Phase B2 additive path: tested now, wired later.
+pub(crate) fn merge_nodes_trail(
+    engine: &mut HyperTableauEngine,
+    a: NodeId,
+    b: NodeId,
+    trail: &mut super::trail::Trail,
+) -> Result<()> {
+    let (survivor, away) = match (
+        engine.tableau.node_nominal(a).is_some(),
+        engine.tableau.node_nominal(b).is_some(),
+    ) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => (a.min(b), a.max(b)),
+    };
+    engine.tableau.merge_nodes_trail(survivor, away, trail)?;
+    engine.store.merge_trail(away, survivor, trail);
+    engine.debug_assert_checkpoint_invariants();
+    Ok(())
+}
+
 /// Create a fresh individual witnessing `source --role--> e` with the filler
 /// predicate. Returns `None` when the source node is blocked (M1 reuses the
 /// traditional blocking checker; no witness *reuse* — fresh-only).

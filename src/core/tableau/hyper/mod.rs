@@ -36,6 +36,7 @@ mod matcher;
 mod model;
 mod seeding;
 mod support;
+pub(crate) mod trail;
 
 pub use engine::{HyperConfig, HyperResult, HyperStats, HyperTableauEngine};
 

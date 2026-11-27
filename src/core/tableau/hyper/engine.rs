@@ -262,6 +262,30 @@ impl HyperTableauEngine {
         Self::new(ontology, config)?.run()
     }
 
+    /// Design §11.4 checkpoint invariants, **debug only** and side-effect free.
+    ///
+    /// Called wherever a `BranchPoint` is created: `branching::push_branch` and
+    /// the `branching::backtrack` re-push (which builds `BranchPoint`
+    /// directly). The snapshot path still captures `clash`/`pending_clash`/
+    /// `pending_queue`; these asserts state the §11.1/§11.4 claim that both are
+    /// `None` / the queue is empty at a checkpoint, so a violation fails loudly
+    /// instead of silently producing an unrestorable snapshot.
+    pub(crate) fn debug_assert_checkpoint_invariants(&self) {
+        debug_assert!(self.clash.is_none(), "§11.4: clash is set at a checkpoint");
+        debug_assert!(
+            self.pending_clash.is_none(),
+            "§11.4: pending_clash is set at a checkpoint"
+        );
+        debug_assert!(
+            self.tableau.pending_queue().is_empty(),
+            "§11.4: pending_queue is not empty at a checkpoint"
+        );
+        debug_assert!(
+            !self.tableau.clash_detector().has_clashes(),
+            "§11.4: clash_detector is not empty at a checkpoint"
+        );
+    }
+
     /// Run the hyperresolution loop to saturation (or clash / budget).
     pub fn run(mut self) -> Result<HyperResult> {
         if self.clash.is_some() {

@@ -1641,6 +1641,37 @@ impl Tableau {
         }
     }
 
+    /// Additive trail-aware merge (E24 Phase B2, design `docs/HYPERTABLEAU.md`
+    /// §11.3): merges `source` into `target` exactly like
+    /// [`TableauExecutor::merge_nodes`] and journals the tableau-side delta
+    /// into `trail`.
+    ///
+    /// This mirrors the sequence `hyper::heads::merge_nodes` runs today
+    /// (`TableauExecutor::merge_nodes` followed by the `pending_queue` clear);
+    /// the store half is `GroundFactStore::merge_trail`, called by the caller.
+    /// The engine loop keeps using `BranchSnapshot` — this path is additive.
+    ///
+    /// `pending_queue` is **not journaled**: `pending_queue ≡ ∅` is the §11.4
+    /// checkpoint invariant, and the queueing `add_concept_to_node` calls the
+    /// merge performs are dropped here exactly as `heads::merge_nodes` drops
+    /// them.
+    #[allow(dead_code)] // E24 Phase B2 additive path: tested now, wired later.
+    pub(crate) fn merge_nodes_trail(
+        &mut self,
+        target: NodeId,
+        source: NodeId,
+        trail: &mut hyper::trail::Trail,
+    ) -> Result<()> {
+        TableauExecutor::merge_nodes_trail(self, target, source, trail)?;
+        self.pending_queue_mut().clear();
+        // §11.4 invariant at the point where a checkpoint may be taken.
+        debug_assert!(
+            self.pending_queue().is_empty(),
+            "§11.4: pending_queue must be empty at a checkpoint"
+        );
+        Ok(())
+    }
+
     /// Undo all merges recorded at index `from_len` and later, in reverse order.
     ///
     /// Node restoration is skipped for node ids beyond the current node list length (they

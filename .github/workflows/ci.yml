@@ -84,6 +84,14 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         run: cargo test --workspace --no-fail-fast
+      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
+      # (compiled out in release). Linux-only to avoid doubling the release
+      # build across the OS matrix.
+      - name: E24 trail tests (release)
+        if: runner.os == 'Linux'
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --release --lib core::tableau::hyper::trail
 
   windows-check:
     name: windows check
