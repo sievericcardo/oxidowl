@@ -68,9 +68,12 @@ impl Harness {
     /// standalone trail unit tests.
     #[must_use]
     pub fn new() -> Self {
+        let mut tableau = Tableau::new(ReasoningConfig::default(), Arc::new(Ontology::new()));
+        // E26 §12.3.4: harness mirrors the hyper engine (flag off).
+        tableau.expression_forward_chaining = false;
         Self {
             store: GroundFactStore::new(),
-            tableau: Tableau::new(ReasoningConfig::default(), Arc::new(Ontology::new())),
+            tableau,
             trail: Trail::new(),
             fired: HashSet::new(),
             expanded: HashSet::new(),

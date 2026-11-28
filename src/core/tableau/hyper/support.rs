@@ -17,15 +17,40 @@
 //! evaluated by [`super::matcher::node_satisfies`] as "some operand holds",
 //! which is the logically equivalent per-disjunct reading of a Horn body.
 //!
+//! Object-cardinality pseudo-atoms `≥nR.C` / `≤nR.C` / `=nR.C` are decided by
+//! the **bounded sound increment** when the role is atomic and non-inverse, the
+//! filler is a plain class label or `owl:Thing`, and the bound is in scope:
+//! `≥n` (any n; `≥0` is a no-op), `≤0`, `≤1`, `=0`, `=1`. `≥n` expands in
+//! [`super::heads::expand_label`] (counting live filler-successors, creating
+//! only the missing witnesses, and certifying the counted set pairwise `neq`
+//! at the exact bound); the saturation fixpoint
+//! (`engine::check_cardinality_constraints`) re-checks `≥n` (declining if
+//! merges dropped the live count below the bound — re-expansion is not
+//! implemented) and enforces `≤0`/`≤1`. Body occurrences support only the
+//! shapes [`super::matcher::node_satisfies`] decides exactly: `≥n`, `≤0`, `=0`.
+//! A **negated** cardinality (`¬≥n`, `¬≤n`, `¬=n`) is never the positive
+//! pseudo-atom, so the whole family declines (it used to be enforced with the
+//! wrong polarity).
+//!
 //! Everything else is **outside the implemented fragment** and must surface as
 //! [`super::HyperResult::Unknown`] so the factory falls back to the traditional
-//! engine. The current gaps are the cardinality pseudo-atoms `≤nR.C` /
-//! `≥nR.C` / `=nR.C` (accepted but never enforced), the complement of a union
+//! engine. The current gaps are `≤n`/`=n` for n ≥ 2, a `≤1` whose excess
+//! successors are not provably distinct (the equality-disjunction case),
+//! inverse/chain roles and nominal/complex fillers, every
+//! `DataMinCardinality` / `DataMaxCardinality` / `DataExactCardinality`
+//! (which the clause layer renders as the opaque, inert
+//! `ComplexExpr_<discriminant>` functor), the complement of a union
 //! (`¬(B ⊔ C)`, which is a conjunction and is not split), and empty-bodied
 //! **free-variable** disjunctive clauses (a `⊔` in subclass/equivalence
 //! position: nothing grounds the head variable, so the disjuncts can never be
-//! applied). Cardinality expansion / grounded free-variable union heads land
-//! in later milestones.
+//! applied). Grounded free-variable union heads land in later milestones.
+//!
+//! Classification is **positive** (whitelist by shape): a predicate is
+//! supported only when it matches one of the forms above. In particular the
+//! old "`foo(var)` looks like a data-range functor, so accept it" fallback
+//! also accepted `ComplexExpr_<discriminant>(X)`; the data-range form is
+//! now restricted to an IRI-shaped functor applied to a variable, and the
+//! synthetic `ComplexExpr_*` / `Complex_*` labels are rejected explicitly.
 //!
 //! Negation representation: [`crate::dl_clauses::DLAtom`] keeps negation in
 //! `is_positive`; `predicate` stays plain (`Display` adds the `not(...)`
@@ -38,6 +63,171 @@ use super::fact_store::GroundFactStore;
 use super::matcher;
 use crate::dl_clauses::DLClause;
 
+/// The comparison operator of an object-cardinality restriction label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardinalityOp {
+    /// `≥n R.C` — at least `n`
+    Ge,
+    /// `≤n R.C` — at most `n`
+    Le,
+    /// `=n R.C` — exactly `n`
+    Eq,
+}
+
+/// A parsed object-cardinality restriction label `op<n><role>.<filler>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectCardinality {
+    pub(crate) op: CardinalityOp,
+    pub(crate) n: u32,
+    pub(crate) role: String,
+    pub(crate) filler: String,
+}
+
+/// Strict parser for the object-cardinality labels
+/// `compile_class_expression_to_atom` mints: `≥nR.C`, `≤nR.C`, `=nR.C`.
+///
+/// Returns `None` (default-deny) for anything the bounded increment cannot
+/// decide or represent:
+///
+/// * inverse roles (`inv(R)`) and role chains (`(R ∘ S)`);
+/// * nominal fillers (`{a}`), complex fillers (`(B ⊓ C)`, `∃R.C`, …) — only a
+///   plain class label or `owl:Thing` is accepted (so `=1R.(B ⊓ C)` is
+///   **rejected**: the filler would need its own expansion);
+/// * malformed tails (no digits, no `.`, empty role/filler, overflow).
+///
+/// `store` is used for the dotted-role split exactly like
+/// [`matcher::split_restriction`]; without a store the first `.` separates the
+/// role (the same fallback the matcher documents).
+#[must_use]
+pub(crate) fn parse_object_cardinality(
+    predicate: &str,
+    store: Option<&GroundFactStore>,
+) -> Option<ObjectCardinality> {
+    let base = strip_negation(predicate);
+    // A negated cardinality is not the positive `≥/≤/=` pseudo-atom: enforcing
+    // `¬≤1R.C` as `≤1R.C` would turn a satisfiable ontology inconsistent, and a
+    // body `¬≥2R.C` would be evaluated inverted. Decline the whole family so
+    // the factory falls back to the traditional engine.
+    if base != predicate {
+        return None;
+    }
+    let mut chars = base.chars();
+    let op = match chars.next()? {
+        '≥' => CardinalityOp::Ge,
+        '≤' => CardinalityOp::Le,
+        '=' => CardinalityOp::Eq,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 {
+        return None;
+    }
+    let n: u32 = rest[..digits].parse().ok()?;
+    let tail = &rest[digits..];
+
+    let (role, filler) = match store {
+        Some(store) => matcher::split_restriction(tail, store),
+        None => tail.split_once('.')?,
+    };
+    if !is_supported_cardinality_role(role, store) || !is_supported_cardinality_filler(filler) {
+        return None;
+    }
+    Some(ObjectCardinality {
+        op,
+        n,
+        role: role.to_string(),
+        filler: filler.to_string(),
+    })
+}
+
+/// Non-inverse, non-chain role with no operator punctuation.
+fn is_supported_cardinality_role(role: &str, store: Option<&GroundFactStore>) -> bool {
+    if role.is_empty()
+        || role.starts_with("inv(")
+        || role.contains("inv(")
+        || role.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '∘' | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '≤'
+                        | '≥'
+                        | '='
+                        | '∃'
+                        | '∀'
+                        | '⊓'
+                        | '⊔'
+                )
+        })
+    {
+        return false;
+    }
+    // A dotted role is only trusted when the store resolves that exact
+    // predicate (otherwise the first-`.` split applies and the role is the
+    // prefix before it). `split_restriction` already prefers store predicates.
+    if role.contains('.') {
+        return store.is_some_and(|store| store.has_predicate(role));
+    }
+    true
+}
+
+/// A supported cardinality filler: a plain class label or `owl:Thing`.
+fn is_supported_cardinality_filler(filler: &str) -> bool {
+    is_bare_class_predicate(filler)
+}
+
+/// `Some(reason)` when `predicate` cannot be used as a **body** class atom.
+///
+/// Body cardinalities are evaluated by [`matcher::node_satisfies`], which can
+/// only decide the monotone/exact shapes from the current store: `≥n`, `≤0`
+/// and `=0`. `≤1`/`=1` in a body would need the equality-disjunction case, so
+/// they are declined here (the head-position `≤1` runs at the fixpoint, where
+/// the whole branch is known).
+#[must_use]
+pub(crate) fn unsupported_body_predicate(predicate: &str) -> Option<String> {
+    if is_cardinality_shaped(predicate) {
+        return match parse_object_cardinality(predicate, None) {
+            Some(card)
+                if card.op == CardinalityOp::Ge
+                    || (matches!(card.op, CardinalityOp::Le | CardinalityOp::Eq)
+                        && card.n == 0) =>
+            {
+                None
+            }
+            Some(card) => Some(format!(
+                "unsupported fragment: cardinality restriction ({predicate}) in clause-body position — only ≥n, ≤0 and =0 are evaluated during matching (parsed op={:?}, n={})",
+                card.op, card.n
+            )),
+            None => Some(cardinality_reason(predicate)),
+        };
+    }
+    unsupported_class_predicate(predicate)
+}
+
+/// Whether `predicate` starts like a cardinality pseudo-atom (`≥`, `≤`, `=n`
+/// or the union machinery's `atLeast(`).
+fn is_cardinality_shaped(predicate: &str) -> bool {
+    let base = strip_negation(predicate);
+    base.starts_with('≥')
+        || base.starts_with('≤')
+        || (base.starts_with('=') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+        || base.starts_with("atLeast(")
+}
+
+fn cardinality_reason(predicate: &str) -> String {
+    format!(
+        "unsupported fragment: cardinality restriction ({predicate}) — negated cardinality labels (¬≥…/¬≤…/¬=…) are not supported; the role must be atomic and non-inverse, the filler a plain class or owl:Thing, and the label must parse as ≥nR.C / ≤nR.C / =nR.C"
+    )
+}
+
 /// `Some(actionable reason)` when `predicate` is outside the implemented
 /// class-label fragment, `None` when the engine handles it.
 #[must_use]
@@ -47,22 +237,67 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
         return None;
     }
 
-    // ── Cardinality pseudo-atoms ───────────────────────────────────────────
-    // `compile_class_expression_to_atom` renders ≥n/≤n/=n as `≥nR.C` /
-    // `≤nR.C` / `=nR.C`; the union machinery additionally mints
-    // `atLeast(n,R,C)`. Both are accepted as structural labels but never
-    // expanded. `atMost(n,R,C)` is the HermiT-style marker of
-    // `FunctionalObjectProperty`; its semantics is carried by the equality
-    // clause, and the marker atom itself is inert (empty body, unbound
-    // variable), so it is not a fragment gap.
-    if base.starts_with('≤')
-        || base.starts_with('≥')
-        || (base.starts_with('=') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
-        || base.starts_with("atLeast(")
-    {
+    // ── Opaque synthetic labels ────────────────────────────────────────────
+    // `compile_class_expression_to_atom`'s catch-all mints
+    // `ComplexExpr_<discriminant>` for every class expression it has no arm
+    // for (notably `DataMinCardinality` / `DataMaxCardinality` /
+    // `DataExactCardinality`), and `class_expression_to_simple_string` mints
+    // `Complex_<discriminant>` for an unsupported filler nested inside a
+    // supported container (`∃R.Complex_…`). Both are functor-shaped and
+    // completely inert: `expand_label` has no case for them. Reject them
+    // before any shape-based acceptance so they can never pass as a data
+    // range functor or a plain class label.
+    if base.starts_with("ComplexExpr_") || base.starts_with("Complex_") {
         return Some(format!(
-            "unsupported fragment: cardinality restriction ({predicate}) — ≤n/≥n expansion is not implemented"
+            "unsupported fragment: opaque class label ({predicate}) — the clause layer encoded an unimplemented class expression as a synthetic `ComplexExpr_*`/`Complex_*` marker that the engine cannot decide"
         ));
+    }
+
+    // ── Object-cardinality pseudo-atoms (bounded increment) ───────────────
+    // `compile_class_expression_to_atom` renders ≥n/≤n/=n as `≥nR.C` /
+    // `≤nR.C` / `=nR.C`. The head expansion + fixpoint check decides:
+    // * `≥n` (any n, `≥0` is a no-op);
+    // * `≤0` and `≤1`;
+    // * `=0` and `=1` (the `≥` part expands, the `≤` part checks).
+    // `≤n`/`=n` for n ≥ 2 (and every unparseable label, inverse/chain role or
+    // unsupported filler) is outside the bounded increment.
+    // `atLeast(n,R,C)` from the union machinery is never expanded and stays
+    // rejected.
+    if base.starts_with("atLeast(") {
+        return Some(format!(
+            "unsupported fragment: cardinality restriction ({predicate}) — atLeast(n,R,C) expansion is not implemented"
+        ));
+    }
+    if is_cardinality_shaped(predicate) {
+        return match parse_object_cardinality(predicate, None) {
+            Some(card) => match card.op {
+                CardinalityOp::Ge => None,
+                CardinalityOp::Le | CardinalityOp::Eq if card.n <= 1 => None,
+                CardinalityOp::Le | CardinalityOp::Eq => Some(format!(
+                    "unsupported fragment: cardinality restriction ({predicate}) — ≤n/=n for n ≥ 2 is outside the bounded increment"
+                )),
+            },
+            None => Some(cardinality_reason(predicate)),
+        };
+    }
+
+    // ── Functionality marker `atMost(1,R,C)` ───────────────────────────────
+    // `compile_functional_object_property_axiom` emits exactly one
+    // `atMost(1,<property>,<range>)(X)` marker (empty body, free variable)
+    // alongside the equality clause that carries the actual semantics; the
+    // marker itself is inert. Accept *only* that cardinality-1 shape — any
+    // other `atMost(n, …)` is an unexpanded cardinality restriction.
+    if let Some(inner) = base
+        .strip_prefix("atMost(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return if base == predicate && is_functionality_marker(inner) {
+            None
+        } else {
+            Some(format!(
+                "unsupported fragment: cardinality restriction ({predicate}) — atMost(n, R, C) expansion is not implemented"
+            ))
+        };
     }
 
     // ── ObjectUnionOf pseudo-atoms ────────────────────────────────────────
@@ -103,17 +338,17 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
         return None;
     }
 
-    // ── Data-range constraint labels `range(var)` ─────────────────────────
+    // ── Data-range constraint labels `Range(var)` ─────────────────────────
     // `compile_data_range_to_constraint` renders a unary range atom as
-    // `xsd:string(X2)` / `range(v)` (the variable is embedded in the functor
-    // string as well as the argument list). `heads::range_head_check` evaluates
-    // these; they are not class expressions, so the prefix is the only part to
-    // classify.
-    if !base.starts_with('(')
-        && base.ends_with(')')
-        && let Some(open) = base.find('(')
-        && !has_operator_syntax(&base[..open])
-    {
+    // `http://…#int(X2)` / `xsd:string(X2)` (the variable is embedded in the
+    // functor string as well as the argument list). These are the *declared*
+    // data-range form: the range axiom's semantics is enforced out of band by
+    // `heads::add_data` / `heads::range_head_check` against the declared
+    // ranges, so the label itself is supported. Positive shape test: an
+    // IRI-shaped functor (must contain `:`, which every datatype rendering
+    // does) applied to one variable token. Anything else — notably the
+    // synthetic `ComplexExpr_*` labels rejected above — is not a range.
+    if is_data_range_functor(base) {
         return None;
     }
 
@@ -156,7 +391,17 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
                 clause.id
             ));
         }
-        for atom in clause.body.iter().chain(clause.head.iter()) {
+        for atom in &clause.body {
+            if atom.arguments.len() != 1 || matcher::is_equality_atom(atom) {
+                continue;
+            }
+            // Body cardinalities are evaluated during matching; only the
+            // shapes `node_satisfies` can decide there are accepted.
+            if let Some(reason) = unsupported_body_predicate(&atom.predicate) {
+                return Some(reason);
+            }
+        }
+        for atom in &clause.head {
             if atom.arguments.len() != 1 || matcher::is_equality_atom(atom) {
                 continue;
             }
@@ -303,6 +548,59 @@ fn has_restriction_shape(rest: &str) -> bool {
         .is_some_and(|(role, filler)| !role.is_empty() && !filler.is_empty())
 }
 
+/// The `atMost(1,R,⊤)` marker emitted by `FunctionalObjectProperty`.
+///
+/// Narrow on purpose: exactly three comma-separated fields with cardinality
+/// `1` and the top range (`owl:Thing` / `⊤` / its full IRI — `get_property_range`
+/// currently always yields `owl:Thing`). `atMost(2,R,C)` and any restricted
+/// range (e.g. `atMost(1,R,C)`) are unexpanded restrictions, not the
+/// functionality marker.
+fn is_functionality_marker(inner: &str) -> bool {
+    let mut fields = inner.split(',');
+    let (Some(cardinality), Some(property), Some(range), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    cardinality.trim() == "1"
+        && !property.trim().is_empty()
+        && matches!(
+            range.trim(),
+            "owl:Thing" | "⊤" | "http://www.w3.org/2002/07/owl#Thing"
+        )
+}
+
+/// Whether `predicate` is the `Range(var)` data-range functor form
+/// `compile_data_range_to_constraint` produces.
+///
+/// Positive test: a non-empty functor with no operator syntax that contains an
+/// IRI separator (`:` — full IRI and `prefix:local` renderings both do), applied
+/// to a single variable token (`X1`, `?x`). The synthetic `ComplexExpr_*`
+/// labels are rejected before this check; they also have no `:` in the functor.
+fn is_data_range_functor(predicate: &str) -> bool {
+    if predicate.starts_with('(') || !predicate.ends_with(')') {
+        return false;
+    }
+    let Some(open) = predicate.find('(') else {
+        return false;
+    };
+    let functor = &predicate[..open];
+    let argument = &predicate[open + 1..predicate.len() - 1];
+    !functor.is_empty()
+        && !has_operator_syntax(functor)
+        && functor.contains(':')
+        && is_variable_token(argument)
+}
+
+/// A variable token as embedded in a data-range functor string: optional SWRL
+/// `?` prefix, then an uppercase-initial alphanumeric/underscore name.
+fn is_variable_token(token: &str) -> bool {
+    let name = token.strip_prefix('?').unwrap_or(token);
+    !name.is_empty()
+        && name.chars().next().is_some_and(char::is_uppercase)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Operator syntax left after the recognised shapes → outside the fragment.
 ///
 /// The clause layer emits operator pseudo-atoms with a **prefix** syntax, so
@@ -371,12 +669,118 @@ mod tests {
         assert!(negated.contains("negated ObjectUnionOf"), "{negated}");
         assert!(negated.contains("not split"), "{negated}");
 
-        for predicate in ["≤1R.C", "≥2R.C", "=1R.C", "atLeast(1,R,C)", "¬≤1R.C"] {
-            let reason =
-                unsupported_class_predicate(predicate).unwrap_or_else(|| panic!("{predicate}"));
-            assert!(reason.contains("cardinality restriction"), "{reason}");
-            assert!(reason.contains("not implemented"), "{reason}");
+        // `atLeast(` is never expanded (the union machinery's legacy form).
+        let reason =
+            unsupported_class_predicate("atLeast(1,R,C)").expect("atLeast must be rejected");
+        assert!(reason.contains("not implemented"), "{reason}");
+    }
+
+    #[test]
+    fn cardinality_parser_table() {
+        // Accepted: atomic non-inverse role + plain-class / owl:Thing filler.
+        for (label, op, n, role, filler) in [
+            ("≥2R.C", CardinalityOp::Ge, 2, "R", "C"),
+            ("≥0R.C", CardinalityOp::Ge, 0, "R", "C"),
+            ("≤1R.C", CardinalityOp::Le, 1, "R", "C"),
+            ("≤0R.owl:Thing", CardinalityOp::Le, 0, "R", "owl:Thing"),
+            ("=1R.C", CardinalityOp::Eq, 1, "R", "C"),
+            ("=0R.C", CardinalityOp::Eq, 0, "R", "C"),
+            ("≤1R.ex:R", CardinalityOp::Le, 1, "R", "ex:R"),
+            ("≥3ex:R.ex:C", CardinalityOp::Ge, 3, "ex:R", "ex:C"),
+        ] {
+            let parsed = parse_object_cardinality(label, None)
+                .unwrap_or_else(|| panic!("{label} must parse"));
+            assert_eq!(parsed.op, op, "{label}");
+            assert_eq!(parsed.n, n, "{label}");
+            assert_eq!(parsed.role, role, "{label}");
+            assert_eq!(parsed.filler, filler, "{label}");
+            assert!(
+                unsupported_class_predicate(label).is_none(),
+                "{label} must be accepted by the head guard"
+            );
         }
+
+        // Rejected by the parser: inverse / chain roles, nominal and complex
+        // fillers, malformed tails. `=1R.(B ⊓ C)` is rejected deliberately —
+        // a complex filler would need its own expansion, which the bounded
+        // increment does not implement.
+        for label in [
+            "≥2inv(R).C",
+            "≥2(R ∘ S).C",
+            "≥2R.{a}",
+            "=1R.(B ⊓ C)",
+            "≥2R.∃S.C",
+            "≥xR.C",
+            "≥2R",
+            "≥2R.",
+            "≥2.C",
+            "≥4294967296R.C",
+            // Negated cardinalities are not the positive pseudo-atom: the whole
+            // `¬≥/¬≤/¬=` family declines (enforcing `¬≤1` as `≤1` would be
+            // unsound; body `¬≥` would be inverted).
+            "¬≤1R.C",
+            "¬≥2R.C",
+            "¬=1R.C",
+            "¬¬≤1R.C",
+        ] {
+            assert!(
+                parse_object_cardinality(label, None).is_none(),
+                "{label} must be rejected by the parser"
+            );
+            assert!(
+                unsupported_class_predicate(label).is_some(),
+                "{label} must be rejected by the head guard"
+            );
+        }
+
+        // The negated family must be declined with an explicit reason.
+        for label in ["¬≤1R.C", "¬≥2R.C", "¬=1R.C"] {
+            let reason = unsupported_class_predicate(label).expect("negated cardinality declined");
+            assert!(reason.contains("negated cardinality labels"), "{reason}");
+        }
+
+        // `≤n`/`=n` for n ≥ 2 parse but are outside the increment.
+        for label in ["≤2R.C", "=2R.C", "≤10R.owl:Thing"] {
+            assert!(
+                parse_object_cardinality(label, None).is_some(),
+                "{label} parses"
+            );
+            let reason = unsupported_class_predicate(label).expect("must be declined");
+            assert!(reason.contains("n ≥ 2"), "{reason}");
+        }
+
+        assert!(
+            parse_object_cardinality("atLeast(1,R,C)", None).is_none(),
+            "atLeast(...) is not the ≥nR.C form"
+        );
+    }
+
+    #[test]
+    fn body_cardinalities_only_accept_exact_monotone_shapes() {
+        for label in ["≥2R.C", "≥0R.C", "≤0R.C", "=0R.C"] {
+            assert!(
+                unsupported_body_predicate(label).is_none(),
+                "{label} must be evaluated during body matching"
+            );
+        }
+        for label in [
+            "≤1R.C",
+            "=1R.C",
+            "≤2R.C",
+            "=2R.C",
+            "≥2R.{a}",
+            "≥2inv(R).C",
+            "¬≥2R.C",
+            "¬≤1R.C",
+        ] {
+            assert!(
+                unsupported_body_predicate(label).is_some(),
+                "{label} must stay declined in body position"
+            );
+        }
+        // Non-cardinality predicates keep the head classification.
+        assert!(unsupported_body_predicate("A").is_none());
+        assert!(unsupported_body_predicate("∃R.C").is_none());
     }
 
     #[test]
@@ -513,6 +917,92 @@ mod tests {
             assert!(
                 !is_bare_class_predicate(predicate),
                 "{predicate} must be kept (not a bare named class)"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_complex_labels_are_rejected() {
+        // `DataMinCardinality` / `DataMaxCardinality` / `DataExactCardinality`
+        // render through `compile_class_expression_to_atom`'s catch-all as
+        // `ComplexExpr_<discriminant>`; `Complex_<discriminant>` appears for a
+        // filler nested in a supported container. Both are inert.
+        for predicate in [
+            "ComplexExpr_7",
+            "ComplexExpr_Discriminant(14)",
+            "ComplexExpr_Discriminant(15)",
+            "Complex_3",
+        ] {
+            let reason = unsupported_class_predicate(predicate)
+                .unwrap_or_else(|| panic!("{predicate} must be rejected"));
+            assert!(reason.contains("opaque class label"), "{reason}");
+        }
+        // A restriction *container* still has the handled `role.filler`
+        // shape; its opaque filler is rejected by the dynamic guard when
+        // `expand_label` applies it (heads.rs). The classifier must not
+        // accept the filler itself.
+        assert!(unsupported_class_predicate("Complex_3").is_some());
+        assert!(unsupported_class_predicate("∃R.Complex_3").is_none());
+    }
+
+    #[test]
+    fn functional_at_most_marker_is_narrowly_accepted() {
+        // Exactly the `FunctionalObjectProperty` cardinality-1 top-range marker.
+        for predicate in [
+            "atMost(1,R,owl:Thing)",
+            "atMost(1,R,⊤)",
+            "atMost(1,R,http://www.w3.org/2002/07/owl#Thing)",
+        ] {
+            assert!(
+                unsupported_class_predicate(predicate).is_none(),
+                "{predicate} is the inert functionality marker and must be supported"
+            );
+        }
+        // Everything else in the atMost family is an unexpanded restriction.
+        for predicate in [
+            "atMost(2,R,owl:Thing)",
+            "atMost(0,R,owl:Thing)",
+            "atMost(1,R,C)",
+            "atMost(1,R)",
+            "atMost(1,R,C,D)",
+            "¬atMost(1,R,owl:Thing)",
+        ] {
+            let reason = unsupported_class_predicate(predicate)
+                .unwrap_or_else(|| panic!("{predicate} must be rejected"));
+            assert!(reason.contains("cardinality restriction"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn data_range_functors_are_recognised_by_iri_shape() {
+        // The declared range form `compile_data_range_to_constraint` mints.
+        for predicate in [
+            "http://www.w3.org/2001/XMLSchema#string(X1)",
+            "xsd:string(X2)",
+            "xsd:string[restrictions](X1)",
+            "¬xsd:int(X1)",
+        ] {
+            assert!(
+                unsupported_class_predicate(predicate).is_none(),
+                "{predicate} is a declared data-range functor and must be supported"
+            );
+        }
+        // Only the synthetic opaque label is rejected by the *functor* path.
+        // A colon-less `name(X)` is treated as an atomic class name (real IRIs
+        // may contain parentheses), which is sound because it encodes no
+        // hidden construct; `ComplexExpr_*` is the shape that does.
+        assert!(
+            unsupported_class_predicate("ComplexExpr_Discriminant(15)").is_some(),
+            "ComplexExpr_* must be rejected"
+        );
+    }
+
+    #[test]
+    fn structural_pseudo_atoms_stay_supported() {
+        for predicate in ["∃R.C", "∀R.C", "(A ⊓ B)", "(A ⊔ B)", "{a}"] {
+            assert!(
+                unsupported_class_predicate(predicate).is_none(),
+                "{predicate} is handled and must stay supported"
             );
         }
     }

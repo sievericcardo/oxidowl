@@ -95,6 +95,17 @@ pub(crate) enum HeadOutcome {
     Unsupported(String),
 }
 
+/// Outcome of the post-saturation cardinality (`≤0`/`≤1`) check.
+enum FixpointCheck {
+    /// No violated or undecidable cardinality constraint.
+    Clean,
+    /// A provable violation — backtrack / decide unsatisfiable.
+    Clash(String),
+    /// The equality-disjunction case (excess successors not provably
+    /// distinct) — decline.
+    Unknown(String),
+}
+
 /// The clause-driven hypertableau engine over a `Tableau`-shaped state.
 pub struct HyperTableauEngine {
     pub(crate) config: HyperConfig,
@@ -393,7 +404,19 @@ impl HyperTableauEngine {
             self.stats.sweeps += 1;
 
             if !progressed {
-                break;
+                match self.check_cardinality_constraints() {
+                    FixpointCheck::Clean => break,
+                    FixpointCheck::Clash(reason) => {
+                        // A real violation (provably distinct successors, or
+                        // `≤0` with a successor): let the normal clash path
+                        // backtrack to the next disjunct, if any.
+                        self.clash = Some(reason);
+                        continue 'outer;
+                    }
+                    FixpointCheck::Unknown(reason) => {
+                        return Ok(HyperResult::Unknown(reason));
+                    }
+                }
             }
         }
 
@@ -600,6 +623,95 @@ impl HyperTableauEngine {
         Ok(progressed)
     }
 
+    /// Post-saturation cardinality check (`≤0`/`≤1`/`≥n`) (E22 bounded increment).
+    ///
+    /// Runs only at the `!progressed` fixpoint, so all filler labels and role
+    /// facts of the branch are final and no new work can be missed by the
+    /// decision. Never creates a choice point (invariant I8).
+    ///
+    /// * `≤0` (and the `≤` half of `=0`): any filler-successor is a clash.
+    /// * `≤1` (and the `≤` half of `=1`): `k ≤ 1` is fine; `k ≥ 2` with a
+    ///   provable `neq` pair is a clash; `k ≥ 2` without one is the
+    ///   equality-disjunction case and declines.
+    /// * `≥n`: merges can drop the live count below `n` after the one-shot
+    ///   expansion; re-expansion at the fixpoint is not implemented, so this
+    ///   declines (`Unknown`) rather than reporting a verdict.
+    ///
+    /// `≤n`/`=n` for `n ≥ 2` never reach the engine (the fragment guard
+    /// rejects them at `add_class`).
+    fn check_cardinality_constraints(&self) -> FixpointCheck {
+        let mut constraints: Vec<(NodeId, String)> = self
+            .store
+            .class_facts()
+            .filter_map(|(node, predicate)| {
+                let card = super::support::parse_object_cardinality(predicate, Some(&self.store))?;
+                let checkable = match card.op {
+                    // A `≥n` label can fall below its bound after merges; the
+                    // fixpoint check declines rather than re-expanding.
+                    super::support::CardinalityOp::Ge => true,
+                    super::support::CardinalityOp::Le | super::support::CardinalityOp::Eq => {
+                        card.n <= 1
+                    }
+                };
+                checkable.then(|| (self.store.rep(node), predicate.to_string()))
+            })
+            .collect();
+        constraints.sort();
+        constraints.dedup();
+
+        for (node, predicate) in constraints {
+            let Some(card) =
+                super::support::parse_object_cardinality(&predicate, Some(&self.store))
+            else {
+                continue;
+            };
+            let successors =
+                matcher::filler_successors(&self.store, node, &card.role, &card.filler);
+            if card.op == super::support::CardinalityOp::Ge {
+                if successors.len() < card.n as usize {
+                    return FixpointCheck::Unknown(format!(
+                        "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successor(s) but needs {} — ≥n no longer satisfied after merges or on a blocked/unexpanded node; fixpoint re-expansion is not implemented",
+                        successors.len(),
+                        card.n
+                    ));
+                }
+                continue;
+            }
+            if card.n == 0 {
+                if !successors.is_empty() {
+                    return FixpointCheck::Clash(format!(
+                        "cardinality {predicate} at node {node} violated: {} filler-successor(s) exist",
+                        successors.len()
+                    ));
+                }
+                continue;
+            }
+            if successors.len() <= 1 {
+                continue;
+            }
+            let mut neq_pair = None;
+            'pairs: for i in 0..successors.len() {
+                for j in (i + 1)..successors.len() {
+                    if self.store.is_neq(successors[i], successors[j]) {
+                        neq_pair = Some((successors[i], successors[j]));
+                        break 'pairs;
+                    }
+                }
+            }
+            if let Some((a, b)) = neq_pair {
+                return FixpointCheck::Clash(format!(
+                    "cardinality {predicate} at node {node} violated: {} filler-successors include provably distinct nodes {a} and {b}",
+                    successors.len()
+                ));
+            }
+            return FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successors but no provable inequality — the equality-disjunction case is not implemented",
+                successors.len()
+            ));
+        }
+        FixpointCheck::Clean
+    }
+
     /// Resolve one clause: match the body, dedup by fingerprint, apply the
     /// head. Returns whether any *new* activation fired.
     fn process_clause(&mut self, pos: usize) -> Result<bool> {
@@ -751,6 +863,50 @@ impl Drop for HyperTableauEngine {
                 self.trail.is_active(),
                 self.debug_dual_run_checks
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ontology::OntologyFormat;
+
+    /// E22 conservative distinctness: `≥3 R.C` with **created** witnesses is
+    /// decided and every pair of created witnesses is certified `neq`.
+    ///
+    /// Pre-existing successors are deliberately *not* certified (they may
+    /// alias); that case is covered by the fixpoint `≥n` decline and the
+    /// `m2a_qa_adversarial` probe 5.
+    #[test]
+    fn ge_three_created_witnesses_are_pairwise_neq() {
+        let text = "Prefix(:=<http://ex.org/>) \
+                    Prefix(owl:=<http://www.w3.org/2002/07/owl#>) \
+                    Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>) \
+                    Ontology(<http://ex.org/o> \
+                      Declaration(Class(:A)) Declaration(Class(:C)) \
+                      Declaration(ObjectProperty(:R)) Declaration(NamedIndividual(:a)) \
+                      SubClassOf(:A ObjectMinCardinality(3 :R :C)) \
+                      ClassAssertion(:A :a))";
+        let ontology =
+            crate::parsers::parse_str(text, OntologyFormat::Functional).expect("functional parse");
+        let mut engine =
+            HyperTableauEngine::new(&ontology, HyperConfig::default()).expect("engine");
+        let result = engine.run_in_place().expect("run");
+        assert!(
+            matches!(result, HyperResult::Satisfiable(_)),
+            "≥3 with created witnesses must be decided, got {result:?}"
+        );
+        let a_node = engine.store.individual("a").expect("a has a node");
+        let successors = matcher::filler_successors(&engine.store, a_node, "R", "C");
+        assert_eq!(successors.len(), 3, "≥3 must create three witnesses");
+        for i in 0..successors.len() {
+            for j in (i + 1)..successors.len() {
+                assert!(
+                    engine.store.is_neq(successors[i], successors[j]),
+                    "created witnesses {i} and {j} must be certified neq"
+                );
+            }
         }
     }
 }

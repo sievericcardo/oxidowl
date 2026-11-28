@@ -356,6 +356,18 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
     if pred == "owl:Thing" || pred == "http://www.w3.org/2002/07/owl#Thing" {
         return true;
     }
+    // Object cardinalities are evaluated from the live role index — never from
+    // `node_has_class` (carrying the label does not by itself satisfy `≤`).
+    // Only the shapes the body guard accepts reach here: `≥n`, `≤0`, `=0`.
+    if let Some(card) = super::support::parse_object_cardinality(pred, Some(store)) {
+        let count = filler_successors(store, node, &card.role, &card.filler).len();
+        let n = card.n as usize;
+        return match card.op {
+            super::support::CardinalityOp::Ge => count >= n,
+            super::support::CardinalityOp::Le => count <= n,
+            super::support::CardinalityOp::Eq => count == n,
+        };
+    }
     if store.node_has_class(node, pred) {
         return true;
     }
@@ -399,6 +411,39 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
         return store.individual(inner) == Some(store.rep(node));
     }
     false
+}
+
+/// Distinct representative successors of `node` under `role` whose label
+/// satisfies `filler` — the cardinality counter shared by
+/// [`node_satisfies`] and the head expansion.
+///
+/// Counts from the live `store.role_tuples` index (never the derived
+/// `multi_successor_roles` / `role_predecessor_counts`, which the trail does
+/// not maintain) and normalises through the union-find, so a merged successor
+/// is counted once.
+#[must_use]
+pub(crate) fn filler_successors(
+    store: &GroundFactStore,
+    node: NodeId,
+    role: &str,
+    filler: &str,
+) -> Vec<NodeId> {
+    let node = store.rep(node);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &(from, to) in store.role_tuples(role) {
+        if store.rep(from) != node {
+            continue;
+        }
+        let to = store.rep(to);
+        if !seen.insert(to) {
+            continue;
+        }
+        if node_satisfies(store, to, filler) {
+            out.push(to);
+        }
+    }
+    out
 }
 
 /// Store-aware restriction split for a tail like `R.C`: try every dot

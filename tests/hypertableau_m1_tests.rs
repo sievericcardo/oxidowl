@@ -215,8 +215,8 @@ const CASES: &[Case] = &[
                SubClassOf(:C :D) SubClassOf(:D :C) ClassAssertion(:C :a)",
         consistent: true,
     },
-    // Cardinality expansion is M2c: the hyper engine declines with `Unknown`
-    // (see `FRAGMENT_DECLINED`), the traditional oracle decides it consistent.
+    // Cardinality expansion is E22/M2c: `≥1` is now decided by the bounded
+    // increment, so this fixture asserts normal two-engine parity.
     Case {
         name: "min_cardinality_consistent",
         body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
@@ -584,10 +584,13 @@ const CASES: &[Case] = &[
 ];
 
 /// Fixtures whose TBox uses a construct the hyper engine deliberately declines
-/// under the soundness-first fragment guard (`≤n`/`≥n` expansion is M2c —
-/// ISSUE.md E22): the hyper engine must answer `Unknown`, while the traditional
-/// oracle still has to decide the fixture.
-const FRAGMENT_DECLINED: &[&str] = &["min_cardinality_consistent"];
+/// under the soundness-first fragment guard.
+///
+/// Empty since the E22 bounded increment: `min_cardinality_consistent`
+/// (`A ⊑ ≥1 R.C`) is now decided by both engines. `≤n`/`=n` for n ≥ 2 and the
+/// equality-disjunction case still decline; those live in the acceptance
+/// suite (`tests/hypertableau_fragment_tests.rs` / `m2a_qa_adversarial.rs`).
+const FRAGMENT_DECLINED: &[&str] = &[];
 
 /// **Differential parity** — every scenario must produce the same verdict in
 /// both engines *and* the expected verdict. The one declared

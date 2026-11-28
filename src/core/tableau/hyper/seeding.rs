@@ -71,7 +71,14 @@ pub(crate) fn seed(
     ontology: &Ontology,
     config: crate::config::ReasoningConfig,
 ) -> Result<SeededState> {
-    let mut tableau = Tableau::from_ontology(Arc::new(ontology.clone()), config)?;
+    // E26 §12.3.4: the hyper engine must never run the expression-rule drain
+    // or the widened named-unfold gate. Set the flag *before* `load_ontology`
+    // processes `ClassAssertion` axioms so every hyper mutation path is
+    // byte-identical to the pre-E26 behaviour (trail records, fingerprints,
+    // statistics).
+    let mut tableau = Tableau::new(config, Arc::new(ontology.clone()));
+    tableau.expression_forward_chaining = false;
+    tableau.load_ontology(ontology)?;
 
     // The same clause generation the tableau's `ClauseChecker` uses — one
     // generator instance also provides the prefix-aware stringification

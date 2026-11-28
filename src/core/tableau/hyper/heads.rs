@@ -574,6 +574,24 @@ pub(crate) fn expand_label(
         }
         return Ok(());
     }
+    // Object cardinality `≥n R.C` (and the `≥` half of `=n`): count the live
+    // filler-successors and create only the missing witnesses, then assert the
+    // counted witnesses pairwise distinct. `≤0`/`≤1` are constraints, not
+    // generative: they run at the saturation fixpoint
+    // (`engine::check_cardinality_constraints`), never inside head application.
+    if let Some(card) = support::parse_object_cardinality(predicate, Some(&engine.store)) {
+        match card.op {
+            support::CardinalityOp::Ge => {
+                expand_min_cardinality(engine, node, &card)?;
+            }
+            support::CardinalityOp::Eq if card.n == 1 => {
+                expand_min_cardinality(engine, node, &card)?;
+            }
+            // `=0` needs no witnesses; `≤0`/`≤1` are fixpoint constraints.
+            support::CardinalityOp::Eq | support::CardinalityOp::Le => {}
+        }
+        return Ok(());
+    }
     // Only a *non-union* parenthesised group is an intersection. `⊓` may appear
     // inside a disjunct (`((B1 ⊓ B2) ⊔ C)`); that label's top-level operator is
     // `⊔`, so it is queued for the top-level split pre-pass and must not be
@@ -594,6 +612,81 @@ pub(crate) fn expand_label(
         }
     }
     Ok(())
+}
+
+/// Expand a `≥n R.C` label (also the `≥` half of `=1`): reuse the live
+/// filler-successors and create only the missing `n − existing` witnesses.
+///
+/// Distinctness is certified **only for the witnesses this expansion creates**:
+/// pairwise among the fresh witnesses and between each fresh witness and each
+/// pre-existing counted successor (the fresh nodes are new, and the label
+/// demands `n` distinct elements). Distinctness among **pre-existing**
+/// successors is never asserted — they may legally denote the same individual
+/// (`≥n` can add compensating witnesses), so such a pair is not entailed.
+/// When the pre-existing set already meets the bound, no inequality is
+/// recorded; a later merge below the bound is caught by the fixpoint `≥n`
+/// decline (`engine::check_cardinality_constraints`).
+///
+/// Counting is filler-aware and representative-normalised, so re-expansion
+/// after a merge is a no-op once `n` successors exist (idempotence).
+fn expand_min_cardinality(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+    card: &support::ObjectCardinality,
+) -> Result<()> {
+    let pre_existing = matcher::filler_successors(&engine.store, node, &card.role, &card.filler);
+    let required = card.n as usize;
+    // Strict surplus: aliasing among the extra successors is legal, so assert
+    // nothing. Also assert nothing when the pre-existing set already meets the
+    // bound: those successors may legally alias, so `neq` is **not** entailed.
+    if pre_existing.len() >= required {
+        return Ok(());
+    }
+    let mut created = Vec::new();
+    for _ in pre_existing.len()..required {
+        let Some(witness) = create_witness(engine, node, &card.role, false, &card.filler)? else {
+            // Blocked source: mirror the ∃ expansion policy (the traditional
+            // engine does not expand blocked nodes either).
+            break;
+        };
+        created.push(engine.store.rep(witness));
+    }
+    // Only the expansion's own fresh witnesses are entailed-distinct: they are
+    // new nodes, and the label demands `n` distinct elements. Claiming
+    // distinctness among pre-existing successors is *not* sound (they may
+    // denote the same individual; `≥n` can add compensating witnesses), so
+    // those pairs are left to the fixpoint `≥n` decline instead.
+    for i in 0..created.len() {
+        for j in (i + 1)..created.len() {
+            assert_certified_neq(engine, created[i], created[j]);
+        }
+    }
+    for &fresh in &created {
+        for &old in &pre_existing {
+            assert_certified_neq(engine, fresh, old);
+        }
+    }
+    Ok(())
+}
+
+/// Record `a ≠ b` when the pair denotes distinct nodes and is not already the
+/// same nominal (`same-rep` / same-nominal pairs are skipped).
+fn assert_certified_neq(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) {
+    if engine.store.rep(a) == engine.store.rep(b) || same_nominal(engine, a, b) {
+        return;
+    }
+    engine.store.add_neq_trail(a, b, &mut engine.trail);
+}
+
+/// Whether two nodes carry the same nominal label (the same individual).
+fn same_nominal(engine: &HyperTableauEngine, a: NodeId, b: NodeId) -> bool {
+    match (
+        engine.tableau.node_nominal(a),
+        engine.tableau.node_nominal(b),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Head-level data-range atom `Range(v)` with `v` bound to a literal —

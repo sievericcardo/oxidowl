@@ -8,7 +8,13 @@
 mod helpers;
 
 use helpers::df::DF;
-use oxidowl::{config::ReasonerConfig, core::reasoner::Reasoner};
+use oxidowl::{
+    config::ReasonerConfig,
+    core::{
+        reasoner::Reasoner,
+        tableau::hyper::{HyperResult, HyperTableauEngine},
+    },
+};
 
 fn is_consistent(ont: oxidowl::ontology::Ontology) -> bool {
     let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("Reasoner::new");
@@ -202,4 +208,90 @@ fn union_one_branch_open_still_consistent() {
     df.auto_declare(&mut ont);
 
     assert!(is_consistent(ont), "A ⊑ B⊔C⊔D with D open is consistent");
+}
+
+/// E20/E26 witness residual: `A ⊑ ∃R.C`, `C ⊑ D`, `D ⊑ ⊥`, `A(i)`.
+///
+/// The existential witness is a `Generated` node; the E26 gate widening makes
+/// the named-superclass walk run there, so `C → D → ⊥` is chased on the
+/// witness. Traditional used to answer `consistent`; hyper already answered
+/// `Unsatisfiable`. Both must now agree.
+#[test]
+fn witness_chain_to_bottom_is_inconsistent() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let c = df.class_ce("http://ex.org/C");
+    let d = df.class_ce("http://ex.org/D");
+    let r = df.obj_prop("http://ex.org/R");
+    let i = df.named("http://ex.org/i");
+
+    let mut ont = oxidowl::ontology::Ontology::new();
+    ont.add_axiom(df.sub_class_of(a.clone(), df.some_values_from(r, c.clone())));
+    ont.add_axiom(df.sub_class_of(c, d.clone()));
+    ont.add_axiom(df.sub_class_of(d, df.owl_nothing()));
+    ont.add_axiom(df.class_assertion(a, i));
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont).expect("hyper check");
+    assert!(
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "hyper must answer Unsatisfiable for the witness chain; got {hyper:?}"
+    );
+    assert!(
+        !is_consistent(ont),
+        "A ⊑ ∃R.C, C ⊑ D, D ⊑ ⊥ with A(i) is inconsistent: the Generated witness \
+         must chase its named superclass chain"
+    );
+}
+
+/// Deeper witness chain (two chased hops on the `Generated` node):
+/// `A ⊑ ∃R.C`, `C ⊑ D`, `D ⊑ E`, `E ⊑ ⊥`, `A(i)`.
+#[test]
+fn witness_chain_two_hops_to_bottom_is_inconsistent() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let c = df.class_ce("http://ex.org/C");
+    let d = df.class_ce("http://ex.org/D");
+    let e = df.class_ce("http://ex.org/E");
+    let r = df.obj_prop("http://ex.org/R");
+    let i = df.named("http://ex.org/i");
+
+    let mut ont = oxidowl::ontology::Ontology::new();
+    ont.add_axiom(df.sub_class_of(a.clone(), df.some_values_from(r, c.clone())));
+    ont.add_axiom(df.sub_class_of(c, d.clone()));
+    ont.add_axiom(df.sub_class_of(d, e.clone()));
+    ont.add_axiom(df.sub_class_of(e, df.owl_nothing()));
+    ont.add_axiom(df.class_assertion(a, i));
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont).expect("hyper check");
+    assert!(
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "hyper must answer Unsatisfiable for the deep witness chain; got {hyper:?}"
+    );
+    assert!(
+        !is_consistent(ont),
+        "A ⊑ ∃R.C, C ⊑ D, D ⊑ E, E ⊑ ⊥ with A(i) is inconsistent"
+    );
+}
+
+/// Phase-3 cycle regression: `A ≡ ∃R.A`, `A(a)` must terminate and stay
+/// consistent. The drain sees `A → ∃R.A` (legacy) and `∃R.A → A`
+/// (expression), and the label-set visited guard stops the cycle.
+#[test]
+fn cyclic_existential_equivalence_terminates_consistent() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let r = df.obj_prop("http://ex.org/R");
+    let i = df.named("http://ex.org/i");
+
+    let mut ont = oxidowl::ontology::Ontology::new();
+    ont.add_axiom(df.equivalent_classes(vec![a.clone(), df.some_values_from(r, a.clone())]));
+    ont.add_axiom(df.class_assertion(a, i));
+    df.auto_declare(&mut ont);
+
+    assert!(
+        is_consistent(ont),
+        "A ≡ ∃R.A with A(a) must terminate and stay consistent"
+    );
 }

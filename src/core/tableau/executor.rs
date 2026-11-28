@@ -4538,6 +4538,18 @@ impl TableauExecutor {
                 tableau.statistics.increment_clashes();
             }
 
+            // Bottom clash: `⊥` denotes the empty set, so *any* non-Root node
+            // labelled owl:Nothing (or ¬owl:Thing) is a clash. E20/E26: the
+            // widened named-unfold gate can chase a chain to `⊥` on a
+            // `Generated` existential witness, which is exactly as impossible
+            // as on a nominal. Root stays exempt (§12.3.3 / R8).
+            let has_bottom = node.concepts.iter().any(|c| match c {
+                ConceptLabel::Atomic(name) => name == "http://www.w3.org/2002/07/owl#Nothing",
+                ConceptLabel::NegatedAtomic(name) => name == "http://www.w3.org/2002/07/owl#Thing",
+                ConceptLabel::Complex(expr) => Self::is_bottom_concept(expr),
+                _ => false,
+            });
+
             // Nominal clashes: a node labelled `{a}` that is also required to be in
             // owl:Nothing (bottom), or that is required to be in `¬{a}`, is a clash.
             // This detects `{a} ⊑ owl:Nothing` and `{a} ⊑ ¬{a}` style inconsistencies.
@@ -4549,16 +4561,24 @@ impl TableauExecutor {
                     _ => None,
                 })
                 .collect();
+            if has_bottom && nominal_names.is_empty() {
+                let clash = Clash {
+                    clash_type: ClashType::Concept {
+                        concept: "owl:Nothing".to_string(),
+                        node: i,
+                    },
+                    nodes: vec![i],
+                    dependencies: Arc::new(DependencySet::new()),
+                    explanation: format!(
+                        "Node {i} is a Generated/Individual node subsumed by owl:Nothing"
+                    ),
+                };
+                tableau.clash_detector.add_clash(clash);
+                tableau.statistics.increment_clashes();
+                log::warn!("Bottom clash at node {i}: node is subsumed by owl:Nothing");
+            }
             if !nominal_names.is_empty() {
                 // 1) Bottom on a nominal node: `{a}` and owl:Nothing / ¬owl:Thing.
-                let has_bottom = node.concepts.iter().any(|c| match c {
-                    ConceptLabel::Atomic(name) => name == "http://www.w3.org/2002/07/owl#Nothing",
-                    ConceptLabel::NegatedAtomic(name) => {
-                        name == "http://www.w3.org/2002/07/owl#Thing"
-                    }
-                    ConceptLabel::Complex(expr) => Self::is_bottom_concept(expr),
-                    _ => false,
-                });
                 if has_bottom {
                     let clash = Clash {
                         clash_type: ClashType::Nominal {

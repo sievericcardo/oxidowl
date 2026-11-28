@@ -16,7 +16,7 @@
 //! logically correct verdict where it can.
 mod helpers;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use helpers::df::DF;
 #[cfg(debug_assertions)]
@@ -26,10 +26,10 @@ use oxidowl::{
     config::ReasonerConfig,
     core::{
         reasoner::Reasoner,
-        tableau::hyper::{HyperResult, HyperTableauEngine},
+        tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine},
     },
     dl_clauses::DLClauseGenerator,
-    ontology::Ontology,
+    ontology::{ClassExpression, Ontology},
 };
 
 const EX: &str = "http://ex.org/";
@@ -347,16 +347,14 @@ fn disjoint_union_membership_clash_is_inconsistent() -> Result<()> {
 }
 
 /// Case 6: disjunction combined with a `≤1` cardinality restriction and two
-/// distinct role successors. Both constructs are outside the implemented
-/// fragment, so the hyper engine must return `Unknown`; the traditional
-/// fallback reports the logically correct verdict (inconsistent).
+/// distinct role successors. Both constructs are decided now: whichever union
+/// branch is chosen, the E22 fixpoint check sees the provable `neq` pair and
+/// clashes, so both engines answer inconsistent.
 #[test]
 fn disjunction_combined_with_max_cardinality_restriction() -> Result<()> {
     let ont = fixture_disjunction_plus_max_cardinality();
     report_disjunction(&ont, "case6")?;
-    // Cardinality expansion is deliberately unimplemented (E22); the
-    // soundness-first fallback is the contract.
-    assert_unknown_contract(&ont, false, "case6_disjunction_plus_max_cardinality")
+    assert_parity(&ont, false, "case6_disjunction_plus_max_cardinality")
 }
 
 /// Case 7 (requirement 9): cyclic disjunctive TBox with an open branch. Union
@@ -369,11 +367,12 @@ fn cyclic_disjunctive_tbox_with_open_branch_terminates() -> Result<()> {
     assert_parity(&ont, true, "case7_cyclic_disjunctive_open")
 }
 
-/// Fixtures whose TBox uses a construct the hyper engine deliberately declines
-/// (`≤n`/`≥n` cardinality): the contract is `Unknown` until cardinality
-/// expansion is implemented.
-fn outside_implemented_fragment(label: &str) -> bool {
-    matches!(label, "case6_disjunction_plus_max_cardinality")
+/// Fixtures whose TBox still uses a construct the hyper engine declines. The
+/// `≤1` cardinality fixtures moved out of this set with the E22 bounded
+/// increment; the equality-disjunction case (`≤1` without a provable `neq`)
+/// and `≤n` for n ≥ 2 remain.
+fn outside_implemented_fragment(_label: &str) -> bool {
+    false
 }
 
 /// Case 8: fragment split — fixtures the engine decides must never produce
@@ -515,10 +514,9 @@ fn nested_backtracking_three_way_outer_open() -> Result<()> {
 }
 
 /// Cardinality only (no disjunction): `A ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`,
-/// `DifferentIndividuals(x y)`, `A(a)` → logically inconsistent. Cardinality
-/// expansion is deliberately unimplemented (E22), so the hyper engine must
-/// return `Unknown`; the traditional fallback reports inconsistent. Isolates
-/// case 6.
+/// `DifferentIndividuals(x y)`, `A(a)` → logically inconsistent. The E22
+/// bounded increment decides `≤1` at the fixpoint because the two successors
+/// carry a provable `neq`; the traditional engine agrees.
 #[test]
 fn max_cardinality_two_distinct_successors_is_inconsistent() -> Result<()> {
     let df = DF::new();
@@ -536,8 +534,7 @@ fn max_cardinality_two_distinct_successors_is_inconsistent() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
     report_disjunction(&ont, "probe_cardinality_only")?;
-    // Cardinality expansion is deliberately unimplemented (E22).
-    assert_unknown_contract(&ont, false, "probe_cardinality_only_max1")
+    assert_parity(&ont, false, "probe_cardinality_only_max1")
 }
 
 /// E20 soundness spot-check through the public `Reasoner` surface for
@@ -963,35 +960,6 @@ fn fixture_probe5_ground_union_three_op_two_bottom() -> Ontology {
     ont
 }
 
-/// Hyper must decline with a non-empty, actionable `Unknown` reason; the
-/// traditional verdict is **reported only** because it is known to be wrong
-/// on this shape (E23) — it is never asserted as correct.
-fn assert_unknown_report_traditional(ont: &Ontology, logical: bool, label: &str) -> Result<()> {
-    let hyper = hyper_verdict(ont)?;
-    let traditional = traditional_verdict(ont)?;
-    println!(
-        "[{label}] hyper={} traditional={} logical_expectation={} (traditional reported, not asserted)",
-        hyper.label(),
-        traditional,
-        if logical {
-            "consistent"
-        } else {
-            "inconsistent"
-        },
-    );
-    match &hyper {
-        Verdict::Unknown(reason) => assert!(
-            !reason.trim().is_empty(),
-            "[{label}] Unknown reason must be non-empty and actionable"
-        ),
-        other => panic!(
-            "[{label}] expected Unknown (ungrounded disjunctive clause), got {}",
-            other.label()
-        ),
-    }
-    Ok(())
-}
-
 /// B1/B1b: the clash on the `owl:Nothing` disjunct must survive two failing
 /// branches. Decided → hyper must be inconsistent, traditional must agree.
 #[test]
@@ -1148,14 +1116,14 @@ fn probe3_wide_deep_open_branch_after_eight_failures() -> Result<()> {
     Ok(())
 }
 
-/// Probe 4: `≤1 R.C` in a **non-disjunctive Horn** ontology → hyper must
-/// decline via the cardinality fragment guard (E22) with a non-empty `Unknown`
-/// reason; traditional must decide (logically inconsistent) — both reported.
+/// Probe 4: `≤1 R.C` in a **non-disjunctive Horn** ontology — the E22
+/// fixpoint check sees two `C`-successors with a provable `neq` and decides
+/// inconsistent; the traditional engine agrees.
 #[test]
-fn probe4_cardinality_horn_is_declined_and_traditional_decides() -> Result<()> {
+fn probe4_cardinality_horn_decides_inconsistent() -> Result<()> {
     let ont = fixture_probe4_cardinality_horn();
     report_disjunction(&ont, "probe4_cardinality")?;
-    assert_unknown_contract(&ont, false, "probe4_cardinality_horn")
+    assert_parity(&ont, false, "probe4_cardinality_horn")
 }
 
 /// Probe 5a: ground disjunctive ABox fact, 2 operands —
@@ -1197,9 +1165,9 @@ fn probe5c_ground_union_fact_three_op_two_bottom_is_consistent() -> Result<()> {
 /// Logically **inconsistent** (the `R`-witness must be in `C1` or `C2`, both
 /// empty), but the union label only exists on an anonymous existential
 /// witness. The engine cannot name that node, so it must default-deny with
-/// `Unknown` — never silently ignore the label and answer `Satisfiable`. The
-/// traditional engine is known-wrong on this shape (E21 residual): its verdict
-/// is reported, not asserted.
+/// `Unknown` — never silently ignore the label and answer `Satisfiable`. E26's
+/// gate widening (plus the non-Root bottom clash) fixed the traditional
+/// fallback on this shape, so its `inconsistent` verdict is now asserted too.
 fn fixture_union_inside_existential_filler() -> Ontology {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
@@ -1224,7 +1192,7 @@ fn fixture_union_inside_existential_filler() -> Ontology {
 fn union_inside_existential_filler_is_unknown_not_satisfiable() -> Result<()> {
     let ont = fixture_union_inside_existential_filler();
     report_disjunction(&ont, "probe8_witness_union")?;
-    assert_unknown_report_traditional(&ont, false, "union_inside_existential_filler")
+    assert_unknown_contract(&ont, false, "union_inside_existential_filler")
 }
 
 // ══ FINAL QA wave — union-label branching (independent verification) ══════
@@ -1273,7 +1241,8 @@ fn fixture_qa_req4_binary_union_one_bottom() -> Ontology {
 /// Req 8: `A ⊑ ∃R.(C1 ⊔ C2)`, `C1`/`C2` ⊑ owl:Nothing, `A(i)` — logically
 /// inconsistent, but the union label only ever exists on the anonymous
 /// existential witness → hyper must default-deny with `Unknown` (never
-/// `Satisfiable`); traditional reported only (known wrong).
+/// `Satisfiable`); E26 makes the traditional fallback decide `inconsistent`,
+/// asserted alongside.
 fn fixture_qa_req8_existential_filler_union() -> Ontology {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
@@ -1533,7 +1502,7 @@ fn fixture_qa_probe_deep_clause_then_union() -> Ontology {
     let e1 = df.class_ce(format!("{EX}E1"));
     let e2 = df.class_ce(format!("{EX}E2"));
     let i = df.named(format!("{EX}i"));
-    let mut axioms = vec![
+    let axioms = vec![
         df.sub_class_of(a.clone(), df.union_of(ds.clone())),
         df.class_assertion(a, i),
         df.sub_class_of(ds[1].clone(), df.owl_nothing()),
@@ -1633,7 +1602,7 @@ fn scout_final_qa_fixtures() -> Result<()> {
         (
             "probeD_union_plus_cardinality",
             fixture_qa_probe_union_plus_cardinality(),
-            "inconsistent-logical-Unknown-expected",
+            "inconsistent",
         ),
         (
             "probeE_merged_node_closed",
@@ -1758,7 +1727,7 @@ fn qa_req7_nested_binary_backtracking_is_inconsistent() -> Result<()> {
 fn qa_req8_existential_filler_union_is_unknown() -> Result<()> {
     let ont = fixture_qa_req8_existential_filler_union();
     report_disjunction(&ont, "qa_req8")?;
-    assert_unknown_report_traditional(&ont, false, "qa_req8_existential_filler_union")
+    assert_unknown_contract(&ont, false, "qa_req8_existential_filler_union")
 }
 
 /// Req 9: cyclic disjunctive TBox `A ⊑ B ⊔ C`, `B ⊑ A`, `C ⊑ A`, `A(i)` →
@@ -1844,15 +1813,14 @@ fn qa_probe3_conjunctive_disjunct_is_inconsistent() -> Result<()> {
     assert_parity(&ont, false, "qa_probe3_conjunctive_disjunct")
 }
 
-/// §2 probe 4: binary union + `≤1` cardinality on the same ontology → the
-/// cardinality guard (E22) must win: hyper returns `Unknown` with a non-empty
-/// reason (never a union-only verdict); traditional decides the logical
-/// verdict (inconsistent) and is asserted as the fallback.
+/// §2 probe 4: binary union + `≤1` cardinality on the same ontology → both
+/// constructs are decided; every union branch hits the E22 `≤1` fixpoint
+/// violation (provable `neq`), so both engines answer inconsistent.
 #[test]
-fn qa_probe4_union_plus_cardinality_is_unknown() -> Result<()> {
+fn qa_probe4_union_plus_cardinality_decides_inconsistent() -> Result<()> {
     let ont = fixture_qa_probe_union_plus_cardinality();
     report_disjunction(&ont, "qa_probeD")?;
-    assert_unknown_contract(&ont, false, "qa_probe4_union_plus_cardinality")
+    assert_parity(&ont, false, "qa_probe4_union_plus_cardinality")
 }
 
 /// §2 probe 5: union label on a **merged node** (`SameIndividual(a b)`) —
@@ -2449,13 +2417,13 @@ fn e23_four_operand_union_subclass_decides_all_variants() -> Result<()> {
     assert_parity(&one_empty, false, "e23_four_operand_one_empty")
 }
 
-/// Fragment contract for a **complex** operand: the per-disjunct rewrite
-/// requires every operand to be a named class, so
-/// `(B ⊔ C ⊔ ∃R.C) ⊑ E` must keep the declinable ungrounded shape and the
-/// hyper engine must answer `Unknown`. The traditional verdict is reported
-/// only (known-wrong oracle on this shape).
+/// Complex-operand ternary union in subclass position:
+/// `(B ⊔ C ⊔ ∃R.C) ⊑ E`, `B(a)`, `¬E(a)` — logically **inconsistent**.
+/// E26 registers one rule per disjunct (mixed operands included), so the
+/// traditional engine now decides it; the hyper engine decides it too (the
+/// named disjunct `B ⊑ E` is seeded and clashes with `¬E`).
 #[test]
-fn e23_complex_operand_ternary_union_is_fragment_declined() -> Result<()> {
+fn e23_complex_operand_ternary_union_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let b = df.class_ce(format!("{EX}B"));
     let c = df.class_ce(format!("{EX}C"));
@@ -2472,18 +2440,15 @@ fn e23_complex_operand_ternary_union_is_fragment_declined() -> Result<()> {
         df.class_assertion(df.complement_of(e), a),
     ]);
     df.auto_declare(&mut ont);
-    assert_unknown_report_traditional(&ont, false, "e23_complex_operand_ternary")
+    assert_parity(&ont, false, "e23_complex_operand_ternary")
 }
 
-/// Fragment contract for the **binary** complex-operand shape
-/// `(B ⊔ ∃R.C) ⊑ E` with `B(a)`, `¬E(a)`. The brief expects a fragment
-/// decline (`Unknown`); the shape actually falls through to a body-position
-/// union pseudo-atom the matcher evaluates per disjunct, so hyper **decides**
-/// `inconsistent` (sound — the brief's `Unknown` expectation is not met, which
-/// is reported as a contract deviation, not a defect). The traditional verdict
-/// is reported only: it answers `consistent`, which is wrong here.
+/// Complex-operand binary union in subclass position:
+/// `(B ⊔ ∃R.C) ⊑ E` with `B(a)`, `¬E(a)` — logically inconsistent. E26
+/// registers both `B → E` (legacy map) and `∃R.C → E` (expression index); the
+/// traditional engine used to answer `consistent`.
 #[test]
-fn e23_complex_operand_binary_union_fragment_contract_reported() -> Result<()> {
+fn e23_complex_operand_binary_union_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let b = df.class_ce(format!("{EX}B"));
     let e = df.class_ce(format!("{EX}E"));
@@ -2499,16 +2464,7 @@ fn e23_complex_operand_binary_union_fragment_contract_reported() -> Result<()> {
         df.class_assertion(df.complement_of(e), a),
     ]);
     df.auto_declare(&mut ont);
-    let hyper = report_e23_row(&ont, false, "e23_complex_operand_binary")?;
-    // Soundness floor regardless of the fragment contract: the hyper engine
-    // must never answer `consistent` on this logically inconsistent fixture.
-    assert_eq!(
-        hyper,
-        Verdict::Inconsistent,
-        "[e23_complex_operand_binary] hyper must not answer consistent on an \
-         inconsistent ontology (expected Unknown per the brief, observed a sound decision)"
-    );
-    Ok(())
+    assert_parity(&ont, false, "e23_complex_operand_binary")
 }
 
 /// Binary union in subclass position with the **second** disjunct asserted:
@@ -2648,6 +2604,177 @@ fn e23_per_disjunct_rules_do_not_over_derive() -> Result<()> {
     Ok(())
 }
 
+/// E26 Phase 1 — complex-antecedent `SubClassOf`: `∃R.C ⊑ D`, `D ⊑ ⊥`,
+/// `ClassAssertion(∃R.C, a)` is **inconsistent** (both engines). The asserted
+/// complex label must itself start the drain; the traditional engine used to
+/// keep it in the expression index unconsulted.
+#[test]
+fn e23_complex_antecedent_subclass_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let some = df.some_values_from(r, c);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(some.clone(), d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(some, a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, false, "e23_complex_antecedent_subclass")
+}
+
+/// E26 Phase 1 — a complex label seeded by the *named* walk must also fire:
+/// `B ⊑ ∃R.C`, `(B ⊔ ∃R.C) ⊑ E`, `B(a)`, `¬E(a)` is **inconsistent**.
+/// `B(a)` seeds `∃R.C` through the legacy walk; the drain then applies
+/// `∃R.C → E`.
+#[test]
+fn e23_complex_disjunct_derived_by_expansion_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let some = df.some_values_from(r, c);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(b.clone(), some.clone()),
+        df.sub_class_of(df.union_of(vec![b.clone(), some]), e.clone()),
+        df.class_assertion(b, a.clone()),
+        df.class_assertion(df.complement_of(e), a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, false, "e23_complex_disjunct_from_walk")
+}
+
+/// E26 Phase 1 — complex antecedent on a `Generated` witness:
+/// `A ⊑ ∃R.(∃R.C)`, `∃R.C ⊑ D`, `D ⊑ ⊥`, `A(i)` is **inconsistent**. The
+/// filler `∃R.C` lands on the anonymous successor; the drain fires there
+/// (Root-gated, not Nominal-gated).
+#[test]
+fn e23_complex_antecedent_on_generated_witness_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let inner = df.some_values_from(r.clone(), c);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.some_values_from(r, inner.clone())),
+        df.sub_class_of(inner, d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, false, "e23_complex_antecedent_on_witness")
+}
+
+/// E26 Phase 1 — `A ≡ ∃R.C` fires in **both** directions:
+/// (a) `A(a)` plus `¬∃R.C(a)` → inconsistent (`A → ∃R.C`);
+/// (b) `∃R.C(a)` plus `¬A(a)` → inconsistent (`∃R.C → A`).
+#[test]
+fn e23_equivalence_complex_member_both_directions() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let some = df.some_values_from(r, c);
+
+    let mut forward = df.build_ontology(vec![
+        df.equivalent_classes(vec![a_cls.clone(), some.clone()]),
+        df.class_assertion(a_cls.clone(), i.clone()),
+        df.class_assertion(df.complement_of(some.clone()), i.clone()),
+    ]);
+    df.auto_declare(&mut forward);
+    assert_parity(&forward, false, "e23_equiv_complex_forward")?;
+
+    let mut reverse = df.build_ontology(vec![
+        df.equivalent_classes(vec![a_cls.clone(), some.clone()]),
+        df.class_assertion(some, i.clone()),
+        df.class_assertion(df.complement_of(a_cls), i),
+    ]);
+    df.auto_declare(&mut reverse);
+    assert_parity(&reverse, false, "e23_equiv_complex_reverse")
+}
+
+/// E26 over-derivation mirror (complex disjunct): `B ⊑ E`,
+/// `(B ⊔ ∃R.C) ⊑ F`, `E ⊑ ⊥`, `C(a)` — logically **consistent**. The complex
+/// disjunct `∃R.C` must only fire `F` when an `∃R.C` label is actually
+/// present; there is no `B`-successor, so nothing derives `E` or `⊥`.
+#[test]
+fn e23_complex_disjunct_does_not_over_derive() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(b.clone(), e.clone()),
+        df.sub_class_of(
+            df.union_of(vec![b.clone(), df.some_values_from(r, c.clone())]),
+            f,
+        ),
+        df.sub_class_of(e.clone(), df.owl_nothing()),
+        df.class_assertion(c, a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, true, "e23_complex_no_over_derivation")?;
+
+    let onto_ref = df.onto_ref(ont);
+    let factory = TableauReasonerFactory;
+    let api = factory.create_reasoner(&onto_ref, &OWLReasonerConfiguration::default())?;
+    let c_sub_e = df.sub_class_of(df.class_ce(format!("{EX}C")), e);
+    let entailed = api.is_entailed(&c_sub_e)?;
+    println!(
+        "[e23_complex_no_over_derivation] is_entailed(C ⊑ E)={} (must be false)",
+        entailed
+    );
+    assert!(
+        !entailed,
+        "C ⊑ E must not be entailed — the complex disjunct must not broadcast E"
+    );
+    Ok(())
+}
+
+/// Cycle / termination regression: `A ≡ ∃R.A`, `A(a)` — logically
+/// **consistent**; the drain must terminate through the label-set visited
+/// guard (`A → ∃R.A → A`, second visit is a no-op).
+#[test]
+fn e23_complex_equivalence_cycle_terminates_consistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![a_cls.clone(), df.some_values_from(r, a_cls.clone())]),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, true, "e23_complex_equivalence_cycle")
+}
+
+/// Cycle / termination regression: `X ⊑ ∃R.X`, `X(a)` — logically
+/// **consistent** and must terminate (the drain derives `∃R.X` once, then the
+/// SOME rule materialises a witness; no fresh syntax is invented by the drain).
+#[test]
+fn e23_complex_expansion_cycle_terminates_consistent() -> Result<()> {
+    let df = DF::new();
+    let x = df.class_ce(format!("{EX}X"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(x.clone(), df.some_values_from(r, x.clone())),
+        df.class_assertion(x, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, true, "e23_complex_expansion_cycle")
+}
+
 /// Cycle / termination regression: `A ≡ B ⊔ C`, `B ⊑ A`, `C ⊑ A`, `A(a)` —
 /// logically **consistent** and the run must terminate (the equivalence adds
 /// `B ⊑ A` / `C ⊑ A` unfolding rules while the TBox already asserts them).
@@ -2721,4 +2848,1184 @@ fn e23_disjoint_union_coverage_clause_shape_stays_consistent() -> Result<()> {
     report_disjunction(&ont, "e23_coverage_shape")?;
     report_e23_row(&ont, true, "e23_coverage_shape_report")?;
     assert_parity(&ont, true, "e23_disjoint_union_coverage_shape")
+}
+
+// ══ E26 independent QA — verdict matrix (rows 3, 4, 6, 7b, 9) ═════════════
+//
+// Rows 1, 2, 5, 7 and 8 of the E26 verdict matrix are covered by the shipped
+// tests cited in each doc comment below; the rows implemented here are the
+// ones no shipped test asserted yet. Every row reports `hyper` / `traditional`
+// / `logical` and then asserts strict three-way parity.
+
+/// Matrix row 3: `A ≡ B ⊔ ∃R.C`, `B(a)`, `¬A(a)` — logically **inconsistent**.
+/// E26 registers one forward rule per ordered equivalence pair, so the named
+/// disjunct `B → A` lands in the legacy map and `∃R.C → A` in the expression
+/// index; `B(a)` must derive `A(a)` and clash with `¬A(a)` in **both**
+/// engines. (The all-named shape `A ≡ B ⊔ C ⊔ D` is the shipped
+/// `e23_equivalence_with_union_member_is_inconsistent`.)
+#[test]
+fn e26_matrix_equivalence_union_complex_operand_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![
+            a_cls.clone(),
+            df.union_of(vec![b.clone(), df.some_values_from(r, c)]),
+        ]),
+        df.class_assertion(b, i.clone()),
+        df.class_assertion(df.complement_of(a_cls), i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_e23_row(&ont, false, "e26_row3_equiv_union_complex")?;
+    assert_parity(&ont, false, "e26_row3_equiv_union_complex")
+}
+
+/// Matrix row 4: `(∃R.C ⊔ ∃S.D) ⊑ E` — the **all-complex** binary union in
+/// subclass position.
+///
+/// * 4a `A ⊑ ∃R.C`, `A(a)`, `¬E(a)` → **inconsistent**: `a` carries an
+///   R-successor in `C`, so the label `∃R.C` fires the complex disjunct and
+///   derives `E(a)`, which clashes with `¬E(a)`.
+/// * 4b `A(a)`, `¬E(a)` with **no** successor anywhere → **consistent**: no
+///   node ever carries `∃R.C` or `∃S.D`, so the rule must stay silent (the
+///   over-derivation control for 4a).
+#[test]
+fn e26_matrix_existential_union_disjunct_fires_only_with_a_successor() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let i = df.named(format!("{EX}a"));
+    let union = df.union_of(vec![
+        df.some_values_from(r.clone(), c.clone()),
+        df.some_values_from(s, d),
+    ]);
+
+    // 4a — with an R-successor in C.
+    let mut with_successor = df.build_ontology(vec![
+        df.sub_class_of(union.clone(), e.clone()),
+        df.sub_class_of(a_cls.clone(), df.some_values_from(r, c)),
+        df.class_assertion(a_cls.clone(), i.clone()),
+        df.class_assertion(df.complement_of(e.clone()), i.clone()),
+    ]);
+    df.auto_declare(&mut with_successor);
+    report_e23_row(&with_successor, false, "e26_row4a_with_successor")?;
+    assert_parity(
+        &with_successor,
+        false,
+        "e26_row4a_existential_union_with_successor",
+    )?;
+
+    // 4b — no successor anywhere: the control must stay consistent.
+    let mut without_successor = df.build_ontology(vec![
+        df.sub_class_of(union, e.clone()),
+        df.class_assertion(a_cls, i.clone()),
+        df.class_assertion(df.complement_of(e), i),
+    ]);
+    df.auto_declare(&mut without_successor);
+    report_e23_row(&without_successor, true, "e26_row4b_no_successor")?;
+    assert_parity(
+        &without_successor,
+        true,
+        "e26_row4b_existential_union_no_successor",
+    )
+}
+
+/// Matrix row 6 — deeper witness chain with **two existential hops**:
+/// `A ⊑ ∃R.B`, `B ⊑ ∃S.C`, `C ⊑ D`, `D ⊑ ⊥`, `A(i)` → **inconsistent** in both
+/// engines. The first witness `w₁` carries `B`, must open its own `S`-successor
+/// `w₂` carrying `C`, and only there does `C ⊑ D ⊑ ⊥` clash. (The shipped
+/// `witness_chain_two_hops_to_bottom_is_inconsistent` in
+/// `abox_subclass_chain_tests.rs` is two *named* hops on a single witness.)
+#[test]
+fn e26_matrix_two_hop_witness_chain_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.some_values_from(r, b.clone())),
+        df.sub_class_of(b, df.some_values_from(s, c.clone())),
+        df.sub_class_of(c, d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_e23_row(&ont, false, "e26_row6_two_hop_witness")?;
+    assert_parity(&ont, false, "e26_row6_two_hop_witness_chain")
+}
+
+/// Matrix row 9: `A ⊑ B ⊓ ∃R.C`, `B ⊑ ∃S.D`, `D ⊑ ⊥`, `A(a)` →
+/// **inconsistent** in both engines. The conjunction seeds `B` *and* the
+/// complex label `∃R.C` on `a`; `B` then opens a second existential whose
+/// `D`-witness clashes with `D ⊑ ⊥`.
+#[test]
+fn e26_matrix_intersection_then_existential_witness_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.intersection_of(vec![b.clone(), df.some_values_from(r, c)]),
+        ),
+        df.sub_class_of(b, df.some_values_from(s, d.clone())),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, i),
+    ]);
+    df.auto_declare(&mut ont);
+    report_e23_row(&ont, false, "e26_row9_intersection_witness")?;
+    assert_parity(&ont, false, "e26_row9_intersection_then_witness")
+}
+
+/// Matrix row 7b — the entailment half of the over-derivation control:
+/// `(B ⊔ ∃R.C) ⊑ F`, `B ⊑ E`, `E ⊑ ⊥`, `C(a)` (no `B`-successor) is
+/// **consistent**, and neither `C ⊑ F` nor `C ⊑ E` may be entailed. The
+/// shipped `e23_complex_disjunct_does_not_over_derive` pins `C ⊑ E`; this pins
+/// the brief's `is_entailed(C ⊑ F) = false` — `C` is not a member of the
+/// union, so a broadcast per-disjunct rule would derive it.
+#[test]
+fn e26_matrix_over_derivation_control_c_sub_f_not_entailed() -> Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(b.clone(), e.clone()),
+        df.sub_class_of(
+            df.union_of(vec![b, df.some_values_from(r, c.clone())]),
+            f.clone(),
+        ),
+        df.sub_class_of(e.clone(), df.owl_nothing()),
+        df.class_assertion(c.clone(), a),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_parity(&ont, true, "e26_row7b_no_over_derivation_consistent")?;
+
+    let onto_ref = df.onto_ref(ont);
+    let factory = TableauReasonerFactory;
+    let api = factory.create_reasoner(&onto_ref, &OWLReasonerConfiguration::default())?;
+    let c_class = df.class_ce(format!("{EX}C"));
+    let c_sub_f = df.sub_class_of(c_class.clone(), f);
+    let c_sub_e = df.sub_class_of(c_class, e);
+    let entailed_f = api.is_entailed(&c_sub_f)?;
+    let entailed_e = api.is_entailed(&c_sub_e)?;
+    println!(
+        "[e26_row7b] is_entailed(C ⊑ F)={entailed_f} is_entailed(C ⊑ E)={entailed_e} (both must be false)"
+    );
+    assert!(
+        !entailed_f,
+        "C ⊑ F must not be entailed — the complex disjunct ∃R.C must not broadcast F to C"
+    );
+    assert!(
+        !entailed_e,
+        "C ⊑ E must not be entailed — B ⊑ E must not leak onto the union's other operand"
+    );
+    Ok(())
+}
+
+// ══ E26 independent QA — adversarial probes (5a/5b/5c) ════════════════════
+
+/// Fixture for probe 5a: `n` complex labels on one individual plus (optionally)
+/// `n` complex-antecedent rules that all share the **same** discriminator
+/// (`∃R.Ci` — top constructor `SomeValuesFrom`, role `R`). That is the worst
+/// case for the E26 bucket: every label hits one bucket and pays the
+/// structural-equality filter, i.e. the `O(labels × bucket)` term the design
+/// calls "k structural Eq comparisons".
+///
+/// `bottom_at` points one rule's consequent at `owl:Nothing`, which makes the
+/// non-vacuity probe: if the rules were never registered or never fired, that
+/// fixture would answer `consistent`.
+fn e26_pressure_ontology(n: usize, with_rules: bool, bottom_at: Option<usize>) -> Ontology {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut axioms = Vec::new();
+    for index in 0..n {
+        let filler = df.class_ce(format!("{EX}C{index}"));
+        let target = if bottom_at == Some(index) {
+            df.owl_nothing()
+        } else {
+            df.class_ce(format!("{EX}D{index}"))
+        };
+        let some = df.some_values_from(r.clone(), filler);
+        if with_rules {
+            axioms.push(df.sub_class_of(some.clone(), target));
+        }
+        axioms.push(df.class_assertion(some, a.clone()));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Probe 5a — a node carrying **20 labels** with **20 registered complex
+/// rules** must not blow up. Three fixtures are timed: a no-rules control,
+/// the briefed 20×20 shape, and a 80×80 scaling probe (4× the inputs — a
+/// quadratic term would grow ~16×, a cubic term ~64×).
+///
+/// Classification: **informational** (timing), with a generous absolute
+/// sanity bound so a pathological blow-up (the rejected recursive E20 fix
+/// overflowed the stack on this very class of fixture) fails the gate. The
+/// debug-only §12.5 pop tripwire inside `drain_expression_rules` is the
+/// structural guard: it asserts the drain's worklist pops stay closed-world
+/// bounded, so a non-terminating/quadratic re-scan trips an assertion in this
+/// (debug) run.
+#[test]
+fn e26_adversarial_twenty_labels_twenty_complex_rules_no_blowup() -> Result<()> {
+    let control = e26_pressure_ontology(20, false, None);
+    let twenty = e26_pressure_ontology(20, true, None);
+    let eighty = e26_pressure_ontology(80, true, None);
+
+    let time = |ont: &Ontology| -> Result<(bool, std::time::Duration)> {
+        let start = Instant::now();
+        let verdict = traditional_verdict(ont)?;
+        Ok((verdict, start.elapsed()))
+    };
+
+    let (v_control, t_control) = time(&control)?;
+    let (v_twenty, t_twenty) = time(&twenty)?;
+    let (v_eighty, t_eighty) = time(&eighty)?;
+    let ratio = t_eighty.as_secs_f64() / t_twenty.as_secs_f64().max(1e-9);
+    println!(
+        "[e26_20x20] control(20 labels, 0 rules)={v_control} in {t_control:?} | \
+         20x20={v_twenty} in {t_twenty:?} | 80x80={v_eighty} in {t_eighty:?} | \
+         ratio(80/20)={ratio:.2}x (quadratic≈16x, linear≈4x)"
+    );
+
+    assert!(
+        v_control && v_twenty && v_eighty,
+        "every pressure fixture must stay consistent (no spurious clash from the drain)"
+    );
+
+    // Non-vacuity: point the **last** of the 20 rules at `owl:Nothing`. If the
+    // rules were not registered, or the drain never consulted the bucket for
+    // this node, the fixture would answer `consistent`.
+    let bottom = e26_pressure_ontology(20, true, Some(19));
+    let v_bottom = traditional_verdict(&bottom)?;
+    println!("[e26_20x20] last rule ⊑ owl:Nothing → consistent={v_bottom} (must be false)");
+    assert!(
+        !v_bottom,
+        "all 20 complex rules must be registered and fire — the pressure fixture is \
+         otherwise timing a drain that never runs"
+    );
+
+    assert!(
+        t_twenty < std::time::Duration::from_secs(2),
+        "20 labels × 20 complex rules took {t_twenty:?} — that is a blow-up, not a microsecond-scale bucket scan"
+    );
+    assert!(
+        t_eighty < std::time::Duration::from_secs(8),
+        "80 labels × 80 complex rules took {t_eighty:?} — super-linear blow-up suspected (ratio {ratio:.1}x)"
+    );
+    Ok(())
+}
+
+/// Probe 5b — a rule set that forms the chain `C0 ⊑ C1 ⊑ … ⊑ C20` **through
+/// complex antecedents**: every hop `Cₙ → Cₙ₊₁` is spelled `Cₙ ⊑ ∃R.Cₙ₊₁`
+/// (legacy map, seeds the complex label) followed by `∃R.Cₙ₊₁ ⊑ Cₙ₊₁`
+/// (expression index), so the derivation cannot complete without the E26
+/// drain chaining back into the legacy map. `C20 ⊑ ⊥`, `C0(a)` is logically
+/// **inconsistent** and both engines must terminate on it.
+#[test]
+fn e26_adversarial_complex_antecedent_chain_terminates_inconsistent() -> Result<()> {
+    const CHAIN: usize = 20;
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let class = |n: usize| df.class_ce(format!("{EX}C{n}"));
+    let mut axioms = Vec::new();
+    for n in 0..CHAIN {
+        let some = df.some_values_from(r.clone(), class(n + 1));
+        axioms.push(df.sub_class_of(class(n), some.clone()));
+        axioms.push(df.sub_class_of(some, class(n + 1)));
+    }
+    axioms.push(df.sub_class_of(class(CHAIN), df.owl_nothing()));
+    axioms.push(df.class_assertion(class(0), a));
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+
+    let start = Instant::now();
+    let hyper = hyper_verdict(&ont)?;
+    let hyper_elapsed = start.elapsed();
+    let start = Instant::now();
+    let traditional = traditional_verdict(&ont)?;
+    let traditional_elapsed = start.elapsed();
+    println!(
+        "[e26_chain20] hyper={} in {hyper_elapsed:?} traditional={traditional} in {traditional_elapsed:?} (logical=inconsistent)",
+        hyper.label()
+    );
+
+    assert_eq!(
+        hyper,
+        Verdict::Inconsistent,
+        "hyper must decide the 20-hop complex-antecedent chain inconsistent; got {}",
+        hyper.label()
+    );
+    assert!(
+        !traditional,
+        "traditional must decide the 20-hop complex-antecedent chain inconsistent"
+    );
+    assert!(
+        hyper_elapsed < std::time::Duration::from_secs(10)
+            && traditional_elapsed < std::time::Duration::from_secs(10),
+        "the chain must terminate, not wall: hyper {hyper_elapsed:?}, traditional {traditional_elapsed:?}"
+    );
+    Ok(())
+}
+
+/// Probe 5c — a merge **under a checkpoint** on a node that carries
+/// expression-rule-derived labels must undo exactly (E24 trail × E26 drain).
+///
+/// Base shape (shipped `merge_forced_inside_a_choice_point_is_undone_by_
+/// backtrack`): `A ⊑ B1 ⊔ B2`, `B1 ⊑ ∃R.…`, `FunctionalObjectProperty(R)`,
+/// `R(i,j)`, `A(i)` — branch `B1` introduces a witness `w`, the functional
+/// clause merges `w ≡ j` **inside** the branch, and the engine must undo that
+/// merge when it backtracks to `B2`.
+///
+/// Two variants make the *expression-rule-derived* labels load-bearing, so
+/// `checks > 0` cannot be satisfied by a fixture that merely happens to
+/// backtrack — if the drain never derived the label, there is no clash, branch
+/// `B1` is accepted, and the dual-run reports **0** comparisons:
+///
+/// * **target side** — `∃R.C ⊑ Y` + `ClassAssertion(∃R.C, j)`: the merge
+///   target `j` already carries the drain-derived `Y` when the merge happens;
+///   the clash is `DisjointClasses(Y, C)` with `C` arriving from `w`.
+/// * **source side** — `B1 ⊑ ∃R.(C ⊓ ∃S.C)` + `∃S.C ⊑ Z`: the merge source
+///   `w` carries a label the drain derived **inside** the checkpoint; the
+///   clash is `DisjointClasses(Z, D)` with `D` sitting on `j`.
+///
+/// The debug dual-run oracle re-compares the full engine state after every
+/// undo, so `checks > 0` on both variants is the exactness evidence (a label
+/// that survived the undo, or one wrongly removed by it, is a first-difference
+/// failure).
+#[test]
+fn e26_adversarial_merge_under_checkpoint_undoes_expression_labels_exactly() -> Result<()> {
+    /// `A ⊑ B1 ⊔ B2`, `B1 ⊑ ∃R.filler`, `FunctionalObjectProperty(R)`,
+    /// `R(i,j)`, `D(j)`, `A(i)` plus the two E26 additions that name the
+    /// clash partner (`clash`) of the drain-derived label.
+    fn fixture(e26_target: bool, e26_source: bool, clash: ClassExpression) -> Ontology {
+        let df = DF::new();
+        let a_cls = df.class_ce(format!("{EX}A"));
+        let b1 = df.class_ce(format!("{EX}B1"));
+        let b2 = df.class_ce(format!("{EX}B2"));
+        let c = df.class_ce(format!("{EX}C"));
+        let d = df.class_ce(format!("{EX}D"));
+        let y = df.class_ce(format!("{EX}Y"));
+        let z = df.class_ce(format!("{EX}Z"));
+        let r = df.obj_prop(format!("{EX}R"));
+        let s = df.obj_prop(format!("{EX}S"));
+        let i = df.named(format!("{EX}i"));
+        let j = df.named(format!("{EX}j"));
+
+        // `∃R.C` — antecedent of the rule that labels the merge target `j`.
+        let some_rc = df.some_values_from(r.clone(), c.clone());
+        // `C ⊓ ∃S.C` — branch filler so the merge source `w` also carries
+        // `∃S.C` (and therefore the drain-derived `Z`).
+        let branch_filler =
+            df.intersection_of(vec![c.clone(), df.some_values_from(s.clone(), c.clone())]);
+        let filler = if e26_source { branch_filler } else { c.clone() };
+
+        let mut axioms = vec![
+            df.sub_class_of(a_cls.clone(), df.union_of(vec![b1.clone(), b2])),
+            df.sub_class_of(b1, df.some_values_from(r.clone(), filler)),
+            df.functional_object_property(r.clone()),
+            df.object_property_assertion(r, i.clone(), j.clone()),
+            df.class_assertion(d, j.clone()),
+            df.class_assertion(a_cls, i),
+            // The clash partner: only reachable on the **merged** node.
+            df.disjoint_classes(vec![clash, c.clone()]),
+        ];
+        if e26_target {
+            // `j` carries the drain-derived `Y` before the merge.
+            axioms.push(df.sub_class_of(some_rc.clone(), y));
+            axioms.push(df.class_assertion(some_rc, j));
+        }
+        if e26_source {
+            // `w` carries the drain-derived `Z` inside the checkpoint.
+            axioms.push(df.sub_class_of(df.some_values_from(s, c), z));
+        }
+        let mut ont = df.build_ontology(axioms);
+        df.auto_declare(&mut ont);
+        ont
+    }
+
+    let df = DF::new();
+    let y = df.class_ce(format!("{EX}Y"));
+    let z = df.class_ce(format!("{EX}Z"));
+
+    // Variant A — the clash needs `Y`, which only exists if the drain fired on
+    // the merge target `j`.
+    let target = fixture(true, false, y.clone());
+    // Variant B — the clash needs `Z`, which only exists if the drain fired on
+    // the merge source `w` *inside* the branch.
+    let source = fixture(false, true, z.clone());
+    // Negative controls: the same fixtures **without** the complex-antecedent
+    // rule (and without the `∃R.C` assertion that feeds it), so the clash
+    // partner is never derived. They must produce the same Satisfiable verdict
+    // with **zero** dual-run comparisons — otherwise `checks > 0` below would
+    // be satisfiable by an unrelated backtrack and prove nothing about the
+    // drain-derived labels.
+    #[cfg(debug_assertions)]
+    let controls = [
+        ("control_no_Y_rule", fixture(false, false, y)),
+        ("control_no_Z_rule", fixture(false, false, z)),
+    ];
+
+    #[cfg(debug_assertions)]
+    let mut checks_by_variant: Vec<(&str, u64)> = Vec::new();
+    for (label, ont) in [("target_Y", &target), ("source_Z", &source)] {
+        let start = Instant::now();
+        report_e23_row(ont, true, label)?;
+        assert_parity(ont, true, &format!("{label}_consistent"))?;
+        let elapsed = start.elapsed();
+
+        #[cfg(debug_assertions)]
+        {
+            let (result, checks) =
+                dual_run_checks_for_consistency(ont).expect("hyper run under the test bridge");
+            assert!(
+                matches!(result, HyperResult::Satisfiable(_)),
+                "[{label}] expected Satisfiable after the merge undo, got {result:?}"
+            );
+            assert!(
+                checks > 0,
+                "[{label}] the expression-rule-derived label must be load-bearing: if the \
+                 drain had not derived it, branch B1 would be accepted and the dual-run \
+                 would report 0 comparisons (checks = {checks})"
+            );
+            checks_by_variant.push((label, checks));
+            println!("[{label}] dual-run comparisons {checks}");
+        }
+
+        println!("[{label}] both engines decided in {elapsed:?}");
+    }
+
+    #[cfg(debug_assertions)]
+    for (label, ont) in controls {
+        let (result, checks) = dual_run_checks_for_consistency(&ont).expect("hyper run");
+        assert!(
+            matches!(result, HyperResult::Satisfiable(_)),
+            "[{label}] control must stay Satisfiable, got {result:?}"
+        );
+        assert_eq!(
+            checks, 0,
+            "[{label}] control must not backtrack: with the complex-antecedent rule removed \
+             the clash partner is never derived, so branch B1 has to be accepted outright"
+        );
+        println!("[{label}] dual-run comparisons {checks} (expected 0 — non-vacuity control)");
+    }
+
+    #[cfg(debug_assertions)]
+    println!("[e26_5c] dual-run checks per variant: {checks_by_variant:?}");
+    Ok(())
+}
+
+// ── E22 bounded increment: shapes that must STILL decline ──────────────────
+
+/// Fixtures the E22 bounded increment deliberately leaves outside the
+/// fragment (acceptance fixtures 8/9/10). They must answer `Unknown` with a
+/// non-empty reason; the traditional verdict is only reported (it assumes
+/// unique names / does not implement the equality-disjunction case, so it is
+/// not a sound oracle for these).
+const STILL_DECLINED: &[&str] = &[
+    "e22_le_one_without_neq",
+    "e22_le_two",
+    "e22_ge_two_nominal_filler",
+];
+
+/// `A ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`, `A(a)` — excess successors are not
+/// provably distinct (the equality-disjunction case).
+fn fixture_e22_le_one_without_neq() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.object_property_assertion(r.clone(), ind_a.clone(), x),
+        df.object_property_assertion(r, ind_a.clone(), y),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ≤2 R.⊤` with three successors — `≤n` for n ≥ 2 is not implemented.
+fn fixture_e22_le_two() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let mut axioms =
+        vec![df.sub_class_of(a.clone(), df.max_cardinality(2, r.clone(), df.owl_thing()))];
+    for name in ["x", "y", "z"] {
+        axioms.push(df.object_property_assertion(
+            r.clone(),
+            ind_a.clone(),
+            df.named(format!("{EX}{name}")),
+        ));
+    }
+    axioms.push(df.class_assertion(a, ind_a));
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ≥2 R.{a}` — nominal filler is outside the bounded increment.
+fn fixture_e22_ge_two_nominal_filler() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            ClassExpression::ObjectMinCardinality {
+                property: r,
+                cardinality: 2,
+                filler: Box::new(ClassExpression::ObjectOneOf(vec![ind_a.clone()])),
+            },
+        ),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Acceptance fixtures 8/9/10 must remain `Unknown` (never a verdict) with an
+/// actionable reason.
+#[test]
+fn e22_still_declined_shapes_are_unknown() -> Result<()> {
+    let cases = [
+        ("e22_le_one_without_neq", fixture_e22_le_one_without_neq()),
+        ("e22_le_two", fixture_e22_le_two()),
+        (
+            "e22_ge_two_nominal_filler",
+            fixture_e22_ge_two_nominal_filler(),
+        ),
+    ];
+    for (label, ont) in cases {
+        assert!(STILL_DECLINED.contains(&label), "{label} missing from set");
+        report_disjunction(&ont, label)?;
+        let hyper = hyper_verdict(&ont)?;
+        let traditional = traditional_verdict(&ont)?;
+        println!(
+            "[{label}] hyper={} traditional={} (reported, not asserted as oracle)",
+            hyper.label(),
+            traditional
+        );
+        match hyper {
+            Verdict::Unknown(reason) => assert!(
+                !reason.trim().is_empty(),
+                "[{label}] Unknown reason must be non-empty and actionable"
+            ),
+            other => panic!("[{label}] must still decline, got {}", other.label()),
+        }
+    }
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E22 bounded increment — independent QA soundness probes (2026-11-28).
+//
+// Priority: the `≥n` expansion × merge (`FunctionalObjectProperty`) interaction.
+// `expand_min_cardinality` deliberately asserts **no** `neq` when the bound is
+// already met by pre-existing successors (survivors may legally denote the same
+// individual), so a later functionality merge can drop the live count below `n`
+// with no re-expansion (`heads::expand_label` fires once per `(node, predicate)`)
+// and no `≥n` arm in `engine::check_cardinality_constraints`. Every probe below
+// reports hyper + traditional + the logical expectation.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Print one report line and return `(hyper, traditional)` for a probe.
+fn probe_report(ont: &Ontology, label: &str) -> Result<(Verdict, bool)> {
+    let hyper = hyper_verdict(ont)?;
+    let traditional = traditional_verdict(ont)?;
+    println!(
+        "[{label}] hyper={} traditional={}",
+        hyper.label(),
+        traditional
+    );
+    Ok((hyper, traditional))
+}
+
+/// `R`-successors of `from` in a completed hyper snapshot (canonical role
+/// display form is the full IRI, so the `/R` suffix test matches).
+fn probe_role_successors(
+    snap: &oxidowl::core::reasoner::tableau::TableauSnapshot,
+    from: usize,
+) -> Vec<usize> {
+    snap.edges
+        .iter()
+        .filter(|(f, _, role)| {
+            *f == from && (role == "R" || role.ends_with("/R") || role.ends_with("#R"))
+        })
+        .map(|&(_, to, _)| to)
+        .collect()
+}
+
+/// **Probe 1 (priority)** — `FunctionalObjectProperty(R)`, `A ⊑ ≥2 R.C`,
+/// `A(a)`, `R(a,x)`, `C(x)`, `R(a,y)`, `C(y)`.
+///
+/// Functionality forces `x = y`, so `a` can have at most one distinct
+/// `R`-successor while `≥2 R.C` requires two → **logically inconsistent**.
+///
+/// The bounded increment may **not** assert `neq(x, y)`: the two successors
+/// pre-exist and may legally alias (`≥2` could add a compensating witness), so
+/// the functional merge is allowed and drops the live count below the bound.
+/// The fixpoint `≥n` check then declines with `Unknown` — sound, and the
+/// factory falls back to the traditional engine, which decides inconsistent.
+#[test]
+fn e22_probe1_ge_two_with_functionality_declines_unknown() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.functional_object_property(r.clone()),
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.class_assertion(a, ind_a.clone()),
+        df.object_property_assertion(r.clone(), ind_a.clone(), x.clone()),
+        df.class_assertion(c.clone(), x),
+        df.object_property_assertion(r, ind_a.clone(), y.clone()),
+        df.class_assertion(c, y),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe1_ge2_functional")?;
+    assert_eq!(
+        traditional, false,
+        "traditional oracle: functionality + ≥2 R.C is inconsistent"
+    );
+    match &hyper {
+        Verdict::Unknown(reason) => {
+            assert!(
+                !reason.trim().is_empty(),
+                "Unknown reason must be actionable"
+            );
+            assert!(
+                reason.contains("≥n no longer satisfied"),
+                "expected the fixpoint ≥n decline, got {reason}"
+            );
+        }
+        other => panic!(
+            "pre-existing successors may alias, so the merge must decline \
+             (Unknown), never decide: got {}",
+            other.label()
+        ),
+    }
+    Ok(())
+}
+
+/// **Probe 2** — probe 1 without `FunctionalObjectProperty` → consistent
+/// (control: isolates functionality as the clash source).
+#[test]
+fn e22_probe2_ge_two_without_functionality_is_consistent() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.class_assertion(a, ind_a.clone()),
+        df.object_property_assertion(r.clone(), ind_a.clone(), x.clone()),
+        df.class_assertion(c.clone(), x),
+        df.object_property_assertion(r, ind_a.clone(), y.clone()),
+        df.class_assertion(c, y),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe2_ge2_plain")?;
+    assert_eq!(traditional, true, "traditional oracle");
+    assert_eq!(hyper, Verdict::Consistent, "hyper verdict");
+    Ok(())
+}
+
+/// **Probe 3** — `A ⊑ ≥2 R.C`, `A ⊑ ≤1 R.C`, `A(a)` → **inconsistent**
+/// (the `≥2` witnesses carry a provable `neq`, so the `≤1` fixpoint clashes).
+#[test]
+fn e22_probe3_ge_two_with_le_one_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.max_cardinality(1, r, c)),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe3_ge2_le1")?;
+    assert_eq!(traditional, false, "traditional oracle");
+    assert_eq!(hyper, Verdict::Inconsistent, "hyper verdict");
+    Ok(())
+}
+
+/// **Probe 4** — `A ⊑ ≥2 R.C`, `A(a)` → **exactly two** `R`-successors, and
+/// they are pairwise `neq`: asserted twice, once structurally (snapshot count)
+/// and once semantically (a later `≤1 R.⊤` must clash rather than decline).
+#[test]
+fn e22_probe4_ge_two_creates_two_neq_successors() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+
+    // (a) structural: exactly two successors.
+    let mut plain = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.class_assertion(a.clone(), ind_a.clone()),
+    ]);
+    df.auto_declare(&mut plain);
+    let HyperResult::Satisfiable(snap) = hyper_verdict_plain(&plain)? else {
+        panic!("e22_probe4a must be Satisfiable");
+    };
+    let a_node = snap
+        .individual_nodes
+        .get(&format!("{EX}a"))
+        .copied()
+        .expect("a has a node");
+    let successors = probe_role_successors(&snap, a_node);
+    println!("[e22_probe4a] successors={successors:?}");
+    assert_eq!(
+        successors.len(),
+        2,
+        "≥2 must create exactly two R-successors, got {successors:?}"
+    );
+    assert_ne!(
+        successors[0], successors[1],
+        "successors must be distinct nodes"
+    );
+
+    // (b) semantic: `≤1 R.⊤` over the same witnesses must CLASH (which is only
+    // possible if the `≥2` expansion recorded the pairwise `neq`).
+    let mut le_one = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut le_one);
+    let (hyper, traditional) = probe_report(&le_one, "e22_probe4b_ge2_then_le1_top")?;
+    assert_eq!(traditional, false, "traditional oracle");
+    assert_eq!(
+        hyper,
+        Verdict::Inconsistent,
+        "the ≥2 witnesses must be pairwise neq, otherwise ≤1 R.⊤ declines"
+    );
+    Ok(())
+}
+
+/// `HyperResult` helper for the structural half of probe 4.
+fn hyper_verdict_plain(ont: &Ontology) -> Result<HyperResult> {
+    HyperTableauEngine::check_consistency(ont)
+}
+
+/// **Probe 5** — `≥2` satisfied by **pre-existing** successors plus a later
+/// `≤1` on a **different** role `S` whose successors are those very
+/// individuals.
+///
+/// Logically **consistent**: `≤1 S.⊤` forces `x = y`, and `≥2 R.C` is then met
+/// by `x` plus a compensating fresh witness. Pre-existing successors may
+/// legally alias, so distinctness between them is **not** entailed: a
+/// `neq(x, y)` asserted by the `≥2` expansion would make the `≤1 S` fixpoint
+/// clash → wrong `Inconsistent`. The expected outcome is the
+/// equality-disjunction `Unknown` decline. The traditional engine answers
+/// `false` via its unique-name assumption and is reported, not used as an
+/// oracle.
+#[test]
+fn e22_probe5_ge_two_preexisting_plus_le_other_role_has_no_spurious_clash() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let ind_a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.max_cardinality(1, s.clone(), df.owl_thing())),
+        df.class_assertion(a, ind_a.clone()),
+        df.object_property_assertion(r.clone(), ind_a.clone(), x.clone()),
+        df.class_assertion(c.clone(), x.clone()),
+        df.object_property_assertion(r, ind_a.clone(), y.clone()),
+        df.class_assertion(c, y.clone()),
+        df.object_property_assertion(s.clone(), ind_a.clone(), x.clone()),
+        df.object_property_assertion(s, ind_a, y),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe5_ge2_preexisting_le_other_role")?;
+    println!(
+        "[e22_probe5] traditional={traditional} (reported only: unique-name assumption, not the oracle)"
+    );
+    assert_ne!(
+        hyper,
+        Verdict::Inconsistent,
+        "SPURIOUS CLASH: pre-existing successors may legally alias, so no \
+         neq(x, y) is entailed — a later ≤1 on a different role must not clash"
+    );
+    match &hyper {
+        Verdict::Unknown(reason) => assert!(
+            !reason.trim().is_empty(),
+            "the equality-disjunction decline must carry an actionable reason"
+        ),
+        other => panic!(
+            "expected the equality-disjunction Unknown decline, got {}",
+            other.label()
+        ),
+    }
+    Ok(())
+}
+
+/// **Probe 6** — `A ⊑ ≥3 R.C`, `A(a)` → three pairwise-`neq` successors
+/// (snapshot count + a `≤1 R.⊤` clash proving the inequalities).
+#[test]
+fn e22_probe6_ge_three_creates_three_neq_successors() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+
+    let mut plain = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(3, r.clone(), c.clone())),
+        df.class_assertion(a.clone(), ind_a.clone()),
+    ]);
+    df.auto_declare(&mut plain);
+    let HyperResult::Satisfiable(snap) = hyper_verdict_plain(&plain)? else {
+        panic!("e22_probe6a must be Satisfiable");
+    };
+    let a_node = snap
+        .individual_nodes
+        .get(&format!("{EX}a"))
+        .copied()
+        .expect("a has a node");
+    let successors = probe_role_successors(&snap, a_node);
+    println!("[e22_probe6a] successors={successors:?}");
+    assert_eq!(
+        successors.len(),
+        3,
+        "≥3 must create exactly three R-successors, got {successors:?}"
+    );
+
+    let mut le_one = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(3, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut le_one);
+    let (hyper, traditional) = probe_report(&le_one, "e22_probe6b_ge3_then_le1_top")?;
+    assert_eq!(traditional, false, "traditional oracle");
+    assert_eq!(
+        hyper,
+        Verdict::Inconsistent,
+        "the ≥3 witnesses must be pairwise neq"
+    );
+    Ok(())
+}
+
+/// **Probe 7** — `≤1` with two successors: `DifferentIndividuals` →
+/// **inconsistent**; without it → the equality-disjunction **`Unknown`**
+/// decline with a non-empty actionable reason.
+#[test]
+fn e22_probe7_le_one_with_and_without_neq() -> Result<()> {
+    let df = DF::new();
+
+    /// `A ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`, `A(a)` — plus `DifferentIndividuals`
+    /// when `diff`. Built twice so neither call consumes the shared axioms.
+    fn build(df: &DF, diff: bool) -> Ontology {
+        let a = df.class_ce(format!("{EX}A"));
+        let r = df.obj_prop(format!("{EX}R"));
+        let ind_a = df.named(format!("{EX}a"));
+        let x = df.named(format!("{EX}x"));
+        let y = df.named(format!("{EX}y"));
+        let mut axioms = vec![
+            df.sub_class_of(a.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+            df.object_property_assertion(r.clone(), ind_a.clone(), x.clone()),
+            df.object_property_assertion(r, ind_a.clone(), y.clone()),
+            df.class_assertion(a, ind_a),
+        ];
+        if diff {
+            axioms.push(df.different_individuals(vec![x, y]));
+        }
+        let mut ont = df.build_ontology(axioms);
+        df.auto_declare(&mut ont);
+        ont
+    }
+
+    let with_diff = build(&df, true);
+    let (hyper, traditional) = probe_report(&with_diff, "e22_probe7a_le1_with_neq")?;
+    assert_eq!(traditional, false, "traditional oracle");
+    assert_eq!(hyper, Verdict::Inconsistent, "hyper verdict");
+
+    let without_diff = build(&df, false);
+    let (hyper, traditional) = probe_report(&without_diff, "e22_probe7b_le1_without_neq")?;
+    match hyper {
+        Verdict::Unknown(reason) => assert!(
+            !reason.trim().is_empty(),
+            "Unknown reason must be non-empty and actionable"
+        ),
+        other => panic!(
+            "e22_probe7b: expected the equality-disjunction Unknown decline, got {}",
+            other.label()
+        ),
+    }
+    // The traditional engine assumes unique names here; it is reported, not
+    // asserted (documented non-oracle for the equality-disjunction case).
+    println!("[e22_probe7b] traditional={traditional} (reported, not an oracle)");
+    Ok(())
+}
+
+/// **Probe 8** — `A ⊑ ≤0 R.C` with a filler successor → **inconsistent**.
+#[test]
+fn e22_probe8_le_zero_with_successor_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.max_cardinality(0, r.clone(), c.clone())),
+        df.class_assertion(a, ind_a.clone()),
+        df.object_property_assertion(r, ind_a, x.clone()),
+        df.class_assertion(c, x),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe8_le0")?;
+    assert_eq!(traditional, false, "traditional oracle");
+    assert_eq!(hyper, Verdict::Inconsistent, "hyper verdict");
+    Ok(())
+}
+
+/// **Probe 9** — `=1 R.C` → consistent; `=2 R.C` → `Unknown` (n ≥ 2 is
+/// outside the bounded increment, reason must be actionable).
+#[test]
+fn e22_probe9_eq_one_decided_eq_two_declined() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+
+    let mut eq1 = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.exact_cardinality(1, r.clone(), c.clone())),
+        df.class_assertion(a.clone(), ind_a.clone()),
+    ]);
+    df.auto_declare(&mut eq1);
+    let (hyper, traditional) = probe_report(&eq1, "e22_probe9a_eq1")?;
+    assert_eq!(traditional, true, "traditional oracle");
+    assert_eq!(hyper, Verdict::Consistent, "hyper verdict");
+
+    let mut eq2 = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.exact_cardinality(2, r.clone(), c.clone())),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut eq2);
+    let (hyper, traditional) = probe_report(&eq2, "e22_probe9b_eq2")?;
+    match hyper {
+        Verdict::Unknown(reason) => assert!(
+            !reason.trim().is_empty(),
+            "Unknown reason must be non-empty and actionable"
+        ),
+        other => panic!(
+            "e22_probe9b: expected Unknown for =2, got {}",
+            other.label()
+        ),
+    }
+    println!("[e22_probe9b] traditional={traditional} (reported)");
+    Ok(())
+}
+
+/// **Probe 10** — `≥2` inside a disjunct: `A ⊑ B ⊔ (≥2 R.C)`.
+///
+/// Reported, not asserted as an oracle: the verdict is logged together with
+/// the `Unknown` reason (if any) so a decline can be judged *actionable* —
+/// an empty/blank reason or a wrong `Inconsistent` would be a finding.
+#[test]
+fn e22_probe10_ge_two_inside_a_disjunct_is_reported() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b, df.min_cardinality(2, r, c)])),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe10_ge2_in_disjunct")?;
+    match &hyper {
+        Verdict::Unknown(reason) => {
+            assert!(
+                reason.trim().len() >= 10,
+                "a decline must carry an actionable reason, got {reason:?}"
+            );
+            println!("[e22_probe10] declined with: {reason}");
+        }
+        Verdict::Inconsistent => panic!(
+            "e22_probe10: wrong verdict — A ⊑ B ⊔ (≥2 R.C) with A(a) is satisfiable \
+             (take the ≥2 branch)"
+        ),
+        Verdict::Consistent => println!("[e22_probe10] decided consistent"),
+    }
+    println!("[e22_probe10] traditional={traditional} (reported)");
+    Ok(())
+}
+
+/// **Probe 11** — cyclic: `A ⊑ ∃S.A`, `A ⊑ ≥2 R.C`, `A(a)`.
+///
+/// Termination + budget contract (the **blocking carve-out**): the fixture is
+/// logically **consistent**, and blocking means some witness nodes carry the
+/// `≥2R.C` label without being expanded (the labelled successor set is
+/// discharged by the blocker, not per-node). The fixpoint `≥n` re-check may
+/// therefore decline with `Unknown` instead of re-expanding, which is sound
+/// (the factory falls back to the traditional engine, which decides these
+/// shapes correctly). The assertion is: terminate inside the budget, and never
+/// decide the logically consistent fixture `Unsatisfiable`.
+#[test]
+fn e22_probe11_cyclic_ge_two_terminates_within_budget() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let ind_a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.some_values_from(s, a.clone())),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let start = Instant::now();
+    let result = HyperTableauEngine::check_consistency_with(
+        &ont,
+        HyperConfig {
+            max_facts: 20_000,
+            max_activations: 200_000,
+            timeout: Some(Duration::from_secs(10)),
+        },
+    )?;
+    let elapsed = start.elapsed();
+    println!("[e22_probe11] result={result:?} in {elapsed:?}");
+
+    assert!(
+        !matches!(&result, HyperResult::Unknown(reason)
+            if reason.contains("timeout") || reason.contains("budget")),
+        "cyclic cardinality TBox must terminate inside the budget, got {result:?}"
+    );
+
+    match &result {
+        HyperResult::Unsatisfiable => panic!(
+            "e22_probe11: the fixture is logically consistent; a decisive \
+             Unsatisfiable is unsound (blocked witnesses carry the label \
+             unexpanded, they do not make the ontology inconsistent)"
+        ),
+        HyperResult::Unknown(reason) => {
+            assert!(
+                !reason.trim().is_empty(),
+                "a blocking/fixpoint decline must carry an actionable reason"
+            );
+            println!("[e22_probe11] declined (blocking carve-out): {reason}");
+        }
+        HyperResult::Satisfiable(_) => println!("[e22_probe11] decided consistent"),
+    }
+    Ok(())
+}
+
+/// **Probe 12** — merge-under-checkpoint with a `≥n` expansion.
+///
+/// `A ⊑ B1 ⊔ B2`, `B1 ⊑ ≥2 R.C`, `FunctionalObjectProperty(R)`, `R(a, j)`,
+/// `C(j)`, `B1 ⊑ ≤1 R.⊤`, `A(a)`.
+///
+/// Branch `B1`: the `≥2` expansion reuses `j` and creates one fresh witness
+/// `w` with `neq(j, w)` **inside the choice point**; the functional clause then
+/// merges `w ≡ j`, which must clash (forced equality between known-distinct
+/// individuals) and drive a backtrack to the open branch `B2` → consistent.
+/// The debug dual-run oracle re-compares full engine state after every undo,
+/// so `checks > 0` plus the `Satisfiable` verdict is the exactness evidence
+/// for undoing the `≥n` witness + `neq` records.
+#[test]
+#[cfg(debug_assertions)]
+fn e22_probe12_ge_expansion_under_checkpoint_undoes_exactly() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let b2 = df.class_ce(format!("{EX}B2"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind_a = df.named(format!("{EX}a"));
+    let j = df.named(format!("{EX}j"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2])),
+        df.sub_class_of(b1, df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(a.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.functional_object_property(r.clone()),
+        df.object_property_assertion(r.clone(), ind_a.clone(), j.clone()),
+        df.class_assertion(c, j),
+        df.class_assertion(a, ind_a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let (hyper, traditional) = probe_report(&ont, "e22_probe12_ge2_merge_under_checkpoint")?;
+    assert_eq!(
+        traditional, true,
+        "traditional oracle: B2 branch stays open"
+    );
+    assert_eq!(
+        hyper,
+        Verdict::Consistent,
+        "hyper verdict after the backtrack"
+    );
+
+    let (result, checks) =
+        dual_run_checks_for_consistency(&ont).expect("hyper run under the test bridge");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "expected Satisfiable after the merge undo, got {result:?}"
+    );
+    assert!(
+        checks > 0,
+        "the ≥n expansion must happen inside the choice point: if it did not, no \
+         backtrack would occur and the dual-run would report 0 comparisons \
+         (checks = {checks})"
+    );
+    println!("[e22_probe12] dual-run comparisons {checks}");
+    Ok(())
 }
