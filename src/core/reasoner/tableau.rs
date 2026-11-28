@@ -368,12 +368,9 @@ impl TableauFactory {
             Self::warn_hypertableau_delegation();
         }
         log::info!("Creating traditional tableau runner for subsumption checking");
-        // Convert ClassExpression to string for the current tableau builder interface
-        let subclass_str = &format!("{subclass}");
-        let superclass_str = &format!("{superclass}");
-        let tableau =
-            self.tableau_builder
-                .build_for_subsumption(ontology, subclass_str, superclass_str)?;
+        let tableau = self
+            .tableau_builder
+            .build_for_subsumption_typed(ontology, subclass, superclass)?;
         Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
@@ -389,11 +386,9 @@ impl TableauFactory {
             Self::warn_hypertableau_delegation();
         }
         log::info!("Creating traditional tableau runner for satisfiability checking");
-        // Convert ClassExpression to string for the current tableau builder interface
-        let class_str = &format!("{class_expr}");
         let tableau = self
             .tableau_builder
-            .build_for_satisfiability(ontology, class_str)?;
+            .build_for_satisfiability_typed(ontology, class_expr)?;
         Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
@@ -445,6 +440,19 @@ impl TableauFactory {
         let tableau = self
             .tableau_builder
             .build_for_satisfiability(ontology, class_iri)?;
+        Ok(TableauAlgorithmInstance::new(tableau))
+    }
+
+    /// Create a tableau algorithm instance for satisfiability checking from a
+    /// typed class expression (no `Display`/`parse` round-trip).
+    pub fn create_algorithm_for_satisfiability_typed(
+        &self,
+        ontology: &Ontology,
+        class: &ClassExpression,
+    ) -> Result<TableauAlgorithmInstance> {
+        let tableau = self
+            .tableau_builder
+            .build_for_satisfiability_typed(ontology, class)?;
         Ok(TableauAlgorithmInstance::new(tableau))
     }
 

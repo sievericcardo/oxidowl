@@ -35,6 +35,8 @@ use oxidowl::{
     OWLReasoner, OWLReasonerConfiguration, ReasonerFactory, Result, TableauReasonerFactory,
     config::{BlockingStrategy, ReasonerConfig, ReasoningConfig},
     core::reasoner::Reasoner,
+    core::reasoner::tableau::TableauFactory,
+    core::tableau::TableauState,
     ontology::{
         Axiom, ClassExpression, IRI, ImportsDeclaration, Ontology,
         axioms::{AnnotationPropertyDomainAxiom, AnnotationPropertyRangeAxiom, AxiomType},
@@ -784,6 +786,171 @@ fn import_driven_reasoning_over_closure_union() -> Result<()> {
     assert!(
         !r.is_instance_of(&a, &c_cls)?,
         "a:C must NOT be entailed from the main ontology alone (import ignored)"
+    );
+    Ok(())
+}
+
+// ── Structured-probe regression (E29) ────────────────────────────────────────
+//
+// The traditional subsumption/satisfiability probes used to format their
+// negated probe as `and(<sub>, not(<super>))` and hand it to
+// `ConceptLabel::parse`, which only strips a leading `!`. The whole expression
+// collapsed into one atomic name, so:
+//   * every told/transitive/equivalence subsumption probe answered `No`, and
+//   * `C ⊑ owl:Nothing` reported `C` as satisfiable.
+// The probes now attach a `ConceptLabel::Complex` and the conjunction rule
+// decomposes it. These tests pin the *correct* verdicts (not parity with the
+// old degenerate answers).
+
+fn probe_subsumes(
+    factory: &TableauFactory,
+    ontology: &Ontology,
+    sub: &ClassExpression,
+    sup: &ClassExpression,
+) -> bool {
+    let mut runner = factory
+        .create_for_subsumption(ontology, sub, sup)
+        .expect("build subsumption probe");
+    match runner.run().expect("run subsumption probe") {
+        TableauState::Unsatisfiable => true,
+        TableauState::Satisfiable => false,
+        TableauState::Unknown => panic!("subsumption probe declined"),
+    }
+}
+
+fn probe_satisfiable(
+    factory: &TableauFactory,
+    ontology: &Ontology,
+    class: &ClassExpression,
+) -> bool {
+    let mut instance = factory
+        .create_algorithm_for_satisfiability_typed(ontology, class)
+        .expect("build satisfiability probe");
+    instance.run().expect("run satisfiability probe");
+    instance.is_satisfiable()
+}
+
+/// Told, transitive, equivalence and unrelated subsumption probes.
+///
+/// Before the fix every `Yes` row below answered `No` (and the unrelated rows
+/// happened to be right for the wrong reason).
+#[test]
+fn structured_subsumption_probe_answers_told_transitive_equivalence() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), b.clone()),
+        df.sub_class_of(b.clone(), c.clone()),
+        df.equivalent_classes(vec![d.clone(), e.clone()]),
+    ]);
+    df.auto_declare(&mut ontology);
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+
+    let cases = [
+        (&a, &b, true, "told A ⊑ B"),
+        (&a, &c, true, "transitive A ⊑ C"),
+        (&b, &c, true, "told B ⊑ C"),
+        (&d, &e, true, "equivalent D ⊑ E"),
+        (&e, &d, true, "equivalent E ⊑ D"),
+        (&a, &d, false, "unrelated A ⊑ D"),
+        (&a, &f, false, "unrelated A ⊑ F"),
+        (&f, &a, false, "unrelated F ⊑ A"),
+    ];
+    for (sub, sup, expected, label) in cases {
+        let actual = probe_subsumes(&factory, &ontology, sub, sup);
+        assert_eq!(actual, expected, "subsumption probe diverged: {label}");
+    }
+    Ok(())
+}
+
+/// Named and complex unsatisfiable classes must be reported unsatisfiable;
+/// satisfiable controls must stay satisfiable.
+#[test]
+fn structured_satisfiability_probe_detects_unsatisfiable_classes() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let u = df.class_ce(format!("{EX}U"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), b.clone()),
+        // C is unsatisfiable by the bottom rule.
+        df.sub_class_of(c.clone(), df.owl_nothing()),
+        // U is unsatisfiable only through contradictory superclasses
+        // (U ⊑ B, U ⊑ ¬B) — no direct bottom axiom.
+        df.sub_class_of(u.clone(), b.clone()),
+        df.sub_class_of(u.clone(), df.complement_of(b.clone())),
+    ]);
+    df.auto_declare(&mut ontology);
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+
+    // Named C: C ⊑ owl:Nothing.
+    assert!(
+        !probe_satisfiable(&factory, &ontology, &c),
+        "C ⊑ owl:Nothing must report C unsatisfiable"
+    );
+    // U ⊑ B and U ⊑ ¬B, with no bottom axiom: only the contradictory
+    // superclass closure makes U empty.
+    assert!(
+        !probe_satisfiable(&factory, &ontology, &u),
+        "U ⊑ B, U ⊑ ¬B must report U unsatisfiable"
+    );
+    // Named satisfiable class.
+    assert!(
+        probe_satisfiable(&factory, &ontology, &a),
+        "A must remain satisfiable"
+    );
+    assert!(
+        probe_satisfiable(&factory, &ontology, &b),
+        "B must remain satisfiable"
+    );
+    // Complex unsatisfiable expression: B ⊓ ¬B.
+    let contradiction = df.intersection_of(vec![b.clone(), df.complement_of(b.clone())]);
+    assert!(
+        !probe_satisfiable(&factory, &ontology, &contradiction),
+        "B ⊓ ¬B must be unsatisfiable"
+    );
+    // Complex satisfiable expression: A ⊓ ¬C (A has a model outside the
+    // unsatisfiable C).
+    let satisfiable_complex = df.intersection_of(vec![a.clone(), df.complement_of(c.clone())]);
+    assert!(
+        probe_satisfiable(&factory, &ontology, &satisfiable_complex),
+        "A ⊓ ¬C must be satisfiable"
+    );
+    Ok(())
+}
+
+/// The legacy string entry points must still work for the shapes they accept
+/// (bare IRI / `<IRI>` / `not(<IRI>)`) and must reject complex `Display`
+/// round-trips instead of silently treating them as one atomic name.
+#[test]
+fn string_probe_entry_points_accept_simple_iris_only() -> Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let mut ontology = df.build_ontology(vec![df.sub_class_of(c.clone(), df.owl_nothing())]);
+    df.auto_declare(&mut ontology);
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+
+    let iri = format!("{EX}C");
+    let mut instance = factory.create_algorithm_for_satisfiability(&ontology, &iri)?;
+    instance.run()?;
+    assert!(
+        !instance.is_satisfiable(),
+        "legacy string satisfiability probe must see C ⊑ owl:Nothing"
+    );
+
+    // A complex Display form is not parseable by the string seam.
+    let complex = df.intersection_of(vec![c.clone(), df.complement_of(c.clone())]);
+    assert!(
+        factory
+            .create_algorithm_for_satisfiability(&ontology, &format!("{complex}"))
+            .is_err(),
+        "complex Display input must be rejected, not collapsed to an atomic name"
     );
     Ok(())
 }

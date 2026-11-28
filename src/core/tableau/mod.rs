@@ -701,6 +701,62 @@ impl Tableau {
         })
     }
 
+    /// Whether `node` carries a label denoting exactly `expr` (E30).
+    ///
+    /// An ABox/named-unfold label is minted as `Complex(Class(iri))` while the
+    /// hyper heads and synthetic constraints may mint `Atomic(iri)`; both denote
+    /// the same concept, so compare through [`label_antecedent`] instead of the
+    /// `ConceptLabel` variant.
+    fn node_has_expression(node: &TableauNode, expr: &ClassExpression) -> bool {
+        node.concepts.iter().any(|label| {
+            label_antecedent(label).is_some_and(|antecedent| antecedent.as_ref() == expr)
+        })
+    }
+
+    /// Whether the node's label set satisfies `expr` for the purpose of a
+    /// compound (intersection) forward-rule antecedent (E30).
+    ///
+    /// Intersection operands are *conjuncts*: a node carrying `B1` and `E`
+    /// satisfies `B1 ⊓ E` even though it never carries the whole intersection as
+    /// one `Complex` label. `owl:Thing` is satisfied by every node; nested
+    /// intersections recurse. Anything else is an exact label match.
+    fn node_satisfies_expression(node: &TableauNode, expr: &ClassExpression) -> bool {
+        match expr {
+            ClassExpression::Class(class) if class.iri.is_owl_thing() => true,
+            ClassExpression::ObjectIntersectionOf(operands) => operands
+                .iter()
+                .all(|operand| Self::node_satisfies_expression(node, operand)),
+            _ => Self::node_has_expression(node, expr),
+        }
+    }
+
+    /// Consequents of the expression rules whose intersection antecedent is
+    /// satisfied by `node`'s current labels (E30).
+    ///
+    /// The expression index is keyed by the *whole* antecedent, so a rule
+    /// `B1 ⊓ E → Nothing` registered by `add_forward_rule` (§12) could only fire
+    /// when a node carried the single `Complex(B1 ⊓ E)` label. GCIs are enforced
+    /// on any node in the intersection, so all conjuncts must be matched
+    /// individually. Root is excluded by [`Self::drain_expression_rules`].
+    fn satisfied_intersection_consequents(&self, node_id: NodeId) -> Vec<ClassExpression> {
+        let Some(node) = self.nodes.get(node_id) else {
+            return Vec::new();
+        };
+        let Some(entries) = self.expression_rules.get(&RuleDisc::And) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|entry| match &entry.antecedent {
+                ClassExpression::ObjectIntersectionOf(operands) => operands
+                    .iter()
+                    .all(|operand| Self::node_satisfies_expression(node, operand)),
+                _ => false,
+            })
+            .flat_map(|entry| entry.consequents.iter().cloned())
+            .collect()
+    }
+
     /// E26 §12.3.1: iterative forward-chaining drain for `node_id`.
     ///
     /// This is the *only* place the expression index is consulted. It never
@@ -764,6 +820,22 @@ impl Tableau {
             let Some(antecedent) = label_antecedent(&label) else {
                 continue;
             };
+
+            // E30: enforce intersection-antecedent rules against the node's
+            // individual conjunct labels, not only against a single
+            // `Complex(C1 ⊓ … ⊓ Cn)` label. Consequents are inserted through
+            // the non-draining inner helper and pushed onto this worklist so a
+            // named consequent still chases the legacy map below.
+            for consequent in self.satisfied_intersection_consequents(node_id) {
+                if is_cardinality_restriction(&consequent) {
+                    continue;
+                }
+                let consequent_label = ConceptLabel::Complex(Box::new(consequent));
+                if self.add_concept_to_node_inner(node_id, consequent_label.clone(), true)? {
+                    worklist.push_back((consequent_label, true));
+                }
+            }
+
             if let ClassExpression::Class(named) = antecedent.as_ref() {
                 // Entry labels are the legacy walk's designated handler. Named
                 // labels the *drain* derived are chained targets, so apply the
@@ -1836,14 +1908,12 @@ impl Tableau {
 
         // §12.3.2 row 2: the inserted complex label starts the drain, and any
         // complex labels the legacy walk seeded are fed to it *after* the walk.
+        // E30: every genuinely new label is also a drain seed so an intersection
+        // rule can see that its last conjunct just arrived; entry named labels
+        // are skipped by the named branch below but still trigger the compound
+        // (intersection) rule check.
         let mut seeds: Vec<ConceptLabel> = Vec::new();
-        if was_new
-            && matches!(
-                &concept,
-                ConceptLabel::Complex(expr)
-                    if !matches!(expr.as_ref(), ClassExpression::Class(_))
-            )
-        {
+        if was_new {
             seeds.push(concept);
         }
         if let Some(expr) = named_expr {

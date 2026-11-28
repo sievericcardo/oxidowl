@@ -10,6 +10,9 @@ use crate::{
         lock_helpers::read_lock,
         reasoner::{
             statistics::ReasoningStatistics,
+            subsumption_oracle::{
+                DeclinePolicy, ProbeBudget, ProbeStats, ProbeVerdict, SubsumptionOracle,
+            },
             tableau::{TableauAlgorithmInstance, TableauFactory},
         },
         tableau::TableauState,
@@ -21,20 +24,113 @@ use crate::{
     },
 };
 use log::{debug, info};
-use std::collections::HashSet;
-use std::time::Instant;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 /// Service for basic reasoning operations (consistency, satisfiability, subsumption)
 #[derive(Debug)]
 pub struct ReasoningTaskService {
     pub tableau_factory: TableauFactory,
+    /// What to do when the subsumption oracle declines a probe.
+    decline_policy: DeclinePolicy,
+    /// Whether the once-per-service decline warning was already logged.
+    decline_warned: AtomicBool,
+    /// Test-only oracle override for the forced-decline policy tests.
+    #[cfg(test)]
+    oracle_override: Option<Arc<dyn SubsumptionOracle>>,
 }
 
 impl ReasoningTaskService {
     /// Create a new reasoning task service
     #[must_use]
     pub fn new(tableau_factory: TableauFactory) -> Self {
-        Self { tableau_factory }
+        Self {
+            tableau_factory,
+            decline_policy: DeclinePolicy::default(),
+            decline_warned: AtomicBool::new(false),
+            #[cfg(test)]
+            oracle_override: None,
+        }
+    }
+
+    /// Override the oracle with a test double (forced-decline tests).
+    #[cfg(test)]
+    pub(crate) fn set_subsumption_oracle(&mut self, oracle: Arc<dyn SubsumptionOracle>) {
+        self.oracle_override = Some(oracle);
+    }
+
+    /// Select the decline policy (`Fail` is test-only in M3 phase 1).
+    #[cfg(test)]
+    pub(crate) fn set_decline_policy(&mut self, policy: DeclinePolicy) {
+        self.decline_policy = policy;
+    }
+
+    /// The oracle serving this task service.
+    ///
+    /// Production: constructed from the factory, which owns the engine
+    /// predicate (`OXIDOWL_HYPER`). Tests may inject a stub.
+    fn subsumption_oracle(&self) -> Result<Arc<dyn SubsumptionOracle>> {
+        #[cfg(test)]
+        if let Some(oracle) = &self.oracle_override {
+            return Ok(Arc::clone(oracle));
+        }
+        self.tableau_factory
+            .subsumption_oracle(ProbeBudget::default())
+    }
+
+    /// The traditional engine explicitly, for `DeclinePolicy::FallbackToTraditional`.
+    fn traditional_subsumption_oracle(&self) -> Result<Arc<dyn SubsumptionOracle>> {
+        self.tableau_factory
+            .traditional_subsumption_oracle(ProbeBudget::default())
+    }
+
+    /// Map an oracle verdict to a boolean, applying the decline policy.
+    ///
+    /// `Unknown` is never coerced to `Yes`/`No`: `FallbackToTraditional`
+    /// re-asks the identical question on the traditional engine (counting the
+    /// decline), `Fail` propagates an `Err`. A real `Err` from the engine is
+    /// never masked by the fallback.
+    fn resolve_verdict(
+        &self,
+        statistics: &mut ReasoningStatistics,
+        operation: &str,
+        verdict: ProbeVerdict,
+        stats: &mut ProbeStats,
+        reask: impl FnOnce() -> Result<(ProbeVerdict, ProbeStats)>,
+    ) -> Result<bool> {
+        match verdict {
+            ProbeVerdict::Yes => Ok(true),
+            ProbeVerdict::No => Ok(false),
+            ProbeVerdict::Unknown(reason) => match self.decline_policy {
+                DeclinePolicy::FallbackToTraditional => {
+                    statistics.increment_hyper_declines();
+                    if !self.decline_warned.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "Subsumption oracle declined a {operation} probe ({reason}); \
+                             re-asking the traditional engine"
+                        );
+                    }
+                    let (fallback_verdict, fallback_stats) = reask()?;
+                    stats.merge(fallback_stats);
+                    match fallback_verdict {
+                        ProbeVerdict::Yes => Ok(true),
+                        ProbeVerdict::No => Ok(false),
+                        ProbeVerdict::Unknown(reason) => Err(Error::reasoning(format!(
+                            "traditional engine also declined the {operation} probe: {reason}"
+                        ))),
+                    }
+                }
+                DeclinePolicy::Fail => Err(Error::reasoning(format!(
+                    "{operation} probe declined: {reason}"
+                ))),
+            },
+        }
     }
 
     /// Check if the ontology is consistent
@@ -97,8 +193,9 @@ impl ReasoningTaskService {
         }
 
         // Check cache first
-        if let Some(class_expr) = self.parse_class_expression(class_iri)
-            && let Some(cached_result) = cache.get_satisfiability_result(&class_expr)
+        let class_expr = self.parse_class_expression(class_iri);
+        if let Some(expr) = &class_expr
+            && let Some(cached_result) = cache.get_satisfiability_result(expr)
         {
             debug!("Satisfiability result found in cache for: {class_iri}");
             return Ok(cached_result);
@@ -107,16 +204,45 @@ impl ReasoningTaskService {
         let ontology_guard =
             read_lock(ontology, "tasks: reading ontology for satisfiability check")?;
 
-        // Build tableau for satisfiability checking
-        let tableau = self
-            .tableau_factory
-            .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?;
-
-        // Run tableau algorithm
-        let result = self.run_tableau_satisfiability_check(tableau, statistics)?;
+        let result = if let Some(expr) = class_expr
+            .as_ref()
+            // Only the canonical Display form is safe to hand to the oracle:
+            // the legacy path parsed the caller's raw string, and inputs such as
+            // `<IRI>` or a non-owl `…#Thing` would otherwise normalise
+            // differently and change the verdict. Those keep the legacy path.
+            .filter(|expr| format!("{expr}") == class_iri.trim())
+        {
+            let oracle = self.subsumption_oracle()?;
+            let verdict = oracle.satisfiable(&ontology_guard, expr)?;
+            let mut probe_stats = oracle.take_probe_stats();
+            let result = self.resolve_verdict(
+                statistics,
+                "satisfiability",
+                verdict,
+                &mut probe_stats,
+                || {
+                    let traditional = self.traditional_subsumption_oracle()?;
+                    let verdict = traditional.satisfiable(&ontology_guard, expr)?;
+                    Ok((verdict, traditional.take_probe_stats()))
+                },
+            )?;
+            statistics.update_tableau_stats(
+                probe_stats.nodes,
+                probe_stats.backtracks,
+                probe_stats.max_depth,
+            );
+            result
+        } else {
+            // No typed expression for the oracle: preserve the legacy string path
+            // verbatim so unparseable inputs behave exactly as before M3.
+            let tableau = self
+                .tableau_factory
+                .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?;
+            self.run_tableau_satisfiability_check(tableau, statistics)?
+        };
 
         // Cache the result
-        if let Some(class_expr) = self.parse_class_expression(class_iri) {
+        if let Some(class_expr) = class_expr {
             cache.cache_satisfiability_result(class_expr, result);
         }
 
@@ -148,15 +274,20 @@ impl ReasoningTaskService {
 
         let ontology_guard = read_lock(ontology, "tasks: reading ontology for instance check")?;
 
-        // Build tableau for instance checking
-        let tableau = self.tableau_factory.create_for_instance_check(
-            &ontology_guard,
-            individual,
-            class_expr,
-        )?;
-
-        // Run tableau algorithm
-        let result = self.run_tableau_instance_check(tableau, statistics)?;
+        let oracle = self.subsumption_oracle()?;
+        let verdict = oracle.instance_of(&ontology_guard, individual, class_expr)?;
+        let mut probe_stats = oracle.take_probe_stats();
+        let result =
+            self.resolve_verdict(statistics, "instance", verdict, &mut probe_stats, || {
+                let traditional = self.traditional_subsumption_oracle()?;
+                let verdict = traditional.instance_of(&ontology_guard, individual, class_expr)?;
+                Ok((verdict, traditional.take_probe_stats()))
+            })?;
+        statistics.update_tableau_stats(
+            probe_stats.nodes,
+            probe_stats.backtracks,
+            probe_stats.max_depth,
+        );
 
         // Cache the result
         cache.store_instance_result(individual.clone(), class_expr.clone(), result);
@@ -190,12 +321,22 @@ impl ReasoningTaskService {
             "tasks: reading ontology for subsumption expressions check",
         )?;
 
-        // Build the tableau directly from typed class expressions (no string round-trip)
-        let tableau =
-            self.tableau_factory
-                .create_for_subsumption(&ontology_guard, subclass, superclass)?;
-
-        let result = self.run_tableau_subsumption_check(tableau, statistics)?;
+        // The oracle answers over the *unabsorbed* ontology (the caller's `T`),
+        // never an absorbed/rewritten clause set (docs/HYPERTABLEAU.md §14.1.5).
+        let oracle = self.subsumption_oracle()?;
+        let verdict = oracle.subsumes(&ontology_guard, subclass, superclass)?;
+        let mut probe_stats = oracle.take_probe_stats();
+        let result =
+            self.resolve_verdict(statistics, "subsumption", verdict, &mut probe_stats, || {
+                let traditional = self.traditional_subsumption_oracle()?;
+                let verdict = traditional.subsumes(&ontology_guard, subclass, superclass)?;
+                Ok((verdict, traditional.take_probe_stats()))
+            })?;
+        statistics.update_tableau_stats(
+            probe_stats.nodes,
+            probe_stats.backtracks,
+            probe_stats.max_depth,
+        );
 
         // Store in cache
         cache.cache_subsumption_result(subclass.clone(), superclass.clone(), result);
@@ -1340,60 +1481,6 @@ impl ReasoningTaskService {
         match result {
             crate::core::tableau::TableauState::Satisfiable => Ok(true),
             crate::core::tableau::TableauState::Unsatisfiable => Ok(false),
-            crate::core::tableau::TableauState::Unknown => {
-                Err(Error::reasoning("Tableau returned unknown result"))
-            }
-        }
-    }
-
-    /// Run a tableau subsumption check
-    fn run_tableau_subsumption_check(
-        &self,
-        mut tableau: Box<dyn crate::core::reasoner::tableau::TableauRunner>,
-        statistics: &mut ReasoningStatistics,
-    ) -> Result<bool> {
-        debug!("Running tableau subsumption check");
-
-        // For subsumption A ⊑ B, we check if A ⊓ ¬B is unsatisfiable
-        let result = tableau.run()?;
-
-        // Update statistics
-        statistics.update_tableau_stats(
-            tableau.get_node_count() as u64,
-            tableau.get_backtrack_count() as u64,
-            tableau.get_max_depth(),
-        );
-
-        match result {
-            crate::core::tableau::TableauState::Satisfiable => Ok(false), // A ⊓ ¬B is satisfiable, so A ⊄ B
-            crate::core::tableau::TableauState::Unsatisfiable => Ok(true), // A ⊓ ¬B is unsatisfiable, so A ⊑ B
-            crate::core::tableau::TableauState::Unknown => {
-                Err(Error::reasoning("Tableau returned unknown result"))
-            }
-        }
-    }
-
-    /// Run a tableau instance check
-    fn run_tableau_instance_check(
-        &self,
-        mut tableau: Box<dyn crate::core::reasoner::tableau::TableauRunner>,
-        statistics: &mut ReasoningStatistics,
-    ) -> Result<bool> {
-        debug!("Running tableau instance check");
-
-        // For instance checking a ∈ C, we check if {a} ⊓ ¬C is unsatisfiable
-        let result = tableau.run()?;
-
-        // Update statistics
-        statistics.update_tableau_stats(
-            tableau.get_node_count() as u64,
-            tableau.get_backtrack_count() as u64,
-            tableau.get_max_depth(),
-        );
-
-        match result {
-            crate::core::tableau::TableauState::Satisfiable => Ok(false),
-            crate::core::tableau::TableauState::Unsatisfiable => Ok(true),
             crate::core::tableau::TableauState::Unknown => {
                 Err(Error::reasoning("Tableau returned unknown result"))
             }

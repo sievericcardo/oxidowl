@@ -118,6 +118,16 @@ pub struct HyperTableauEngine {
     /// discards a disjunct whose predicate is in this set (conservative
     /// under-approximation; see [`Self::is_provably_unsatisfiable_disjunct`]).
     pub(crate) unsatisfiable_classes: HashSet<String>,
+    /// E25 layer 2 — operand sets of the **explicit grounded disjunctive
+    /// clauses** in the clause set (`head.len() >= 2`, non-empty body, unary
+    /// head atoms), mapped to the class predicate that guards each clause
+    /// (its single unary body atom on the same variable). Such a clause is the
+    /// other, already-branching encoding of a top-level union; when a `⊔` label
+    /// has the same operand set **and the queueing node carries the guard**,
+    /// splitting the label a second time would create a duplicate choice point.
+    /// Built once in [`Self::new`] from the immutable clause set and **never
+    /// mutated**, so it needs no journaling (nothing to restore).
+    pub(crate) covering_disjunctions: HashMap<Vec<String>, HashSet<String>>,
     pub(crate) blocking: Box<dyn BlockingChecker>,
     pub(crate) stats: HyperStats,
     /// `(node, predicate)` pseudo labels already expanded (termination).
@@ -147,6 +157,11 @@ pub struct HyperTableauEngine {
     /// Debug-only count of dual-run comparisons (E24 Phase C instrumentation).
     #[cfg(debug_assertions)]
     pub(crate) debug_dual_run_checks: u64,
+    /// Debug-only monotone count of **choice points created** (E25 layer 2).
+    /// Counts initial `push_branch` pushes only — not the re-push inside
+    /// `backtrack`, which re-applies an alternative of an existing decision.
+    #[cfg(debug_assertions)]
+    pub(crate) debug_choice_points: u64,
     /// Monotone activation count. Unlike `fired`, this is **never** rolled
     /// back by the trail undo, so the activation budget bounds
     /// the whole run — including infinite backtracking that re-fires
@@ -154,6 +169,86 @@ pub struct HyperTableauEngine {
     /// `process_clause` and for every alternative re-applied by `backtrack`.
     pub(crate) total_activations: u64,
     started: Instant,
+}
+
+/// Canonical, order-insensitive operand form used by the E25 layer-2 dedup
+/// index: trimmed predicates, sorted, deduplicated. Union operands are produced
+/// by [`super::support::split_union`] from the label rendering; clause head
+/// predicates come from the same renderer the operands use
+/// (`iri_to_string` / `class_expression_to_simple_string`), so their strings
+/// are directly comparable.
+fn canonical_operand_set<'a>(operands: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut set: Vec<String> = operands
+        .into_iter()
+        .map(|operand| operand.trim().to_string())
+        .collect();
+    set.sort_unstable();
+    set.dedup();
+    set
+}
+
+/// Index of the **grounded, branchable** disjunctive clauses: operand set →
+/// guard predicates.
+///
+/// Admission rule (deliberately conservative — a false negative only loses
+/// dedup, a false positive would drop a real decision):
+///
+/// * `head.len() >= 2` — a disjunction, not a Horn head;
+/// * a **non-empty** body — empty-bodied free-variable disjunctions are
+///   ungrounded and never treated as covering;
+/// * every head atom is unary, non-equality, and shares the body guard's
+///   single argument — so an expansion clause such as
+///   `∃R.C(x) → R(x,y) ∧ C(y)` (head mixes role and class atoms) can never
+///   masquerade as a class-union operand set, and the guard really does ground
+///   this node;
+/// * the body is exactly one positive unary atom — the shape every generated
+///   union disjunction uses (`A(x) → B₁(x) ∨ …`). Multi-atom bodies are not
+///   indexed (their grounding on one node cannot be checked cheaply here).
+///
+/// Recording the guard matters for soundness: an ABox
+/// `ClassAssertion(ObjectUnionOf(B₁ B₂ B₃), a)` label must keep its label path
+/// even when some unrelated axiom emits a `B₁∨B₂∨B₃` clause guarded by a class
+/// `a` does not carry. Suppression therefore requires the guard fact on the
+/// queueing node as well as the operand-set match.
+fn covering_operand_sets(clauses: &[DLClause]) -> HashMap<Vec<String>, HashSet<String>> {
+    let mut index: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
+    for clause in clauses {
+        if clause.head.len() < 2 || clause.body.is_empty() {
+            continue;
+        }
+        let Some(guard) = same_node_guard(clause) else {
+            continue;
+        };
+        let operands =
+            canonical_operand_set(clause.head.iter().map(|atom| atom.predicate.as_str()));
+        index.entry(operands).or_default().insert(guard.to_string());
+    }
+    index
+}
+
+/// The single positive unary body atom of `clause`, when every head atom is
+/// also unary on that same argument (so the clause is grounded on one node).
+fn same_node_guard(clause: &DLClause) -> Option<&str> {
+    let [guard] = clause.body.as_slice() else {
+        return None;
+    };
+    if !guard.is_positive
+        || guard.arguments.len() != 1
+        || guard.arguments[0].is_empty()
+        || matcher::is_equality_atom(guard)
+    {
+        return None;
+    }
+    let argument = &guard.arguments[0];
+    if clause
+        .head
+        .iter()
+        .all(|atom| atom.arguments.len() == 1 && atom.arguments[0] == *argument)
+    {
+        Some(guard.predicate.as_str())
+    } else {
+        None
+    }
 }
 
 impl HyperTableauEngine {
@@ -173,6 +268,10 @@ impl HyperTableauEngine {
         let mut clauses = clause_set.deterministic_clauses.clone();
         clauses.extend(clause_set.disjunctive_clauses.clone());
         let index = ClauseIndex::build(&clauses);
+        // E25 layer 2: index the explicit disjunctive encoding so a union label
+        // covering the same operands is not split twice. See
+        // `covering_operand_sets` for the exact admission rule.
+        let covering_disjunctions = covering_operand_sets(&clauses);
 
         // Soundness-first static fragment guard: if the seeded labels or the
         // clause set mention a class shape the engine does not decide
@@ -189,6 +288,7 @@ impl HyperTableauEngine {
             class_iris,
             ranges,
             unsatisfiable_classes,
+            covering_disjunctions,
             blocking,
             stats: HyperStats::default(),
             expanded: HashSet::new(),
@@ -203,6 +303,8 @@ impl HyperTableauEngine {
             trail: Trail::inactive(),
             #[cfg(debug_assertions)]
             debug_dual_run_checks: 0,
+            #[cfg(debug_assertions)]
+            debug_choice_points: 0,
             clash: None,
             unsupported,
             total_activations: 0,
@@ -471,7 +573,33 @@ impl HyperTableauEngine {
     /// Queue a `⊔` label for the next top-level split (dedup on
     /// `(representative node, predicate)`; queued from `heads::add_class` and
     /// from the seeded-label scan in [`Self::new`]).
+    ///
+    /// **E25 layer 2 — encoding dedup.** An n-ary union (`n >= 3`, or a
+    /// complex-operand union in subclass/equivalence position) is compiled to
+    /// *two* equivalent decisions: a guarded explicit disjunctive clause and a
+    /// `⊔` label. When the clause is present — it has a non-empty body, so it is
+    /// grounded and branchable — the label must not create a second choice
+    /// point. Suppression is a pure read of the construction-time
+    /// [`Self::covering_disjunctions`] index: nothing is queued, so **no
+    /// `PendingUnionQueued` record is written**, and the index itself is
+    /// immutable (built from the static clause set, never mutated), so
+    /// backtracking restores exactly as before. Suppression also requires the
+    /// covering clause's guard class on the same node, so an ABox
+    /// `ClassAssertion(ObjectUnionOf(…))` label (no guard) and a binary union
+    /// (no explicit clause) keep the label path, as do empty-bodied
+    /// disjunctive clauses (never indexed).
     pub(crate) fn queue_union_split(&mut self, node: NodeId, predicate: &str) {
+        if let Some(operands) = super::support::split_union(predicate) {
+            let canonical = canonical_operand_set(operands.iter().map(String::as_str));
+            let node = self.store.rep(node);
+            if let Some(guards) = self.covering_disjunctions.get(&canonical)
+                && guards
+                    .iter()
+                    .any(|guard| self.store.node_has_class(node, guard))
+            {
+                return;
+            }
+        }
         let key = (self.store.rep(node), predicate.to_string());
         if self.pending_union_set.insert(key.clone()) {
             self.pending_unions.push(key.clone());

@@ -42,6 +42,12 @@ pub struct ReasoningStatistics {
     /// Number of consistency answers served from the reasoner's memoised
     /// cache instead of re-running the tableau.
     pub consistency_cache_hits: u64,
+
+    /// Number of probes declined by the subsumption oracle
+    /// (`ProbeVerdict::Unknown`) and re-asked on the traditional engine under
+    /// `DeclinePolicy::FallbackToTraditional`.
+    /// Always zero in M3 phase 1 (the traditional oracle never declines).
+    pub hyper_declines: u64,
 }
 
 impl ReasoningStatistics {
@@ -83,6 +89,12 @@ impl ReasoningStatistics {
         self.subsumption_checks += 1;
     }
 
+    /// Increment the counter of oracle probes that declined and were re-asked
+    /// on the traditional engine.
+    pub fn increment_hyper_declines(&mut self) {
+        self.hyper_declines += 1;
+    }
+
     /// Update cache hit ratio
     pub fn update_cache_hit_ratio(&mut self, ratio: f64) {
         self.cache_hit_ratio = ratio;
@@ -105,6 +117,7 @@ impl ReasoningStatistics {
         self.classification_runs += other.classification_runs;
         self.instance_queries += other.instance_queries;
         self.consistency_cache_hits += other.consistency_cache_hits;
+        self.hyper_declines += other.hyper_declines;
         // Ratios are not additive: take the most recent observation.
         if other.cache_hit_ratio != 0.0 {
             self.cache_hit_ratio = other.cache_hit_ratio;

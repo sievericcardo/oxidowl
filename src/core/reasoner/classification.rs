@@ -2677,3 +2677,125 @@ impl ClassificationService {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod oracle_policy_tests {
+    //! M3 phase 1: a declined probe under `DeclinePolicy::Fail` aborts
+    //! classification *before* either cache is written, so no partial hierarchy
+    //! can ever be served (`docs/HYPERTABLEAU.md` §14.1.4).
+
+    use super::*;
+    use crate::{
+        cache::{CacheConfig, CacheManager},
+        core::reasoner::{
+            subsumption_oracle::{ProbeVerdict, SubsumptionOracle},
+            tableau::TableauFactory,
+            tasks::ReasoningTaskService,
+        },
+        ontology::{
+            Axiom, Class, ClassExpression, IRI, Individual, ObjectProperty,
+            ObjectPropertyExpression, Ontology, SubClassOfAxiom,
+        },
+    };
+    use std::sync::{Arc, RwLock};
+
+    fn class(name: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(name)))
+    }
+
+    /// A `≥2 R.C` superclass is genuinely non-deterministic, and the
+    /// `≥2 R.C ⊑ D` GCI makes `D` a phase-3 candidate for `A` — so the
+    /// `A ⊑ D` probe is the one that must reach the oracle.
+    fn ontology() -> Ontology {
+        let cardinality = ClassExpression::ObjectMinCardinality {
+            cardinality: 2,
+            property: ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                iri: IRI::new("http://example.org/test#R"),
+            }),
+            filler: Box::new(class("http://example.org/test#C")),
+        };
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: class("http://example.org/test#A"),
+            superclass: cardinality.clone(),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 1,
+            subclass: cardinality,
+            superclass: class("http://example.org/test#D"),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 2,
+            subclass: class("http://example.org/test#A"),
+            superclass: class("http://example.org/test#C"),
+            annotations: Vec::new(),
+        }));
+        ontology
+    }
+
+    #[derive(Debug)]
+    struct DecliningOracle;
+
+    impl SubsumptionOracle for DecliningOracle {
+        fn subsumes(
+            &self,
+            _ontology: &Ontology,
+            _subclass: &ClassExpression,
+            _superclass: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn satisfiable(
+            &self,
+            _ontology: &Ontology,
+            _class: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn instance_of(
+            &self,
+            _ontology: &Ontology,
+            _individual: &Individual,
+            _class: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn engine_name(&self) -> &'static str {
+            "declining-stub"
+        }
+    }
+
+    #[test]
+    fn strict_decline_aborts_before_writing_any_cache() {
+        let factory =
+            TableauFactory::new(crate::config::ReasonerConfig::default()).expect("factory");
+        let mut tasks = ReasoningTaskService::new(factory);
+        tasks.set_subsumption_oracle(Arc::new(DecliningOracle));
+        tasks.set_decline_policy(crate::core::reasoner::subsumption_oracle::DeclinePolicy::Fail);
+
+        let mut service = ClassificationService::new(tasks);
+        let ontology = Arc::new(RwLock::new(ontology()));
+        let mut cache = CacheManager::new(CacheConfig::default());
+        let mut statistics = ReasoningStatistics::new();
+
+        let result = service.classify(&ontology, &mut statistics, &mut cache);
+        assert!(
+            result.is_err(),
+            "Fail policy must propagate the declined phase-3 probe"
+        );
+        assert!(
+            service.cached_classification().is_none(),
+            "no partial hierarchy may be published on the service"
+        );
+        assert!(
+            cache.get_classification_result(&ontology).is_none(),
+            "no partial hierarchy may be published in the CacheManager"
+        );
+    }
+}

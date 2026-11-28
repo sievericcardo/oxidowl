@@ -29,7 +29,9 @@ mod helpers;
 use helpers::df::DF;
 use oxidowl::core::tableau::hyper::test_support::Harness;
 #[cfg(debug_assertions)]
-use oxidowl::core::tableau::hyper::test_support::dual_run_checks_for_consistency;
+use oxidowl::core::tableau::hyper::test_support::{
+    choice_points_for_consistency, dual_run_checks_for_consistency,
+};
 use oxidowl::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
 use oxidowl::ontology::Ontology;
 use std::time::{Duration, Instant};
@@ -826,6 +828,190 @@ fn engine_dual_run_compares_on_a_backtracking_fixture() {
         "dual-run did not run: a fixture that backtracks must produce checks > 0"
     );
     println!("engine dual-run checks: {checks}");
+}
+
+// ── 4b. E25 layer 2 — one decision per n-ary union ──────────────────────────
+
+/// E25 layer 2: `A ⊑ B1 ⊔ B2 ⊔ B3` with a **single** individual and an open
+/// `B1` must create exactly **one** choice point.
+///
+/// Before the encoding dedup the union produced two decisions: the guarded
+/// explicit disjunctive clause `A(x) → B1(x) ∨ B2(x) ∨ B3(x)` *and* the
+/// `(B1 ⊔ B2 ⊔ B3)` label split in `process_pending_unions`. Both fired and
+/// the surviving disjunct was applied twice. Now the label split is suppressed
+/// because the explicit clause already covers the same operand set, so
+/// `debug_choice_points == 1` (was 2). `B1` is open and first, so no backtrack
+/// is needed.
+#[cfg(debug_assertions)]
+#[test]
+fn ternary_union_with_open_first_disjunct_creates_one_choice_point() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b1 = df.class_ce("http://ex.org/B1");
+    let b2 = df.class_ce("http://ex.org/B2");
+    let b3 = df.class_ce("http://ex.org/B3");
+    let i = df.named("http://ex.org/i");
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1, b2, b3])),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, choice_points) =
+        choice_points_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "open B1 must be satisfiable, got {result:?}"
+    );
+    assert_eq!(
+        choice_points, 1,
+        "A ⊑ B1 ⊔ B2 ⊔ B3 must cost one decision, not two (clause + label split); \
+         got {choice_points}"
+    );
+}
+
+/// Companion pin for the shapes where the label path is the *only* encoding:
+/// a **binary** union has no explicit disjunctive clause, so it must still
+/// create its one choice point.
+#[cfg(debug_assertions)]
+#[test]
+fn binary_union_still_uses_the_label_path() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b1 = df.class_ce("http://ex.org/B1");
+    let b2 = df.class_ce("http://ex.org/B2");
+    let i = df.named("http://ex.org/i");
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1, b2])),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, choice_points) =
+        choice_points_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "binary union must be satisfiable, got {result:?}"
+    );
+    assert_eq!(
+        choice_points, 1,
+        "a binary union is split only by the label pre-pass; got {choice_points} decisions"
+    );
+}
+
+/// Companion pin for `ClassAssertion(ObjectUnionOf(C1 C2 C3), a)`: a seeded
+/// ground union pseudo-atom has no guarding clause, so the label path must
+/// remain and create one decision.
+#[cfg(debug_assertions)]
+#[test]
+fn abox_union_assertion_still_uses_the_label_path() {
+    let df = DF::new();
+    let c1 = df.class_ce("http://ex.org/C1");
+    let c2 = df.class_ce("http://ex.org/C2");
+    let c3 = df.class_ce("http://ex.org/C3");
+    let a = df.named("http://ex.org/a");
+    let mut ontology =
+        df.build_ontology(vec![df.class_assertion(df.union_of(vec![c1, c2, c3]), a)]);
+    df.auto_declare(&mut ontology);
+
+    let (result, choice_points) =
+        choice_points_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "ground union assertion must be satisfiable, got {result:?}"
+    );
+    assert_eq!(
+        choice_points, 1,
+        "an ABox union label has no covering clause and must still split; got {choice_points}"
+    );
+}
+
+/// Soundness pin for the coverage guard: an **unrelated** axiom with the same
+/// operand set must not suppress the ABox union label.
+///
+/// `ClassAssertion(ObjectUnionOf(C1 C2 C3), a)` plus `A ⊑ C1 ⊔ C2 ⊔ C3` and
+/// `C1/C2/C3 ⊑ ⊥`, with no `A(a)`: `a` must be in some `Ci`, so the ontology is
+/// logically **inconsistent**. The explicit clause is guarded by `A`, which
+/// `a` does not carry, so only the seeded label can decide. A pure
+/// operand-set match would suppress the label and wrongly answer `Satisfiable`.
+#[test]
+fn abox_union_label_is_not_suppressed_by_an_unrelated_guarded_clause() {
+    let df = DF::new();
+    let a_class = df.class_ce("http://ex.org/A");
+    let c1 = df.class_ce("http://ex.org/C1");
+    let c2 = df.class_ce("http://ex.org/C2");
+    let c3 = df.class_ce("http://ex.org/C3");
+    let a = df.named("http://ex.org/a");
+    let mut axioms = vec![
+        df.class_assertion(df.union_of(vec![c1.clone(), c2.clone(), c3.clone()]), a),
+        df.sub_class_of(
+            a_class,
+            df.union_of(vec![c1.clone(), c2.clone(), c3.clone()]),
+        ),
+    ];
+    for c in [c1, c2, c3] {
+        axioms.push(df.sub_class_of(c, df.owl_nothing()));
+    }
+    let mut ontology = df.build_ontology(axioms);
+    df.auto_declare(&mut ontology);
+
+    let result = HyperTableauEngine::check_consistency(&ontology).expect("hyper run");
+    assert!(
+        matches!(result, HyperResult::Unsatisfiable),
+        "the ABox union label must still split (all disjuncts empty → inconsistent), got {}",
+        verdict_label(&result)
+    );
+}
+
+/// E25 backjumping baseline: the `DisjointClasses`-derived conflict case.
+///
+/// `A ⊑ B1 ⊔ B2 ⊔ B3`, `B1 ⊑ C`, `B1 ⊑ D`, `DisjointClasses(C, D)`, `A(i)`:
+/// `B1` is not provably empty (the emptiness needs the GCI/disjointness
+/// inference), so no E25 filter applies. Selecting `B1` derives `C(i)` and
+/// `D(i)`, which clashes, and the engine **must backtrack chronologically** to
+/// `B2`. This is the baseline the deferred backjumping half of E25 has to
+/// improve: the run is satisfiable and the dual-run counter observes the
+/// backtrack.
+#[cfg(debug_assertions)]
+#[test]
+fn disjoint_classes_conflict_still_backtracks_chronologically() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b1 = df.class_ce("http://ex.org/B1");
+    let b2 = df.class_ce("http://ex.org/B2");
+    let b3 = df.class_ce("http://ex.org/B3");
+    let c = df.class_ce("http://ex.org/C");
+    let d = df.class_ce("http://ex.org/D");
+    let i = df.named("http://ex.org/i");
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2, b3])),
+        df.sub_class_of(b1.clone(), c.clone()),
+        df.sub_class_of(b1, d.clone()),
+        df.disjoint_classes(vec![c, d]),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, checks) =
+        dual_run_checks_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "the post-backtrack branch must be satisfiable, got {result:?}"
+    );
+    assert!(
+        checks > 0,
+        "the DisjointClasses-derived conflict must still cost a chronological backtrack \
+         (baseline for backjumping); checks == 0 means the conflict was pruned"
+    );
+
+    let (result, choice_points) =
+        choice_points_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(matches!(result, HyperResult::Satisfiable(_)));
+    assert_eq!(
+        choice_points, 1,
+        "the union itself is one decision even when its first branch later clashes; got \
+         {choice_points}"
+    );
 }
 
 // ── 5. rollback stress fixtures (E24 Phase D) ───────────────────────────────

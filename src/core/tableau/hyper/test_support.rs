@@ -41,6 +41,20 @@ pub fn dual_run_checks_for_consistency(ontology: &Ontology) -> crate::Result<(Hy
     Ok((result, engine.debug_dual_run_checks))
 }
 
+/// E25 layer-2 instrumentation: run `ontology` and return the number of
+/// **choice points created** (initial pushes, not backtrack re-pushes).
+///
+/// Debug-only for the same reason as [`dual_run_checks_for_consistency`]: the
+/// counter is compiled out of release builds. Used by the integration test
+/// pinning "one decision per n-ary union" after the duplicate encoding was
+/// removed.
+#[cfg(debug_assertions)]
+pub fn choice_points_for_consistency(ontology: &Ontology) -> crate::Result<(HyperResult, u64)> {
+    let mut engine = HyperTableauEngine::new(ontology, HyperConfig::default())?;
+    let result = engine.run_in_place()?;
+    Ok((result, engine.debug_choice_points))
+}
+
 /// A standalone E24 engine state: the same fields `UndoContext` mutates.
 ///
 /// Node ids are shared between the store and the tableau, exactly as in the

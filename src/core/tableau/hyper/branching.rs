@@ -123,6 +123,12 @@ pub(crate) fn push_branch(
             #[cfg(debug_assertions)]
             snapshot,
         });
+        // E25 layer-2 instrumentation: count decisions actually created, not
+        // the re-push in `backtrack` (that re-applies an existing decision).
+        #[cfg(debug_assertions)]
+        {
+            engine.debug_choice_points += 1;
+        }
     }
     Ok(Some(first))
 }

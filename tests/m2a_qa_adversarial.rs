@@ -4029,3 +4029,211 @@ fn e22_probe12_ge_expansion_under_checkpoint_undoes_exactly() -> Result<()> {
     println!("[e22_probe12] dual-run comparisons {checks}");
     Ok(())
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E30 — intersection-GCI soundness (2026-11-28).
+//
+// `B1 ⊓ E ⊑ owl:Nothing` was registered as an exact-expression forward rule
+// (`add_forward_rule`, E26 §12) keyed by the whole intersection, but the
+// traditional tableau only ever carries the individual conjuncts `B1`/`E`, so
+// the rule never fired and a provably inconsistent ontology was reported
+// consistent. The fix enforces intersection-antecedent rules component-wise on
+// any non-Root node (tableau/mod.rs `satisfied_intersection_consequents`) and
+// seeds the drain with every new label.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Minimal E30: `B1(a)`, `E(a)`, `B1 ⊓ E ⊑ owl:Nothing` → inconsistent.
+fn fixture_e30_minimal_gci() -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(b1.clone(), a.clone()),
+        df.class_assertion(e.clone(), a),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), df.owl_nothing()),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Satisfiable E30 control: `B1(a)` alone (the GCI's other conjunct is absent).
+fn fixture_e30_satisfiable_control() -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(b1.clone(), a),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), df.owl_nothing()),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// E30 through a named class: `B1(a)`, `E(a)`, `B1 ⊓ E ⊑ F`, `F ⊑ owl:Nothing`.
+fn fixture_e30_gci_via_named_emptiness() -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let f = df.class_ce(format!("{EX}F"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(b1.clone(), a.clone()),
+        df.class_assertion(e.clone(), a),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), f.clone()),
+        df.sub_class_of(f, df.owl_nothing()),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// E30 on an existential witness: `A ⊑ ∃R.B1`, `B1 ⊑ E`,
+/// `B1 ⊓ E ⊑ owl:Nothing`, `A(i)` → the generated `R`-successor carries `B1`
+/// (existential filler) and `E` (named unfold), so the GCI must fire there.
+/// Logically **inconsistent**.
+///
+/// Note: the literal shape from the QA brief (`A ⊑ ∃R.B1`, `A ⊑ ∃R.E`,
+/// `B1 ⊓ E ⊑ owl:Nothing`, `A(i)`) is *satisfiable* — the two existentials may
+/// choose distinct successors — so it is covered by the consistent control
+/// below instead of being asserted inconsistent.
+fn fixture_e30_gci_shared_witness() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_class.clone(), df.some_values_from(r, b1.clone())),
+        df.sub_class_of(b1.clone(), e.clone()),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), df.owl_nothing()),
+        df.class_assertion(a_class, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// E30 on an existential witness — logically **consistent** control: the two
+/// existentials may choose distinct successors, so the GCI is not triggered.
+fn fixture_e30_gci_independent_witnesses_control() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_class.clone(), df.some_values_from(r.clone(), b1.clone())),
+        df.sub_class_of(a_class.clone(), df.some_values_from(r, e.clone())),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), df.owl_nothing()),
+        df.class_assertion(a_class, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// E30 ground-union control: `ClassAssertion(B1 ⊔ B2 ⊔ B3, a)`, `a : E`, and
+/// `Bi ⊓ E ⊑ owl:Nothing` for every disjunct → every branch clashes.
+fn fixture_e30_ground_union_gci() -> Ontology {
+    let df = DF::new();
+    let b = [0usize, 1, 2].map(|i| df.class_ce(format!("{}B{}", EX, i + 1)));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut axioms = vec![
+        df.class_assertion(df.union_of(b.to_vec()), a.clone()),
+        df.class_assertion(e.clone(), a),
+    ];
+    for bi in &b {
+        axioms.push(df.sub_class_of(
+            df.intersection_of(vec![bi.clone(), e.clone()]),
+            df.owl_nothing(),
+        ));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// E30 subclass-union control: `A ⊑ B1 ⊔ B2 ⊔ B3`, `A(a)`, `a : E`, and
+/// `Bi ⊓ E ⊑ owl:Nothing` → every disjunct clashes.
+fn fixture_e30_subclass_union_gci() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b = [0usize, 1, 2].map(|i| df.class_ce(format!("{}B{}", EX, i + 1)));
+    let e = df.class_ce(format!("{EX}E"));
+    let a = df.named(format!("{EX}a"));
+    let mut axioms = vec![
+        df.sub_class_of(a_class.clone(), df.union_of(b.to_vec())),
+        df.class_assertion(a_class, a.clone()),
+        df.class_assertion(e.clone(), a),
+    ];
+    for bi in &b {
+        axioms.push(df.sub_class_of(
+            df.intersection_of(vec![bi.clone(), e.clone()]),
+            df.owl_nothing(),
+        ));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e30_minimal_intersection_gci_is_inconsistent() -> Result<()> {
+    assert_parity(&fixture_e30_minimal_gci(), false, "e30_minimal_gci")
+}
+
+#[test]
+fn e30_intersection_gci_without_second_conjunct_stays_consistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_satisfiable_control(),
+        true,
+        "e30_satisfiable_control",
+    )
+}
+
+#[test]
+fn e30_intersection_gci_through_named_emptiness_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_gci_via_named_emptiness(),
+        false,
+        "e30_gci_via_named_emptiness",
+    )
+}
+
+#[test]
+fn e30_shared_existential_witness_gci_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_gci_shared_witness(),
+        false,
+        "e30_gci_shared_witness",
+    )
+}
+
+#[test]
+fn e30_independent_existential_witnesses_stay_consistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_gci_independent_witnesses_control(),
+        true,
+        "e30_gci_independent_witnesses_control",
+    )
+}
+
+#[test]
+fn e30_ground_union_gci_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_ground_union_gci(),
+        false,
+        "e30_ground_union_gci",
+    )
+}
+
+#[test]
+fn e30_subclass_union_gci_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e30_subclass_union_gci(),
+        false,
+        "e30_subclass_union_gci",
+    )
+}
