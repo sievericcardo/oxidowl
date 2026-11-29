@@ -16,6 +16,7 @@
 //! logically correct verdict where it can.
 mod helpers;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use helpers::df::DF;
@@ -23,10 +24,13 @@ use helpers::df::DF;
 use oxidowl::core::tableau::hyper::test_support::dual_run_checks_for_consistency;
 use oxidowl::{
     OWLReasonerConfiguration, ReasonerFactory, Result, TableauReasonerFactory,
-    config::ReasonerConfig,
+    config::{ReasonerConfig, ReasoningConfig},
     core::{
-        reasoner::Reasoner,
-        tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine},
+        reasoner::{ClassificationResult, QueryProcessor, Reasoner, TableauFactory},
+        tableau::{
+            ConceptLabel, Tableau, TableauState,
+            hyper::{HyperConfig, HyperResult, HyperTableauEngine},
+        },
     },
     dl_clauses::DLClauseGenerator,
     ontology::{ClassExpression, Ontology},
@@ -4235,5 +4239,1412 @@ fn e30_subclass_union_gci_is_inconsistent() -> Result<()> {
         &fixture_e30_subclass_union_gci(),
         false,
         "e30_subclass_union_gci",
+    )
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E31 — existential filler reuse on a functional role (2026-11-28).
+//
+// The traditional `apply_some_rule` reused the first existing R-successor
+// whenever one existed, without checking whether it satisfied the new filler.
+// `A ⊑ ∃R.B1` then `A ⊑ ∃R.E` left only the `B1` witness, so `Functional(R)`
+// never had two successors to merge and the `B1 ⊓ E ⊑ ⊥` clash was never
+// reached — a false `consistent`. The fix reuses a successor only when it
+// already satisfies the filler (`Tableau::node_satisfies_expression`), else
+// mints a fresh one; repeated `∃R.B` still sees its own witness and stays
+// idempotent.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// E31 repro/control: `A ⊑ ∃R.B1`, `A ⊑ ∃R.E`, `B1 ⊓ E ⊑ owl:Nothing`,
+/// `A(i)`, with `Functional(R)` toggled. Functionality forces the two
+/// `R`-successors equal, so the merged node is in `B1 ∩ E` → **inconsistent**;
+/// without it the two witnesses may stay distinct → **consistent**.
+fn fixture_e31_two_fillers(functional: bool) -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let mut axioms = vec![
+        df.sub_class_of(a_class.clone(), df.some_values_from(r.clone(), b1.clone())),
+        df.sub_class_of(a_class.clone(), df.some_values_from(r.clone(), e.clone())),
+        df.sub_class_of(df.intersection_of(vec![b1, e]), df.owl_nothing()),
+        df.class_assertion(a_class, i),
+    ];
+    if functional {
+        axioms.push(df.functional_object_property(r));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ∃R.B`, `A ⊑ ∃R.C`, `B ⊓ C ⊑ owl:Nothing`, no functionality:
+/// two distinct successors are always available, so the disjointness GCI is
+/// never triggered → **consistent**.
+fn fixture_e31_two_disjoint_fillers_without_functionality() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_class.clone(), df.some_values_from(r.clone(), b.clone())),
+        df.sub_class_of(a_class.clone(), df.some_values_from(r, c.clone())),
+        df.sub_class_of(df.intersection_of(vec![b, c]), df.owl_nothing()),
+        df.class_assertion(a_class, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ∃R.B` stated twice (no functionality): the second activation must
+/// see the successor it already built and reuse it → exactly one witness.
+fn fixture_e31_repeated_existential() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let existential = df.some_values_from(r, b);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_class.clone(), existential.clone()),
+        df.sub_class_of(a_class.clone(), existential),
+        df.class_assertion(a_class, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Expand the traditional tableau directly so tests can count successors.
+fn expanded_tableau(ont: &Ontology) -> Result<Tableau> {
+    let mut tableau = Tableau::from_ontology(Arc::new(ont.clone()), ReasoningConfig::default())?;
+    let state = tableau.expand()?;
+    assert_eq!(
+        state,
+        TableauState::Satisfiable,
+        "traditional tableau must reach a satisfiable fixpoint"
+    );
+    Ok(tableau)
+}
+
+/// Node id carrying the `Nominal(name)` label (the individual's node).
+fn nominal_node_id(tableau: &Tableau, name: &str) -> usize {
+    tableau
+        .nodes()
+        .iter()
+        .find(|n| {
+            n.concepts
+                .iter()
+                .any(|c| matches!(c, ConceptLabel::Nominal(x) if x == name))
+        })
+        .map(|n| n.id)
+        .expect("nominal node for the individual")
+}
+
+/// The outgoing `role`-successors of `node_id`.
+fn role_successors(tableau: &Tableau, node_id: usize, role: &str) -> Vec<usize> {
+    tableau.nodes()[node_id]
+        .role_successors
+        .get(role)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Whether `node_id` carries the complex label for `expr`.
+fn has_complex_label(tableau: &Tableau, node_id: usize, expr: &ClassExpression) -> bool {
+    tableau.nodes()[node_id]
+        .concepts
+        .contains(&ConceptLabel::Complex(Box::new(expr.clone())))
+}
+
+#[test]
+fn e31_functional_two_fillers_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e31_two_fillers(true),
+        false,
+        "e31_functional_two_fillers",
+    )
+}
+
+#[test]
+fn e31_two_fillers_without_functionality_stays_consistent() -> Result<()> {
+    let ont = fixture_e31_two_fillers(false);
+    assert_parity(&ont, true, "e31_two_fillers_no_functionality")?;
+
+    // Both fillers must be materialised, on two distinct successors.
+    let tableau = expanded_tableau(&ont)?;
+    let a_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, a_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        2,
+        "both existential fillers must get a witness; got {succs:?}"
+    );
+    let b1 = ClassExpression::Class(DF::new().class(format!("{EX}B1")));
+    let e = ClassExpression::Class(DF::new().class(format!("{EX}E")));
+    assert!(
+        succs.iter().any(|&s| has_complex_label(&tableau, s, &b1)),
+        "one R-successor must carry B1"
+    );
+    assert!(
+        succs.iter().any(|&s| has_complex_label(&tableau, s, &e)),
+        "the other R-successor must carry E"
+    );
+    Ok(())
+}
+
+#[test]
+fn e31_disjoint_fillers_without_functionality_stays_consistent() -> Result<()> {
+    let ont = fixture_e31_two_disjoint_fillers_without_functionality();
+    assert_parity(&ont, true, "e31_disjoint_fillers_no_functionality")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        2,
+        "∃R.B and ∃R.C must not share a witness; got {succs:?}"
+    );
+    let b = ClassExpression::Class(DF::new().class(format!("{EX}B")));
+    let c = ClassExpression::Class(DF::new().class(format!("{EX}C")));
+    assert!(
+        succs.iter().any(|&s| has_complex_label(&tableau, s, &b)),
+        "one R-successor must carry B"
+    );
+    assert!(
+        succs.iter().any(|&s| has_complex_label(&tableau, s, &c)),
+        "one R-successor must carry C"
+    );
+    Ok(())
+}
+
+#[test]
+fn e31_repeated_existential_creates_one_witness() -> Result<()> {
+    let ont = fixture_e31_repeated_existential();
+    assert_parity(&ont, true, "e31_repeated_existential")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        1,
+        "a repeated ∃R.B must reuse its own witness; got {succs:?}"
+    );
+    let b = ClassExpression::Class(DF::new().class(format!("{EX}B")));
+    assert!(
+        has_complex_label(&tableau, succs[0], &b),
+        "the single R-successor must carry B"
+    );
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E32 — disjunctive operand inside an intersection antecedent (2026-11-29).
+//
+// `B1 ⊓ (E ⊔ D) ⊑ owl:Nothing` was registered with the whole union as one
+// intersection conjunct. The E30 match-time test matches intersection operands
+// component-wise but falls back to an exact label match for the union, so a node
+// carrying `E` (hence satisfying `E ⊔ D`) never fired the rule and a provably
+// inconsistent ontology was reported consistent.
+//
+// The fix distributes the antecedent at registration time:
+// `C ⊓ (D₁ ⊔ … ⊔ Dₙ) ⊑ F` registers `(C ⊓ Dᵢ) ⊑ F` for every disjunct,
+// recursively for nested intersections/unions, with a branch cap. The literal
+// rule is still registered so a node carrying the union as one label matches.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `B1 ⊓ (E ⊔ D) ⊑ owl:Nothing` (or the symmetric `(E ⊔ D) ⊓ B1 ⊑ ⊥`), with
+/// `B1(i)` and/or `E(i)` toggled. Both assertions are needed for the clash;
+/// either alone leaves the antecedent unsatisfied.
+fn fixture_e32_union_in_intersection(with_b1: bool, with_e: bool, symmetric: bool) -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let union = df.union_of(vec![e.clone(), d]);
+    let antecedent = if symmetric {
+        df.intersection_of(vec![union, b1.clone()])
+    } else {
+        df.intersection_of(vec![b1.clone(), union])
+    };
+
+    let mut axioms = vec![df.sub_class_of(antecedent, df.owl_nothing())];
+    if with_b1 {
+        axioms.push(df.class_assertion(b1, a.clone()));
+    }
+    if with_e {
+        axioms.push(df.class_assertion(e, a));
+    }
+
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Nested antecedent: `B1 ⊓ (E ⊓ (D ⊔ G)) ⊑ owl:Nothing` with
+/// `B1(i)`, `E(i)`, `G(i)` → every conjunct is satisfied through `G`.
+fn fixture_e32_nested_union_in_intersection() -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let d = df.class_ce(format!("{EX}D"));
+    let g = df.class_ce(format!("{EX}G"));
+    let a = df.named(format!("{EX}a"));
+    let nested = df.intersection_of(vec![
+        b1.clone(),
+        df.intersection_of(vec![e.clone(), df.union_of(vec![d, g.clone()])]),
+    ]);
+
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(nested, df.owl_nothing()),
+        df.class_assertion(b1, a.clone()),
+        df.class_assertion(e, a.clone()),
+        df.class_assertion(g, a),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Literal union label control: `a : B1` and `a : (E ⊔ D)` plus the same GCI.
+/// The union is carried as one `Complex` label, which the pre-E32 exact-match
+/// path and the retained literal rule must both still handle.
+fn fixture_e32_literal_union_label() -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let d = df.class_ce(format!("{EX}D"));
+    let a = df.named(format!("{EX}a"));
+    let union = df.union_of(vec![e, d]);
+
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.intersection_of(vec![b1.clone(), union.clone()]),
+            df.owl_nothing(),
+        ),
+        df.class_assertion(b1, a.clone()),
+        df.class_assertion(union, a),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e32_union_operand_in_intersection_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_union_in_intersection(true, true, false),
+        false,
+        "e32_union_operand_in_intersection",
+    )
+}
+
+#[test]
+fn e32_symmetric_union_operand_in_intersection_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_union_in_intersection(true, true, true),
+        false,
+        "e32_symmetric_union_operand_in_intersection",
+    )
+}
+
+#[test]
+fn e32_b1_alone_stays_consistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_union_in_intersection(true, false, false),
+        true,
+        "e32_b1_alone",
+    )
+}
+
+#[test]
+fn e32_e_alone_stays_consistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_union_in_intersection(false, true, false),
+        true,
+        "e32_e_alone",
+    )
+}
+
+#[test]
+fn e32_nested_union_in_intersection_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_nested_union_in_intersection(),
+        false,
+        "e32_nested_union_in_intersection",
+    )
+}
+
+#[test]
+fn e32_literal_union_label_still_matches() -> Result<()> {
+    assert_parity(
+        &fixture_e32_literal_union_label(),
+        false,
+        "e32_literal_union_label",
+    )
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// QA wave 5 (2026-11-29) — E31 cyclic self-existential, E32 over-derivation
+// guard, F3 OWLlink IsClassSatisfiable, M3 phase 3 (env-gated hyper oracle
+// behind classification + unsat snapshot/query-gate parity).
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// E31 cyclic: `A ⊑ ∃R.A`, `A(a)` — the filler-aware reuse rule must not
+/// break termination: the traditional chain is bounded by blocking and the
+/// hyper engine by fresh-only witnesses + fingerprint dedup. Both engines
+/// must answer **consistent** (never `Unknown`, never hang).
+fn fixture_e31_cyclic_self_existential() -> Ontology {
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_class.clone(), df.some_values_from(r, a_class)),
+        df.class_assertion(df.class_ce(format!("{EX}A")), i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e31_cyclic_self_existential_terminates_consistent() -> Result<()> {
+    let start = Instant::now();
+    assert_parity(
+        &fixture_e31_cyclic_self_existential(),
+        true,
+        "e31_cyclic_self_existential",
+    )?;
+    println!(
+        "[e31_cyclic_self_existential] both engines consistent in {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// E32 over-derivation guard: `B1 ⊓ (E ⊔ D) ⊑ F`, `F ⊑ owl:Nothing`, with
+/// `B1(i)` and optionally `E(i)`. With `E(i)` the union operand is satisfied
+/// (`E ⊨ E ⊔ D`), the distributed rule `(B1 ⊓ E) ⊑ F` fires and the
+/// disjointness-through-`F` clash must be reached → **inconsistent**. With
+/// `B1(i)` alone neither distributed branch may fire (that would be an
+/// over-derivation: `B1 ⊑ F` is *not* entailed) → **consistent**.
+fn fixture_e32_overderivation(with_e: bool) -> Ontology {
+    let df = DF::new();
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let e = df.class_ce(format!("{EX}E"));
+    let d = df.class_ce(format!("{EX}D"));
+    let f = df.class_ce(format!("{EX}F"));
+    let a = df.named(format!("{EX}a"));
+    let antecedent = df.intersection_of(vec![b1.clone(), df.union_of(vec![e.clone(), d])]);
+    let mut axioms = vec![
+        df.sub_class_of(antecedent, f.clone()),
+        df.sub_class_of(f, df.owl_nothing()),
+        df.class_assertion(b1, a.clone()),
+    ];
+    if with_e {
+        axioms.push(df.class_assertion(e, a));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e32_overderivation_union_witness_fires_rule_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_overderivation(true),
+        false,
+        "e32_overderivation_with_union_witness",
+    )
+}
+
+#[test]
+fn e32_overderivation_b1_alone_does_not_fire_stays_consistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_overderivation(false),
+        true,
+        "e32_overderivation_b1_alone",
+    )
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E32 review follow-ups (2026-11-29) — B-MAJOR-1 (distribution cap must be
+// optimisation-only) and B-MAJOR-2 (odd-n hyper verdict on union-in-
+// intersection antecedents).
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// B-MAJOR-1: `B1 ⊓ (E₀ ⊔ D₀) ⊓ … ⊓ (E₈ ⊔ D₈) ⊑ owl:Nothing` with `B1(i)` and
+/// `Eᵢ(i)` for every i. Distribution needs 2⁹ = 512 branches, above the
+/// 256-branch cap, so only the literal intersection rule is registered. The
+/// semantic union test (`node_satisfies_expression`: `Eᵢ ⊨ Eᵢ ⊔ Dᵢ`) must still
+/// fire it and reach the `owl:Nothing` clash → **inconsistent**.
+///
+/// (The unit-level proof that the literal rule fires with distribution
+/// bypassed lives in `core::tableau::e32_semantic_tests`.)
+fn fixture_e32_above_cap_union_intersection() -> Ontology {
+    let df = DF::new();
+    let a = df.named(format!("{EX}a"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let mut conjuncts = vec![b1.clone()];
+    let mut axioms = vec![df.class_assertion(b1, a.clone())];
+    for i in 0..9 {
+        let e = df.class_ce(format!("{EX}E{i}"));
+        let d = df.class_ce(format!("{EX}D{i}"));
+        conjuncts.push(df.union_of(vec![e.clone(), d]));
+        axioms.push(df.class_assertion(e, a.clone()));
+    }
+    axioms.push(df.sub_class_of(df.intersection_of(conjuncts), df.owl_nothing()));
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e32_above_cap_union_intersection_is_inconsistent() -> Result<()> {
+    assert_parity(
+        &fixture_e32_above_cap_union_intersection(),
+        false,
+        "e32_above_cap_union_intersection",
+    )
+}
+
+/// B-MAJOR-2: `(A₁ ⊔ B₁) ⊓ … ⊓ (Aₙ ⊔ Bₙ) ⊑ owl:Nothing` with `Aᵢ(i)` for every
+/// i. Every union is satisfied by its `Aᵢ`, so the antecedent holds at `i` and
+/// the ontology is **inconsistent** for every n.
+fn fixture_e32_nary_union_intersection(n: usize) -> Ontology {
+    let df = DF::new();
+    let a = df.named(format!("{EX}a"));
+    let mut conjuncts = Vec::new();
+    let mut axioms = Vec::new();
+    for i in 0..n {
+        let ai = df.class_ce(format!("{EX}A{i}"));
+        let bi = df.class_ce(format!("{EX}B{i}"));
+        conjuncts.push(df.union_of(vec![ai.clone(), bi]));
+        axioms.push(df.class_assertion(ai, a.clone()));
+    }
+    axioms.push(df.sub_class_of(df.intersection_of(conjuncts), df.owl_nothing()));
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// B-MAJOR-2 regression: the hyper engine used to answer `Satisfiable` for odd
+/// `n` because `DLClauseGenerator::apply_absorption` paired the conjunctive
+/// forward heads (`def → Uᵢ`) into bogus disjunctions, letting one branch pick
+/// the sibling of the `owl:Nothing` consequence. With multi-head clauses whose
+/// atoms all carry the complement display convention treated as conjunctive,
+/// the engine must never answer `Satisfiable` here: it is either
+/// `Unsatisfiable` (the exact fix) or `Unknown` (the soundness-first fallback).
+/// The traditional engine is the oracle and must say inconsistent.
+#[test]
+fn e32_hyper_nary_union_intersection_never_satisfiable() -> Result<()> {
+    for n in 1..=4 {
+        let ont = fixture_e32_nary_union_intersection(n);
+        let hyper = hyper_verdict(&ont)?;
+        let traditional = traditional_verdict(&ont)?;
+        println!(
+            "[e32_nary_union_intersection n={n}] hyper={} traditional={traditional}",
+            hyper.label()
+        );
+        assert!(
+            !traditional,
+            "[e32_nary_union_intersection n={n}] traditional oracle"
+        );
+        assert_ne!(
+            hyper,
+            Verdict::Consistent,
+            "[e32_nary_union_intersection n={n}] hyper must never answer Satisfiable"
+        );
+        match hyper {
+            Verdict::Inconsistent => {}
+            Verdict::Unknown(reason) => assert!(
+                !reason.trim().is_empty(),
+                "[e32_nary_union_intersection n={n}] Unknown reason must be actionable"
+            ),
+            Verdict::Consistent => unreachable!("asserted above"),
+        }
+    }
+    Ok(())
+}
+
+// ── F3 — OWLlink `IsClassSatisfiable` ──────────────────────────────────────
+//
+// No standalone OWLlink harness exists under `tests/`
+// (`rest_api_tests.rs.disabled` is disabled; `config_tests.rs` only pins the
+// config). `QueryProcessor::check_satisfiability_with_tableau` is a *private*
+// method, so the only seam that drives it is the public
+// `QueryProcessor::process_owllink_request` — the same handler the unit tests
+// in `queries.rs` use. The CLI path (`Reasoner::process_owllink_request`, used
+// by `oxidowl owllink-file`) is a second, independent OWLlink surface; both
+// are driven here with the brief's fixture (`C ⊑ B`, `C ⊑ ¬B` → false;
+// unconstrained → true).
+
+/// `C ⊑ B`, `C ⊑ ¬B`: `C` is unsatisfiable, `D` is unconstrained.
+fn fixture_f3_chain() -> Ontology {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let b = df.class_ce(format!("{EX}B"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(c.clone(), b.clone()),
+        df.sub_class_of(c, df.complement_of(b)),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+fn f3_request(class_iri: &str) -> String {
+    format!(r#"<IsClassSatisfiable kb="test"><Class IRI="{class_iri}"/></IsClassSatisfiable>"#)
+}
+
+/// F3 (QueryProcessor surface): the fixed `check_satisfiability_with_tableau`
+/// must answer `false` for the unsatisfiable chain and `true` for an
+/// unconstrained class — the pre-F3 code attached the probe label only when
+/// `nodes` was empty (never the case: `load_ontology` always creates a Root),
+/// so every request answered `true`.
+#[test]
+fn f3_owllink_is_class_satisfiable_chain_false_unconstrained_true() -> Result<()> {
+    let ont = fixture_f3_chain();
+    let processor = QueryProcessor::new();
+
+    let c_response = processor.process_owllink_request(&f3_request(&format!("{EX}C")), &ont)?;
+    assert!(
+        c_response.contains(r#"result="false""#),
+        "F3: IsClassSatisfiable(C) with C ⊑ B, C ⊑ ¬B must be false, got: {c_response}"
+    );
+
+    let d_response = processor.process_owllink_request(&f3_request(&format!("{EX}D")), &ont)?;
+    assert!(
+        d_response.contains(r#"result="true""#),
+        "F3: IsClassSatisfiable(unconstrained D) must be true, got: {d_response}"
+    );
+
+    // A satisfiable *mentioned* class (B has no negative constraint) must
+    // stay `true` — guards against an overcorrection that flips everything.
+    let b_response = processor.process_owllink_request(&f3_request(&format!("{EX}B")), &ont)?;
+    assert!(
+        b_response.contains(r#"result="true""#),
+        "F3: IsClassSatisfiable(B) must be true, got: {b_response}"
+    );
+    println!(
+        "[F3 QueryProcessor] C={} D={} B= see assertions",
+        "false", "true"
+    );
+    Ok(())
+}
+
+/// F3 cross-check on the second OWLlink surface (CLI `owllink-file` handler):
+/// `Reasoner::process_owllink_request` routes to `is_class_satisfiable`
+/// (test-individual tableau). Same fixture, same expectations.
+#[test]
+fn f3_reasoner_owllink_surface_agrees_with_query_processor() -> Result<()> {
+    let ont = fixture_f3_chain();
+    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    reasoner.load_ontology(ont)?;
+
+    let c_response = reasoner.process_owllink_request(&f3_request(&format!("{EX}C")))?;
+    assert!(
+        c_response.contains(r#"result="false""#),
+        "Reasoner OWLlink: IsClassSatisfiable(C) must be false, got: {c_response}"
+    );
+    let d_response = reasoner.process_owllink_request(&f3_request(&format!("{EX}D")))?;
+    assert!(
+        d_response.contains(r#"result="true""#),
+        "Reasoner OWLlink: IsClassSatisfiable(D) must be true, got: {d_response}"
+    );
+    Ok(())
+}
+
+// ── M3 phase 3 — env-gated hyper oracle behind classification ──────────────
+//
+// `OXIDOWL_HYPER` is process-wide and the suite runs multi-threaded, so the
+// hyper runs happen in **child processes** of the same test binary (the
+// established factory env-switch pattern). Protocol: the parent classifies
+// under the default (traditional) oracle, spawns the same test with
+// `OXIDOWL_HYPER=1` + `M3_QA_CHILD=1`, and the child prints sorted
+// `M3HIER|` / `M3EQ|` / `M3UNSAT|` collection lines plus one `M3STATS|`
+// line; the parent parses stdout and compares.
+
+const M3_QA_CHILD: &str = "OXIDOWL_M3_QA_CHILD";
+
+/// Deterministic serialization of a classification collection map
+/// (subclass → superclasses), one sorted pair per line.
+fn m3_map_lines<K: std::fmt::Display + Eq + std::hash::Hash>(
+    map: &std::collections::HashMap<K, std::collections::HashSet<ClassExpression>>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, values) in map {
+        let mut vals: Vec<String> = values
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        vals.sort();
+        lines.push(format!("{key} => [{}]", vals.join(", ")));
+    }
+    lines.sort();
+    lines
+}
+
+fn m3_unsat_lines(result: &ClassificationResult) -> Vec<String> {
+    let mut lines: Vec<String> = result
+        .unsat
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Spawn the same test under `OXIDOWL_HYPER=1` and return its stdout.
+fn m3_run_hyper_child(test_name: &str) -> String {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .env("OXIDOWL_HYPER", "1")
+        .env(M3_QA_CHILD, "1")
+        .arg(test_name)
+        .arg("--exact")
+        .arg("--nocapture")
+        .output()
+        .expect("spawn OXIDOWL_HYPER=1 child process");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "hyper child {test_name} failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    stdout
+}
+
+fn m3_prefixed<'a>(stdout: &'a str, prefix: &str) -> Vec<&'a str> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .collect()
+}
+
+/// `key=value` lookup inside a single `M3STATS|…` line.
+fn m3_stat(stats_line: &str, key: &str) -> Option<u64> {
+    let needle = format!("{key}=");
+    stats_line
+        .split('|')
+        .find_map(|field| field.strip_prefix(&needle)?.parse::<u64>().ok())
+}
+
+fn m3_has_pair(all_lines: &[String], sub: &str, sup: &str) -> bool {
+    let head = format!("{sub} => [");
+    all_lines.iter().any(|line| {
+        line.starts_with(&head)
+            && line
+                .split_once('[')
+                .is_some_and(|(_, rest)| rest.trim_end_matches(']').split(", ").any(|v| v == sup))
+    })
+}
+
+/// Flatten serialized hierarchy rows (`sub => [s1, s2]`) into a pair set for
+/// set-difference divergence pinning.
+fn m3_pairs(lines: &[String]) -> std::collections::BTreeSet<(String, String)> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for line in lines {
+        if let Some((sub, rest)) = line.split_once(" => [") {
+            for sup in rest.trim_end_matches(']').split(", ") {
+                if !sup.is_empty() {
+                    pairs.insert((sub.to_string(), sup.to_string()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Small ontology for the M3 parity run: ≥4 named classes with told
+/// (`A ⊑ B`), transitive (`B ⊑ C` ⇒ `A ⊑ C`) and equivalence (`D ≡ E`)
+/// structure, plus the `≥2 R.C` shape that is genuinely non-deterministic so
+/// classification actually reaches phase-3 probes on both engines
+/// (cardinality ⇒ not EL ⇒ general path, `≥2R.C ⊑ D` is a non-absorbed GCI
+/// that seeds the candidate list with `D`).
+fn fixture_m3_parity() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let e = df.class_ce(format!("{EX}E"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ge_two_r_c = df.min_cardinality(2, r, c);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), b.clone()),             // told
+        df.sub_class_of(b, df.class_ce(format!("{EX}C"))), // transitive chain
+        df.equivalent_classes(vec![d.clone(), e]),         // equivalence
+        df.sub_class_of(a.clone(), ge_two_r_c.clone()),    // non-deterministic → phase 3
+        df.sub_class_of(ge_two_r_c, d),                    // non-absorbed GCI → candidates {D, …}
+        df.sub_class_of(a.clone(), df.class_ce(format!("{EX}C"))), // told (unit-test core)
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Decline-path ontology: `≤2 R.C` (n ≥ 2) is outside the hyper fragment, so
+/// every phase-3 probe must decline and be re-asked on the traditional
+/// engine (`hyper_declines > 0`) while the hierarchy stays correct.
+fn fixture_m3_decline() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let le_two_r_c = df.max_cardinality(2, r, c);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), le_two_r_c.clone()),
+        df.sub_class_of(le_two_r_c, d),
+        df.sub_class_of(a, df.class_ce(format!("{EX}C"))),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// Inconsistent ontology hyper decides without declining (`A ⊑ owl:Nothing`
+/// + `A(a)` — the §14.3 unit-test shape): used for the unsat-snapshot and
+/// query-gate parity.
+fn fixture_m3_inconsistent() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.owl_nothing()),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
+    let ontology = fixture_m3_parity();
+
+    if std::env::var(M3_QA_CHILD).is_ok() {
+        // ── child (OXIDOWL_HYPER=1): hyper oracle behind phase 3 ──────────
+        let factory = TableauFactory::new(ReasonerConfig::default())?;
+        let runner = factory.create_for_consistency(&ontology)?;
+        assert_eq!(
+            runner.engine_name(),
+            "hyper",
+            "OXIDOWL_HYPER=1 must select the hyper engine"
+        );
+        let start = Instant::now();
+        let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+        reasoner.load_ontology(ontology)?;
+        let result = reasoner.classify()?;
+        let elapsed_ms = start.elapsed().as_millis();
+        let stats = reasoner.get_statistics();
+        assert_eq!(
+            result.counters.real_tableau_budget_exhausted, 0,
+            "§14.5.4: no probe may exhaust its budget on the small fixture"
+        );
+        assert_eq!(
+            stats.hyper_declines, 0,
+            "the ≥2 fixture is inside the hyper fragment — probes must be decided, not declined"
+        );
+        for line in m3_map_lines(&result.hierarchy) {
+            println!("M3HIER|{line}");
+        }
+        for line in m3_map_lines(&result.equivalents) {
+            println!("M3EQ|{line}");
+        }
+        for line in m3_unsat_lines(&result) {
+            println!("M3UNSAT|{line}");
+        }
+        println!(
+            "M3STATS|budget_exhausted={}|hyper_declines={}|real_tableau_checks={}|ms={elapsed_ms}",
+            result.counters.real_tableau_budget_exhausted,
+            stats.hyper_declines,
+            result.counters.real_tableau_checks,
+        );
+        return Ok(());
+    }
+
+    // ── parent (default path): traditional oracle ─────────────────────────
+    assert!(
+        std::env::var("OXIDOWL_HYPER").is_err(),
+        "the default-branch measurement must run without OXIDOWL_HYPER"
+    );
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let runner = factory.create_for_consistency(&ontology)?;
+    assert_eq!(
+        runner.engine_name(),
+        "traditional",
+        "the default path (no env) must still build the traditional engine"
+    );
+
+    let start = Instant::now();
+    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    reasoner.load_ontology(ontology)?;
+    let traditional = reasoner.classify()?;
+    let trad_ms = start.elapsed().as_millis();
+    let trad_hier = m3_map_lines(&traditional.hierarchy);
+    let trad_eq = m3_map_lines(&traditional.equivalents);
+    let trad_unsat = m3_unsat_lines(&traditional);
+    assert!(
+        traditional.counters.real_tableau_checks > 0,
+        "fixture must reach phase-3 probes (non-vacuous parity): {:?}",
+        traditional.counters
+    );
+    assert_eq!(traditional.counters.real_tableau_budget_exhausted, 0);
+
+    let stdout = m3_run_hyper_child("m3_phase3_hyper_classification_matches_traditional");
+    let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let child_eq: Vec<String> = m3_prefixed(&stdout, "M3EQ|")
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let child_unsat: Vec<String> = m3_prefixed(&stdout, "M3UNSAT|")
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let child_stats = m3_prefixed(&stdout, "M3STATS|")
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| panic!("child printed no M3STATS line:\n{stdout}"));
+
+    println!("=== M3 hierarchy (traditional, parent) ===");
+    for line in &trad_hier {
+        println!("  {line}");
+    }
+    println!("=== M3 hierarchy (hyper, OXIDOWL_HYPER=1 child) ===");
+    for line in &child_hier {
+        println!("  {line}");
+    }
+    println!(
+        "M3STATS(traditional)|real_tableau_checks={}|budget_exhausted={}|ms={trad_ms}",
+        traditional.counters.real_tableau_checks,
+        traditional.counters.real_tableau_budget_exhausted
+    );
+    println!("M3STATS(hyper child)|{child_stats}");
+
+    // Golden anchors (semantic expectations, independent of engine parity).
+    let all_trad: Vec<String> = trad_hier.iter().chain(trad_eq.iter()).cloned().collect();
+    let all_child: Vec<String> = child_hier.iter().chain(child_eq.iter()).cloned().collect();
+    for (sub, sup, why) in [
+        (&format!("{EX}A"), &format!("{EX}B"), "told"),
+        (&format!("{EX}A"), &format!("{EX}C"), "transitive"),
+        (&format!("{EX}D"), &format!("{EX}E"), "equivalence"),
+        (&format!("{EX}E"), &format!("{EX}D"), "equivalence"),
+    ] {
+        assert!(
+            m3_has_pair(&all_trad, sub, sup),
+            "traditional hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_trad:?}"
+        );
+        assert!(
+            m3_has_pair(&all_child, sub, sup),
+            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_child:?}"
+        );
+    }
+    // The ≥2 GCI probe edges: hyper must have BOTH (hard, golden).
+    for (sub, sup, why) in [
+        (&format!("{EX}A"), &format!("{EX}D"), "≥2 GCI probe"),
+        (
+            &format!("{EX}A"),
+            &format!("{EX}E"),
+            "≥2 GCI + equivalence probe",
+        ),
+    ] {
+        assert!(
+            m3_has_pair(&all_child, sub, sup),
+            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_child:?}"
+        );
+    }
+    assert!(
+        m3_has_pair(&all_trad, &format!("{EX}A"), &format!("{EX}D")),
+        "traditional hierarchy must contain A ⊑ D (cheap-DFS chain); got {all_trad:?}"
+    );
+
+    // ── Divergence pin ───────────────────────────────────────────────────────
+    // Known **pre-existing** (HEAD A/B proved, see
+    // `m3_diagnostic_traditional_probe_verdicts_for_parity_fixture`): the
+    // traditional tableau subsumption probe false-negatives the
+    // `≥2 R.C ⊑ D` GCI chain, so traditional classification misses the
+    // entailed `A ⊑ E` (A ⊑ D + D ≡ E). The hyper oracle decides it
+    // correctly. Contract: hyper must be a *superset* of traditional (never
+    // lose an edge), and the only permitted gap is exactly that edge — any
+    // other divergence fails this test.
+    let pairs_trad = m3_pairs(&all_trad);
+    let pairs_child = m3_pairs(&all_child);
+    let lost_by_hyper: Vec<_> = pairs_trad.difference(&pairs_child).collect();
+    assert!(
+        lost_by_hyper.is_empty(),
+        "hyper must never lose an edge traditional derived; lost: {lost_by_hyper:?}"
+    );
+    let gained_by_hyper: Vec<_> = pairs_child.difference(&pairs_trad).collect();
+    let known_gap: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::from([(format!("{EX}A"), format!("{EX}E"))]);
+    let unexpected: Vec<_> = gained_by_hyper
+        .iter()
+        .filter(|pair| !known_gap.contains(*pair))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected hierarchy divergence beyond the known A ⊑ E gap: {unexpected:?}"
+    );
+    if !gained_by_hyper.is_empty() {
+        println!(
+            "QA WARN (pre-existing at HEAD, Major): traditional misses entailed edges the hyper \
+             oracle derives: {gained_by_hyper:?} — traditional probe false-negatives the \
+             ≥2R.C ⊑ D GCI chain (see m3_diagnostic + wiki report)"
+        );
+    }
+
+    assert_eq!(child_eq, trad_eq, "equivalent-class maps must be identical");
+    assert_eq!(child_unsat, trad_unsat, "unsat sets must be identical");
+    assert_eq!(
+        m3_stat(&child_stats, "real_tableau_checks"),
+        Some(traditional.counters.real_tableau_checks as u64),
+        "both engines must probe the same number of pairs"
+    );
+    let child_ms = m3_stat(&child_stats, "ms").unwrap_or(0);
+    println!(
+        "[M3-PERF] traditional={trad_ms}ms hyper={child_ms}ms ratio={:.2}x (flag >2.0x)",
+        if trad_ms == 0 {
+            0.0
+        } else {
+            f64::from(child_ms as u32) / f64::from(trad_ms as u32)
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
+    let ontology = fixture_m3_decline();
+
+    if std::env::var(M3_QA_CHILD).is_ok() {
+        // ── child (OXIDOWL_HYPER=1): probes must decline + fall back ──────
+        let start = Instant::now();
+        let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+        reasoner.load_ontology(ontology)?;
+        let result = reasoner.classify()?;
+        let elapsed_ms = start.elapsed().as_millis();
+        let stats = reasoner.get_statistics();
+        assert!(
+            stats.hyper_declines > 0,
+            "the ≤2 R.C fixture must decline at least one phase-3 probe under OXIDOWL_HYPER=1"
+        );
+        assert_eq!(
+            result.counters.real_tableau_budget_exhausted, 0,
+            "a fragment decline is not a budget exhaustion"
+        );
+        for line in m3_map_lines(&result.hierarchy) {
+            println!("M3HIER|{line}");
+        }
+        println!(
+            "M3STATS|budget_exhausted={}|hyper_declines={}|real_tableau_checks={}|ms={elapsed_ms}",
+            result.counters.real_tableau_budget_exhausted,
+            stats.hyper_declines,
+            result.counters.real_tableau_checks,
+        );
+        return Ok(());
+    }
+
+    // ── parent (traditional): reference hierarchy ─────────────────────────
+    assert!(std::env::var("OXIDOWL_HYPER").is_err());
+    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    reasoner.load_ontology(ontology)?;
+    let traditional = reasoner.classify()?;
+    let trad_hier = m3_map_lines(&traditional.hierarchy);
+    let trad_stats = reasoner.get_statistics();
+    assert_eq!(
+        trad_stats.hyper_declines, 0,
+        "the default path must never decline (traditional oracle)"
+    );
+
+    let stdout = m3_run_hyper_child("m3_phase3_declined_probe_falls_back_with_correct_hierarchy");
+    let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let child_stats = m3_prefixed(&stdout, "M3STATS|")
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| panic!("child printed no M3STATS line:\n{stdout}"));
+
+    println!("=== M3 decline fixture hierarchy (traditional) ===");
+    for line in &trad_hier {
+        println!("  {line}");
+    }
+    println!(
+        "M3STATS(traditional)|hyper_declines=0|real_tableau_checks={}|ms=?",
+        traditional.counters.real_tableau_checks
+    );
+    println!("M3STATS(hyper child, declined + fallback)|{child_stats}");
+
+    let declines = m3_stat(&child_stats, "hyper_declines").unwrap_or(0);
+    assert!(
+        declines > 0,
+        "hyper_declines must be > 0 on the decline path, got: {child_stats}"
+    );
+    assert_eq!(
+        child_hier, trad_hier,
+        "fallback must produce the complete traditional hierarchy"
+    );
+    Ok(())
+}
+
+#[test]
+fn m3_diagnostic_traditional_probe_verdicts_for_parity_fixture() -> Result<()> {
+    use oxidowl::cache::{CacheConfig, CacheManager};
+    use oxidowl::core::reasoner::{statistics::ReasoningStatistics, tasks::ReasoningTaskService};
+
+    let df = DF::new();
+    let onto_ref = df.onto_ref(fixture_m3_parity());
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let tasks = ReasoningTaskService::new(factory);
+    let mut stats = ReasoningStatistics::new();
+    let mut cache = CacheManager::new(CacheConfig::default());
+
+    for (sub, sup) in [
+        ("A", "B"),
+        ("A", "C"),
+        ("A", "D"),
+        ("A", "E"),
+        ("B", "D"),
+        ("B", "E"),
+        ("C", "E"),
+    ] {
+        let verdict = tasks.check_subsumption_expressions(
+            &df.class_ce(format!("{EX}{sub}")),
+            &df.class_ce(format!("{EX}{sup}")),
+            &onto_ref,
+            &mut stats,
+            &mut cache,
+        )?;
+        println!("DIAG|traditional probe {sub} ⊑ {sup} = {verdict}");
+    }
+    Ok(())
+}
+
+#[test]
+fn m3_unsatisfiable_snapshot_matches_and_query_gate_identical() -> Result<()> {
+    let ontology = fixture_m3_inconsistent();
+
+    if std::env::var(M3_QA_CHILD).is_ok() {
+        // ── child (OXIDOWL_HYPER=1): env-selected hyper runner ────────────
+        let factory = TableauFactory::new(ReasonerConfig::default())?;
+        let mut runner = factory.create_for_consistency(&ontology)?;
+        assert_eq!(
+            runner.engine_name(),
+            "hyper",
+            "OXIDOWL_HYPER=1 must select the hyper runner for consistency"
+        );
+        let state = runner.run()?;
+        assert_eq!(state, TableauState::Unsatisfiable, "hyper must decide");
+        let snapshot = runner
+            .completed_snapshot()
+            .expect("hyper unsat run must publish a snapshot (§14.3)");
+        assert!(!snapshot.satisfiable, "hyper unsat snapshot flag");
+        assert!(
+            snapshot.edges.is_empty()
+                && snapshot.individual_nodes.is_empty()
+                && snapshot.data_edges.is_empty()
+                && snapshot.node_concepts.is_empty(),
+            "canonical unsat shape must be empty on all collections"
+        );
+
+        let df = DF::new();
+        let a_class = df.class_ce(format!("{EX}A"));
+        let i = df.named(format!("{EX}a"));
+        let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+        reasoner.load_ontology(ontology)?;
+        let instances_err = reasoner
+            .get_instances(&a_class, false)
+            .expect_err("get_instances on an inconsistent ontology must be gated")
+            .to_string();
+        let types_err = reasoner
+            .get_types(&i, false)
+            .expect_err("get_types on an inconsistent ontology must be gated")
+            .to_string();
+
+        println!("M3SNAP|engine=hyper|satisfiable=false");
+        println!("M3QUERY|instances={instances_err}");
+        println!("M3QUERY|types={types_err}");
+        return Ok(());
+    }
+
+    // ── parent (default path): traditional runner ─────────────────────────
+    assert!(std::env::var("OXIDOWL_HYPER").is_err());
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let mut traditional_runner = factory.create_for_consistency(&ontology)?;
+    assert_eq!(
+        traditional_runner.engine_name(),
+        "traditional",
+        "default path (no env) must build the traditional engine"
+    );
+    let state = traditional_runner.run()?;
+    assert_eq!(state, TableauState::Unsatisfiable);
+    let trad_snapshot = traditional_runner
+        .completed_snapshot()
+        .expect("traditional unsat run must publish a snapshot");
+    assert!(!trad_snapshot.satisfiable);
+
+    // Explicit hyper constructor (no env required) — same §14.3 contract.
+    let mut hyper_runner = factory.create_for_consistency_hyper(&ontology)?;
+    assert_eq!(hyper_runner.engine_name(), "hyper");
+    assert_eq!(hyper_runner.run()?, TableauState::Unsatisfiable);
+    let hyper_snapshot = hyper_runner
+        .completed_snapshot()
+        .expect("hyper unsat run must publish a snapshot (explicit constructor)");
+    assert!(!hyper_snapshot.satisfiable);
+
+    let df = DF::new();
+    let a_class = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}a"));
+    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    reasoner.load_ontology(ontology)?;
+    let trad_instances_err = reasoner
+        .get_instances(&a_class, false)
+        .expect_err("gated on the traditional engine")
+        .to_string();
+    let trad_types_err = reasoner
+        .get_types(&i, false)
+        .expect_err("gated on the traditional engine")
+        .to_string();
+
+    let stdout = m3_run_hyper_child("m3_unsatisfiable_snapshot_matches_and_query_gate_identical");
+    let child_instances = m3_prefixed(&stdout, "M3QUERY|instances=")
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| panic!("child printed no instances gate line:\n{stdout}"));
+    let child_types = m3_prefixed(&stdout, "M3QUERY|types=")
+        .first()
+        .map(|s| (*s).to_string())
+        .unwrap_or_else(|| panic!("child printed no types gate line:\n{stdout}"));
+    assert_eq!(
+        m3_prefixed(&stdout, "M3SNAP|").len(),
+        1,
+        "child must publish the hyper unsat snapshot marker exactly once:\n{stdout}"
+    );
+
+    println!("M3QUERY(traditional)|instances={trad_instances_err}");
+    println!("M3QUERY(hyper child)|instances={child_instances}");
+    assert_eq!(
+        child_instances, trad_instances_err,
+        "the instance query must be gated identically on both engines"
+    );
+    assert_eq!(
+        child_types, trad_types_err,
+        "the types query must be gated identically on both engines"
+    );
+    Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E31b — existential witnesses under a `≤n`/`=n` source constraint
+// (2026-11-29).
+//
+// E31 made `∃R.C` mint a filler-aware successor. The old inline ≤n check in
+// that path then registered a `Clash` as soon as the successor count exceeded
+// `n`, which skipped the merge `≤n` is entitled to perform: `≤1 R.⊤` with
+// `∃R.B` and `∃R.C` is satisfiable (one node in both B and C). The check is
+// gone; a fresh successor re-queues the AtMost rule for `(source, role)`, and
+// `apply_at_most_cardinality → resolve_max_cardinality` merges excess
+// successors (with `Choice::AtMostMerge` backtracking), clashing only when no
+// pair can be merged.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `A ⊑ ≤1 R.⊤`, `A ⊑ ∃R.B`, `A ⊑ ∃R.C`, `A(i)` → the two witnesses merge
+/// into one node carrying both fillers → **consistent**.
+fn fixture_e31b_max_one_two_fillers() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let at_most_one = df.max_cardinality(1, r.clone(), df.owl_thing());
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), at_most_one),
+        df.sub_class_of(a.clone(), df.some_values_from(r.clone(), b)),
+        df.sub_class_of(a.clone(), df.some_values_from(r, c)),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ∃R.B`, `A ⊑ ≤1 R.⊤`, `R(i,x)`, `A(i)` → the pre-existing `x` and the
+/// generated `B`-witness merge → **consistent**.
+fn fixture_e31b_max_one_existing_edge(neg_b: bool) -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let x = df.named(format!("{EX}x"));
+    let at_most_one = df.max_cardinality(1, r.clone(), df.owl_thing());
+    let mut axioms = vec![
+        df.sub_class_of(a.clone(), df.some_values_from(r.clone(), b.clone())),
+        df.sub_class_of(a.clone(), at_most_one),
+        df.object_property_assertion(r, i.clone(), x.clone()),
+        df.class_assertion(a, i),
+    ];
+    if neg_b {
+        axioms.push(df.class_assertion(df.complement_of(b), x));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ⊑ ≤2 R.⊤` with `∃R.B`, `∃R.C`, `∃R.D` → three witnesses merge down to
+/// exactly two → **consistent**.
+fn fixture_e31b_max_two_three_fillers() -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let at_most_two = df.max_cardinality(2, r.clone(), df.owl_thing());
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), at_most_two),
+        df.sub_class_of(a.clone(), df.some_values_from(r.clone(), b)),
+        df.sub_class_of(a.clone(), df.some_values_from(r.clone(), c)),
+        df.sub_class_of(a.clone(), df.some_values_from(r, d)),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// `A ≡ =1 R.⊤` with two existential fillers. `twist` swaps the second filler
+/// for its complement: `B` and `¬B` cannot share the single node → **inconsistent**.
+fn fixture_e31b_exact_one_two_fillers(neg_b: bool) -> Ontology {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let second = if neg_b {
+        df.complement_of(b.clone())
+    } else {
+        df.class_ce(format!("{EX}C"))
+    };
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let exact_one = df.exact_cardinality(1, r.clone(), df.owl_thing());
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), exact_one),
+        df.sub_class_of(a.clone(), df.some_values_from(r.clone(), b)),
+        df.sub_class_of(a.clone(), df.some_values_from(r, second)),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+#[test]
+fn e31b_max_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
+    let ont = fixture_e31b_max_one_two_fillers();
+    assert_unknown_contract(&ont, true, "e31b_max_one_two_fillers")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        1,
+        "≤1 R.⊤ must merge the two witnesses into one node; got {succs:?}"
+    );
+    let b = ClassExpression::Class(DF::new().class(format!("{EX}B")));
+    let c = ClassExpression::Class(DF::new().class(format!("{EX}C")));
+    assert!(
+        has_complex_label(&tableau, succs[0], &b) && has_complex_label(&tableau, succs[0], &c),
+        "the merged successor must carry both B and C"
+    );
+    Ok(())
+}
+
+#[test]
+fn e31b_max_one_with_existing_edge_stays_consistent() -> Result<()> {
+    let ont = fixture_e31b_max_one_existing_edge(false);
+    assert_unknown_contract(&ont, true, "e31b_max_one_existing_edge")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        1,
+        "the asserted R-edge must be merged with the B-witness; got {succs:?}"
+    );
+    let b = ClassExpression::Class(DF::new().class(format!("{EX}B")));
+    assert!(
+        has_complex_label(&tableau, succs[0], &b),
+        "the surviving successor must carry B"
+    );
+    Ok(())
+}
+
+#[test]
+fn e31b_max_one_existing_edge_neg_b_is_inconsistent() -> Result<()> {
+    assert_unknown_contract(
+        &fixture_e31b_max_one_existing_edge(true),
+        false,
+        "e31b_max_one_existing_edge_neg_b",
+    )
+}
+
+#[test]
+fn e31b_max_two_three_fillers_merges_to_two() -> Result<()> {
+    let ont = fixture_e31b_max_two_three_fillers();
+    assert_unknown_contract(&ont, true, "e31b_max_two_three_fillers")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        2,
+        "≤2 R.⊤ must merge three witnesses down to exactly two; got {succs:?}"
+    );
+    let df = DF::new();
+    let fillers =
+        ["B", "C", "D"].map(|name| ClassExpression::Class(df.class(format!("{EX}{name}"))));
+    for filler in &fillers {
+        assert!(
+            succs
+                .iter()
+                .any(|&s| has_complex_label(&tableau, s, filler)),
+            "the merged successors must jointly carry every filler, missing {filler:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn e31b_exact_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
+    let ont = fixture_e31b_exact_one_two_fillers(false);
+    assert_unknown_contract(&ont, true, "e31b_exact_one_two_fillers")?;
+
+    let tableau = expanded_tableau(&ont)?;
+    let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
+    let succs = role_successors(&tableau, i_id, &format!("{EX}R"));
+    assert_eq!(
+        succs.len(),
+        1,
+        "=1 R.⊤ must merge the two witnesses into one node; got {succs:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e31b_exact_one_neg_b_is_inconsistent() -> Result<()> {
+    assert_unknown_contract(
+        &fixture_e31b_exact_one_two_fillers(true),
+        false,
+        "e31b_exact_one_neg_b",
     )
 }

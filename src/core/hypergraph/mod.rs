@@ -19,6 +19,19 @@
 //! - Reduced memory usage through structural sharing
 //! - Better handling of existential restrictions
 //! - Fewer redundant expansions
+//!
+//! # Deprecated (M4, 2026-11-29)
+//!
+//! **This prototype is not the hypertableau engine.** It is a completion-rule
+//! loop over a bare-`String` hypergraph: no ABox/RBox/datatype seeding, and the
+//! cardinality rules are stubs — it cannot detect ABox inconsistency (the
+//! HermiT drift of ISSUE **E17**). It is retained only because the
+//! `hypertableau_adapter` still compiles against it; no reasoning path selects
+//! it. The supported engine is
+//! [`crate::core::tableau::hyper`] (`src/core/tableau/hyper/`), a clause-driven
+//! hyperresolution engine over the traditional `Tableau` state. See
+//! `docs/HYPERTABLEAU.md` §0 and §9 M4. Removal is deferred; do not add new
+//! callers.
 
 pub mod expansion;
 

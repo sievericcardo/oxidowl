@@ -35,6 +35,7 @@ mod fact_store;
 mod heads;
 mod matcher;
 mod model;
+mod oracle;
 mod seeding;
 mod support;
 pub(crate) mod trail;
@@ -48,6 +49,13 @@ pub(crate) mod trail;
 pub mod test_support;
 
 pub use engine::{HyperConfig, HyperResult, HyperStats, HyperTableauEngine};
+
+/// M3 phase 3: the hyper engine's [`SubsumptionOracle`] implementation
+/// (`docs/HYPERTABLEAU.md` §14.1). Crate-internal query seam; never part of
+/// the public API.
+///
+/// [`SubsumptionOracle`]: crate::core::reasoner::subsumption_oracle::SubsumptionOracle
+pub(crate) use oracle::HyperSubsumptionOracle;
 
 /// Re-exported for tests and the factory: the trigger-predicate helpers.
 pub use clause_index::{ClauseIndex, trigger_predicate};

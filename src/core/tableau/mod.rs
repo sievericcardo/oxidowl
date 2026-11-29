@@ -46,6 +46,18 @@ use std::{
     sync::Arc,
 };
 
+/// E32: cap on the number of distributed conjunction branches produced when an
+/// intersection antecedent contains union operands. Prevents an adversarial
+/// `(A₁ ⊔ B₁) ⊓ … ⊓ (Aₙ ⊔ Bₙ) ⊑ F` from turning registration into 2ⁿ rules.
+///
+/// **Optimisation only.** Above the cap the literal antecedent is registered
+/// instead of the distributed branches. That is still complete because
+/// [`Tableau::node_satisfies_expression`] evaluates a union operand
+/// semantically (`E ⊨ E ⊔ D`): the literal rule fires whenever the node's
+/// labels satisfy every conjunct, distributed or not. The cap and its warning
+/// can therefore only cost work, never change a verdict.
+const MAX_DISTRIBUTED_ANTECEDENT_BRANCHES: usize = 256;
+
 /// E26: discriminator pre-filter for the expression-keyed forward index.
 ///
 /// Buckets by the antecedent's *top constructor* plus role/IRI (design §12.7),
@@ -676,6 +688,21 @@ impl Tableau {
     /// disjunct (E23/E26 §12.4 item 2). Sound because each disjunct entails the
     /// union; complex disjuncts go to the expression index, named ones to the
     /// legacy map.
+    ///
+    /// E32: an intersection antecedent containing a union operand is
+    /// *additionally* distributed at registration time:
+    ///
+    /// ```text
+    /// C ⊓ (D₁ ⊔ … ⊔ Dₙ) ⊑ F  →  (C ⊓ D₁) ⊑ F, …, (C ⊓ Dₙ) ⊑ F
+    /// ```
+    ///
+    /// This is a pure **optimisation**. Exactness comes from the match-time
+    /// semantic test in [`Self::node_satisfies_expression`], which reads a
+    /// union operand per disjunct (`E ⊨ E ⊔ D`); the literal rule is always
+    /// registered too. Distribution just lets the cheaper literal conjunct
+    /// match fire directly on typical nodes, and above
+    /// [`MAX_DISTRIBUTED_ANTECEDENT_BRANCHES`] it is skipped entirely — the
+    /// semantic test still decides, so the cap cannot change a verdict.
     fn register_subclass_rule(&mut self, sub: &ClassExpression, sup: &ClassExpression) {
         match sub {
             ClassExpression::ObjectUnionOf(operands) if operands.len() >= 2 => {
@@ -683,7 +710,120 @@ impl Tableau {
                     self.register_subclass_rule(operand, sup);
                 }
             }
+            ClassExpression::ObjectIntersectionOf(_) if Self::contains_union_operand(sub) => {
+                match Self::distribute_antecedent(sub) {
+                    Some(branches) => {
+                        for branch in branches {
+                            let antecedent = Self::distributed_branch_expression(branch);
+                            self.add_forward_rule(&antecedent, sup);
+                        }
+                        // Preserve the pre-E32 literal-union match: a node may
+                        // carry `Complex(C ⊓ (D₁ ⊔ … ⊔ Dₙ))` or the union as
+                        // its own label, which the distributed rules need not
+                        // observe.
+                        self.add_forward_rule(sub, sup);
+                    }
+                    None => {
+                        log::warn!(
+                            "Declining E32 antecedent distribution for {sub:?}: exceeds the \
+                             {MAX_DISTRIBUTED_ANTECEDENT_BRANCHES}-branch cap; registering the \
+                             literal intersection rule instead"
+                        );
+                        self.add_forward_rule(sub, sup);
+                    }
+                }
+            }
             _ => self.add_forward_rule(sub, sup),
+        }
+    }
+
+    /// Whether `expr` is (or recursively contains, through intersections and
+    /// unions) an n-ary union operand. Non-intersection constructs are opaque:
+    /// a union below a restriction is not distributable this way.
+    fn contains_union_operand(expr: &ClassExpression) -> bool {
+        match expr {
+            ClassExpression::ObjectUnionOf(operands) => {
+                operands.len() >= 2 || operands.iter().any(Self::contains_union_operand)
+            }
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                operands.iter().any(Self::contains_union_operand)
+            }
+            _ => false,
+        }
+    }
+
+    /// Distribute an intersection antecedent over its union operands into a
+    /// disjunction of conjunctions (DNF), each returned as a flat conjunct
+    /// list. Returns `None` when the result would exceed
+    /// [`MAX_DISTRIBUTED_ANTECEDENT_BRANCHES`].
+    ///
+    /// `owl:Thing` conjuncts are neutral and `owl:Nothing` makes a branch
+    /// unsatisfiable; a `false` branch is dropped rather than registered.
+    fn distribute_antecedent(expr: &ClassExpression) -> Option<Vec<Vec<ClassExpression>>> {
+        Self::distribute_antecedent_capped(expr, MAX_DISTRIBUTED_ANTECEDENT_BRANCHES)
+    }
+
+    fn distribute_antecedent_capped(
+        expr: &ClassExpression,
+        cap: usize,
+    ) -> Option<Vec<Vec<ClassExpression>>> {
+        match expr {
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                let mut branches: Vec<Vec<ClassExpression>> = vec![Vec::new()];
+                for operand in operands {
+                    let operand_branches = Self::distribute_antecedent_capped(operand, cap)?;
+                    if operand_branches.is_empty() {
+                        // A conjunct is unsatisfiable: the whole antecedent is.
+                        return Some(Vec::new());
+                    }
+                    let mut next = Vec::new();
+                    for base in &branches {
+                        for branch in &operand_branches {
+                            if next.len() >= cap {
+                                return None;
+                            }
+                            let mut merged = base.clone();
+                            merged.extend(branch.iter().cloned());
+                            next.push(merged);
+                        }
+                    }
+                    branches = next;
+                }
+                Some(branches)
+            }
+            ClassExpression::ObjectUnionOf(operands) => {
+                if operands.is_empty() {
+                    return Some(Vec::new());
+                }
+                if operands.len() == 1 {
+                    return Self::distribute_antecedent_capped(&operands[0], cap);
+                }
+                let mut branches = Vec::new();
+                for operand in operands {
+                    for branch in Self::distribute_antecedent_capped(operand, cap)? {
+                        if branches.len() >= cap {
+                            return None;
+                        }
+                        branches.push(branch);
+                    }
+                }
+                Some(branches)
+            }
+            ClassExpression::Class(class) if class.is_nothing() => Some(Vec::new()),
+            ClassExpression::Class(class) if class.is_thing() => Some(vec![Vec::new()]),
+            _ => Some(vec![vec![expr.clone()]]),
+        }
+    }
+
+    /// Turn a distributed conjunct list into the antecedent expression to
+    /// register: a single conjunct stays bare, several are re-intersected, and
+    /// an empty (all-`Thing`) conjunction is `owl:Thing`.
+    fn distributed_branch_expression(mut conjuncts: Vec<ClassExpression>) -> ClassExpression {
+        conjuncts.retain(|expr| !matches!(expr, ClassExpression::Class(class) if class.is_thing()));
+        match conjuncts.len() {
+            0 => ClassExpression::Class(crate::ontology::Class::thing()),
+            1 => conjuncts.pop().expect("length checked above"),
+            _ => ClassExpression::ObjectIntersectionOf(conjuncts),
         }
     }
 
@@ -714,18 +854,24 @@ impl Tableau {
     }
 
     /// Whether the node's label set satisfies `expr` for the purpose of a
-    /// compound (intersection) forward-rule antecedent (E30).
+    /// compound (intersection) forward-rule antecedent (E30/E32).
     ///
     /// Intersection operands are *conjuncts*: a node carrying `B1` and `E`
     /// satisfies `B1 ⊓ E` even though it never carries the whole intersection as
-    /// one `Complex` label. `owl:Thing` is satisfied by every node; nested
-    /// intersections recurse. Anything else is an exact label match.
+    /// one `Complex` label. Union operands are *disjuncts*: a node carrying `E`
+    /// satisfies `E ⊔ D` (`E ⊨ E ⊔ D`), which is what makes the E32
+    /// distribution at registration time an optimisation rather than a
+    /// correctness requirement. `owl:Thing` is satisfied by every node; nested
+    /// intersections/unions recurse. Anything else is an exact label match.
     fn node_satisfies_expression(node: &TableauNode, expr: &ClassExpression) -> bool {
         match expr {
             ClassExpression::Class(class) if class.iri.is_owl_thing() => true,
             ClassExpression::ObjectIntersectionOf(operands) => operands
                 .iter()
                 .all(|operand| Self::node_satisfies_expression(node, operand)),
+            ClassExpression::ObjectUnionOf(operands) => operands
+                .iter()
+                .any(|operand| Self::node_satisfies_expression(node, operand)),
             _ => Self::node_has_expression(node, expr),
         }
     }
@@ -2622,6 +2768,156 @@ mod e26_tests {
         assert!(
             !has_label(&t, root, &d),
             "Root labels are clash-exempt TBox encodings; the drain must not fire"
+        );
+    }
+}
+
+/// E32 follow-up (B-MAJOR-1): the semantic union test is what makes the
+/// distribution cap safe. These tests register the **literal** intersection
+/// rule directly through [`Tableau::add_forward_rule`], bypassing
+/// `register_subclass_rule` — i.e. exactly the state reached when the
+/// distribution cap declines — and assert that the rule still fires on a node
+/// carrying one disjunct per union operand.
+#[cfg(test)]
+mod e32_semantic_tests {
+    use super::*;
+    use crate::ontology::{Class, IRI};
+
+    fn empty_tableau() -> Tableau {
+        Tableau::new(ReasoningConfig::default(), Arc::new(Ontology::new()))
+    }
+
+    fn named(iri: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(iri)))
+    }
+
+    fn union(operands: Vec<ClassExpression>) -> ClassExpression {
+        ClassExpression::ObjectUnionOf(operands)
+    }
+
+    fn intersection(operands: Vec<ClassExpression>) -> ClassExpression {
+        ClassExpression::ObjectIntersectionOf(operands)
+    }
+
+    fn has_label(tableau: &Tableau, node: NodeId, expr: &ClassExpression) -> bool {
+        tableau.nodes[node]
+            .concepts
+            .contains(&ConceptLabel::Complex(Box::new(expr.clone())))
+    }
+
+    /// Seed `labels` on a fresh non-Root node and drain the expression rules.
+    fn drain_with(tableau: &mut Tableau, labels: &[ClassExpression]) -> NodeId {
+        let node = tableau.add_node(NodeType::Generated).expect("node");
+        for label in labels {
+            tableau.seed_concept(node, ConceptLabel::Complex(Box::new(label.clone())));
+        }
+        let seeds = labels
+            .iter()
+            .map(|label| ConceptLabel::Complex(Box::new(label.clone())))
+            .collect();
+        tableau.drain_expression_rules(node, seeds).expect("drain");
+        node
+    }
+
+    /// `B1 ⊓ (E ⊔ D) ⊑ owl:Nothing` with `B1` and `E` on the node, but the
+    /// rule registered **without** distribution. `E ⊨ E ⊔ D`, so the semantic
+    /// test fires it and the node gets `owl:Nothing`.
+    #[test]
+    fn undistributed_union_operand_fires_semantically() {
+        let b1 = named("http://ex.org/B1");
+        let e = named("http://ex.org/E");
+        let d = named("http://ex.org/D");
+        let nothing = named("http://www.w3.org/2002/07/owl#Nothing");
+        let antecedent = intersection(vec![b1.clone(), union(vec![e.clone(), d])]);
+
+        let mut t = empty_tableau();
+        t.add_forward_rule(&antecedent, &nothing);
+        let node = drain_with(&mut t, &[b1, e]);
+        assert!(
+            has_label(&t, node, &nothing),
+            "the semantic union operand must fire the undistributed rule"
+        );
+    }
+
+    /// Control for the same rule: `B1` alone does not satisfy `E ⊔ D`, so the
+    /// consequence must not be derived (no over-derivation).
+    #[test]
+    fn undistributed_union_operand_needs_a_disjunct() {
+        let b1 = named("http://ex.org/B1");
+        let e = named("http://ex.org/E");
+        let d = named("http://ex.org/D");
+        let nothing = named("http://www.w3.org/2002/07/owl#Nothing");
+        let antecedent = intersection(vec![b1.clone(), union(vec![e, d])]);
+
+        let mut t = empty_tableau();
+        t.add_forward_rule(&antecedent, &nothing);
+        let node = drain_with(&mut t, &[b1]);
+        assert!(
+            !has_label(&t, node, &nothing),
+            "B1 alone must not satisfy the union conjunct"
+        );
+    }
+
+    /// Nested shape `B1 ⊓ (E ⊓ (D ⊔ G))`: the inner intersection is
+    /// conjunctive and the innermost union is read per disjunct, so `B1, E, G`
+    /// fires the rule while `B1, E` (no disjunct) does not.
+    #[test]
+    fn nested_union_inside_intersection_fires_semantically() {
+        let b1 = named("http://ex.org/B1");
+        let e = named("http://ex.org/E");
+        let d = named("http://ex.org/D");
+        let g = named("http://ex.org/G");
+        let nothing = named("http://www.w3.org/2002/07/owl#Nothing");
+        let antecedent = intersection(vec![
+            b1.clone(),
+            intersection(vec![e.clone(), union(vec![d, g.clone()])]),
+        ]);
+
+        let mut with_g = empty_tableau();
+        with_g.add_forward_rule(&antecedent, &nothing);
+        let node = drain_with(&mut with_g, &[b1.clone(), e.clone(), g]);
+        assert!(
+            has_label(&with_g, node, &nothing),
+            "G satisfies the inner union through the nested intersection"
+        );
+
+        let mut without_disjunct = empty_tableau();
+        without_disjunct.add_forward_rule(&antecedent, &nothing);
+        let node = drain_with(&mut without_disjunct, &[b1, e]);
+        assert!(
+            !has_label(&without_disjunct, node, &nothing),
+            "no inner disjunct ⇒ the nested union conjunct is unsatisfied"
+        );
+    }
+
+    /// Above `MAX_DISTRIBUTED_ANTECEDENT_BRANCHES`: nine binary unions would
+    /// need 2⁹ = 512 branches, so distribution declines. The literal rule must
+    /// still fire on `B1, E₀, …, E₈` — the semantic path decides.
+    #[test]
+    fn above_cap_literal_rule_decides_semantically() {
+        let b1 = named("http://ex.org/B1");
+        let nothing = named("http://www.w3.org/2002/07/owl#Nothing");
+        let mut conjuncts = vec![b1.clone()];
+        let mut labels = vec![b1];
+        for i in 0..9 {
+            let e = named(&format!("http://ex.org/E{i}"));
+            let d = named(&format!("http://ex.org/D{i}"));
+            conjuncts.push(union(vec![e.clone(), d]));
+            labels.push(e);
+        }
+        let antecedent = intersection(conjuncts);
+
+        assert!(
+            Tableau::distribute_antecedent(&antecedent).is_none(),
+            "fixture must exceed the 256-branch cap"
+        );
+
+        let mut t = empty_tableau();
+        t.add_forward_rule(&antecedent, &nothing);
+        let node = drain_with(&mut t, &labels);
+        assert!(
+            has_label(&t, node, &nothing),
+            "the semantic test must decide the literal rule above the cap"
         );
     }
 }

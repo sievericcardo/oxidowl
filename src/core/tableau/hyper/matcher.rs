@@ -401,11 +401,10 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
             .iter()
             .any(|operand| node_satisfies(store, node, operand));
     }
-    if pred.starts_with('(') && pred.ends_with(')') && pred.contains('⊓') {
-        let inner = &pred[1..pred.len() - 1];
-        return inner
-            .split(" ⊓ ")
-            .all(|conjunct| node_satisfies(store, node, conjunct.trim()));
+    if let Some(conjuncts) = super::support::split_intersection(pred) {
+        return conjuncts
+            .iter()
+            .all(|conjunct| node_satisfies(store, node, conjunct));
     }
     if let Some(inner) = pred.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
         return store.individual(inner) == Some(store.rep(node));
@@ -593,5 +592,31 @@ mod tests {
         b3.insert("X2".to_string(), Term::Node(2));
         assert_ne!(fingerprint("c", &b1), fingerprint("c", &b3));
         assert_ne!(fingerprint("c", &b1), fingerprint("d", &b1));
+    }
+
+    /// The hyper equivalent of `Tableau::node_satisfies_expression` (E32):
+    /// an intersection body atom is conjunctive and a nested union conjunct is
+    /// satisfied when **any** operand holds (`E ⊨ E ⊔ D`), even though the
+    /// node never carries the union itself. This is the same semantic reading
+    /// the traditional matcher uses, so neither engine needs antecedent
+    /// distribution for correctness.
+    #[test]
+    fn intersection_body_with_union_operand_is_satisfied_per_disjunct() {
+        let mut store = GroundFactStore::new();
+        store.insert_class(0, "B1");
+        store.insert_class(0, "E0");
+        store.insert_class(0, "E1");
+        assert!(
+            node_satisfies(&store, 0, "(B1 ⊓ (E0 ⊔ D0) ⊓ (E1 ⊔ D1))"),
+            "one disjunct per union operand satisfies the conjunction"
+        );
+
+        let mut partial = GroundFactStore::new();
+        partial.insert_class(0, "B1");
+        partial.insert_class(0, "E0");
+        assert!(
+            !node_satisfies(&partial, 0, "(B1 ⊓ (E0 ⊔ D0) ⊓ (E1 ⊔ D1))"),
+            "a missing disjunct leaves the second union conjunct unsatisfied"
+        );
     }
 }

@@ -655,6 +655,16 @@ impl TableauExecutor {
     /// Apply the SOME rule (existential quantification)
     /// Expands ∃R.C by creating a new successor node with R-edge and adding C to it.
     ///
+    /// Reuse rule (E31): a non-nominal filler `C` reuses an existing R-successor
+    /// **only when that successor already satisfies `C`** (via
+    /// [`super::Tableau::node_satisfies_expression`], the same label/intersection
+    /// test the forward rules use). Otherwise a fresh successor carrying `C` is
+    /// created. Gating reuse on the filler keeps activation idempotent for a
+    /// repeated `∃R.B` while still materialising a second witness for
+    /// `∃R.B1 ⊓ ∃R.E`: the old `existing_successors.is_empty()` test reused the
+    /// first successor unconditionally and silently dropped the second filler, so
+    /// `Functional(R)` never got the two successors it must merge.
+    ///
     /// When the filler is a single nominal `{a}`, the successor is *not* a fresh
     /// generated node: it reuses (or creates) the nominal node for `a`, so that
     /// `∃R.{a}` (and `≥1 R.{a}`) interacts correctly with `≤n R.…` — the nominal
@@ -688,10 +698,19 @@ impl TableauExecutor {
 
                     // We must create/attach a successor iff:
                     //  - the filler is a nominal and it is not already an R-successor, or
-                    //  - the filler is not a nominal and there is no R-successor at all.
+                    //  - the filler is not a nominal and no R-successor already satisfies it.
+                    //
+                    // The non-nominal test is filler-aware (E31): reusing the first
+                    // successor whenever *any* exists silently discarded a second,
+                    // disjoint filler (`A ⊑ ∃R.B1`, `A ⊑ ∃R.E`) and hid the
+                    // functionality clash that forces the two witnesses equal.
                     let need_new = match nominal_target {
                         Some(target) => !existing_successors.contains(&target),
-                        None => existing_successors.is_empty(),
+                        None => !existing_successors.iter().any(|&succ| {
+                            tableau.nodes.get(succ).is_some_and(|n| {
+                                super::Tableau::node_satisfies_expression(n, filler)
+                            })
+                        }),
                     };
 
                     if need_new {
@@ -740,65 +759,18 @@ impl TableauExecutor {
                             tableau.add_concept_to_node(new_node_id, all_label)?;
                         }
 
-                        // Also check whether creating this successor violates any ≤n R.X
-                        // constraint at the source node (with n = 0 meaning no successors allowed).
-                        // Collect MaxCardinality concepts that restrict role `role_name`.
-                        let max_card_violations: Vec<(u32, ClassExpression)> = tableau
-                            .nodes
-                            .get(node_id)
-                            .map(|n| {
-                                n.concepts
-                                    .iter()
-                                    .filter_map(|c| {
-                                        if let ConceptLabel::Complex(expr) = c
-                                            && let ClassExpression::ObjectMaxCardinality {
-                                                property: p,
-                                                cardinality,
-                                                filler: f,
-                                            } = &**expr
-                                            && Self::prop_matches_role(p, role_name.as_str())
-                                        {
-                                            return Some((*cardinality, *f.clone()));
-                                        }
-                                        None
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        for (max_n, max_filler) in max_card_violations {
-                            // Count how many R-successors now have the filler (top filler
-                            // `owl:Thing` matches every successor).
-                            let count = Self::collect_object_successors(
-                                tableau,
-                                node_id,
-                                &role_name,
-                                &max_filler,
-                            )
-                            .len();
-
-                            if count > max_n as usize {
-                                // MaxCardinality violated – register a clash
-                                let clash = Clash {
-                                    clash_type: ClashType::Concept {
-                                        concept: format!(
-                                            "≤{max_n} {role_name}.{max_filler:?} violated"
-                                        ),
-                                        node: node_id,
-                                    },
-                                    nodes: vec![node_id],
-                                    dependencies: Arc::new(DependencySet::new()),
-                                    explanation: format!(
-                                        "Node {node_id} has ≤{max_n}R.C but {count} R-successors with C"
-                                    ),
-                                };
-                                tableau.clash_detector.add_clash(clash);
-                                tableau.statistics.increment_clashes();
-                                log::warn!(
-                                    "MaxCardinality clash at node {node_id}: ≤{max_n} successors allowed, {count} present"
-                                );
-                            }
-                        }
+                        // A fresh successor can push the source past a `≤n R.X`
+                        // constraint. Do **not** decide that here: an inline clash
+                        // would skip the merge that `≤n` is entitled to perform
+                        // (E31b regression: `≤1 R.⊤` + `∃R.B` + `∃R.C` was reported
+                        // inconsistent although the two witnesses may be one node).
+                        // Re-queue the AtMost rule instead; it runs
+                        // `resolve_max_cardinality`, which merges excess successors
+                        // through `Choice::AtMostMerge` (with backtracking) and only
+                        // clashes when no two successors can be merged. This is the
+                        // same obligation path the `≥n` rule uses after minting
+                        // witnesses.
+                        Self::re_queue_max_rules_for_role(tableau, node_id, &role_name)?;
 
                         debug!(
                             "Applied SOME rule at node {node_id}: created successor node {new_node_id}"

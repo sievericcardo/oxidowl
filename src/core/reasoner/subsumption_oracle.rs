@@ -84,6 +84,11 @@ pub(crate) struct ProbeStats {
     pub backtracks: u64,
     /// Maximum tableau depth reached.
     pub max_depth: usize,
+    /// Probes that stopped because their budget (the classification probe
+    /// deadline, or the engine's fact/activation cap) was exhausted. Surfaced
+    /// as `ClassificationCounters::real_tableau_budget_exhausted`; must stay
+    /// `0` in every differential run (§14.5.4).
+    pub budget_exhausted: u64,
 }
 
 impl ProbeStats {
@@ -92,6 +97,7 @@ impl ProbeStats {
         self.nodes += other.nodes;
         self.backtracks += other.backtracks;
         self.max_depth = self.max_depth.max(other.max_depth);
+        self.budget_exhausted += other.budget_exhausted;
     }
 }
 
@@ -259,14 +265,33 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
 impl TableauFactory {
     /// Build the oracle selected by the single engine predicate.
     ///
-    /// Phase 1: always the traditional engine, whatever `OXIDOWL_HYPER` says
-    /// (the hyper reduction lands in phase 2/3). The caller supplies the
-    /// per-probe [`ProbeBudget`].
+    /// Default: the traditional engine. With `OXIDOWL_HYPER=1` (the same
+    /// predicate that already selects the hyper consistency runner) the
+    /// clause-driven hypertableau oracle answers. The caller supplies the
+    /// per-probe [`ProbeBudget`] (§14.6): a classification probe deadline
+    /// caps the hyper run, while public-API probes stay unbounded.
     pub(crate) fn subsumption_oracle(
         &self,
         budget: ProbeBudget,
     ) -> Result<Arc<dyn SubsumptionOracle>> {
+        if Self::hyper_env_enabled() {
+            return Ok(Arc::new(
+                crate::core::tableau::hyper::HyperSubsumptionOracle::new(budget),
+            ));
+        }
         self.traditional_subsumption_oracle(budget)
+    }
+
+    /// The hyper engine explicitly, ignoring `OXIDOWL_HYPER` — used by the
+    /// phase-3 tests and the forced-decline fixtures.
+    #[cfg(test)]
+    pub(crate) fn hyper_subsumption_oracle(
+        &self,
+        budget: ProbeBudget,
+    ) -> Result<Arc<dyn SubsumptionOracle>> {
+        Ok(Arc::new(
+            crate::core::tableau::hyper::HyperSubsumptionOracle::new(budget),
+        ))
     }
 
     /// The traditional engine explicitly — used by
@@ -442,6 +467,51 @@ mod tests {
             .traditional_subsumption_oracle(ProbeBudget::default())
             .expect("traditional oracle");
         assert_eq!(oracle.engine_name(), "traditional");
+    }
+
+    /// Child-process marker: only set (by the parent below) in the spawned
+    /// process, so the main test run never mutates its process-wide
+    /// environment (the suite is multi-threaded).
+    const ORACLE_ENV_CHILD: &str = "OXIDOWL_M3_ORACLE_ENV_CHILD";
+
+    #[test]
+    fn factory_oracle_env_switch_default_traditional_hyper_opt_in() {
+        let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
+        if std::env::var(ORACLE_ENV_CHILD).is_ok() {
+            let oracle = factory
+                .subsumption_oracle(ProbeBudget::default())
+                .expect("hyper-gated oracle");
+            assert_eq!(
+                oracle.engine_name(),
+                "hyper",
+                "OXIDOWL_HYPER=1 must select the hyper oracle"
+            );
+            return;
+        }
+
+        let oracle = factory
+            .subsumption_oracle(ProbeBudget::default())
+            .expect("default oracle");
+        assert_eq!(
+            oracle.engine_name(),
+            "traditional",
+            "the factory default must stay the traditional oracle"
+        );
+
+        let test_name = "core::reasoner::subsumption_oracle::tests::\
+                         factory_oracle_env_switch_default_traditional_hyper_opt_in";
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env("OXIDOWL_HYPER", "1")
+            .env(ORACLE_ENV_CHILD, "1")
+            .arg(test_name)
+            .arg("--exact")
+            .arg("--nocapture")
+            .status()
+            .expect("spawn child test");
+        assert!(
+            status.success(),
+            "child process with OXIDOWL_HYPER=1 failed: {status}"
+        );
     }
 
     /// A test-only oracle that declines every question.

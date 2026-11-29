@@ -313,6 +313,15 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
             "unsupported fragment: negated ObjectUnionOf ({predicate}) — a complement of a disjunction is not split by the engine"
         ));
     }
+    // Likewise a negated intersection is a disjunction of complements
+    // (`¬(B ⊓ C)` ≡ `¬B ⊔ ¬C`) and `expand_label` has no complement case. The
+    // positive shape check below would otherwise accept it just because the
+    // stripped base is parenthesised.
+    if base != predicate && base.starts_with('(') && base.ends_with(')') && base.contains('⊓') {
+        return Some(format!(
+            "unsupported fragment: negated ObjectIntersectionOf ({predicate}) — a complement of a conjunction is not evaluated by the engine"
+        ));
+    }
     if split_union(predicate).is_some() {
         return None;
     }
@@ -531,6 +540,46 @@ fn split_top_level_union(inner: &str) -> Vec<String> {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             '⊔' if depth == 0 => {
+                operands.push(inner[start..index].trim().to_string());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    operands.push(inner[start..].trim().to_string());
+    operands.retain(|operand| !operand.is_empty());
+    operands
+}
+
+/// Split a positive **top-level** intersection label into its conjuncts, or
+/// `None` when `predicate` is not a top-level conjunction.
+///
+/// Parenthesis depth is tracked so a nested group is preserved as one operand:
+/// `(B1 ⊓ (E ⊓ (D ⊔ G)))` yields `["B1", "(E ⊓ (D ⊔ G))"]`. A top-level union
+/// (`(A ⊔ B)`) is not an intersection; a complement (`¬(B ⊓ C)`) is never split.
+#[must_use]
+pub(crate) fn split_intersection(predicate: &str) -> Option<Vec<String>> {
+    let trimmed = predicate.trim();
+    if trimmed.starts_with('¬') || split_union(trimmed).is_some() {
+        return None;
+    }
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return None;
+    }
+    let operands = split_top_level_intersection(strip_outer_parens(trimmed));
+    (operands.len() >= 2).then_some(operands)
+}
+
+/// Split `inner` on its depth-0 `⊓` separators (nested groups stay intact).
+fn split_top_level_intersection(inner: &str) -> Vec<String> {
+    let mut operands = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '⊓' if depth == 0 => {
                 operands.push(inner[start..index].trim().to_string());
                 start = index + ch.len_utf8();
             }

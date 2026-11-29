@@ -595,18 +595,12 @@ pub(crate) fn expand_label(
     // Only a *non-union* parenthesised group is an intersection. `⊓` may appear
     // inside a disjunct (`((B1 ⊓ B2) ⊔ C)`); that label's top-level operator is
     // `⊔`, so it is queued for the top-level split pre-pass and must not be
-    // split on `" ⊓ "` here (which would fabricate `(B1` / `B2) ⊔ C` labels).
-    if predicate.starts_with('(')
-        && predicate.ends_with(')')
-        && predicate.contains('⊓')
-        && support::split_union(predicate).is_none()
-    {
-        let inner = &predicate[1..predicate.len() - 1];
-        for conjunct in inner.split(" ⊓ ") {
-            let conjunct = conjunct.trim();
-            if !conjunct.is_empty()
-                && let Some(clash) = add_class(engine, node, conjunct)?
-            {
+    // split as an intersection here (which would fabricate `(B1` / `B2) ⊔ C`
+    // labels). Splitting is parenthesis-aware, so nested intersections keep
+    // their inner groups intact.
+    if let Some(conjuncts) = support::split_intersection(predicate) {
+        for conjunct in conjuncts {
+            if let Some(clash) = add_class(engine, node, &conjunct)? {
                 engine.pending_clash = Some(clash);
             }
         }

@@ -27,8 +27,8 @@ use log::{debug, info};
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -41,6 +41,13 @@ pub struct ReasoningTaskService {
     decline_policy: DeclinePolicy,
     /// Whether the once-per-service decline warning was already logged.
     decline_warned: AtomicBool,
+    /// Per-probe budget handed to the oracle. The classification phase-3 loop
+    /// sets a deadline (§14.6); everything else keeps the unbounded default.
+    probe_budget: Mutex<ProbeBudget>,
+    /// Probes that exhausted that budget since the last
+    /// [`Self::take_probe_budget_exhausted`] read. Folded into
+    /// `ClassificationCounters::real_tableau_budget_exhausted`.
+    probe_budget_exhausted: AtomicU64,
     /// Test-only oracle override for the forced-decline policy tests.
     #[cfg(test)]
     oracle_override: Option<Arc<dyn SubsumptionOracle>>,
@@ -54,9 +61,35 @@ impl ReasoningTaskService {
             tableau_factory,
             decline_policy: DeclinePolicy::default(),
             decline_warned: AtomicBool::new(false),
+            probe_budget: Mutex::new(ProbeBudget::default()),
+            probe_budget_exhausted: AtomicU64::new(0),
             #[cfg(test)]
             oracle_override: None,
         }
+    }
+
+    /// Set the budget applied to every subsequent oracle probe.
+    ///
+    /// The classification phase-3 loop sets `deadline = phase3_start +
+    /// max_real_tableau_time` and restores the default afterwards (§14.6).
+    pub(crate) fn set_probe_budget(&self, budget: ProbeBudget) {
+        *self
+            .probe_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = budget;
+    }
+
+    fn probe_budget(&self) -> ProbeBudget {
+        *self
+            .probe_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take the number of probes that exhausted the per-probe budget since the
+    /// last read (classification reads this after phase 3).
+    pub(crate) fn take_probe_budget_exhausted(&self) -> u64 {
+        self.probe_budget_exhausted.swap(0, Ordering::Relaxed)
     }
 
     /// Override the oracle with a test double (forced-decline tests).
@@ -80,14 +113,13 @@ impl ReasoningTaskService {
         if let Some(oracle) = &self.oracle_override {
             return Ok(Arc::clone(oracle));
         }
-        self.tableau_factory
-            .subsumption_oracle(ProbeBudget::default())
+        self.tableau_factory.subsumption_oracle(self.probe_budget())
     }
 
     /// The traditional engine explicitly, for `DeclinePolicy::FallbackToTraditional`.
     fn traditional_subsumption_oracle(&self) -> Result<Arc<dyn SubsumptionOracle>> {
         self.tableau_factory
-            .traditional_subsumption_oracle(ProbeBudget::default())
+            .traditional_subsumption_oracle(self.probe_budget())
     }
 
     /// Map an oracle verdict to a boolean, applying the decline policy.
@@ -104,6 +136,8 @@ impl ReasoningTaskService {
         stats: &mut ProbeStats,
         reask: impl FnOnce() -> Result<(ProbeVerdict, ProbeStats)>,
     ) -> Result<bool> {
+        self.probe_budget_exhausted
+            .fetch_add(stats.budget_exhausted, Ordering::Relaxed);
         match verdict {
             ProbeVerdict::Yes => Ok(true),
             ProbeVerdict::No => Ok(false),
@@ -117,6 +151,8 @@ impl ReasoningTaskService {
                         );
                     }
                     let (fallback_verdict, fallback_stats) = reask()?;
+                    self.probe_budget_exhausted
+                        .fetch_add(fallback_stats.budget_exhausted, Ordering::Relaxed);
                     stats.merge(fallback_stats);
                     match fallback_verdict {
                         ProbeVerdict::Yes => Ok(true),

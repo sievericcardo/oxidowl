@@ -140,8 +140,16 @@ pub struct ExpansionStatistics {
 }
 
 impl HypertableauExpansion {
-    /// Create a new hypertableau expansion engine
+    /// Create a new hypertableau expansion engine.
+    ///
+    /// Deprecated M4 (2026-11-29): this is the prototype completion-rule loop,
+    /// not a hypertableau. Use
+    /// [`crate::core::tableau::hyper::HyperTableauEngine`] instead
+    /// (`src/core/tableau/hyper/`); see the module note in
+    /// `src/core/hypergraph/mod.rs` and `docs/HYPERTABLEAU.md` §0.
     #[must_use]
+    #[deprecated(note = "prototype hypergraph engine, not a hypertableau; use \
+                crate::core::tableau::hyper::HyperTableauEngine (src/core/tableau/hyper/)")]
     pub fn new() -> Self {
         // Initialize standard contradictions
         let mut contradictions = HashSet::new();
@@ -662,6 +670,9 @@ impl HypertableauExpansion {
 }
 
 impl Default for HypertableauExpansion {
+    // Constructing the deprecated prototype is the whole point of `Default`
+    // here; callers still get the deprecation warning at the type boundary.
+    #[allow(deprecated)]
     fn default() -> Self {
         Self::new()
     }

@@ -58,6 +58,13 @@ pub(crate) struct SeededState {
     /// The full DL clause set of the ontology (the engine drives the
     /// deterministic clauses; the disjunctive list gates the M1 fragment).
     pub clause_set: DLClauseSet,
+    /// The prefix-aware renderer used to mint every predicate in `clause_set`.
+    ///
+    /// Kept on the engine so query witnesses (`seed_query_witness`, §14.1.3)
+    /// render their typed labels with the *same* prefix map the seed used —
+    /// a fresh `DLClauseGenerator` would fall back to local names and could
+    /// collide with an unrelated class.
+    pub generator: DLClauseGenerator,
     /// Named classes provably equivalent to `owl:Nothing` under the ontology's
     /// **named-superclass closure** (E25). Conservative under-approximation:
     /// a class is included only when `C ⊑ C'` and `C'` is included, starting
@@ -279,6 +286,7 @@ pub(crate) fn seed(
         class_iris,
         ranges,
         clause_set,
+        generator,
         unsatisfiable_classes,
     })
 }

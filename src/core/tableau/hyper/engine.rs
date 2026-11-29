@@ -34,8 +34,8 @@ use crate::core::blocking::{BlockingChecker, BlockingStrategy};
 use crate::core::reasoner::tableau::TableauSnapshot;
 use crate::core::tableau::node::NodeId;
 use crate::core::tableau::{Tableau, TableauState};
-use crate::dl_clauses::DLClause;
-use crate::ontology::{IRI, Ontology};
+use crate::dl_clauses::{DLClause, DLClauseGenerator};
+use crate::ontology::{ClassExpression, IRI, Individual, Ontology};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,9 @@ pub struct HyperTableauEngine {
     pub(crate) store: GroundFactStore,
     pub(crate) class_iris: HashMap<String, IRI>,
     pub(crate) ranges: Vec<RangeDecl>,
+    /// Prefix-aware renderer shared with seeding; used only to mint query
+    /// witness predicates (§14.1.3) with the same prefix map as the clauses.
+    pub(crate) generator: DLClauseGenerator,
     /// Named classes provably equivalent to `owl:Nothing` (E25), computed once
     /// at construction by [`super::seeding`] and never mutated. Branching
     /// discards a disjunct whose predicate is in this set (conservative
@@ -260,6 +263,7 @@ impl HyperTableauEngine {
             class_iris,
             ranges,
             clause_set,
+            generator,
             unsatisfiable_classes,
         } = seeding::seed(ontology, ReasoningConfig::default())?;
 
@@ -287,6 +291,7 @@ impl HyperTableauEngine {
             store,
             class_iris,
             ranges,
+            generator,
             unsatisfiable_classes,
             covering_disjunctions,
             blocking,
@@ -390,6 +395,107 @@ impl HyperTableauEngine {
     /// [`Self::check_consistency`] with an explicit budget/fragment config.
     pub fn check_consistency_with(ontology: &Ontology, config: HyperConfig) -> Result<HyperResult> {
         Self::new(ontology, config)?.run()
+    }
+
+    /// Namespace for fresh query witnesses (`docs/HYPERTABLEAU.md` §14.1.3).
+    /// Deliberately the same out-of-the-way namespace the A7 entailment
+    /// reductions use, with its own counter: a witness is never a real
+    /// individual, and its IRI cannot collide with an ontology individual.
+    const QUERY_WITNESS_NS: &'static str = "http://www.oxidowl.org/a7/witness#";
+
+    /// A fresh named witness individual for a query satisfiability probe.
+    fn fresh_query_witness() -> Individual {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        Individual::named(IRI::new(&format!("{}{n}", Self::QUERY_WITNESS_NS)))
+    }
+
+    /// Seed a **fresh nominal witness** carrying `labels` (§14.1.3).
+    ///
+    /// The Root node is deliberately never used: `seeding` excludes Root labels
+    /// from the fact store and the guard/clash checks read the store, so a
+    /// Root-labelled query would silently answer `Satisfiable` for every pair.
+    /// A nominal node is never blockable, so the witness label set cannot be
+    /// hidden by an ABox node either. Labels are rendered with the seeding
+    /// generator's prefix map and inserted through [`heads::add_class`], so
+    /// they take the same expansion/clash/union path as every derived label.
+    pub fn seed_query_witness(&mut self, labels: &[ClassExpression]) -> Result<NodeId> {
+        let witness = Self::fresh_query_witness();
+        self.seed_nominal_labels(&witness, labels)
+    }
+
+    /// Seed `labels` on the nominal node of an **existing** individual
+    /// (the `a ∈ C` / `¬C` reduction, §14.4).
+    pub(crate) fn seed_nominal_labels(
+        &mut self,
+        individual: &Individual,
+        labels: &[ClassExpression],
+    ) -> Result<NodeId> {
+        let node = self.tableau.get_or_create_nominal_node(individual)?;
+        self.store.ensure_node(node);
+        self.store.register_individual(individual.to_string(), node);
+
+        for label in labels {
+            let predicate = self.generator.class_expression_to_simple_string(label);
+            // The static fragment guard ran in `new()` before the witness
+            // existed; re-check the witness label so an unsupported query shape
+            // declines (`Unknown`) instead of being silently inert.
+            if let Some(base) = predicate.strip_prefix('¬')
+                && !super::support::is_bare_class_predicate(base)
+            {
+                // `expand_label` only evaluates positive composite labels: a
+                // negated intersection/restriction would be stored inert and
+                // could silently answer `No`. Soundness first — decline it.
+                self.unsupported.get_or_insert(format!(
+                    "unsupported query witness complement ({predicate}) — only a negated \
+                     plain class label is decided"
+                ));
+                break;
+            }
+            if let Some(reason) = super::support::unsupported_class_predicate(&predicate) {
+                self.unsupported.get_or_insert(reason);
+                break;
+            }
+            if let Some(clash) = heads::add_class(self, node, &predicate)? {
+                self.clash.get_or_insert(clash);
+                break;
+            }
+            if let Some(clash) = self.pending_clash.take() {
+                self.clash.get_or_insert(clash);
+                break;
+            }
+        }
+
+        // The hyper loop drives expansion itself; drop the traditional queue
+        // exactly like `new()` does after seeding.
+        self.tableau.pending_queue_mut().clear();
+        Ok(node)
+    }
+
+    /// Thin satisfiability entry point for the M3 oracle: fresh nominal
+    /// witness carrying `labels`, then saturate.
+    pub fn satisfiable_of(
+        ontology: &Ontology,
+        labels: &[ClassExpression],
+        config: HyperConfig,
+    ) -> Result<HyperResult> {
+        let mut engine = Self::new(ontology, config)?;
+        engine.seed_query_witness(labels)?;
+        engine.run()
+    }
+
+    /// [`Self::satisfiable_of`] with the labels asserted on an existing
+    /// individual's nominal node (instance reduction).
+    pub fn satisfiable_of_individual(
+        ontology: &Ontology,
+        individual: &Individual,
+        labels: &[ClassExpression],
+        config: HyperConfig,
+    ) -> Result<HyperResult> {
+        let mut engine = Self::new(ontology, config)?;
+        engine.seed_nominal_labels(individual, labels)?;
+        engine.run()
     }
 
     /// Design §11.4 checkpoint invariants, **debug only** and side-effect free.
@@ -751,6 +857,23 @@ impl HyperTableauEngine {
         Ok(progressed)
     }
 
+    /// Whether `clause` is a genuine **choice** clause (branch over its head
+    /// atoms) rather than a conjunctive forward rule.
+    ///
+    /// Every multi-head clause in the clause set is a real disjunction: the
+    /// only producer is `ObjectUnionOf`/`DisjointUnion` compilation
+    /// (`compile_union_disjunctive_clauses`). The clause generator deliberately
+    /// no longer runs an "absorption" pass that merged two forward consequences
+    /// of the same body (`C ⊑ D`, `C ⊑ E`) into one two-head clause: that head
+    /// is a *disjunction*, so branching over it dropped one consequence and
+    /// made the hyper verdict depend on pairing/parity (B-MAJOR-2:
+    /// `(A₁⊔B₁) ⊓ … ⊓ (Aₙ⊔Bₙ) ⊑ owl:Nothing` with every `Aᵢ` asserted reported
+    /// `Satisfiable` for odd n). Forward consequences now stay one unit clause
+    /// each, so a multi-head clause can be branched exactly like before.
+    fn is_choice_clause(clause: &DLClause) -> bool {
+        clause.head.len() > 1
+    }
+
     /// Post-saturation cardinality check (`≤0`/`≤1`/`≥n`) (E22 bounded increment).
     ///
     /// Runs only at the `!progressed` fixpoint, so all filler labels and role
@@ -848,7 +971,7 @@ impl HyperTableauEngine {
         };
         let bindings = matcher::match_clause(&clause, &self.store);
         let mut progressed = false;
-        let disjunctive = clause.head.len() > 1;
+        let disjunctive = Self::is_choice_clause(&clause);
         for binding in bindings {
             let fp = matcher::fingerprint(&clause.id, &binding);
             if self.fired.contains(&fp) {

@@ -485,12 +485,18 @@ impl Reasoner {
             };
         }
         let guard = read_lock(ontology, "core: reading ontology for tableau merge map")?;
-        let mut tableau = self.tableau_factory.create_algorithm_instance(&guard)?;
-        let state = tableau.run()?;
+        // §14.3: same engine selection as the consistency path.
+        let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+        let state = runner.run()?;
         if state != TableauState::Satisfiable {
             return Ok(None);
         }
-        Ok(Some(tableau.snapshot().individual_nodes))
+        Ok(Some(
+            runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable)
+                .individual_nodes,
+        ))
     }
 
     /// Check if the ontology is consistent.
@@ -994,12 +1000,18 @@ impl Reasoner {
                 ontology_ref,
                 "core: reading ontology for realization snapshot",
             )?;
-            let mut instance = self.tableau_factory.create_algorithm_instance(&guard)?;
-            let state = instance.run()?;
+            // §14.3: route through the same engine-selection predicate as the
+            // consistency run; never `create_algorithm_instance`, which always
+            // builds the traditional tableau.
+            let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+            let state = runner.run()?;
             if state == TableauState::Unknown {
                 return Err(Error::reasoning("Tableau returned unknown result"));
             }
-            std::sync::Arc::new(instance.snapshot())
+            let snapshot = runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable);
+            std::sync::Arc::new(snapshot)
         };
 
         // Publish; if another thread won the race in the meantime, keep its
@@ -1024,12 +1036,16 @@ impl Reasoner {
         ontology_ref: &OntologyRef,
     ) -> Result<std::sync::Arc<TableauSnapshot>> {
         let guard = read_lock(ontology_ref, "core: reading ontology for fresh snapshot")?;
-        let mut instance = self.tableau_factory.create_algorithm_instance(&guard)?;
-        let state = instance.run()?;
+        let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+        let state = runner.run()?;
         if state == TableauState::Unknown {
             return Err(Error::reasoning("Tableau returned unknown result"));
         }
-        Ok(std::sync::Arc::new(instance.snapshot()))
+        Ok(std::sync::Arc::new(
+            runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable),
+        ))
     }
 
     /// Drop the cached realisation snapshot and the memoised consistency

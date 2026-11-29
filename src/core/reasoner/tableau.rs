@@ -47,6 +47,24 @@ pub struct TableauSnapshot {
 }
 
 impl TableauSnapshot {
+    /// The canonical snapshot of an unsatisfiable run.
+    ///
+    /// Both engines publish an unsatisfiable run through the one-shot E17
+    /// snapshot slot (`docs/HYPERTABLEAU.md` §14.3): readers branch on
+    /// `satisfiable` first, so an empty model with `satisfiable: false` is
+    /// exactly the traditional shape (labels/edges of an inconsistent run are
+    /// not queryable and every vacuous-truth policy must behave identically).
+    #[must_use]
+    pub fn unsatisfiable() -> Self {
+        Self {
+            satisfiable: false,
+            edges: Vec::new(),
+            individual_nodes: HashMap::new(),
+            data_edges: Vec::new(),
+            node_concepts: Vec::new(),
+        }
+    }
+
     /// Build a snapshot from a completed [`Tableau`].
     ///
     /// Shared by [`TableauAlgorithmInstance::snapshot`] (realisation queries)
@@ -253,11 +271,27 @@ pub trait TableauRunner: Send + Sync {
     }
 }
 
-/// Factory for creating and configuring tableau algorithms
+/// Factory for creating and configuring tableau algorithms.
 ///
-/// Every runner it hands out is a [`TraditionalTableauRunner`]: the
-/// experimental hypertableau adapter is never selected for reasoning (see
-/// [`TableauFactory::create_for_consistency`]).
+/// **Engine switch condition** (`docs/HYPERTABLEAU.md` §7): the clause-driven
+/// hypertableau engine may replace the traditional tableau only when the
+/// differential gate is green — `tests/hypertableau_differential_tests.rs`
+/// with `HYPER_WRONG == 0`, no decline outside the declared fragment, and a
+/// median debug wall time ≤ 1.5× traditional on the subset both engines
+/// decide. The M4 run (2026-11-29) recorded 47 corpus cases: 41 `AGREE`,
+/// 5 declared-fragment `HYPER_DECLINES`, 0 `HYPER_WRONG`, 1
+/// `TRADITIONAL_WRONG` on a shape the traditional engine cannot derive, and
+/// `0.046×` the traditional median. The gate is **green**.
+///
+/// **Current status — honest:** green does **not** mean switched. By design
+/// M4 keeps the factory default **traditional**: no reasoning task selects the
+/// hyper engine unless `OXIDOWL_HYPER=1` is set or a caller uses
+/// [`TableauFactory::create_for_consistency_hyper`]. The differential suite is
+/// a corpus gate, not a full replacement proof — [`TableauAlgorithm::Hypertableau`]
+/// still resolves to the traditional engine with the one-time delegation
+/// warning, and the deprecated `src/core/hypergraph/` prototype remains
+/// compiled but unused for reasoning. Flipping the default is a separate,
+/// deliberate change.
 #[derive(Debug)]
 pub struct TableauFactory {
     /// Builder for creating tableau instances
@@ -300,7 +334,7 @@ impl TableauFactory {
     /// when `OXIDOWL_HYPER=1` is set. The default path (no env var) is byte
     /// for byte the traditional behaviour, with no extra warnings.
     #[inline]
-    fn hyper_env_enabled() -> bool {
+    pub(crate) fn hyper_env_enabled() -> bool {
         std::env::var("OXIDOWL_HYPER").is_ok_and(|v| v == "1")
     }
 
@@ -315,8 +349,19 @@ impl TableauFactory {
     /// Opt-in: with `OXIDOWL_HYPER=1` (or via
     /// [`Self::create_for_consistency_hyper`]) the new clause-driven
     /// hypertableau engine is selected instead; if that engine declines the
-    /// input (non-Horn fragment, budget) the factory falls back to the
+    /// input (declared fragment, budget) the factory falls back to the
     /// traditional runner — soundness first.
+    ///
+    /// **M4 switch condition and status.** The switch is gated on
+    /// `tests/hypertableau_differential_tests.rs`: 0 `HYPER_WRONG`, declines
+    /// only for the declared fragment, and a median debug wall time ≤1.5× the
+    /// traditional median. That gate is **green** (2026-11-29; 47 cases,
+    /// 0 hyper-wrong, 0.046× median ratio), but the factory default is
+    /// intentionally **unchanged**: the hyper engine still requires the
+    /// `OXIDOWL_HYPER=1` opt-in or the explicit
+    /// [`Self::create_for_consistency_hyper`] constructor. A green corpus is
+    /// not a decision to flip the product default; that remains a separate
+    /// change with its own soak.
     pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
         if Self::hyper_env_enabled() {
             match HyperTableauRunner::build(ontology) {
@@ -554,7 +599,10 @@ impl HyperTableauRunner {
             }
             HyperResult::Unsatisfiable => Ok(Self {
                 state: TableauState::Unsatisfiable,
-                snapshot: None,
+                // §14.3: publish an unsat snapshot like the traditional runner
+                // so every `satisfiable`-guarded reader (and the vacuous-truth
+                // instance policy) takes the same branch on both engines.
+                snapshot: Some(TableauSnapshot::unsatisfiable()),
                 node_count: 0,
             }),
             HyperResult::Unknown(reason) => Err(crate::Error::reasoning(format!(
@@ -613,4 +661,56 @@ pub enum ReasoningTask {
         individual: Individual,
         class: ClassExpression,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ontology::{Axiom, Class, ClassAssertionAxiom, IRI, SubClassOfAxiom};
+
+    fn class(name: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(name)))
+    }
+
+    #[test]
+    fn hyper_unsatisfiable_run_publishes_an_unsat_snapshot() {
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: class("http://example.org/test#A"),
+            superclass: ClassExpression::Class(Class::nothing()),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::ClassAssertion(ClassAssertionAxiom {
+            id: 0,
+            class: class("http://example.org/test#A"),
+            individual: Individual::named(IRI::new("http://example.org/test#a")),
+            annotations: Vec::new(),
+        }));
+
+        let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
+        let mut runner = factory
+            .create_for_consistency_hyper(&ontology)
+            .expect("hyper runner");
+        assert_eq!(
+            runner.run().expect("run"),
+            TableauState::Unsatisfiable,
+            "A ⊑ owl:Nothing + A(a) is inconsistent"
+        );
+
+        // §14.3: the hyper runner must publish an unsatisfiable snapshot just
+        // like the traditional runner; `None` now means only "no run happened".
+        let snapshot = runner
+            .completed_snapshot()
+            .expect("unsatisfiable runs must publish a snapshot");
+        assert!(!snapshot.satisfiable);
+        assert!(snapshot.edges.is_empty());
+        assert!(snapshot.individual_nodes.is_empty());
+        assert!(snapshot.data_edges.is_empty());
+        assert!(snapshot.node_concepts.is_empty());
+
+        let empty = TableauSnapshot::unsatisfiable();
+        assert!(!empty.satisfiable);
+        assert!(empty.node_concepts.is_empty());
+    }
 }
