@@ -343,6 +343,17 @@ impl GroundFactStore {
         self.facts.len()
     }
 
+    /// Number of stored inequality (`≠`) pairs.
+    ///
+    /// E28: `≥n` expansion certifies its created witnesses pairwise, so this is
+    /// the quadratic half of the memory footprint. It is charged against the
+    /// engine's work budget by
+    /// `HyperTableauEngine::cardinality_expansion_budget_reason`.
+    #[must_use]
+    pub(crate) fn neq_len(&self) -> usize {
+        self.neq.len()
+    }
+
     /// Whether the store holds no facts.
     #[must_use]
     pub fn is_empty(&self) -> bool {

@@ -2850,7 +2850,9 @@ mod tests {
         engine.trail.activate();
         let mark = engine.trail.mark();
 
-        super::super::heads::merge_nodes(&mut engine, source, target).expect("trail merge");
+        let clash =
+            super::super::heads::merge_nodes(&mut engine, source, target).expect("trail merge");
+        assert!(clash.is_none(), "fixture merge must not create a clash");
 
         // §11.4 point-of-checkpoint invariants: both clash slots `None`, the
         // clash detector empty, and `pending_queue` empty (cleared by the

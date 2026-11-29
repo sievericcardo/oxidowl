@@ -101,9 +101,14 @@ enum FixpointCheck {
     Clean,
     /// A provable violation — backtrack / decide unsatisfiable.
     Clash(String),
-    /// The equality-disjunction case (excess successors not provably
-    /// distinct) — decline.
+    /// A cardinality shape left outside the fragment (the k ≥ 3
+    /// equality-disjunction selection, or `≥n` under-satisfied after merges) —
+    /// decline.
     Unknown(String),
+    /// Exactly-two-successor equality choice: the merge was applied, so the
+    /// loop must re-saturate before re-checking the cardinalities (the live
+    /// count dropped to one and new labels may have appeared).
+    Merged,
 }
 
 /// The clause-driven hypertableau engine over a `Tableau`-shaped state.
@@ -612,7 +617,7 @@ impl HyperTableauEngine {
             self.stats.sweeps += 1;
 
             if !progressed {
-                match self.check_cardinality_constraints() {
+                match self.check_cardinality_constraints()? {
                     FixpointCheck::Clean => break,
                     FixpointCheck::Clash(reason) => {
                         // A real violation (provably distinct successors, or
@@ -623,6 +628,12 @@ impl HyperTableauEngine {
                     }
                     FixpointCheck::Unknown(reason) => {
                         return Ok(HyperResult::Unknown(reason));
+                    }
+                    FixpointCheck::Merged => {
+                        // The choice point's only alternative was applied; the
+                        // fixpoint is stale (successor count changed, merged
+                        // labels may activate clauses), so re-saturate.
+                        continue 'outer;
                     }
                 }
             }
@@ -874,23 +885,25 @@ impl HyperTableauEngine {
         clause.head.len() > 1
     }
 
-    /// Post-saturation cardinality check (`≤0`/`≤1`/`≥n`) (E22 bounded increment).
+    /// Post-saturation cardinality check (`≤0`/`≤1`/`≥n`) (E22 bounded
+    /// increment + equality-disjunction residual).
     ///
     /// Runs only at the `!progressed` fixpoint, so all filler labels and role
     /// facts of the branch are final and no new work can be missed by the
-    /// decision. Never creates a choice point (invariant I8).
+    /// decision.
     ///
     /// * `≤0` (and the `≤` half of `=0`): any filler-successor is a clash.
     /// * `≤1` (and the `≤` half of `=1`): `k ≤ 1` is fine; `k ≥ 2` with a
-    ///   provable `neq` pair is a clash; `k ≥ 2` without one is the
-    ///   equality-disjunction case and declines.
+    ///   provable `neq` pair is a clash; **exactly** `k == 2` without one is
+    ///   the equality-disjunction case and is **decided** by merging the pair
+    ///   (see [`Self::merge_excess_successors`]); `k ≥ 3` still declines.
     /// * `≥n`: merges can drop the live count below `n` after the one-shot
     ///   expansion; re-expansion at the fixpoint is not implemented, so this
     ///   declines (`Unknown`) rather than reporting a verdict.
     ///
     /// `≤n`/`=n` for `n ≥ 2` never reach the engine (the fragment guard
     /// rejects them at `add_class`).
-    fn check_cardinality_constraints(&self) -> FixpointCheck {
+    fn check_cardinality_constraints(&mut self) -> Result<FixpointCheck> {
         let mut constraints: Vec<(NodeId, String)> = self
             .store
             .class_facts()
@@ -920,20 +933,20 @@ impl HyperTableauEngine {
                 matcher::filler_successors(&self.store, node, &card.role, &card.filler);
             if card.op == super::support::CardinalityOp::Ge {
                 if successors.len() < card.n as usize {
-                    return FixpointCheck::Unknown(format!(
+                    return Ok(FixpointCheck::Unknown(format!(
                         "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successor(s) but needs {} — ≥n no longer satisfied after merges or on a blocked/unexpanded node; fixpoint re-expansion is not implemented",
                         successors.len(),
                         card.n
-                    ));
+                    )));
                 }
                 continue;
             }
             if card.n == 0 {
                 if !successors.is_empty() {
-                    return FixpointCheck::Clash(format!(
+                    return Ok(FixpointCheck::Clash(format!(
                         "cardinality {predicate} at node {node} violated: {} filler-successor(s) exist",
                         successors.len()
-                    ));
+                    )));
                 }
                 continue;
             }
@@ -950,17 +963,147 @@ impl HyperTableauEngine {
                 }
             }
             if let Some((a, b)) = neq_pair {
-                return FixpointCheck::Clash(format!(
+                return Ok(FixpointCheck::Clash(format!(
                     "cardinality {predicate} at node {node} violated: {} filler-successors include provably distinct nodes {a} and {b}",
                     successors.len()
-                ));
+                )));
             }
-            return FixpointCheck::Unknown(format!(
-                "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successors but no provable inequality — the equality-disjunction case is not implemented",
-                successors.len()
+            if successors.len() > 2 {
+                // Completeness, not laziness: deciding `k ≥ 3` needs a
+                // *selection* of pairs (a disjunction over merges) and only a
+                // complete search of it is sound. Declining keeps the fallback
+                // honest.
+                return Ok(FixpointCheck::Unknown(format!(
+                    "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successors but no provable inequality — the equality-disjunction decision is implemented only for exactly two successors (k ≥ 3 needs combinatorial pair selection)",
+                    successors.len()
+                )));
+            }
+            return match self.merge_excess_successors(node, &predicate, &successors)? {
+                Some(outcome) => Ok(outcome),
+                None => Ok(FixpointCheck::Unknown(format!(
+                    "unsupported fragment: cardinality {predicate} at node {node} has exactly two filler-successors but no provable inequality, and the equality choice could not be applied"
+                ))),
+            };
+        }
+        Ok(FixpointCheck::Clean)
+    }
+
+    /// Decide the equality disjunction for a `≤1`/`=1` constraint with
+    /// **exactly two** remaining filler-successors and no provable `neq`.
+    ///
+    /// # Soundness
+    ///
+    /// The constraint says the two successors `x`, `y` denote one individual:
+    /// a model satisfies `≤1 R.C` on this node only by identifying them. There
+    /// is no second viable alternative — *not* merging is exactly the state
+    /// that already fails `≤1` — so a single-alternative choice is **complete**
+    /// for `k == 2`. Merging is applied through the ordinary head machinery
+    /// (`heads::apply_head_atoms` → `heads::apply_equality` → `merge_nodes`),
+    /// the reuse of the existing `[t₁ == t₂]` atom encoding: the `neq` guard
+    /// rejects a provably-distinct pair (we already screened those, so a clash
+    /// here means the branch really fails) and the merge is journaled
+    /// (`Tableau::merge_nodes_trail` + `GroundFactStore::merge_trail`), so an
+    /// enclosing choice point's E24 rewind restores both nodes.
+    ///
+    /// `branching::push_branch` with one alternative applies it directly and
+    /// stores no `BranchPoint` (same convention as a one-disjunct clause head),
+    /// so nothing here creates a decision below the fixpoint — invariant I8 is
+    /// satisfied: the choice is made at top level, and its undo is the enclosing
+    /// choice point's mark.
+    ///
+    /// Returns `None` when the fingerprint says this constraint's merge was
+    /// already applied on the current branch (the count should then have
+    /// dropped; if it did not, the caller declines rather than loop).
+    fn merge_excess_successors(
+        &mut self,
+        node: NodeId,
+        predicate: &str,
+        successors: &[NodeId],
+    ) -> Result<Option<FixpointCheck>> {
+        let [x, y] = successors else {
+            return Ok(None);
+        };
+        let fingerprint = format!("card-merge:{predicate}@n{node}");
+        if self.fired.contains(&fingerprint) {
+            return Ok(None);
+        }
+        // The existing equality-atom constructor (`[X1 == X2]`, empty argument
+        // list); the synthetic binding maps its variables to the two
+        // successors, so `heads::apply_equality` resolves them as nodes without
+        // inventing a new encoding or a constant-name round trip.
+        let atom = crate::dl_clauses::DLAtom::equality_constraint("X1", "X2");
+        let clause = DLClause::new(
+            vec![atom.clone()],
+            Vec::new(),
+            format!("card-merge:{predicate}@n{node}"),
+        );
+        let mut binding = matcher::Binding::new();
+        binding.insert("X1".to_string(), matcher::Term::Node(*x));
+        binding.insert("X2".to_string(), matcher::Term::Node(*y));
+        let alternatives = vec![vec![atom]];
+
+        let Some(first) = super::branching::push_branch(
+            self,
+            clause.clone(),
+            binding.clone(),
+            fingerprint.clone(),
+            alternatives,
+        )?
+        else {
+            return Ok(None);
+        };
+        if self.fired.insert(fingerprint.clone()) {
+            self.trail.push(TrailRecord::FiredInserted { fingerprint });
+        }
+        self.total_activations += 1;
+        match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+            HeadOutcome::Ok => {}
+            HeadOutcome::Clash(reason) => return Ok(Some(FixpointCheck::Clash(reason))),
+            HeadOutcome::Unsupported(reason) => return Ok(Some(FixpointCheck::Unknown(reason))),
+        }
+        if let Some(clash) = self.pending_clash.take() {
+            return Ok(Some(FixpointCheck::Clash(clash)));
+        }
+        // The general merge path now re-scans the survivor and reports a
+        // contradictory collapse as a clash, so `apply_head_atoms` above should
+        // already have returned `HeadOutcome::Clash`. Keep this store-level
+        // backstop for the equality choice: it catches a complement that only
+        // exists as two predicates on the union-find representative.
+        if let Some(clash) = self.merged_node_clash(self.store.rep(*x), predicate) {
+            return Ok(Some(FixpointCheck::Clash(clash)));
+        }
+        Ok(Some(FixpointCheck::Merged))
+    }
+
+    /// Post-merge contradiction scan for the node the equality choice collapsed
+    /// into.
+    ///
+    /// The **general** merge path now re-scans the survivor's final label set
+    /// (`TableauExecutor::merge_nodes_inner` → `record_merged_node_clash`) and
+    /// `heads::merge_nodes` drains that clash, so this store-level check is a
+    /// defensive backstop for the E22 equality choice: it reads the union-find
+    /// representative after the store merge. Only the survivor is scanned (the
+    /// `away` node is unreachable after the union).
+    fn merged_node_clash(&self, merged: NodeId, predicate: &str) -> Option<String> {
+        if self.store.node_has_class(merged, "owl:Nothing")
+            || self
+                .store
+                .node_has_class(merged, "http://www.w3.org/2002/07/owl#Nothing")
+        {
+            return Some(format!(
+                "cardinality {predicate}: equality merge placed node {merged} in owl:Nothing"
             ));
         }
-        FixpointCheck::Clean
+        for class in self.store.node_classes(merged) {
+            if let Some(base) = class.strip_prefix('¬')
+                && self.store.node_has_class(merged, base)
+            {
+                return Some(format!(
+                    "cardinality {predicate}: equality merge gave node {merged} both {base} and ¬{base}"
+                ));
+            }
+        }
+        None
     }
 
     /// Resolve one clause: match the body, dedup by fingerprint, apply the
@@ -1081,6 +1224,29 @@ impl HyperTableauEngine {
                 "timeout after {:?} ({} sweeps)",
                 self.started.elapsed(),
                 self.stats.sweeps
+            ));
+        }
+        None
+    }
+
+    /// E28: in-loop budget probe for a cardinality expansion.
+    ///
+    /// The main [`Self::budget_reason`] only counts store **facts**, but the
+    /// quadratic part of `≥n` expansion is the pairwise `neq` set: `n(n−1)/2`
+    /// records for `n` created witnesses. Charge those pairs against the same
+    /// `max_facts` budget (and keep the timeout/fact checks), so an `n` that
+    /// passed the parse-time cap can still stop as `Unknown` instead of
+    /// exhausting memory.
+    pub(crate) fn cardinality_expansion_budget_reason(&self) -> Option<String> {
+        if let Some(reason) = self.budget_reason() {
+            return Some(reason);
+        }
+        let facts = self.store.len();
+        let inequalities = self.store.neq_len();
+        if facts.saturating_add(inequalities) > self.config.max_facts {
+            return Some(format!(
+                "cardinality expansion work budget exceeded ({facts} facts + {inequalities} inequalities > {})",
+                self.config.max_facts
             ));
         }
         None

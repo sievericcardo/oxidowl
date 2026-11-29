@@ -34,8 +34,9 @@
 //!
 //! Everything else is **outside the implemented fragment** and must surface as
 //! [`super::HyperResult::Unknown`] so the factory falls back to the traditional
-//! engine. The current gaps are `≤n`/`=n` for n ≥ 2, a `≤1` whose excess
-//! successors are not provably distinct (the equality-disjunction case),
+//! engine. The current gaps are `≤n`/`=n` for n ≥ 2, a `≤1` with **three or
+//! more** excess successors (the k = 2 equality-disjunction case is decided by
+//! merging the pair at the fixpoint; k ≥ 3 needs combinatorial pair selection),
 //! inverse/chain roles and nominal/complex fillers, every
 //! `DataMinCardinality` / `DataMaxCardinality` / `DataExactCardinality`
 //! (which the clause layer renders as the opaque, inert
@@ -61,6 +62,7 @@
 
 use super::fact_store::GroundFactStore;
 use super::matcher;
+use crate::core::tableau::MAX_CARDINALITY_BOUND;
 use crate::dl_clauses::DLClause;
 
 /// The comparison operator of an object-cardinality restriction label.
@@ -93,7 +95,13 @@ pub(crate) struct ObjectCardinality {
 /// * nominal fillers (`{a}`), complex fillers (`(B ⊓ C)`, `∃R.C`, …) — only a
 ///   plain class label or `owl:Thing` is accepted (so `=1R.(B ⊓ C)` is
 ///   **rejected**: the filler would need its own expansion);
-/// * malformed tails (no digits, no `.`, empty role/filler, overflow).
+/// * malformed tails (no digits, no `.`, empty role/filler, overflow);
+/// * a bound above [`MAX_CARDINALITY_BOUND`] (E28 — the witness/`neq`
+///   expansion is quadratic and an unbounded literal would exhaust memory).
+///
+/// The bound is rejected **after** the operator/digits are parsed, so the
+/// caller can still produce the actionable "exceeds the supported maximum"
+/// reason (see [`cardinality_bound_exceeded`]).
 ///
 /// `store` is used for the dotted-role split exactly like
 /// [`matcher::split_restriction`]; without a store the first `.` separates the
@@ -126,6 +134,12 @@ pub(crate) fn parse_object_cardinality(
         return None;
     }
     let n: u32 = rest[..digits].parse().ok()?;
+    // E28: a bound above the shared engine cap is outside the fragment. Reject
+    // it before any witness/`neq` work; `unsupported_class_predicate` turns
+    // this `None` into a bound-specific, actionable reason.
+    if n > MAX_CARDINALITY_BOUND {
+        return None;
+    }
     let tail = &rest[digits..];
 
     let (role, filler) = match store {
@@ -188,12 +202,15 @@ fn is_supported_cardinality_filler(filler: &str) -> bool {
 ///
 /// Body cardinalities are evaluated by [`matcher::node_satisfies`], which can
 /// only decide the monotone/exact shapes from the current store: `≥n`, `≤0`
-/// and `=0`. `≤1`/`=1` in a body would need the equality-disjunction case, so
-/// they are declined here (the head-position `≤1` runs at the fixpoint, where
-/// the whole branch is known).
+/// and `=0`. `≤1`/`=1` in a body would need the fixpoint equality-disjunction
+/// decision, so they are declined here (the head-position `≤1` runs at the
+/// fixpoint, where the whole branch is known).
 #[must_use]
 pub(crate) fn unsupported_body_predicate(predicate: &str) -> Option<String> {
     if is_cardinality_shaped(predicate) {
+        if let Some(n) = cardinality_bound_exceeded(predicate) {
+            return Some(cardinality_bound_reason(predicate, n));
+        }
         return match parse_object_cardinality(predicate, None) {
             Some(card)
                 if card.op == CardinalityOp::Ge
@@ -220,6 +237,38 @@ fn is_cardinality_shaped(predicate: &str) -> bool {
         || base.starts_with('≤')
         || (base.starts_with('=') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
         || base.starts_with("atLeast(")
+}
+
+/// E28: the parsed bound of a cardinality-shaped label when it is above
+/// [`MAX_CARDINALITY_BOUND`].
+///
+/// Deliberately inspects only the operator and digit run: the bound is the
+/// *actionable* reason even when the role/filler tail would also be rejected,
+/// and it must not require a full successful parse (which now rejects the
+/// bound itself). A negated label (`¬≥…`) never matches the leading operator,
+/// so it keeps its own decline reason.
+fn cardinality_bound_exceeded(predicate: &str) -> Option<u32> {
+    let mut chars = predicate.chars();
+    match chars.next()? {
+        '≥' | '≤' | '=' => {}
+        _ => return None,
+    }
+    let rest = chars.as_str();
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 {
+        return None;
+    }
+    let n: u32 = rest[..digits].parse().ok()?;
+    (n > MAX_CARDINALITY_BOUND).then_some(n)
+}
+
+/// The actionable E28 decline reason for a bound above [`MAX_CARDINALITY_BOUND`].
+fn cardinality_bound_reason(predicate: &str, n: u32) -> String {
+    format!(
+        "unsupported fragment: cardinality restriction ({predicate}) — cardinality bound {n} exceeds the supported maximum of {MAX_CARDINALITY_BOUND} (MAX_CARDINALITY_BOUND); the engine declines instead of attempting the quadratic witness/neq allocation"
+    )
 }
 
 fn cardinality_reason(predicate: &str) -> String {
@@ -269,6 +318,9 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
         ));
     }
     if is_cardinality_shaped(predicate) {
+        if let Some(n) = cardinality_bound_exceeded(predicate) {
+            return Some(cardinality_bound_reason(predicate, n));
+        }
         return match parse_object_cardinality(predicate, None) {
             Some(card) => match card.op {
                 CardinalityOp::Ge => None,
@@ -802,6 +854,60 @@ mod tests {
             parse_object_cardinality("atLeast(1,R,C)", None).is_none(),
             "atLeast(...) is not the ≥nR.C form"
         );
+    }
+
+    /// E28 boundary: `n = MAX_CARDINALITY_BOUND` still parses (and `≥` is a
+    /// supported head shape); `n = MAX + 1` is rejected by the parser with the
+    /// bound-specific, actionable reason in both head and body position.
+    #[test]
+    fn cardinality_bound_cap_is_inclusive_at_the_maximum() {
+        let at_max = format!("≥{MAX_CARDINALITY_BOUND}R.C");
+        let parsed = parse_object_cardinality(&at_max, None)
+            .unwrap_or_else(|| panic!("{at_max} must parse at the cap"));
+        assert_eq!(parsed.n, MAX_CARDINALITY_BOUND);
+        assert!(
+            unsupported_class_predicate(&at_max).is_none(),
+            "≥MAX is a supported head shape and must reach the engine"
+        );
+
+        let over = MAX_CARDINALITY_BOUND + 1;
+        for label in [
+            format!("≥{over}R.C"),
+            format!("≤{over}R.C"),
+            format!("={over}R.C"),
+            format!("≥{over}inv(R).C"), // bound reason wins over the role reason
+        ] {
+            assert!(
+                parse_object_cardinality(&label, None).is_none(),
+                "{label} must be rejected above the cap"
+            );
+            let reason =
+                unsupported_class_predicate(&label).expect("above-cap label must be declined");
+            assert!(
+                reason.contains(&format!(
+                    "cardinality bound {over} exceeds the supported maximum of {MAX_CARDINALITY_BOUND}"
+                )),
+                "{label}: {reason}"
+            );
+            assert!(reason.contains("MAX_CARDINALITY_BOUND"), "{reason}");
+        }
+
+        // Body position gets the same bound-specific decline.
+        let body_label = format!("≥{over}R.C");
+        let body_reason =
+            unsupported_body_predicate(&body_label).expect("above-cap body must be declined");
+        assert!(
+            body_reason.contains("exceeds the supported maximum"),
+            "{body_reason}"
+        );
+
+        // The cap is inclusive, so an ordinary small bound is untouched.
+        for label in ["≥1R.C", "≥2R.C", "≤1R.C", "=1R.C"] {
+            assert!(
+                parse_object_cardinality(label, None).is_some(),
+                "{label} must keep parsing"
+            );
+        }
     }
 
     #[test]

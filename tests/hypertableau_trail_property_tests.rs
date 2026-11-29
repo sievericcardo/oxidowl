@@ -1014,6 +1014,101 @@ fn disjoint_classes_conflict_still_backtracks_chronologically() {
     );
 }
 
+/// E22 equality-disjunction choice: the merge is **journaled**, not a stored
+/// decision, so an enclosing `⊔` choice point's rewind restores both nodes.
+///
+/// `A ⊑ B ⊔ E`, `B ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`, `C1(x)`, `C2(y)`,
+/// `DisjointClasses(C1, C2)`, `A(a)`:
+///
+/// * the `B` branch has exactly two `R`-successors and the fixpoint `≤1 R.⊤`
+///   merges them (`card-merge:` fingerprint, single alternative, no
+///   `BranchPoint`);
+/// * the merged node carries both `C1` and `C2`, so the disjointness constraint
+///   fires and the `B` branch genuinely fails;
+/// * backtracking re-enters `A ⊑ B ⊔ E` and takes `E`, where `x` and `y` stay
+///   distinct and consistent.
+///
+/// The dual-run comparison after the rewind proves the merge (and every label
+/// it copied) was undone exactly; `choice_points == 1` proves the equality
+/// choice did not add a stored decision.
+#[cfg(debug_assertions)]
+#[test]
+fn card_merge_choice_is_undone_on_backtrack() {
+    let df = DF::new();
+    let a = df.class_ce(ex("A"));
+    let b = df.class_ce(ex("B"));
+    let e = df.class_ce(ex("E"));
+    let c1 = df.class_ce(ex("C1"));
+    let c2 = df.class_ce(ex("C2"));
+    let r = df.obj_prop(ex("R"));
+    let i = df.named(ex("i"));
+    let x = df.named(ex("x"));
+    let y = df.named(ex("y"));
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b.clone(), e])),
+        df.sub_class_of(b.clone(), df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.object_property_assertion(r.clone(), i.clone(), x.clone()),
+        df.object_property_assertion(r.clone(), i.clone(), y.clone()),
+        df.class_assertion(c1.clone(), x.clone()),
+        df.class_assertion(c2.clone(), y.clone()),
+        df.disjoint_classes(vec![c1.clone(), c2.clone()]),
+        df.class_assertion(a.clone(), i.clone()),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let (result, checks) =
+        dual_run_checks_for_consistency(&ontology).expect("engine run on the fixture");
+    println!(
+        "[card_merge_undo] result={} dual_run_checks={checks}",
+        verdict_label(&result)
+    );
+    assert!(
+        matches!(result, HyperResult::Satisfiable(_)),
+        "the second ⊔ alternative must succeed after the merge-induced clash, got {}",
+        verdict_label(&result)
+    );
+    assert!(
+        checks > 0,
+        "the B branch must backtrack after the merge (dual-run would be vacuous otherwise)"
+    );
+
+    let (result, choice_points) =
+        choice_points_for_consistency(&ontology).expect("engine run on the fixture");
+    assert!(matches!(result, HyperResult::Satisfiable(_)));
+    assert_eq!(
+        choice_points, 1,
+        "only the ⊔ is a stored decision — the equality merge is a committed, \
+         journaled single alternative; got {choice_points} choice points"
+    );
+
+    // Non-vacuity: the same `B` branch with no `⊔` escape hatch must be
+    // inconsistent. That verdict is only reachable through the `≤1` merge (the
+    // two successors have no `neq` pair, so without the merge the cardinality
+    // check would decline `Unknown`), proving this fixture really exercised
+    // `card-merge:` and not an unrelated clash.
+    let mut only_b = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), b.clone()),
+        df.sub_class_of(b, df.max_cardinality(1, r.clone(), df.owl_thing())),
+        df.object_property_assertion(r.clone(), i.clone(), x),
+        df.object_property_assertion(r, i.clone(), y),
+        df.class_assertion(c1.clone(), df.named(ex("x"))),
+        df.class_assertion(c2.clone(), df.named(ex("y"))),
+        df.disjoint_classes(vec![c1, c2]),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut only_b);
+    let verdict = HyperTableauEngine::check_consistency(&only_b).expect("hyper run");
+    println!(
+        "[card_merge_undo] only-B control={}",
+        verdict_label(&verdict)
+    );
+    assert!(
+        matches!(verdict, HyperResult::Unsatisfiable),
+        "the isolated ≤1 branch must be inconsistent after the merge; got {}",
+        verdict_label(&verdict)
+    );
+}
+
 // ── 5. rollback stress fixtures (E24 Phase D) ───────────────────────────────
 //
 // Every fixture runs the **live** `HyperTableauEngine` (not the `Harness`

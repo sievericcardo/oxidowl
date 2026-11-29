@@ -58,6 +58,30 @@ use std::{
 /// can therefore only cost work, never change a verdict.
 const MAX_DISTRIBUTED_ANTECEDENT_BRANCHES: usize = 256;
 
+/// E28: largest object/data cardinality bound (`n` in `≥nR.C`, `≤nR.C`,
+/// `=nR.C`, `=nP.D`, …) the reasoning engines will attempt.
+///
+/// Both engines enforce this **same** constant:
+///
+/// * the hyper engine's fragment parser (`hyper/support.rs`) rejects a larger
+///   bound at parse time and the fragment guard declines with `Unknown`, so
+///   the dialectic never reaches the witness/`neq` allocator;
+/// * the traditional executor returns a reasoning error before creating the
+///   witnesses or the pairwise inequalities.
+///
+/// **Why 10 000?** A `≥n` expansion certifies its created witnesses pairwise
+/// distinct, i.e. `n(n−1)/2` inequalities. At 10 000 that is already ~50 M
+/// pairs, far more than the default 500 000-fact hyper budget — so the
+/// in-loop budget check (not the cap itself) normally stops such a bound
+/// early. The cap is deliberately far above the cardinalities real
+/// ontologies use (the ORE/benchmark corpus stays in single digits) while low
+/// enough that the *stated* worst case is bounded and the process cannot be
+/// driven to multi-gigabyte memory by an adversarial literal.
+///
+/// **Do not lower this to a "typical" value:** bounds at or below the cap keep
+/// their existing semantics on both engines.
+pub const MAX_CARDINALITY_BOUND: u32 = 10_000;
+
 /// E26: discriminator pre-filter for the expression-keyed forward index.
 ///
 /// Buckets by the antecedent's *top constructor* plus role/IRI (design §12.7),
@@ -142,6 +166,48 @@ fn role_disc_key(property: &crate::ontology::ObjectPropertyExpression) -> Option
 #[derive(Debug, Clone)]
 struct RuleEntry {
     antecedent: ClassExpression,
+    consequents: Vec<ClassExpression>,
+}
+
+/// E33: the antecedent shape of a rule that must be evaluated against the
+/// node's **role successors** (or the node's own nominal label) at the
+/// saturation fixpoint, because the antecedent is not — and cannot reliably be
+/// made — a label on the node.
+///
+/// A pure label-based rule (E26's expression index) only fires when the node
+/// already carries the whole restriction as a `Complex` label. That misses the
+/// traditional-engine gaps E33 records:
+///
+/// - `∃R.C ⊑ A` with `R(a,b)`, `C(b)`: no node carries `∃R.C` as a label, but
+///   `a` really does have an `R`-successor in `C`;
+/// - `≥2 R.C ⊑ D` with `A ⊑ ≥2 R.C`, `A(i)`: the `AtLeast` rule materialises
+///   the two `C`-successors, and the count — not a label — satisfies the
+///   antecedent;
+/// - `{a} ⊑ C` / `∃R.{a} ⊑ C`-style nominally-anchored antecedents, whose
+///   witness is a `Nominal` label rather than a `Complex(ObjectOneOf(..))`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComplexAntecedentKind {
+    /// `∃R.C` (also used for `ObjectHasValue(R, a)`, represented as
+    /// `∃R.{a}` with a nominal filler).
+    Some { filler: ClassExpression },
+    /// `≥n R.C`.
+    MinCard {
+        cardinality: u32,
+        filler: ClassExpression,
+    },
+    /// `{a₁, …, aₙ}` in antecedent position: satisfied by a node carrying any
+    /// of the enumerated nominal labels.
+    Nominal {
+        individuals: Vec<crate::ontology::Individual>,
+    },
+}
+
+/// E33: one post-saturation rule. The role (for the role-anchored kinds) is
+/// the map key, so evaluation only touches the successors of roles that
+/// actually have a rule.
+#[derive(Debug, Clone)]
+struct ComplexAntecedentRule {
+    kind: ComplexAntecedentKind,
     consequents: Vec<ClassExpression>,
 }
 
@@ -257,6 +323,18 @@ pub struct Tableau {
     /// §12.2). Partitioned from [`Self::concept_unfolding_rules`]: named
     /// antecedents live only in the legacy IRI map, complex ones only here.
     expression_rules: HashMap<RuleDisc, Vec<RuleEntry>, FastBuildHasher>,
+
+    /// E33: post-saturation rules whose antecedent is a **role successor**
+    /// shape (`∃R.C`, `≥n R.C`, `∃R.{a}`), indexed by role name. Evaluated at
+    /// the completion-loop fixpoint by
+    /// [`Self::evaluate_complex_antecedent_rules`], never as a label match.
+    complex_antecedent_rules: HashMap<Arc<str>, Vec<ComplexAntecedentRule>, FastBuildHasher>,
+
+    /// E33: post-saturation rules whose antecedent is a bare nominal
+    /// (`{a} ⊑ C`, including the reverse direction of `A ≡ {a}`). They have no
+    /// role, so they are a short linear list evaluated against the node's own
+    /// `Nominal` labels.
+    nominal_antecedent_rules: Vec<ComplexAntecedentRule>,
 
     /// E26: gates exactly the §12.3.1 drain and the §12.3.5 fold-gate
     /// widening. `true` for traditional runs (the default); the hyper engine
@@ -511,6 +589,8 @@ impl Tableau {
             backtrack_stack: Vec::new(),
             concept_unfolding_rules: HashMap::new(),
             expression_rules: HashMap::default(),
+            complex_antecedent_rules: HashMap::default(),
+            nominal_antecedent_rules: Vec::new(),
             expression_forward_chaining: true,
             dirty_nodes: Vec::new(),
             inequalities: HashSet::new(),
@@ -662,6 +742,16 @@ impl Tableau {
                 .push(con.clone());
             return;
         }
+        // E33: collect the antecedents that are evaluated against the node's
+        // role successors / nominal label at the saturation fixpoint. This is
+        // additive to the E26 expression index (whose label match remains a
+        // fast, sound trigger when the restriction *is* present as a label).
+        if self.expression_forward_chaining
+            && !is_cardinality_restriction(con)
+            && !is_data_restriction(con)
+        {
+            self.register_complex_antecedent_rule(ant, con);
+        }
         if is_cardinality_restriction(ant)
             || is_cardinality_restriction(con)
             || is_data_restriction(ant)
@@ -679,6 +769,101 @@ impl Tableau {
         } else {
             entries.push(RuleEntry {
                 antecedent: ant.clone(),
+                consequents: vec![con.clone()],
+            });
+        }
+    }
+
+    /// E33: route `ant → con` into the post-saturation index when `ant` is a
+    /// role-successor shape or a bare nominal. Returns without registering for
+    /// any other shape.
+    ///
+    /// Index choice (§12.7 style): role-anchored rules are bucketed by the
+    /// **role name** (inverse normalised by [`role_disc_key`]), so evaluation
+    /// only walks the successors of roles that have at least one rule. The
+    /// count of a `≥n` rule is stored on the rule, not on the key: one role
+    /// bucket holds every threshold for that role and the per-node successor
+    /// set is counted once per rule.
+    fn register_complex_antecedent_rule(&mut self, ant: &ClassExpression, con: &ClassExpression) {
+        match ant {
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                let Some(role) = role_disc_key(property) else {
+                    return;
+                };
+                self.push_complex_antecedent_rule(
+                    role,
+                    ComplexAntecedentKind::Some {
+                        filler: filler.as_ref().clone(),
+                    },
+                    con,
+                );
+            }
+            ClassExpression::ObjectHasValue { property, value } => {
+                // `∃R.{a}` is the nominally-anchored existential: represent it
+                // with the same kind and let successor evaluation read the
+                // `Nominal` label the HasValue rule materialises.
+                let Some(role) = role_disc_key(property) else {
+                    return;
+                };
+                self.push_complex_antecedent_rule(
+                    role,
+                    ComplexAntecedentKind::Some {
+                        filler: ClassExpression::ObjectOneOf(vec![value.clone()]),
+                    },
+                    con,
+                );
+            }
+            ClassExpression::ObjectMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let Some(role) = role_disc_key(property) else {
+                    return;
+                };
+                self.push_complex_antecedent_rule(
+                    role,
+                    ComplexAntecedentKind::MinCard {
+                        cardinality: *cardinality,
+                        filler: filler.as_ref().clone(),
+                    },
+                    con,
+                );
+            }
+            ClassExpression::ObjectOneOf(individuals) => {
+                let kind = ComplexAntecedentKind::Nominal {
+                    individuals: individuals.clone(),
+                };
+                if let Some(existing) = self
+                    .nominal_antecedent_rules
+                    .iter_mut()
+                    .find(|rule| rule.kind == kind)
+                {
+                    existing.consequents.push(con.clone());
+                } else {
+                    self.nominal_antecedent_rules.push(ComplexAntecedentRule {
+                        kind,
+                        consequents: vec![con.clone()],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Insert or extend one role-anchored post-saturation rule.
+    fn push_complex_antecedent_rule(
+        &mut self,
+        role: Arc<str>,
+        kind: ComplexAntecedentKind,
+        con: &ClassExpression,
+    ) {
+        let entries = self.complex_antecedent_rules.entry(role).or_default();
+        if let Some(existing) = entries.iter_mut().find(|rule| rule.kind == kind) {
+            existing.consequents.push(con.clone());
+        } else {
+            entries.push(ComplexAntecedentRule {
+                kind,
                 consequents: vec![con.clone()],
             });
         }
@@ -1044,7 +1229,244 @@ impl Tableau {
         Ok(())
     }
 
-    /// Initialize tableau from ontology
+    /// E33: evaluate every complex-antecedent rule against the **saturated**
+    /// node state. Returns `true` when at least one genuinely new label was
+    /// derived, in which case the completion loop must re-enter its fixpoint.
+    ///
+    /// Why a post-saturation pass and not another label rule: an antecedent
+    /// such as `∃R.C` or `≥2 R.C` is not a label on the node — the witness is
+    /// an edge (or two) and the filler condition lives on the successors.
+    /// Registering `∃R.C → A` as a label rule can only fire when the node
+    /// happens to carry the whole restriction as a `Complex` label, which is
+    /// exactly the traditional gap E33 records. The decision is therefore made
+    /// against `role_successors` once expansion has settled:
+    ///
+    /// - `∃R.C` fires iff some `R`-successor satisfies `C`;
+    /// - `≥n R.C` fires iff at least `n` distinct `R`-successors satisfy `C`
+    ///   (successor sets are `HashSet<NodeId>`, and successors sharing a
+    ///   nominal identity count once, so merged representatives never
+    ///   double-count);
+    /// - `{a₁, …}` fires iff the node carries one of the enumerated `Nominal`
+    ///   labels.
+    ///
+    /// Filler satisfaction is semantic over the local graph
+    /// ([`Self::successor_satisfies_semantic`]): nested restrictions
+    /// (`∃R.(∃S.C)`) and nominal fillers are resolved recursively, not by exact
+    /// label match. Under-derivation on a blocked or not-yet-fully-labelled
+    /// successor is accepted (sound).
+    ///
+    /// **Blocking and Root.** Only nodes the completion loop would still expand
+    /// (`!node.is_blocked()`, the same predicate that skips rules in
+    /// `TableauExecutor::run`) are evaluated, and `Root` is excluded for the
+    /// §12.3.3 reason (its labels are clash-exempt TBox encodings). A blocked
+    /// node therefore cannot spuriously derive.
+    ///
+    /// **Termination.** Consequents are a fixed, finite set collected once at
+    /// ontology load; each derivation goes through
+    /// [`Self::add_concept_to_node`], whose label-set insertion is the dedup
+    /// guard. A successful call adds ≥1 new label to some node, so the number
+    /// of successful calls is bounded by
+    /// `Σ_nodes |distinct consequents not yet on that node|`; a call with no
+    /// new label returns `false` and ends the fixpoint. Each insertion also
+    /// feeds the §12.3.1 drain, whose own `#[cfg(debug_assertions)]` pop
+    /// tripwire (§12.5) bounds the chained label chase.
+    pub(crate) fn evaluate_complex_antecedent_rules(&mut self) -> Result<bool> {
+        if !self.expression_forward_chaining
+            || (self.complex_antecedent_rules.is_empty()
+                && self.nominal_antecedent_rules.is_empty())
+        {
+            return Ok(false);
+        }
+
+        // Collect first: evaluation borrows the node graph and the rule index
+        // immutably, while derivation mutates the node label sets.
+        let mut derivations: Vec<(NodeId, ClassExpression)> = Vec::new();
+        for (node_id, node) in self.nodes.iter().enumerate() {
+            if node.node_type == NodeType::Root || node.is_blocked() {
+                continue;
+            }
+
+            for (role, entries) in &self.complex_antecedent_rules {
+                let Some(successors) = node.role_successors.get(role.as_ref()) else {
+                    continue;
+                };
+                for entry in entries {
+                    let satisfied = match &entry.kind {
+                        ComplexAntecedentKind::Some { filler } => successors
+                            .iter()
+                            .any(|succ| Self::successor_satisfies_semantic(self, *succ, filler)),
+                        ComplexAntecedentKind::MinCard {
+                            cardinality,
+                            filler,
+                        } => {
+                            // `NodeId`s are distinct by construction; the
+                            // nominal-identity dedup guards against two ids
+                            // that survived a merge with the same `{a}` label.
+                            Self::count_distinct_successors_satisfying(self, successors, filler)
+                                >= *cardinality as usize
+                        }
+                        // Nominal-only rules live in the role-less list.
+                        ComplexAntecedentKind::Nominal { .. } => false,
+                    };
+                    if satisfied {
+                        derivations
+                            .extend(entry.consequents.iter().map(|con| (node_id, con.clone())));
+                    }
+                }
+            }
+
+            for entry in &self.nominal_antecedent_rules {
+                if let ComplexAntecedentKind::Nominal { individuals } = &entry.kind
+                    && Self::node_carries_nominal(node, individuals)
+                {
+                    derivations.extend(entry.consequents.iter().map(|con| (node_id, con.clone())));
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (node_id, consequent) in derivations {
+            // Defensive re-application of the chase cardinality filter
+            // (§12.3.1 step 5): registration already excludes these shapes.
+            if is_cardinality_restriction(&consequent) || is_data_restriction(&consequent) {
+                continue;
+            }
+            let label = ConceptLabel::Complex(Box::new(consequent));
+            if self
+                .nodes
+                .get(node_id)
+                .is_some_and(|node| node.concepts.contains(&label))
+            {
+                continue;
+            }
+            // Normal insertion path: queues the completion rules for a complex
+            // consequent, unfolds a named one, and feeds the expression drain,
+            // so the derived label participates in the next fixpoint round.
+            self.add_concept_to_node(node_id, label)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Whether `node_id`'s local graph satisfies `expr` for a post-saturation
+    /// antecedent/filler test (E33).
+    ///
+    /// This is [`Self::node_satisfies_expression`] extended over the parts of
+    /// the graph that are *not* labels:
+    ///
+    /// - `∃S.D` holds iff some `S`-successor satisfies `D`;
+    /// - `≥n S.D` holds iff at least `n` distinct `S`-successors satisfy `D`;
+    /// - `{a}` holds iff the node carries the `{a}` nominal label (the form
+    ///   the HasValue / Nominal rules materialise);
+    /// - `∃S.{a}` holds iff an `S`-successor carries the `{a}` nominal label.
+    ///
+    /// Everything else (named classes, complements, universals, …) falls back
+    /// to the exact/boolean label test. Recursion depth is bounded by the
+    /// syntactic size of `expr` (the successor walk consumes one constructor
+    /// per level), so a cyclic individual graph cannot loop here.
+    fn successor_satisfies_semantic(
+        tableau: &Tableau,
+        node_id: NodeId,
+        expr: &ClassExpression,
+    ) -> bool {
+        let Some(node) = tableau.nodes.get(node_id) else {
+            return false;
+        };
+        match expr {
+            ClassExpression::Class(class) if class.iri.is_owl_thing() => true,
+            ClassExpression::Class(_) => Self::node_has_expression(node, expr),
+            ClassExpression::ObjectIntersectionOf(operands) => operands
+                .iter()
+                .all(|operand| Self::successor_satisfies_semantic(tableau, node_id, operand)),
+            ClassExpression::ObjectUnionOf(operands) => operands
+                .iter()
+                .any(|operand| Self::successor_satisfies_semantic(tableau, node_id, operand)),
+            ClassExpression::ObjectOneOf(individuals) => {
+                Self::node_carries_nominal(node, individuals)
+            }
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                let Some(role) = role_disc_key(property) else {
+                    return false;
+                };
+                node.role_successors
+                    .get(role.as_ref())
+                    .is_some_and(|successors| {
+                        successors.iter().any(|successor| {
+                            Self::successor_satisfies_semantic(tableau, *successor, filler)
+                        })
+                    })
+            }
+            ClassExpression::ObjectMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let Some(role) = role_disc_key(property) else {
+                    return false;
+                };
+                node.role_successors
+                    .get(role.as_ref())
+                    .is_some_and(|successors| {
+                        Self::count_distinct_successors_satisfying(tableau, successors, filler)
+                            >= *cardinality as usize
+                    })
+            }
+            ClassExpression::ObjectHasValue { property, value } => {
+                let Some(role) = role_disc_key(property) else {
+                    return false;
+                };
+                let nominal = ConceptLabel::Nominal(value.to_string());
+                node.role_successors
+                    .get(role.as_ref())
+                    .is_some_and(|successors| {
+                        successors.iter().any(|successor| {
+                            tableau
+                                .nodes
+                                .get(*successor)
+                                .is_some_and(|target| target.concepts.contains(&nominal))
+                        })
+                    })
+            }
+            _ => Self::node_satisfies_expression(node, expr),
+        }
+    }
+
+    /// Count distinct successors satisfying `filler`, collapsing successors
+    /// that share a nominal identity (merged representatives).
+    fn count_distinct_successors_satisfying(
+        tableau: &Tableau,
+        successors: &HashSet<NodeId>,
+        filler: &ClassExpression,
+    ) -> usize {
+        let mut nominal_seen: HashSet<String> = HashSet::new();
+        let mut count = 0usize;
+        for successor in successors {
+            if !Self::successor_satisfies_semantic(tableau, *successor, filler) {
+                continue;
+            }
+            if let Some(nominal) = tableau.node_nominal(*successor)
+                && !nominal_seen.insert(nominal)
+            {
+                continue;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// Whether `node` carries any of the enumerated nominal labels `{aᵢ}`.
+    fn node_carries_nominal(
+        node: &TableauNode,
+        individuals: &[crate::ontology::Individual],
+    ) -> bool {
+        node.concepts.iter().any(|label| match label {
+            ConceptLabel::Nominal(name) => individuals
+                .iter()
+                .any(|individual| individual.to_string() == *name),
+            _ => false,
+        })
+    }
+
     pub fn from_ontology(ontology: Arc<Ontology>, config: ReasoningConfig) -> Result<Self> {
         let mut tableau = Self::new(config, ontology.clone());
         // Load the ontology to initialize clause_checker, equivalence closure, and disjointness map
@@ -1085,6 +1507,8 @@ impl Tableau {
         // to individual nodes during ABox reasoning when a ClassAssertion is processed.
         self.concept_unfolding_rules.clear();
         self.expression_rules.clear();
+        self.complex_antecedent_rules.clear();
+        self.nominal_antecedent_rules.clear();
         for axiom in ontology.axioms() {
             match axiom {
                 crate::ontology::Axiom::SubClassOf(sub) => {
@@ -2623,10 +3047,12 @@ mod e26_tests {
         );
     }
 
-    /// §12.4 out of scope: cardinality and data antecedents never populate the
-    /// expression index.
+    /// §12.4 out of scope for the E26 expression index: cardinality antecedents
+    /// never populate it. E33: a `≥n R.C` antecedent is instead collected in the
+    /// post-saturation index (the count is not a label), while data antecedents
+    /// are not registered anywhere.
     #[test]
-    fn cardinality_and_data_antecedents_are_not_registered() {
+    fn cardinality_and_data_antecedents_are_not_registered_as_label_rules() {
         let mut t = empty_tableau();
         let c = named("http://ex.org/C");
         let d = named("http://ex.org/D");
@@ -2651,6 +3077,21 @@ mod e26_tests {
         t.add_forward_rule(&data_some, &d);
         assert!(t.expression_rules.is_empty());
         assert!(t.concept_unfolding_rules.is_empty());
+        assert!(
+            t.complex_antecedent_rules
+                .get("http://ex.org/R")
+                .is_some_and(|rules| rules.iter().any(|rule| matches!(
+                    rule.kind,
+                    ComplexAntecedentKind::MinCard { cardinality: 1, .. }
+                ))),
+            "E33: ≥n R.C must be collected in the post-saturation index"
+        );
+        assert!(
+            t.complex_antecedent_rules.values().all(|rules| rules
+                .iter()
+                .all(|rule| !matches!(rule.kind, ComplexAntecedentKind::Some { .. }))),
+            "the data antecedent must not be registered under a role"
+        );
     }
 
     /// §12.3.4: with the flag off the drain and the gate widening are both

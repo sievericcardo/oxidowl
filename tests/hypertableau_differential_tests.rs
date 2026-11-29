@@ -24,10 +24,11 @@
 //! declared fragment listed in [`DECLINE_ALLOWED`]; any decline for a case not
 //! in that table fails the gate. Traditional divergence is reported, not
 //! asserted away: where the traditional engine is known wrong (its unique-name
-//! assumption on equality-disjunction shapes, its missing backward-existential
-//! head derivation, and its nominal-equivalence merging gap) the test asserts
-//! the written logical verdict and prints the divergence instead of asserting
-//! engine parity.
+//! assumption on equality-disjunction shapes) the test asserts the written
+//! logical verdict and prints the divergence instead of asserting engine
+//! parity. The E33 forward-chaining gaps (backward existential, counting
+//! antecedent) were closed, so those rows are now `AGREE`; the nominal
+//! equivalence shape remains a hyper decline while traditional decides it.
 //!
 //! Fixture bodies are taken from the already-proven suites
 //! (`tests/hypertableau_m1_tests.rs`, `tests/hypertableau_fragment_tests.rs`,
@@ -88,7 +89,7 @@ struct Case {
     expect: Expect,
 }
 
-/// The differential corpus (47 fixtures). Bodies are reused from the M1/M2a
+/// The differential corpus (51 fixtures). Bodies are reused from the M1/M2a
 /// suites wherever a fixture already pinned the shape.
 const CASES: &[Case] = &[
     // ── TBox chains ────────────────────────────────────────────────────────
@@ -251,6 +252,46 @@ const CASES: &[Case] = &[
                SubClassOf(ObjectSomeValuesFrom(:R :C) :A) ObjectPropertyAssertion(:R :a :b) \
                ClassAssertion(:C :b) ClassAssertion(ObjectComplementOf(:A) :a)",
         expect: Expect::Inconsistent,
+    },
+    // E33: the same precondition without the negated conclusion is consistent —
+    // the backward-existential rule must not clash on its own.
+    Case {
+        name: "backward_existential_consistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
+               Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+               SubClassOf(ObjectSomeValuesFrom(:R :C) :A) ObjectPropertyAssertion(:R :a :b) \
+               ClassAssertion(:C :b)",
+        expect: Expect::Consistent,
+    },
+    // E33: nested backward existential — the filler is itself a restriction.
+    Case {
+        name: "nested_backward_existential_inconsistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
+               Declaration(ObjectProperty(:S)) Declaration(NamedIndividual(:a)) \
+               Declaration(NamedIndividual(:b)) Declaration(NamedIndividual(:c)) \
+               SubClassOf(ObjectSomeValuesFrom(:R ObjectSomeValuesFrom(:S :C)) :A) \
+               SubClassOf(:A owl:Nothing) ObjectPropertyAssertion(:R :a :b) \
+               ObjectPropertyAssertion(:S :b :c) ClassAssertion(:C :c)",
+        expect: Expect::Inconsistent,
+    },
+    // E33: counting antecedent `≥2 R.C ⊑ D` is satisfied by the two
+    // witnesses the AtLeast rule materialises for `A ⊑ ≥2 R.C`.
+    Case {
+        name: "counting_antecedent_inconsistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(Class(:D)) \
+               Declaration(ObjectProperty(:R)) Declaration(NamedIndividual(:i)) \
+               SubClassOf(:A ObjectMinCardinality(2 :R :C)) \
+               SubClassOf(ObjectMinCardinality(2 :R :C) :D) \
+               SubClassOf(:D owl:Nothing) ClassAssertion(:A :i)",
+        expect: Expect::Inconsistent,
+    },
+    Case {
+        name: "counting_antecedent_consistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(Class(:D)) \
+               Declaration(ObjectProperty(:R)) Declaration(NamedIndividual(:i)) \
+               SubClassOf(:A ObjectMinCardinality(2 :R :C)) \
+               SubClassOf(ObjectMinCardinality(2 :R :C) :D) ClassAssertion(:A :i)",
+        expect: Expect::Consistent,
     },
     // ── Universals ─────────────────────────────────────────────────────────
     Case {
@@ -433,12 +474,14 @@ const CASES: &[Case] = &[
                ClassAssertion(owl:Nothing :a)",
         expect: Expect::Inconsistent,
     },
-    // ── Declared-fragment cardinality cases (hyper may decline) ────────────
+    // ── Declared-fragment cardinality cases ────────────────────────────────
     // `≤1` with two successors and no provable inequality: logically
     // consistent (the successors may denote the same individual). Hyper
-    // declines (equality-disjunction case); the traditional engine's
-    // documented unique-name assumption may make it answer inconsistent —
-    // reported as TRADITIONAL_WRONG, never asserted.
+    // **decides** it by merging the pair at the fixpoint (the E22
+    // equality-disjunction residual); the traditional engine's documented
+    // unique-name assumption answers inconsistent, so the row is reported as
+    // TRADITIONAL_WRONG against the written expectation (never asserted as an
+    // oracle for this shape).
     Case {
         name: "card_le_one_no_neq_equality_disjunction",
         body: "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) \
@@ -449,8 +492,9 @@ const CASES: &[Case] = &[
                ClassAssertion(:A :a)",
         expect: Expect::Consistent,
     },
-    // `≤2` with three unnamed successors: also logically consistent; outside
-    // the E22 bounded increment, so hyper declines.
+    // `≤2` with three unnamed successors: also logically consistent; `≤n` for
+    // n ≥ 2 is outside the E22 bounded increment, so hyper still declines (and
+    // the k ≥ 3 side of the equality disjunction would need pair selection).
     Case {
         name: "card_le_two_no_neq_equality_disjunction",
         body: "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) \
@@ -466,8 +510,9 @@ const CASES: &[Case] = &[
 /// Cases where the hyper engine is allowed to return `Unknown` because the
 /// construct is on the **declared** fragment (§3.2 I7 / §9 M2):
 ///
-/// * equality-disjunction cardinality shapes (`≤n` for `n ≥ 2`, and `≤1` whose
-///   excess successors are not provably distinct) — E22 residuals;
+/// * equality-disjunction cardinality shapes (`≤n` for `n ≥ 2`, and `≤1` with
+///   **three or more** non-distinct successors — the exactly-two case is now
+///   decided by merging the pair) — E22 residuals;
 /// * every negated cardinality (`¬≥`/`¬≤`/`¬=`), data cardinality
 ///   (`DataMin/Max/ExactCardinality`), and any other shape the positive
 ///   fragment scan rejects — E27;
@@ -481,7 +526,6 @@ const CASES: &[Case] = &[
 /// not listed here fails the gate: an unlisted decline means the engine
 /// silently lost a shape it used to decide.
 const DECLINE_ALLOWED: &[&str] = &[
-    "card_le_one_no_neq_equality_disjunction",
     "card_le_two_no_neq_equality_disjunction",
     "nominal_one_of_assertion_consistent",
     "nominal_equivalence_self_consistent",

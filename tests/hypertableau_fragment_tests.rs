@@ -26,7 +26,10 @@ use oxidowl::{
     config::ReasonerConfig,
     core::{
         reasoner::Reasoner,
-        tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine},
+        tableau::{
+            MAX_CARDINALITY_BOUND,
+            hyper::{HyperConfig, HyperResult, HyperTableauEngine},
+        },
     },
     ontology::{ClassExpression, Ontology},
 };
@@ -452,9 +455,11 @@ fn data_exact_cardinality_restriction_declines() -> Result<()> {
 // E22 — bounded sound increment for object cardinalities.
 //
 // Decided: `≥n R.C` (atomic non-inverse role, plain-class/`owl:Thing` filler),
-// `≤0`, `≤1` (post-saturation), `=0`, `=1`. Still declined: `≤n`/`=n` for
-// n ≥ 2, `≤1` with excess successors that are not provably distinct, inverse/
-// chain roles, nominal/complex fillers, and data cardinalities.
+// `≤0`, `≤1` (post-saturation), `=0`, `=1`, and the `≤1`/`=1` equality
+// disjunction with **exactly two** non-distinct successors (merged at the
+// fixpoint). Still declined: `≤n`/`=n` for n ≥ 2, `≤1` with **three or more**
+// non-distinct successors (needs combinatorial pair selection), inverse/chain
+// roles, nominal/complex fillers, and data cardinalities.
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Assert the hyper engine decides `ont` as `expected_consistent` and the
@@ -703,9 +708,15 @@ fn card_le_zero_with_filler_successor_is_inconsistent() -> Result<()> {
 }
 
 /// Fixture 8: `≤1 R.⊤` with two successors and **no** `DifferentIndividuals`
-/// → the equality-disjunction case, still `Unknown`.
+/// → the equality-disjunction case is **decided** at the fixpoint by merging
+/// the two successors (they may denote one individual), so the ontology is
+/// consistent.
+///
+/// The traditional verdict is **reported only**: it assumes unique names and
+/// therefore answers inconsistent, which is the documented fallback behaviour
+/// (not an oracle) for this shape.
 #[test]
-fn card_le_one_without_neq_is_unknown() -> Result<()> {
+fn card_le_one_without_neq_merges_and_is_consistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let r = df.obj_prop(format!("{EX}R"));
@@ -723,7 +734,235 @@ fn card_le_one_without_neq_is_unknown() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_cardinality_declined(&ont, "card_le_one_no_neq")
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!(
+        "[card_le_one_no_neq] hyper={:?} traditional={traditional} \
+         (traditional reported only: unique-name assumption)",
+        match &hyper {
+            HyperResult::Satisfiable(_) => "consistent",
+            HyperResult::Unsatisfiable => "inconsistent",
+            HyperResult::Unknown(_) => "UNKNOWN",
+        }
+    );
+    match hyper {
+        HyperResult::Satisfiable(snap) => {
+            // The merge is visible: both named individuals map to one node.
+            let nx = snap.individual_nodes.get(&format!("{EX}x")).copied();
+            let ny = snap.individual_nodes.get(&format!("{EX}y")).copied();
+            assert_eq!(
+                nx, ny,
+                "the ≤1 equality choice must merge x and y, got x={nx:?} y={ny:?}"
+            );
+            Ok(())
+        }
+        other => panic!(
+            "[card_le_one_no_neq] two mergeable successors must be decided \
+             consistent, got {other:?}"
+        ),
+    }
+}
+
+/// Same equality-disjunction decision with a **named filler**:
+/// `A ⊑ ≤1 R.C`, `R(a,x)`, `C(x)`, `R(a,y)`, `C(y)`, `A(a)` → consistent.
+#[test]
+fn card_le_one_named_filler_two_successors_merge() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.max_cardinality(1, r.clone(), c.clone())),
+        df.object_property_assertion(r.clone(), a.clone(), x.clone()),
+        df.class_assertion(c.clone(), x),
+        df.object_property_assertion(r, a.clone(), y.clone()),
+        df.class_assertion(c, y),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_le_one_c_filler_merge] hyper={hyper:?} traditional={traditional}");
+    assert!(
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "≤1 R.C with two mergeable C-successors must be consistent, got {hyper:?}"
+    );
+    Ok(())
+}
+
+/// `≤1` whose merge would collapse a `C` and a `¬C` successor → **inconsistent**.
+///
+/// The merge is a legitimate model choice only while the collapsed node stays
+/// consistent. `heads::merge_nodes` copies labels without re-running the
+/// per-atom clash checks, so the fixpoint decision re-scans the survivor for
+/// `C ∧ ¬C` (and `owl:Nothing`) and reports the clash the merge created.
+#[test]
+fn card_le_one_merge_into_complementary_labels_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.max_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.object_property_assertion(r.clone(), a.clone(), x.clone()),
+        df.object_property_assertion(r, a.clone(), y.clone()),
+        df.class_assertion(c.clone(), x),
+        df.class_assertion(df.complement_of(c), y),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_le_one_complement_merge] hyper={hyper:?} traditional={traditional}");
+    assert!(
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "merging a C and a ¬C successor is a contradiction, got {hyper:?}"
+    );
+    Ok(())
+}
+
+/// `=1 R.⊤` with a single `R`-successor and no second one → consistent (the
+/// `≥1` half is met, the `≤1` half has nothing to merge).
+#[test]
+fn card_eq_one_thing_filler_single_successor_is_consistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.exact_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.object_property_assertion(r, a.clone(), x),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_eq_one_thing_single] hyper={hyper:?} traditional={traditional}");
+    assert!(
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "=1 R.⊤ with one successor must be consistent, got {hyper:?}"
+    );
+    Ok(())
+}
+
+/// `=1 R.⊤` with two mergeable successors → consistent via the same merge.
+#[test]
+fn card_eq_one_thing_filler_two_successors_merge() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.exact_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.object_property_assertion(r.clone(), a.clone(), x),
+        df.object_property_assertion(r, a.clone(), y),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_eq_one_thing_two] hyper={hyper:?} traditional={traditional}");
+    assert!(
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "=1 R.⊤ with two mergeable successors must be consistent, got {hyper:?}"
+    );
+    Ok(())
+}
+
+/// `=1` with **two** mergeable successors → the `≤1` half merges them, the
+/// `≥1` half is still met by the survivor → consistent.
+#[test]
+fn card_eq_one_two_mergeable_successors_is_consistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.exact_cardinality(1, r.clone(), c.clone())),
+        df.object_property_assertion(r.clone(), a.clone(), x.clone()),
+        df.class_assertion(c.clone(), x),
+        df.object_property_assertion(r, a.clone(), y.clone()),
+        df.class_assertion(c, y),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_eq_one_two_merge] hyper={hyper:?} traditional={traditional}");
+    assert!(
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "=1 with two mergeable successors must be consistent, got {hyper:?}"
+    );
+    Ok(())
+}
+
+/// `≤1 R.⊤` with **three** successors → still `Unknown` (the k = 2 decision
+/// does not generalise: k ≥ 3 would need combinatorial pair selection), and the
+/// reason says exactly that.
+#[test]
+fn card_le_one_three_successors_declines_with_pair_selection_reason() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut axioms = vec![df.sub_class_of(
+        a_cls.clone(),
+        df.max_cardinality(1, r.clone(), df.owl_thing()),
+    )];
+    for name in ["x", "y", "z"] {
+        axioms.push(df.object_property_assertion(
+            r.clone(),
+            a.clone(),
+            df.named(format!("{EX}{name}")),
+        ));
+    }
+    axioms.push(df.class_assertion(a_cls, a));
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+
+    let hyper = HyperTableauEngine::check_consistency(&ont)?;
+    let traditional = traditional_verdict(&ont)?;
+    println!("[card_le_one_three] hyper={hyper:?} traditional={traditional}");
+    match hyper {
+        HyperResult::Unknown(reason) => {
+            assert!(
+                reason.contains("exactly two successors"),
+                "the k ≥ 3 decline must name the pair-selection boundary, got {reason:?}"
+            );
+            assert!(
+                reason.contains("k ≥ 3"),
+                "the k ≥ 3 decline must say k ≥ 3 is the unsupported side, got {reason:?}"
+            );
+            Ok(())
+        }
+        other => panic!("three non-distinct successors must still decline, got {other:?}"),
+    }
 }
 
 /// Fixture 9: `≤2` is outside the bounded increment → `Unknown`.
@@ -1202,4 +1441,212 @@ fn card_ge_two_disjunct_survives_e25_filter() -> Result<()> {
     df.auto_declare(&mut ont);
 
     assert_cardinality_decided(&ont, true, "card_ge2_e25_disjunct_survives")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E28 — unbounded cardinality `n` (both engines).
+//
+// The shared `MAX_CARDINALITY_BOUND` (10 000) is enforced in hyper at parse
+// time and in the traditional executor before any witness/`neq` allocation.
+// The 2.6 GB repro must terminate immediately with a decline / reasoning
+// error, never a verdict and never an OOM.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `A ⊑ ≥1000000 R.C`, `A(a)`: hyper **`Unknown`** naming the maximum;
+/// traditional a **reasoning error** with the exact controlled message.
+#[test]
+fn e28_unbounded_object_cardinality_declines_and_errors() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.min_cardinality(1_000_000, r, c)),
+        df.class_assertion(a, ind),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let started = std::time::Instant::now();
+    match HyperTableauEngine::check_consistency(&ont)? {
+        HyperResult::Unknown(reason) => {
+            println!("[e28_ge_million] hyper=UNKNOWN({reason})");
+            assert!(
+                reason.contains("cardinality bound 1000000 exceeds the supported maximum"),
+                "the decline must name the bound and the maximum: {reason}"
+            );
+            assert!(
+                reason.contains(&MAX_CARDINALITY_BOUND.to_string()),
+                "the decline must name the shared maximum: {reason}"
+            );
+        }
+        other => panic!("[e28_ge_million] hyper must decline, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the hyper decline must be immediate, took {:?}",
+        started.elapsed()
+    );
+
+    let error = traditional_verdict(&ont)
+        .expect_err("traditional engine must reject a bound above the maximum, not answer");
+    let message = error.to_string();
+    println!("[e28_ge_million] traditional error={message}");
+    assert!(
+        message.contains("cardinality bound exceeds the supported maximum"),
+        "traditional error must carry the controlled message, got {message}"
+    );
+    Ok(())
+}
+
+/// Boundary: `n = MAX` is accepted (the engine is allowed to attempt it; a
+/// tight work budget stops the allocation as `Unknown`, and the actual verdict
+/// is reported). `n = MAX + 1` is rejected by both engines.
+#[test]
+fn e28_cap_boundary_is_inclusive_but_max_plus_one_is_rejected() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let ind = df.named(format!("{EX}a"));
+
+    // ── n == MAX: accepted by the parser; run under a tight budget so the
+    // O(n²) allocation cannot dominate the test. ─────────────────────────
+    let mut at_cap = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            df.min_cardinality(MAX_CARDINALITY_BOUND, r.clone(), c.clone()),
+        ),
+        df.class_assertion(a.clone(), ind.clone()),
+    ]);
+    df.auto_declare(&mut at_cap);
+    let config = HyperConfig {
+        // Enough budget for seeding and the witness nodes, but low enough that
+        // the in-loop quadratic `neq` check fires during the expansion.
+        max_facts: 50_000,
+        max_activations: 2_000_000,
+        timeout: Some(Duration::from_secs(10)),
+    };
+    match HyperTableauEngine::check_consistency_with(&at_cap, config)? {
+        HyperResult::Unknown(reason) => {
+            println!("[e28_boundary_max] hyper=UNKNOWN({reason})");
+            assert!(
+                !reason.contains("exceeds the supported maximum"),
+                "n = MAX must be accepted at the cap, got {reason}"
+            );
+            assert!(
+                reason.to_lowercase().contains("budget"),
+                "the boundary decline must be the in-loop work budget, got {reason}"
+            );
+        }
+        other => println!(
+            "[e28_boundary_max] hyper decided {other:?} (n = MAX is inside the supported fragment)"
+        ),
+    }
+
+    // ── n == MAX + 1: rejected by both engines ────────────────────────────
+    for (label, expression) in [
+        (
+            "≥",
+            df.min_cardinality(MAX_CARDINALITY_BOUND + 1, r.clone(), c.clone()),
+        ),
+        (
+            "=",
+            df.exact_cardinality(MAX_CARDINALITY_BOUND + 1, r.clone(), c.clone()),
+        ),
+    ] {
+        let mut over = df.build_ontology(vec![
+            df.sub_class_of(a.clone(), expression),
+            df.class_assertion(a.clone(), ind.clone()),
+        ]);
+        df.auto_declare(&mut over);
+
+        match HyperTableauEngine::check_consistency(&over)? {
+            HyperResult::Unknown(reason) => {
+                println!("[e28_boundary_over_{label}] hyper=UNKNOWN({reason})");
+                assert!(
+                    reason.contains("exceeds the supported maximum"),
+                    "[{label}] hyper must name the bound cap: {reason}"
+                );
+            }
+            other => panic!("[e28_boundary_over_{label}] hyper must decline, got {other:?}"),
+        }
+
+        let error =
+            traditional_verdict(&over).expect_err("traditional engine must reject n = MAX + 1");
+        let message = error.to_string();
+        println!("[e28_boundary_over_{label}] traditional error={message}");
+        assert!(
+            message.contains("cardinality bound exceeds the supported maximum"),
+            "[{label}] traditional error must carry the controlled message, got {message}"
+        );
+    }
+    Ok(())
+}
+
+/// Data cardinality above the cap: hyper already declines every data
+/// cardinality as the opaque `ComplexExpr_*` label; the traditional executor
+/// must return the same controlled reasoning error as the object paths.
+#[test]
+fn e28_data_cardinality_above_cap_errors_in_traditional() -> Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let p = df.data_prop(format!("{EX}P"));
+    let xsd_int = df.data_range_dt("http://www.w3.org/2001/XMLSchema#int");
+    let ind = df.named(format!("{EX}a"));
+
+    let over = MAX_CARDINALITY_BOUND + 1;
+    for (label, expression) in [
+        (
+            "data_min",
+            ClassExpression::DataMinCardinality {
+                property: p.clone(),
+                cardinality: over,
+                filler: xsd_int.clone(),
+            },
+        ),
+        (
+            "data_max",
+            ClassExpression::DataMaxCardinality {
+                property: p.clone(),
+                cardinality: over,
+                filler: xsd_int.clone(),
+            },
+        ),
+        (
+            "data_exact",
+            ClassExpression::DataExactCardinality {
+                property: p.clone(),
+                cardinality: over,
+                filler: xsd_int.clone(),
+            },
+        ),
+    ] {
+        let mut ont = df.build_ontology(vec![
+            df.sub_class_of(a.clone(), expression),
+            df.class_assertion(a.clone(), ind.clone()),
+        ]);
+        df.auto_declare(&mut ont);
+
+        match HyperTableauEngine::check_consistency(&ont)? {
+            HyperResult::Unknown(reason) => {
+                println!("[e28_{label}] hyper=UNKNOWN({reason})");
+                assert!(
+                    !reason.trim().is_empty(),
+                    "[{label}] hyper decline must be actionable"
+                );
+            }
+            other => panic!("[{label}] hyper must decline the data cardinality, got {other:?}"),
+        }
+
+        let error = traditional_verdict(&ont)
+            .expect_err("traditional engine must reject the data-cardinality bound");
+        let message = error.to_string();
+        println!("[e28_{label}] traditional error={message}");
+        assert!(
+            message.contains("cardinality bound exceeds the supported maximum"),
+            "[{label}] traditional error must carry the controlled message, got {message}"
+        );
+    }
+    Ok(())
 }

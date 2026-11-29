@@ -28,6 +28,27 @@ use crate::Result;
 use crate::core::tableau::node::{ConceptLabel, NodeId, NodeType, RoleLabel};
 use crate::ontology::{Class, ClassExpression, Literal};
 
+/// E28: re-check the engine work budget every this many witness creations /
+/// `neq` assertions inside a cardinality expansion. The traditional executor
+/// uses the same interval for its memory guard.
+const CARDINALITY_BUDGET_CHECK_INTERVAL: usize = 256;
+
+/// E28: set `engine.unsupported` and report `true` when the periodic
+/// work-budget probe fires on `iteration`.
+///
+/// Callers return `Ok(())` on `true`: the engine loop turns `unsupported` into
+/// [`super::HyperResult::Unknown`] (a decline), not a reasoning error.
+fn cardinality_budget_declined(engine: &mut HyperTableauEngine, iteration: usize) -> bool {
+    if !iteration.is_multiple_of(CARDINALITY_BUDGET_CHECK_INTERVAL) {
+        return false;
+    }
+    if let Some(reason) = engine.cardinality_expansion_budget_reason() {
+        engine.unsupported = Some(reason);
+        return true;
+    }
+    false
+}
+
 /// Whether `value` satisfies the declared range(s) of data property `role`.
 ///
 /// Literals without a datatype tag cannot be decided here and pass (the
@@ -454,7 +475,11 @@ fn apply_equality(
                         "equality forced between known-distinct individuals (nodes {a} and {b})"
                     )));
                 }
-                merge_nodes(engine, a, b)?;
+                // E34: the merge re-scans the survivor; a contradictory
+                // collapse is a genuine clash, not a model choice.
+                if let Some(reason) = merge_nodes(engine, a, b)? {
+                    return Ok(HeadOutcome::Clash(reason));
+                }
             }
         }
         (Some(Term::Value(a)), Some(Term::Value(b))) => {
@@ -476,7 +501,19 @@ fn apply_equality(
 /// Merge two nodes through the traditional machinery (journal, edge
 /// redirection, label union), preferring a nominal survivor, then rewrite the
 /// store.
-pub(crate) fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) -> Result<()> {
+///
+/// Returns the clash the merge itself created, if any. The tableau half
+/// re-scans the survivor's final label set (E34), so a merge that combines
+/// `C` with `¬C` — in any primitive/complex rendering — or places
+/// `owl:Nothing` on the survivor registers an ordinary [`Clash`] in the
+/// detector. This function drains that clash into a reason for the caller to
+/// turn into [`HeadOutcome::Clash`], keeping the engine's `clash` slot (not the
+/// shared tableau detector) as the hyper loop's control signal.
+pub(crate) fn merge_nodes(
+    engine: &mut HyperTableauEngine,
+    a: NodeId,
+    b: NodeId,
+) -> Result<Option<String>> {
     let (survivor, away) = match (
         engine.tableau.node_nominal(a).is_some(),
         engine.tableau.node_nominal(b).is_some(),
@@ -492,8 +529,16 @@ pub(crate) fn merge_nodes(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId)
         .tableau
         .merge_nodes_trail(survivor, away, &mut engine.trail)?;
     engine.store.merge_trail(away, survivor, &mut engine.trail);
+    // E34: the tableau half's post-merge re-scan is the general clash check.
+    let clash = engine
+        .tableau
+        .clash_detector()
+        .clashes()
+        .first()
+        .map(|clash| clash.explanation.clone());
+    engine.tableau.clash_detector_mut().clear();
     engine.debug_assert_checkpoint_invariants();
-    Ok(())
+    Ok(clash)
 }
 
 /// Create a fresh individual witnessing `source --role--> e` with the filler
@@ -637,7 +682,10 @@ fn expand_min_cardinality(
         return Ok(());
     }
     let mut created = Vec::new();
-    for _ in pre_existing.len()..required {
+    for (iteration, _) in (pre_existing.len()..required).enumerate() {
+        if cardinality_budget_declined(engine, iteration) {
+            return Ok(());
+        }
         let Some(witness) = create_witness(engine, node, &card.role, false, &card.filler)? else {
             // Blocked source: mirror the ∃ expansion policy (the traditional
             // engine does not expand blocked nodes either).
@@ -650,14 +698,27 @@ fn expand_min_cardinality(
     // distinctness among pre-existing successors is *not* sound (they may
     // denote the same individual; `≥n` can add compensating witnesses), so
     // those pairs are left to the fixpoint `≥n` decline instead.
+    //
+    // E28: this is the `O(n²)` part. Re-check the work budget every 256
+    // assertions (the fact/inequality charge) so a large accepted bound stops
+    // as `Unknown` instead of building the whole inequality set.
+    let mut pair_checks = 0usize;
     for i in 0..created.len() {
         for j in (i + 1)..created.len() {
+            if cardinality_budget_declined(engine, pair_checks) {
+                return Ok(());
+            }
             assert_certified_neq(engine, created[i], created[j]);
+            pair_checks += 1;
         }
     }
     for &fresh in &created {
         for &old in &pre_existing {
+            if cardinality_budget_declined(engine, pair_checks) {
+                return Ok(());
+            }
             assert_certified_neq(engine, fresh, old);
+            pair_checks += 1;
         }
     }
     Ok(())

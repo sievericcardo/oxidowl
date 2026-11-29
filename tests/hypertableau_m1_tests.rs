@@ -588,8 +588,9 @@ const CASES: &[Case] = &[
 ///
 /// Empty since the E22 bounded increment: `min_cardinality_consistent`
 /// (`A ⊑ ≥1 R.C`) is now decided by both engines. `≤n`/`=n` for n ≥ 2 and the
-/// equality-disjunction case still decline; those live in the acceptance
-/// suite (`tests/hypertableau_fragment_tests.rs` / `m2a_qa_adversarial.rs`).
+/// k ≥ 3 equality-disjunction selection still decline; those live in the
+/// acceptance suite (`tests/hypertableau_fragment_tests.rs` /
+/// `m2a_qa_adversarial.rs`).
 const FRAGMENT_DECLINED: &[&str] = &[];
 
 /// **Differential parity** — every scenario must produce the same verdict in
