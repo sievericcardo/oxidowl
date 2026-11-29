@@ -278,6 +278,87 @@ fn subclass_union_logical_expectation_matches_per_disjunct_clauses() -> Result<(
     assert_parity(&ont, false, "per_disjunct_logical_expectation")
 }
 
+/// E25 Phase 1 clause-shape pin: an **all-named** n-ary superclass union is
+/// compiled to the direct Horn clause `A(x) → (B1 ⊔ B2 ⊔ B3)(x)`.
+///
+/// The old encoding emitted an explicit guarded disjunction
+/// (`A(x) → B1(x) ∨ B2(x) ∨ B3(x)`) plus an `introduce_definition` round trip
+/// (`A → def:N`, `def:N → (⊔)`, `(⊔) → def:N`). The definition pseudo-atom
+/// cross-fired `O(clauses × store)` on the distinct scaling shape. This fixture
+/// is red on the old shape (two `def:` clauses, one disjunctive clause) and
+/// green on the direct compile: **no** `def:` atom anywhere and exactly one
+/// union-pseudo head grounded on `A`.
+#[test]
+fn superclass_named_union_compiles_to_one_direct_union_head() -> Result<()> {
+    use oxidowl::dl_clauses::DLClauseGenerator;
+
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b1 = df.class_ce(format!("{EX}B1"));
+    let b2 = df.class_ce(format!("{EX}B2"));
+    let b3 = df.class_ce(format!("{EX}B3"));
+    let mut ont = df.build_ontology(vec![df.sub_class_of(
+        a,
+        df.union_of(vec![b1, b2, b3]),
+    )]);
+    df.auto_declare(&mut ont);
+
+    let mut generator = DLClauseGenerator::new();
+    let clauses = generator.generate_clauses(&ont)?;
+    let all: Vec<&oxidowl::dl_clauses::DLClause> = clauses
+        .deterministic_clauses
+        .iter()
+        .chain(clauses.disjunctive_clauses.iter())
+        .collect();
+
+    let def_atoms: Vec<String> = all
+        .iter()
+        .flat_map(|clause| clause.body.iter().chain(clause.head.iter()))
+        .filter(|atom| atom.predicate.starts_with("def:"))
+        .map(|atom| atom.predicate.clone())
+        .collect();
+    assert!(
+        def_atoms.is_empty(),
+        "the superclass arm must not introduce a definition pseudo-atom, saw {def_atoms:?}"
+    );
+
+    let union_heads: Vec<&oxidowl::dl_clauses::DLClause> = all
+        .iter()
+        .copied()
+        .filter(|clause| {
+            clause.head.len() == 1
+                && clause.head[0].arguments.len() == 1
+                && clause.head[0].predicate.contains('⊔')
+        })
+        .collect();
+    assert_eq!(
+        union_heads.len(),
+        1,
+        "exactly one direct union-pseudo head clause expected, saw {union_heads:?}"
+    );
+    assert_eq!(
+        union_heads[0].head[0].predicate,
+        "(B1 ⊔ B2 ⊔ B3)",
+        "the single head must be the union pseudo-atom"
+    );
+    assert_eq!(
+        union_heads[0].body.len(),
+        1,
+        "the direct union clause must be grounded on the subclass"
+    );
+    assert!(
+        union_heads[0].body[0].predicate.contains('A'),
+        "the direct union clause must be guarded by the subclass `A`, saw {:?}",
+        union_heads[0].body[0].predicate
+    );
+    assert!(
+        clauses.disjunctive_clauses.is_empty(),
+        "the guarded explicit disjunction must be dropped, saw {:?}",
+        clauses.disjunctive_clauses
+    );
+    Ok(())
+}
+
 /// Print every unary predicate the clause layer mints for `ont` (diagnostic for
 /// the fragment-guard tests).
 fn dump_unary_predicates(ont: &Ontology) -> Result<Vec<String>> {
@@ -298,39 +379,39 @@ fn dump_unary_predicates(ont: &Ontology) -> Result<Vec<String>> {
     Ok(predicates)
 }
 
-/// `DataMinCardinality` / `DataMaxCardinality` have no arm in
-/// `compile_class_expression_to_atom`: they render as the opaque
-/// `ComplexExpr_<discriminant>` label (functor-shaped, and **inert** — nothing
-/// in `expand_label` consumes it). The fragment guard must decline them so the
-/// factory falls back to the traditional engine instead of returning a
-/// confident verdict on an undecided ontology.
-fn assert_data_cardinality_declines(ont: &Ontology, test: &str) -> Result<()> {
+/// Assert a data-cardinality fixture is decided with the expected verdict and
+/// no opaque `ComplexExpr_*` label remains in the clause set.
+fn assert_data_cardinality_decided(
+    ont: &Ontology,
+    expected_consistent: bool,
+    test: &str,
+) -> Result<()> {
     let predicates = dump_unary_predicates(ont)?;
     println!("[{test}] unary predicates: {predicates:?}");
     assert!(
-        predicates.iter().any(|p| p.starts_with("ComplexExpr_")),
-        "[{test}] fixture must render the data-cardinality restriction as ComplexExpr_*; saw {predicates:?}"
+        !predicates.iter().any(|p| p.starts_with("ComplexExpr_")),
+        "[{test}] data cardinality must render as a decided `≥d/≤d/=d` label, saw {predicates:?}"
     );
-
     match HyperTableauEngine::check_consistency(ont)? {
-        HyperResult::Unknown(reason) => {
-            println!("[{test}] hyper=UNKNOWN reason={reason}");
-            assert!(
-                !reason.trim().is_empty(),
-                "[{test}] Unknown reason must be non-empty and actionable"
-            );
-            Ok(())
-        }
-        other => panic!(
-            "[{test}] data-cardinality restriction is outside the fragment and must decline \
-             with Unknown; got {other:?} (predicates: {predicates:?})"
+        HyperResult::Satisfiable(_) => assert!(
+            expected_consistent,
+            "[{test}] hyper returned Satisfiable for an inconsistent data cardinality"
         ),
+        HyperResult::Unsatisfiable => assert!(
+            !expected_consistent,
+            "[{test}] hyper returned Unsatisfiable for a consistent data cardinality"
+        ),
+        HyperResult::Unknown(reason) => {
+            panic!("[{test}] data cardinality must be decided, got Unknown: {reason}")
+        }
     }
+    Ok(())
 }
 
-/// `A ⊑ DataMinCardinality(2 P xsd:int)`, `A(a)` — hyper cannot decide it.
+/// `A ⊑ DataMinCardinality(2 P xsd:int)`, `A(a)` — decided consistent: two
+/// distinct `xsd:int` values are generated.
 #[test]
-fn data_min_cardinality_restriction_declines() -> Result<()> {
+fn data_min_cardinality_restriction_is_decided() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let p = df.data_prop(format!("{EX}P"));
@@ -349,14 +430,14 @@ fn data_min_cardinality_restriction_declines() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_data_cardinality_declines(&ont, "data_min_cardinality")
+    assert_data_cardinality_decided(&ont, true, "data_min_cardinality")
 }
 
 /// `A ⊑ DataMaxCardinality(0 P xsd:int)`, `A(a)`, `P(a, "7")` — logically
-/// **inconsistent** (at most 0 values, but one exists). The inert label used
-/// to yield a confident `Satisfiable`; it must now decline.
+/// **inconsistent** (at most 0 values, but one exists). The label is now
+/// enforced by the fixpoint data-cardinality check.
 #[test]
-fn data_max_cardinality_zero_restriction_declines() -> Result<()> {
+fn data_max_cardinality_zero_restriction_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let p = df.data_prop(format!("{EX}P"));
@@ -380,16 +461,13 @@ fn data_max_cardinality_zero_restriction_declines() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_data_cardinality_declines(&ont, "data_max_cardinality_zero")
+    assert_data_cardinality_decided(&ont, false, "data_max_cardinality_zero")
 }
 
-/// `A ⊑ ∃R.DataMinCardinality(2 P xsd:int)`, `A(a)` — the opaque marker is
-/// now nested inside a supported `∃R.C` container (rendered
-/// `∃R.Complex_Discriminant(…)`), which the static scan accepts. The filler
-/// reaches `heads::add_class` through `expand_label`, whose dynamic guard must
-/// set `unsupported` so the run still declines.
+/// `A ⊑ ∃R.DataMinCardinality(2 P xsd:int)`, `A(a)` — the nested data
+/// cardinality is decided on the existential witness (two values created).
 #[test]
-fn data_cardinality_as_existential_filler_declines() -> Result<()> {
+fn data_cardinality_as_existential_filler_is_decided() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let r = df.obj_prop(format!("{EX}R"));
@@ -412,24 +490,13 @@ fn data_cardinality_as_existential_filler_declines() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    match HyperTableauEngine::check_consistency(&ont)? {
-        HyperResult::Unknown(reason) => {
-            println!("[data_cardinality_filler] hyper=UNKNOWN reason={reason}");
-            assert!(
-                reason.contains("opaque class label"),
-                "nested filler must be rejected by the dynamic guard: {reason}"
-            );
-            Ok(())
-        }
-        other => panic!(
-            "[data_cardinality_filler] opaque filler must decline with Unknown; got {other:?}"
-        ),
-    }
+    assert_data_cardinality_decided(&ont, true, "data_cardinality_filler")
 }
 
-/// `A ⊑ DataExactCardinality(1 P xsd:int)`, `A(a)` — same opaque label.
+/// `A ⊑ DataExactCardinality(1 P xsd:int)`, `A(a)` — decided consistent with
+/// exactly one generated value.
 #[test]
-fn data_exact_cardinality_restriction_declines() -> Result<()> {
+fn data_exact_cardinality_restriction_is_decided() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let p = df.data_prop(format!("{EX}P"));
@@ -448,7 +515,7 @@ fn data_exact_cardinality_restriction_declines() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_data_cardinality_declines(&ont, "data_exact_cardinality")
+    assert_data_cardinality_decided(&ont, true, "data_exact_cardinality")
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -544,13 +611,30 @@ fn role_successors(
     snap: &oxidowl::core::reasoner::tableau::TableauSnapshot,
     from: usize,
 ) -> Vec<usize> {
-    snap.edges
+    // Merged successors leave one edge per source occurrence in the snapshot;
+    // count *distinct* target nodes (the representative is the target id after
+    // every merge, so deduplicating the target ids is the logical count).
+    let mut targets: std::collections::BTreeSet<usize> = snap
+        .edges
         .iter()
         .filter(|(f, _, role)| {
             *f == from && (role == "R" || role.ends_with("/R") || role.ends_with("#R"))
         })
         .map(|&(_, to, _)| to)
-        .collect()
+        .collect();
+    // Also collapse targets that are distinct ids but the same individual in
+    // the snapshot map (a merge may not rewrite every recorded edge target).
+    let id_to_individual: std::collections::HashMap<usize, String> = snap
+        .individual_nodes
+        .iter()
+        .map(|(name, &id)| (id, name.clone()))
+        .collect();
+    let mut seen_individuals = std::collections::HashSet::new();
+    targets.retain(|id| match id_to_individual.get(id) {
+        Some(name) => seen_individuals.insert(name.clone()),
+        None => true,
+    });
+    targets.into_iter().collect()
 }
 
 /// Fixture 1: `A ⊑ ≥1 R.C`, `A(a)` → Satisfiable (one witness).
@@ -922,11 +1006,10 @@ fn card_eq_one_two_mergeable_successors_is_consistent() -> Result<()> {
     Ok(())
 }
 
-/// `≤1 R.⊤` with **three** successors → still `Unknown` (the k = 2 decision
-/// does not generalise: k ≥ 3 would need combinatorial pair selection), and the
-/// reason says exactly that.
+/// `≤1 R.⊤` with **three** successors → the pairwise merge search is complete:
+/// all three are merged into one node, so the fixture is consistent.
 #[test]
-fn card_le_one_three_successors_declines_with_pair_selection_reason() -> Result<()> {
+fn card_le_one_three_successors_merge_to_one() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let r = df.obj_prop(format!("{EX}R"));
@@ -946,28 +1029,27 @@ fn card_le_one_three_successors_declines_with_pair_selection_reason() -> Result<
     let mut ont = df.build_ontology(axioms);
     df.auto_declare(&mut ont);
 
-    let hyper = HyperTableauEngine::check_consistency(&ont)?;
-    let traditional = traditional_verdict(&ont)?;
-    println!("[card_le_one_three] hyper={hyper:?} traditional={traditional}");
-    match hyper {
-        HyperResult::Unknown(reason) => {
-            assert!(
-                reason.contains("exactly two successors"),
-                "the k ≥ 3 decline must name the pair-selection boundary, got {reason:?}"
-            );
-            assert!(
-                reason.contains("k ≥ 3"),
-                "the k ≥ 3 decline must say k ≥ 3 is the unsupported side, got {reason:?}"
-            );
-            Ok(())
-        }
-        other => panic!("three non-distinct successors must still decline, got {other:?}"),
-    }
+    let HyperResult::Satisfiable(snap) = HyperTableauEngine::check_consistency(&ont)? else {
+        panic!("three mergeable successors under ≤1 must be consistent");
+    };
+    let a_node = snap
+        .individual_nodes
+        .get(&format!("{EX}a"))
+        .copied()
+        .expect("a has a node");
+    assert_eq!(
+        role_successors(&snap, a_node).len(),
+        1,
+        "≤1 with three successors must merge them down to one"
+    );
+    Ok(())
 }
 
-/// Fixture 9: `≤2` is outside the bounded increment → `Unknown`.
+/// Fixture 9: `≤2` with three mergeable successors → consistent (merge one
+/// pair). The traditional engine reports inconsistent (unique-name
+/// assumption); hyper decides the logical verdict.
 #[test]
-fn card_le_two_is_unknown() -> Result<()> {
+fn card_le_two_merges_three_successors_to_two() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let r = df.obj_prop(format!("{EX}R"));
@@ -987,12 +1069,26 @@ fn card_le_two_is_unknown() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_cardinality_declined(&ont, "card_le_two")
+    let HyperResult::Satisfiable(snap) = HyperTableauEngine::check_consistency(&ont)? else {
+        panic!("≤2 with three mergeable successors must be consistent");
+    };
+    let a_node = snap
+        .individual_nodes
+        .get(&format!("{EX}a"))
+        .copied()
+        .expect("a has a node");
+    assert_eq!(
+        role_successors(&snap, a_node).len(),
+        2,
+        "≤2 must merge three successors down to exactly two"
+    );
+    Ok(())
 }
 
-/// Fixture 10: `≥2 R.{a}` (nominal filler) → `Unknown`.
+/// Fixture 10: `≥2 R.{a}` (nominal filler) → inconsistent: the nominal names
+/// exactly one individual, so two distinct successors are impossible.
 #[test]
-fn card_ge_two_nominal_filler_is_unknown() -> Result<()> {
+fn card_ge_two_nominal_filler_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let r = df.obj_prop(format!("{EX}R"));
@@ -1010,7 +1106,7 @@ fn card_ge_two_nominal_filler_is_unknown() -> Result<()> {
     ]);
     df.auto_declare(&mut ont);
 
-    assert_cardinality_declined(&ont, "card_ge_two_nominal_filler")
+    assert_cardinality_decided(&ont, false, "card_ge_two_nominal_filler")
 }
 
 /// Fixture 11: a cyclic TBox with a `≥2` head must terminate within a small
@@ -1107,12 +1203,11 @@ fn card_ge_two_on_cyclic_tbox_terminates() -> Result<()> {
 
 /// BLOCKER 1 regression: `FunctionalObjectProperty(R)`, `A ⊑ ≥2 R.C`,
 /// `A(a)`, two pre-existing `R.C` successors. Functionality forces `x = y`;
-/// the expansion may not assert `neq(x, y)` (pre-existing successors may
-/// legally alias), so after the merge only one successor remains and the
-/// fixpoint `≥n` check declines → hyper **`Unknown`** (sound; the factory
-/// falls back). The traditional engine decides **inconsistent**.
+/// the fixpoint `≥n` re-expansion creates a fresh witness, functionality forces
+/// it equal to the survivor too, and the second attempt at the same count is a
+/// genuine violation → hyper **inconsistent**. The traditional engine agrees.
 #[test]
-fn card_ge_two_functional_merges_below_bound_and_declines() -> Result<()> {
+fn card_ge_two_functional_merges_below_bound_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -1134,43 +1229,34 @@ fn card_ge_two_functional_merges_below_bound_and_declines() -> Result<()> {
     let hyper = HyperTableauEngine::check_consistency(&ont)?;
     let traditional = traditional_verdict(&ont)?;
     println!("[card_ge2_functional_merge] hyper={hyper:?} traditional={traditional}");
-    match hyper {
-        HyperResult::Unknown(reason) => assert!(
-            !reason.trim().is_empty() && reason.contains("≥n no longer satisfied"),
-            "unexpected Unknown reason: {reason}"
-        ),
-        other => panic!(
-            "the merge must drive the fixpoint ≥n decline (Unknown), not a verdict: {other:?}"
-        ),
-    }
+    assert!(
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "functional + ≥2 R.C must be decided inconsistent, got {hyper:?}"
+    );
     assert!(
         !traditional,
         "traditional oracle: functional + ≥2 R.C is inconsistent"
     );
 
-    // Product path: the explicit hyper runner declines, and the factory's
-    // consistency entry point still decides the fixture (traditional fallback
-    // when `OXIDOWL_HYPER=1`, traditional by default).
+    // Product path: both the explicit hyper runner and the factory entry point
+    // decide the fixture (no fallback needed).
     let factory = oxidowl::core::reasoner::TableauFactory::new(ReasonerConfig::default())?;
-    assert!(
-        factory.create_for_consistency_hyper(&ont).is_err(),
-        "the explicit hyper runner must decline with an error"
-    );
-    let mut runner = factory.create_for_consistency(&ont)?;
+    let mut runner = factory.create_for_consistency_hyper(&ont)?;
     let state = runner.run()?;
     assert!(
         matches!(state, oxidowl::core::tableau::TableauState::Unsatisfiable),
-        "the product path must decide the fallback ontology inconsistent, got {state:?}"
+        "the explicit hyper path must decide inconsistent, got {state:?}"
     );
     Ok(())
 }
 
 /// BLOCKER 1(b): `≥2 R.C` with **three** pre-existing successors (strict
 /// surplus → no `neq` asserted) plus `FunctionalObjectProperty(R)` merges them
-/// all down to one. The one-shot expansion can no longer satisfy the bound, so
-/// the fixpoint `≥n` check must decline with `Unknown` (no re-expansion).
+/// all down to one. Re-expansion creates another witness, functionality
+/// collapses it too, and the repeat-at-same-count guard identifies a genuine
+/// violation → **inconsistent**.
 #[test]
-fn card_ge_two_merge_down_below_bound_is_unknown() -> Result<()> {
+fn card_ge_two_merge_down_below_bound_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -1194,31 +1280,21 @@ fn card_ge_two_merge_down_below_bound_is_unknown() -> Result<()> {
     println!(
         "[card_ge2_merge_down] hyper={hyper:?} traditional={traditional} (traditional reported)"
     );
-    match hyper {
-        HyperResult::Unknown(reason) => {
-            assert!(
-                reason.contains("≥n no longer satisfied after merges"),
-                "unexpected Unknown reason: {reason}"
-            );
-            assert!(
-                reason.contains("fixpoint re-expansion is not implemented"),
-                "unexpected Unknown reason: {reason}"
-            );
-            Ok(())
-        }
-        other => panic!("merge-down below the bound must decline with Unknown, got {other:?}"),
-    }
+    assert!(
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "merge-down below the ≥2 bound is a genuine violation, got {hyper:?}"
+    );
+    Ok(())
 }
 
 /// `≥3 R.C` with three **pre-existing** `R.C` successors → distinctness is
-/// **not** entailed (they may alias; `≥3` can add compensating witnesses), so
-/// the expansion records no `neq` and a `≤1 S.⊤` over any pair declines as the
-/// equality-disjunction `Unknown` — never a spurious clash. The created-
-/// witness case (where the fresh nodes *are* certified distinct) is covered by
-/// the `≥3` plain decision plus the engine unit test
-/// `ge_three_created_witnesses_are_pairwise_neq`.
+/// **not** entailed (they may alias), so the expansion records no `neq`; the
+/// `≤1 S.⊤` over any pair is then decided by merging the pair, and the fixture
+/// is consistent. The created-witness case (where the fresh nodes *are*
+/// certified distinct) is covered by the `≥3` plain decision plus the engine
+/// unit test `ge_three_created_witnesses_are_pairwise_neq`.
 #[test]
-fn card_ge_three_preexisting_witnesses_decline_without_neq() -> Result<()> {
+fn card_ge_three_preexisting_witnesses_merge_under_leq() -> Result<()> {
     let names = ["x", "y", "z"];
     for (idx, (i, j)) in [(0usize, 1usize), (0, 2), (1, 2)].into_iter().enumerate() {
         let df = DF::new();
@@ -1248,18 +1324,23 @@ fn card_ge_three_preexisting_witnesses_decline_without_neq() -> Result<()> {
         let mut ont = df.build_ontology(axioms);
         df.auto_declare(&mut ont);
 
-        let hyper = HyperTableauEngine::check_consistency(&ont)?;
-        println!("[card_ge3_preexisting] pair ({i},{j}) hyper={hyper:?}");
-        match hyper {
-            HyperResult::Unknown(reason) => assert!(
-                !reason.trim().is_empty(),
-                "the equality-disjunction decline must carry a reason"
-            ),
-            other => panic!(
-                "pre-existing ≥3 successors may alias, so pair ({i},{j}) must \
-                 decline (Unknown), got {other:?}"
-            ),
-        }
+        let HyperResult::Satisfiable(snap) = HyperTableauEngine::check_consistency(&ont)? else {
+            panic!(
+                "pre-existing ≥3 successors may alias, so pair ({i},{j}) must be \
+                 decided consistent by the ≤1 merge"
+            );
+        };
+        let a_node = snap
+            .individual_nodes
+            .get(&format!("{EX}a"))
+            .copied()
+            .expect("a has a node");
+        assert_eq!(
+            role_successors(&snap, a_node).len(),
+            3,
+            "the ≤1 S.⊤ merge collapses the pair and the ≥3 R.C fixpoint re-expansion restores the required witness"
+        );
+        println!("[card_ge3_preexisting] pair ({i},{j}) decided consistent");
     }
 
     // Control: `≥3` with **created** witnesses is decided (three successors).
@@ -1287,10 +1368,10 @@ fn card_ge_three_preexisting_witnesses_decline_without_neq() -> Result<()> {
 }
 
 /// BLOCKER 2: `B ⊑ ¬(≤1 R.C)` with two distinct `C`-successors is logically
-/// **consistent** (`¬≤1` = `≥2`). Enforcing the negated label as `≤1` would
-/// produce a spurious `Inconsistent`; the parser must decline → `Unknown`.
+/// **consistent** (`¬≤1` = `≥2`). The dualised requirement (`Ge(2)`) is
+/// satisfied by the two successors, so hyper decides consistent.
 #[test]
-fn card_negated_le_one_is_unknown_not_inconsistent() -> Result<()> {
+fn card_negated_le_one_is_consistent() -> Result<()> {
     let df = DF::new();
     let b_cls = df.class_ce(format!("{EX}B"));
     let c = df.class_ce(format!("{EX}C"));
@@ -1315,18 +1396,18 @@ fn card_negated_le_one_is_unknown_not_inconsistent() -> Result<()> {
     let traditional = traditional_verdict(&ont)?;
     println!("[card_negated_le1] hyper={hyper:?} traditional={traditional}");
     assert!(
-        matches!(&hyper, HyperResult::Unknown(reason) if !reason.trim().is_empty()),
-        "negated cardinality must decline with a non-empty Unknown, got {hyper:?}"
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "¬(≤1 R.C) = ≥2 is satisfied by the two successors, got {hyper:?}"
     );
     assert!(traditional, "traditional oracle: ¬(≤1 R.C) is consistent");
     Ok(())
 }
 
 /// BLOCKER 2: `B ⊑ ¬(≥2 R.C)`, `¬(≥2 R.C) ⊑ D`, `D ⊑ owl:Nothing`, `B(b)` —
-/// logically **inconsistent**. A body `¬≥2R.C` evaluated as `≥2R.C` would fire
-/// the wrong way; the parser must decline the whole negated family → `Unknown`.
+/// logically **inconsistent**. The body requirement is `≤1 R.C`; with no
+/// successors it holds, so the rule fires and reaches `owl:Nothing`.
 #[test]
-fn card_negated_ge_two_in_body_is_unknown() -> Result<()> {
+fn card_negated_ge_two_in_body_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let b_cls = df.class_ce(format!("{EX}B"));
     let c = df.class_ce(format!("{EX}C"));
@@ -1346,8 +1427,8 @@ fn card_negated_ge_two_in_body_is_unknown() -> Result<()> {
     let traditional = traditional_verdict(&ont)?;
     println!("[card_negated_ge2_body] hyper={hyper:?} traditional={traditional}");
     assert!(
-        matches!(&hyper, HyperResult::Unknown(reason) if !reason.trim().is_empty()),
-        "negated cardinality body must decline with a non-empty Unknown, got {hyper:?}"
+        matches!(hyper, HyperResult::Unsatisfiable),
+        "the negated body requirement ≤1 holds, so the rule reaches ⊥, got {hyper:?}"
     );
     assert!(
         !traditional,
@@ -1356,10 +1437,12 @@ fn card_negated_ge_two_in_body_is_unknown() -> Result<()> {
     Ok(())
 }
 
-/// BLOCKER 2: a `¬≥2R.C` label in **head** position only must also decline
-/// (previously accepted-but-inert → wrong `Satisfiable`).
+/// BLOCKER 2: a `¬≥2R.C` label in **head** position only is `≤1 R.C`; with no
+/// successors it is satisfied, so the fixture is consistent (previously the
+/// label was accepted-but-inert, which happened to agree here but for the
+/// wrong reason).
 #[test]
-fn card_negated_ge_two_head_only_is_unknown() -> Result<()> {
+fn card_negated_ge_two_head_only_is_consistent() -> Result<()> {
     let df = DF::new();
     let a_cls = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -1374,8 +1457,8 @@ fn card_negated_ge_two_head_only_is_unknown() -> Result<()> {
     let hyper = HyperTableauEngine::check_consistency(&ont)?;
     println!("[card_negated_ge2_head] hyper={hyper:?}");
     assert!(
-        matches!(&hyper, HyperResult::Unknown(reason) if !reason.trim().is_empty()),
-        "negated cardinality head must decline with a non-empty Unknown, got {hyper:?}"
+        matches!(hyper, HyperResult::Satisfiable(_)),
+        "¬(≥2 R.C) = ≤1 holds with no successors, got {hyper:?}"
     );
     Ok(())
 }
@@ -1649,4 +1732,291 @@ fn e28_data_cardinality_above_cap_errors_in_traditional() -> Result<()> {
         );
     }
     Ok(())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// E22 residuals — inverse roles, data cardinalities, nominal/complex fillers,
+// body-position `≤1`/`=1`, and negated `=` (decided 2026-11-29).
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `A ⊑ ≤1 inv(R).C`, `R(x,b)`, `C(x)`, `R(y,b)`, `C(y)`, `A(b)` → consistent:
+/// the inverse-direction count sees two predecessors, which may be the same
+/// individual, so the equality choice merges them.
+#[test]
+fn card_inverse_max_counts_predecessors_and_merges() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let b = df.named(format!("{EX}b"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.max_cardinality(1, df.inv_obj_prop(format!("{EX}R")), c.clone()),
+        ),
+        df.object_property_assertion(r.clone(), x.clone(), b.clone()),
+        df.class_assertion(c.clone(), x),
+        df.object_property_assertion(r, y.clone(), b.clone()),
+        df.class_assertion(c, y),
+        df.class_assertion(a_cls, b),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_inverse_le_one_merge");
+    Ok(())
+}
+
+/// Same inverse shape plus `DifferentIndividuals(x y)` → **inconsistent**.
+#[test]
+fn card_inverse_max_with_distinct_predecessors_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let b = df.named(format!("{EX}b"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.max_cardinality(1, df.inv_obj_prop(format!("{EX}R")), c.clone()),
+        ),
+        df.object_property_assertion(r.clone(), x.clone(), b.clone()),
+        df.class_assertion(c.clone(), x.clone()),
+        df.object_property_assertion(r, y.clone(), b.clone()),
+        df.class_assertion(c, y.clone()),
+        df.class_assertion(a_cls, b),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    // Traditional forward chaining does not derive the inverse-direction
+    // cardinality obligation here, so it is not a useful oracle for this shape;
+    // assert the hyper verdict only.
+    match HyperTableauEngine::check_consistency(&ont)? {
+        HyperResult::Unsatisfiable => Ok(()),
+        other => panic!(
+            "≤1 inv(R).C with two provably distinct predecessors must be inconsistent, got {other:?}"
+        ),
+    }
+}
+
+/// `A ⊑ ≥2 inv(R).C`, `A(a)` → consistent; the witnesses are created through
+/// the inverse direction (`inv(R)` edges from `a`).
+#[test]
+fn card_inverse_min_expands_predecessors() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.min_cardinality(2, df.inv_obj_prop(format!("{EX}R")), c),
+        ),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_inverse_ge_two");
+    Ok(())
+}
+
+/// `A ⊑ ≥2 R.(B ⊓ C)`, `A(a)` → consistent; a complex filler is applied to
+/// each created witness and expands recursively.
+#[test]
+fn card_complex_filler_expands_witnesses() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.min_cardinality(2, r, df.intersection_of(vec![b, c])),
+        ),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_complex_filler");
+    Ok(())
+}
+
+/// `A ⊑ DataMinCardinality(2 P xsd:int)`, `A(a)` → consistent, two distinct
+/// data values are created.
+#[test]
+fn card_data_min_two_creates_two_values() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let p = df.data_prop(format!("{EX}P"));
+    let xsd_int = df.data_range_dt("http://www.w3.org/2001/XMLSchema#int");
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            ClassExpression::DataMinCardinality {
+                property: p,
+                cardinality: 2,
+                filler: xsd_int,
+            },
+        ),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_data_min_two");
+    Ok(())
+}
+
+/// `DataMinCardinality(2)` + `DataMaxCardinality(1)` over the same property and
+/// range → **inconsistent** (two distinct data values cannot be merged).
+#[test]
+fn card_data_min_two_with_max_one_is_inconsistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let p = df.data_prop(format!("{EX}P"));
+    let xsd_int = df.data_range_dt("http://www.w3.org/2001/XMLSchema#int");
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            ClassExpression::DataMinCardinality {
+                property: p.clone(),
+                cardinality: 2,
+                filler: xsd_int.clone(),
+            },
+        ),
+        df.sub_class_of(
+            a_cls.clone(),
+            ClassExpression::DataMaxCardinality {
+                property: p,
+                cardinality: 1,
+                filler: xsd_int,
+            },
+        ),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, false, "card_data_min2_max1");
+    Ok(())
+}
+
+/// Body-position `≤1 R.C`: `A ⊑ ≤1 R.C`, `≤1 R.C ⊑ D`, `D ⊑ owl:Nothing`,
+/// `A(a)` → **inconsistent**. The deferred fixpoint body pass evaluates the
+/// max-cardinality with exact count semantics and fires the head.
+#[test]
+fn card_body_le_one_fires_at_fixpoint() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.max_cardinality(1, r.clone(), c.clone())),
+        df.sub_class_of(df.max_cardinality(1, r, c), d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    // The traditional engine's forward chaining does not fire this complex
+    // antecedent, so it is reported, not asserted as an oracle.
+    match HyperTableauEngine::check_consistency(&ont)? {
+        HyperResult::Unsatisfiable => Ok(()),
+        other => panic!("body ≤1 R.C must fire the head and reach ⊥, got {other:?}"),
+    }
+}
+
+/// Body-position `≤1 R.C` is **false** when two successors exist, so the rule
+/// does not fire: `A ⊑ ≥2 R.C` + the same rule + `D ⊑ ⊥` is consistent. The
+/// deferred pass must not use a naive lower-bound count.
+#[test]
+fn card_body_le_one_false_does_not_fire() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), df.min_cardinality(2, r.clone(), c.clone())),
+        df.sub_class_of(df.max_cardinality(1, r, c), d.clone()),
+        df.sub_class_of(d, df.owl_nothing()),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_body_le_one_false");
+    Ok(())
+}
+
+/// `¬=1 R.C` with exactly one successor: the dual disjunction `≥2 ∨ ≤0` is
+/// satisfiable by adding a second witness → consistent.
+#[test]
+fn card_negated_exact_one_branches_and_stays_consistent() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.named(format!("{EX}a"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            df.complement_of(df.exact_cardinality(1, r.clone(), c.clone())),
+        ),
+        df.object_property_assertion(r, a.clone(), x.clone()),
+        df.class_assertion(c, x),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert_cardinality_decided(&ont, true, "card_negated_exact_one");
+    Ok(())
+}
+
+/// A property chain in a cardinality restriction is **outside OWL 2 DL** (a
+/// chain is only a `SubObjectPropertyOf` antecedent, not a property expression
+/// inside `≥n`/`≤n`). The engine must decline with that precise reason, never
+/// guess; this fixture pins the decline.
+#[test]
+fn card_chain_role_declines_outside_owl2_dl() -> Result<()> {
+    use oxidowl::ontology::ObjectPropertyExpression;
+
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let chain = ObjectPropertyExpression::PropertyChain(vec![r.clone(), r]);
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a_cls.clone(),
+            ClassExpression::ObjectMinCardinality {
+                property: chain,
+                cardinality: 2,
+                filler: Box::new(c),
+            },
+        ),
+        df.class_assertion(a_cls, a),
+    ]);
+    df.auto_declare(&mut ont);
+
+    match HyperTableauEngine::check_consistency(&ont)? {
+        HyperResult::Unknown(reason) => {
+            assert!(
+                reason.contains("outside OWL 2 DL"),
+                "the chain decline must state the profile boundary, got {reason}"
+            );
+            Ok(())
+        }
+        other => panic!("a chain cardinality must decline, got {other:?}"),
+    }
 }

@@ -35,7 +35,7 @@ use crate::core::reasoner::tableau::TableauSnapshot;
 use crate::core::tableau::node::NodeId;
 use crate::core::tableau::{Tableau, TableauState};
 use crate::dl_clauses::{DLClause, DLClauseGenerator};
-use crate::ontology::{ClassExpression, IRI, Individual, Ontology};
+use crate::ontology::{ClassExpression, DataRange, IRI, Individual, Literal, Ontology};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -95,21 +95,44 @@ pub(crate) enum HeadOutcome {
     Unsupported(String),
 }
 
-/// Outcome of the post-saturation cardinality (`≤0`/`≤1`) check.
+/// Outcome of the post-saturation cardinality decision.
 enum FixpointCheck {
     /// No violated or undecidable cardinality constraint.
     Clean,
     /// A provable violation — backtrack / decide unsatisfiable.
     Clash(String),
-    /// A cardinality shape left outside the fragment (the k ≥ 3
-    /// equality-disjunction selection, or `≥n` under-satisfied after merges) —
-    /// decline.
+    /// A cardinality shape left outside the implemented fragment — decline.
     Unknown(String),
-    /// Exactly-two-successor equality choice: the merge was applied, so the
-    /// loop must re-saturate before re-checking the cardinalities (the live
-    /// count dropped to one and new labels may have appeared).
+    /// An equality choice (merge) was applied, so the loop must re-saturate
+    /// before re-checking the cardinalities (the live count dropped and new
+    /// labels may have appeared).
     Merged,
+    /// A `≥n` fixpoint re-expansion created missing witnesses; re-saturate so
+    /// the new labels can fire clauses and be counted.
+    Reexpanded,
+    /// A `¬=n`/body-cardinality choice was applied; re-saturate.
+    Branched,
 }
+
+/// A cardinality atom in clause-body position, either object or data.
+enum BodyCard {
+    Object(super::support::ObjectCardinality),
+    Data(super::support::DataCardinality),
+}
+
+/// Documented work cap for one equality-disjunction decision.
+///
+/// The alternatives of a "which successors to merge" decision are the
+/// `k(k−1)/2` unordered pairs. `k = 32` caps one decision at 496 equality
+/// alternatives; a sequence of pairwise merges is still bounded by the live
+/// node count (each merge destroys a node), so the exhaustive search
+/// terminates. Above the cap the engine declines with an actionable reason
+/// instead of materialising a combinatorial alternative list.
+pub(crate) const MAX_CARDINALITY_MERGE_SUCCESSORS: usize = 32;
+
+/// Documented cap on the number of successor-pair alternatives materialised
+/// for one decision (`32 * 31 / 2`).
+pub(crate) const MAX_CARDINALITY_MERGE_PAIRS: usize = 496;
 
 /// The clause-driven hypertableau engine over a `Tableau`-shaped state.
 pub struct HyperTableauEngine {
@@ -617,6 +640,20 @@ impl HyperTableauEngine {
             self.stats.sweeps += 1;
 
             if !progressed {
+                // Body max-/exact-cardinality atoms are non-monotone: evaluate
+                // them only at the fixpoint and branch over "head" versus
+                // "falsify the body", exactly like the dual disjunction
+                // `¬Card ∨ head` (§ E22 body-position decision).
+                if self.process_body_cardinality_clauses()? {
+                    continue 'outer;
+                }
+                if let Some(reason) = self.clash.take() {
+                    self.clash = Some(reason);
+                    continue 'outer;
+                }
+                if let Some(reason) = self.unsupported.clone() {
+                    return Ok(HyperResult::Unknown(reason));
+                }
                 match self.check_cardinality_constraints()? {
                     FixpointCheck::Clean => break,
                     FixpointCheck::Clash(reason) => {
@@ -629,10 +666,11 @@ impl HyperTableauEngine {
                     FixpointCheck::Unknown(reason) => {
                         return Ok(HyperResult::Unknown(reason));
                     }
-                    FixpointCheck::Merged => {
-                        // The choice point's only alternative was applied; the
-                        // fixpoint is stale (successor count changed, merged
-                        // labels may activate clauses), so re-saturate.
+                    FixpointCheck::Merged | FixpointCheck::Reexpanded | FixpointCheck::Branched => {
+                        // A merge / witness re-expansion / dual choice was
+                        // applied; the fixpoint is stale (successor count or
+                        // labels changed, new clauses may activate), so
+                        // re-saturate.
                         continue 'outer;
                     }
                 }
@@ -903,21 +941,612 @@ impl HyperTableauEngine {
     ///
     /// `≤n`/`=n` for `n ≥ 2` never reach the engine (the fragment guard
     /// rejects them at `add_class`).
+    /// Whether `clause` contains a unary, non-equality body atom whose
+    /// predicate is a cardinality restriction.
+    fn clause_has_body_cardinality(clause: &DLClause) -> bool {
+        clause.body.iter().any(|atom| {
+            atom.arguments.len() == 1
+                && !matcher::is_equality_atom(atom)
+                && super::support::is_cardinality_shaped(&atom.predicate)
+        })
+    }
+
+    /// Deferred evaluation of clauses with body cardinality atoms.
+    ///
+    /// A clause `Card(x) ∧ … → head` is logically `¬Card(x) ∨ ¬… ∨ head`. At a
+    /// saturated fixpoint each cardinality atom has an exact live count, so:
+    ///
+    /// * if a cardinality atom is **false**, the body is false and the clause
+    ///   imposes nothing on this branch;
+    /// * if every cardinality atom is true, the clause is a disjunction: apply
+    ///   the head, **or** falsify one body cardinality atom. The falsifying
+    ///   label is the dual (`Ge(n)` → `Le(n−1)`, `Le(n)` → `Ge(n+1)`,
+    ///   `Eq(n)` → `Le(n−1)` or `Ge(n+1)`) and is applied as a normal label,
+    ///   so the next fixpoint expands/merges it exactly like a head label.
+    ///
+    /// The choice is a top-level `BranchPoint`, deduplicated by
+    /// `body-card:<clause>:<binding>` in `fired`, so each activation is decided
+    /// once per branch and chronological backtracking tries the other
+    /// disjuncts. Returning `true` means a decision was applied and the loop
+    /// must re-saturate.
+    fn process_body_cardinality_clauses(&mut self) -> Result<bool> {
+        let positions: Vec<usize> = self
+            .clauses
+            .iter()
+            .enumerate()
+            .filter(|(_, clause)| Self::clause_has_body_cardinality(clause))
+            .map(|(pos, _)| pos)
+            .collect();
+        for pos in positions {
+            let clause = self.clauses[pos].clone();
+            let filtered = DLClause {
+                head: clause.head.clone(),
+                body: clause
+                    .body
+                    .iter()
+                    .filter(|atom| {
+                        !(atom.arguments.len() == 1
+                            && !matcher::is_equality_atom(atom)
+                            && super::support::is_cardinality_shaped(&atom.predicate))
+                    })
+                    .cloned()
+                    .collect(),
+                existential_head_vars: clause.existential_head_vars.clone(),
+                variables: clause.variables.clone(),
+                id: clause.id.clone(),
+            };
+            let bindings = matcher::match_clause(&filtered, &self.store);
+            // A cardinality atom whose argument is not bound by the rest of
+            // the body ranges over every node (the atom is a unary constraint).
+            // Enumerate those groundings before evaluating the cardinality,
+            // otherwise only the first satisfying node would ever fire.
+            let mut expanded_bindings: Vec<matcher::Binding> = Vec::new();
+            for binding in bindings {
+                let mut partials = vec![binding];
+                for atom in &clause.body {
+                    if atom.arguments.len() != 1
+                        || matcher::is_equality_atom(atom)
+                        || !super::support::is_cardinality_shaped(&atom.predicate)
+                    {
+                        continue;
+                    }
+                    let arg = &atom.arguments[0];
+                    if !matcher::is_variable(arg) || partials.iter().any(|b| b.contains_key(arg)) {
+                        continue;
+                    }
+                    let mut next = Vec::new();
+                    for partial in &partials {
+                        for node in self.store.all_nodes() {
+                            let mut grounding = partial.clone();
+                            grounding.insert(arg.clone(), matcher::Term::Node(node));
+                            next.push(grounding);
+                        }
+                    }
+                    partials = next;
+                }
+                expanded_bindings.extend(partials);
+            }
+            for mut binding in expanded_bindings {
+                // Evaluate every cardinality body atom against the live store.
+                let mut held: Vec<(BodyCard, super::support::CardRequirement, NodeId)> = Vec::new();
+                let mut body_false = false;
+                for atom in &clause.body {
+                    if atom.arguments.len() != 1
+                        || matcher::is_equality_atom(atom)
+                        || !super::support::is_cardinality_shaped(&atom.predicate)
+                    {
+                        continue;
+                    }
+                    let object_card = if super::support::is_data_cardinality_shaped(&atom.predicate)
+                    {
+                        None
+                    } else {
+                        super::support::parse_object_cardinality(&atom.predicate, Some(&self.store))
+                    };
+                    let data_card = if object_card.is_none() {
+                        super::support::parse_data_cardinality(&atom.predicate)
+                    } else {
+                        None
+                    };
+                    let (card, requirement) = if let Some(card) = object_card {
+                        let requirement = card.requirement();
+                        (BodyCard::Object(card), requirement)
+                    } else if let Some(card) = data_card {
+                        let requirement = card.requirement();
+                        (BodyCard::Data(card), requirement)
+                    } else {
+                        self.unsupported.get_or_insert(
+                            if super::support::is_data_cardinality_shaped(&atom.predicate) {
+                                super::support::data_cardinality_reason(&atom.predicate)
+                            } else {
+                                super::support::cardinality_reason(&atom.predicate)
+                            },
+                        );
+                        return Ok(false);
+                    };
+                    let Some(node) =
+                        Self::resolve_bound_node(&self.store, &binding, &atom.arguments[0])
+                    else {
+                        // Ungrounded cardinality variable: try every node.
+                        let candidates = self.store.all_nodes();
+                        let mut matched = None;
+                        for candidate in &candidates {
+                            if self.body_card_holds(&self.store, *candidate, &card) {
+                                let mut probe = binding.clone();
+                                probe.insert(
+                                    atom.arguments[0].clone(),
+                                    matcher::Term::Node(*candidate),
+                                );
+                                matched = Some((candidate, probe));
+                                break;
+                            }
+                        }
+                        let Some((candidate, probe)) = matched else {
+                            body_false = true;
+                            break;
+                        };
+                        binding = probe;
+                        held.push((card, requirement, *candidate));
+                        continue;
+                    };
+                    if !self.body_card_holds(&self.store, node, &card) {
+                        body_false = true;
+                        break;
+                    }
+                    held.push((card, requirement, node));
+                }
+                if body_false || held.is_empty() {
+                    continue;
+                }
+                let fingerprint = format!(
+                    "body-card:{}:{}",
+                    clause.id,
+                    matcher::fingerprint(&clause.id, &binding)
+                );
+                if self.fired.contains(&fingerprint) {
+                    continue;
+                }
+                // Empty head with a satisfied body is a constraint clash.
+                if clause.head.is_empty() {
+                    self.fired.insert(fingerprint.clone());
+                    self.trail.push(TrailRecord::FiredInserted { fingerprint });
+                    self.clash = Some(format!(
+                        "constraint clause {} with a satisfied cardinality body",
+                        clause.id
+                    ));
+                    return Ok(true);
+                }
+                let mut alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
+                    vec![clause.head.clone()];
+                let mut violation_vars: Vec<(String, NodeId)> = Vec::new();
+                for (index, (card, requirement, node)) in held.iter().enumerate() {
+                    let mut labels: Vec<String> = Vec::new();
+                    let (role, filler) = match card {
+                        BodyCard::Object(card) => (card.role.as_str(), card.filler.as_str()),
+                        BodyCard::Data(card) => (card.property.as_str(), card.range.as_str()),
+                    };
+                    let render = |op, n| match card {
+                        BodyCard::Object(_) => {
+                            super::support::ObjectCardinality::render(op, n, role, filler)
+                        }
+                        BodyCard::Data(_) => {
+                            super::support::DataCardinality::render(op, n, role, filler)
+                        }
+                    };
+                    match requirement {
+                        super::support::CardRequirement::Ge(n) => {
+                            if *n > 0 {
+                                labels.push(render(super::support::CardinalityOp::Le, n - 1));
+                            }
+                        }
+                        super::support::CardRequirement::Le(n) => {
+                            labels.push(render(
+                                super::support::CardinalityOp::Ge,
+                                n.saturating_add(1),
+                            ));
+                        }
+                        super::support::CardRequirement::Eq(n) => {
+                            if *n > 0 {
+                                labels.push(render(super::support::CardinalityOp::Le, n - 1));
+                            }
+                            labels.push(render(
+                                super::support::CardinalityOp::Ge,
+                                n.saturating_add(1),
+                            ));
+                        }
+                        super::support::CardRequirement::NotEq(n) => {
+                            labels.push(render(super::support::CardinalityOp::Eq, *n));
+                        }
+                        super::support::CardRequirement::False => {}
+                    }
+                    for label in labels {
+                        let var = format!("Xcard{index}");
+                        violation_vars.push((var.clone(), *node));
+                        alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+                            &label, &var,
+                        )]);
+                    }
+                }
+                if alternatives.len() == 1 {
+                    // No falsifying alternative: the head is the only disjunct.
+                    if self.fired.insert(fingerprint.clone()) {
+                        self.trail.push(TrailRecord::FiredInserted { fingerprint });
+                    }
+                    self.total_activations += 1;
+                    match heads::apply_head(self, &clause, &binding)? {
+                        HeadOutcome::Ok => {}
+                        HeadOutcome::Clash(reason) => {
+                            self.clash = Some(reason);
+                        }
+                        HeadOutcome::Unsupported(reason) => {
+                            self.unsupported = Some(reason);
+                        }
+                    }
+                    return Ok(true);
+                }
+                for (var, node) in &violation_vars {
+                    binding.insert(var.clone(), matcher::Term::Node(*node));
+                }
+                let Some(first) = super::branching::push_branch(
+                    self,
+                    clause.clone(),
+                    binding.clone(),
+                    fingerprint.clone(),
+                    alternatives,
+                )?
+                else {
+                    continue;
+                };
+                if self.fired.insert(fingerprint.clone()) {
+                    self.trail.push(TrailRecord::FiredInserted { fingerprint });
+                }
+                self.total_activations += 1;
+                match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+                    HeadOutcome::Ok => {}
+                    HeadOutcome::Clash(reason) => {
+                        self.clash = Some(reason);
+                    }
+                    HeadOutcome::Unsupported(reason) => {
+                        self.unsupported = Some(reason);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolve the single argument of a cardinality body atom to a node, when
+    /// it is bound by the rest of the body (or a ground individual).
+    fn resolve_bound_node(
+        store: &GroundFactStore,
+        binding: &matcher::Binding,
+        arg: &str,
+    ) -> Option<NodeId> {
+        match binding.get(arg) {
+            Some(matcher::Term::Node(node)) => Some(*node),
+            Some(matcher::Term::Value(_)) => None,
+            None => store.individual(arg),
+        }
+    }
+
+    /// Whether `node` satisfies a body cardinality atom (object or data).
+    fn body_card_holds(&self, store: &GroundFactStore, node: NodeId, card: &BodyCard) -> bool {
+        let (count, requirement) = match card {
+            BodyCard::Object(card) => {
+                let Some(successors) =
+                    matcher::cardinality_successors(store, node, &card.role, &card.filler)
+                else {
+                    return false;
+                };
+                (successors.len(), card.requirement())
+            }
+            BodyCard::Data(card) => {
+                let Some(values) = self.data_cardinality_values(node, card) else {
+                    return false;
+                };
+                (values.len(), card.requirement())
+            }
+        };
+        match requirement {
+            super::support::CardRequirement::False => false,
+            super::support::CardRequirement::Ge(n) => count >= n as usize,
+            super::support::CardRequirement::Le(n) => count <= n as usize,
+            super::support::CardRequirement::Eq(n) => count == n as usize,
+            super::support::CardRequirement::NotEq(n) => count != n as usize,
+        }
+    }
+
+    /// Expand the prefix form of a datatype/role/individual name to a full IRI.
+    fn expand_prefixed(&self, name: &str) -> String {
+        if name.contains("://") || name.starts_with("urn:") || name.starts_with("http:") {
+            return name.to_string();
+        }
+        if let Some((prefix, local)) = name.split_once(':')
+            && let Some(namespace) = self.generator.prefixes.get(prefix)
+        {
+            return format!("{namespace}{local}");
+        }
+        name.to_string()
+    }
+
+    /// Reconstruct the simple `DataRange` of a data-cardinality label.
+    ///
+    /// Only a plain datatype is counted; complex data ranges (intersections,
+    /// unions, complements, facet restrictions) would need the full datatype
+    /// satisfiability procedure inside the counting loop and decline.
+    fn data_cardinality_range(&self, range: &str) -> Option<DataRange> {
+        if range.starts_with('(')
+            || range.contains('⊓')
+            || range.contains('⊔')
+            || range.starts_with('¬')
+            || range.contains("[restrictions]")
+            || range.starts_with('{')
+        {
+            return None;
+        }
+        let full = self.expand_prefixed(range);
+        Some(DataRange::Datatype(IRI::new(&full)))
+    }
+
+    /// The distinct live data values of `node` under `card.property` that lie
+    /// in `card.range` (value-space equality, mirroring `literal_values_equal`).
+    fn data_cardinality_values(
+        &self,
+        node: NodeId,
+        card: &super::support::DataCardinality,
+    ) -> Option<Vec<Literal>> {
+        let range = self.data_cardinality_range(&card.range)?;
+        let node = self.store.rep(node);
+        let mut values: Vec<Literal> = Vec::new();
+        for (from, literal) in self.store.data_tuples(&card.property) {
+            if self.store.rep(*from) != node {
+                continue;
+            }
+            let in_range = literal.datatype.is_none()
+                || self
+                    .tableau
+                    .datatype_validator
+                    .literal_satisfies_data_range(literal, &range)
+                    .unwrap_or(true);
+            if !in_range {
+                continue;
+            }
+            if values.iter().any(|seen| {
+                crate::core::reasoner::datatype_validation::DatatypeValidator::literal_values_equal(
+                    seen, literal,
+                )
+            }) {
+                continue;
+            }
+            values.push(literal.clone());
+        }
+        Some(values)
+    }
+
+    /// Re-expand a data `≥n` at the fixpoint, with the same count-progress
+    /// marker as the object path: a second attempt at the same count means the
+    /// datatype cannot supply a genuinely new value, so the branch clashes.
+    fn reexpand_data_cardinality(
+        &mut self,
+        node: NodeId,
+        predicate: &str,
+        card: &super::support::DataCardinality,
+        required: u32,
+    ) -> Result<FixpointCheck> {
+        let before = self
+            .data_cardinality_values(node, card)
+            .map(|values| values.len())
+            .unwrap_or(0);
+        let fingerprint = format!("data-reexp:{predicate}@n{node}:k{before}");
+        if self.fired.contains(&fingerprint) {
+            return Ok(FixpointCheck::Clash(format!(
+                "data cardinality {predicate} at node {node} is violated: a re-expansion at {before} value(s) did not reach {required}"
+            )));
+        }
+        if self.fired.insert(fingerprint.clone()) {
+            self.trail.push(TrailRecord::FiredInserted { fingerprint });
+        }
+        let Some(range) = self.data_cardinality_range(&card.range) else {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: data cardinality {predicate} at node {node} — complex data range {} cannot be counted",
+                card.range
+            )));
+        };
+        let existing = self.data_cardinality_values(node, card).unwrap_or_default();
+        let mut used: std::collections::HashSet<Literal> = existing.iter().cloned().collect();
+        let needed = required as usize - existing.len();
+        let mut seed = 0usize;
+        for iteration in 0..needed {
+            if iteration.is_multiple_of(256)
+                && let Some(reason) = self.cardinality_expansion_budget_reason()
+            {
+                self.unsupported = Some(reason);
+                return Ok(FixpointCheck::Unknown(
+                    self.unsupported.clone().unwrap_or_default(),
+                ));
+            }
+            match self
+                .tableau
+                .datatype_validator
+                .generate_distinct_literal_for_range(&range, seed, &used)
+            {
+                crate::core::reasoner::datatype_validation::RangeValue::Value(literal) => {
+                    heads::add_data(self, node, &card.property, &literal)?;
+                    used.insert(literal);
+                    seed += 1;
+                }
+                crate::core::reasoner::datatype_validation::RangeValue::Witness => {
+                    let literal = Literal::new(format!("__e22_data_witness_{node}_{seed}"));
+                    heads::add_data(self, node, &card.property, &literal)?;
+                    used.insert(literal);
+                    seed += 1;
+                }
+                crate::core::reasoner::datatype_validation::RangeValue::Empty => {
+                    return Ok(FixpointCheck::Clash(format!(
+                        "data cardinality {predicate} at node {node} violated: the datatype range {} cannot supply {required} distinct data value(s)",
+                        card.range
+                    )));
+                }
+            }
+        }
+        if let Some(clash) = self.pending_clash.take() {
+            return Ok(FixpointCheck::Clash(clash));
+        }
+        let after = self
+            .data_cardinality_values(node, card)
+            .map(|values| values.len())
+            .unwrap_or(0);
+        if after > before {
+            Ok(FixpointCheck::Reexpanded)
+        } else {
+            Ok(FixpointCheck::Clash(format!(
+                "data cardinality {predicate} at node {node} is violated: no new distinct data value could be added"
+            )))
+        }
+    }
+
+    /// Branch `¬=n` for a data cardinality: `≥d(n+1) ∨ ≤d(n−1)`.
+    fn branch_not_exact_data(
+        &mut self,
+        node: NodeId,
+        predicate: &str,
+        card: &super::support::DataCardinality,
+        n: u32,
+    ) -> Result<FixpointCheck> {
+        let fingerprint = format!("data-not-eq:{predicate}@n{node}:k{n}");
+        if self.fired.contains(&fingerprint) {
+            return Ok(FixpointCheck::Clash(format!(
+                "data cardinality {predicate} at node {node} violated: the ¬=n choice was already applied and the value count returned to {n}"
+            )));
+        }
+        let mut alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> = Vec::new();
+        let ge_label = super::support::DataCardinality::render(
+            super::support::CardinalityOp::Ge,
+            n.saturating_add(1),
+            &card.property,
+            &card.range,
+        );
+        alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+            &ge_label, "X1",
+        )]);
+        if n > 0 {
+            let le_label = super::support::DataCardinality::render(
+                super::support::CardinalityOp::Le,
+                n - 1,
+                &card.property,
+                &card.range,
+            );
+            alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+                &le_label, "X1",
+            )]);
+        }
+        let clause = DLClause::new(
+            alternatives.iter().flatten().cloned().collect(),
+            Vec::new(),
+            format!("data-not-eq:{predicate}@n{node}"),
+        );
+        let mut binding = matcher::Binding::new();
+        binding.insert("X1".to_string(), matcher::Term::Node(node));
+        let Some(first) = super::branching::push_branch(
+            self,
+            clause.clone(),
+            binding.clone(),
+            fingerprint.clone(),
+            alternatives,
+        )?
+        else {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: data cardinality {predicate} at node {node} — ¬=n has no dual alternative"
+            )));
+        };
+        if self.fired.insert(fingerprint.clone()) {
+            self.trail.push(TrailRecord::FiredInserted { fingerprint });
+        }
+        self.total_activations += 1;
+        match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+            HeadOutcome::Ok => {}
+            HeadOutcome::Clash(reason) => return Ok(FixpointCheck::Clash(reason)),
+            HeadOutcome::Unsupported(reason) => return Ok(FixpointCheck::Unknown(reason)),
+        }
+        if let Some(clash) = self.pending_clash.take() {
+            return Ok(FixpointCheck::Clash(clash));
+        }
+        Ok(FixpointCheck::Branched)
+    }
+
     fn check_cardinality_constraints(&mut self) -> Result<FixpointCheck> {
+        // ── Data cardinalities (E22 item vii) ──────────────────────────────
+        let mut data_constraints: Vec<(NodeId, String)> = self
+            .store
+            .class_facts()
+            .filter_map(|(node, predicate)| {
+                super::support::parse_data_cardinality(predicate)?;
+                Some((self.store.rep(node), predicate.to_string()))
+            })
+            .collect();
+        data_constraints.sort();
+        data_constraints.dedup();
+        for (node, predicate) in data_constraints {
+            let Some(card) = super::support::parse_data_cardinality(&predicate) else {
+                return Ok(FixpointCheck::Unknown(
+                    super::support::data_cardinality_reason(&predicate),
+                ));
+            };
+            if self.node_is_blocked(node) {
+                continue;
+            }
+            let requirement = card.requirement();
+            if matches!(requirement, super::support::CardRequirement::False) {
+                return Ok(FixpointCheck::Clash(format!(
+                    "data cardinality {predicate} at node {node} is unsatisfiable (¬≥d0)"
+                )));
+            }
+            let Some(values) = self.data_cardinality_values(node, &card) else {
+                return Ok(FixpointCheck::Unknown(format!(
+                    "unsupported fragment: data cardinality {predicate} at node {node} — the datatype range {} is not a simple decidable datatype (complex data ranges are outside the counting fragment)",
+                    card.range
+                )));
+            };
+            let count = values.len();
+            match requirement {
+                super::support::CardRequirement::False => unreachable!("handled above"),
+                super::support::CardRequirement::Ge(n) => {
+                    if count < n as usize {
+                        return self.reexpand_data_cardinality(node, &predicate, &card, n);
+                    }
+                }
+                super::support::CardRequirement::Eq(n) => {
+                    if count < n as usize {
+                        return self.reexpand_data_cardinality(node, &predicate, &card, n);
+                    }
+                    if count > n as usize {
+                        return Ok(FixpointCheck::Clash(format!(
+                            "data cardinality {predicate} at node {node} violated: {count} distinct data value(s) exceed the bound {n} (data values cannot be merged)"
+                        )));
+                    }
+                }
+                super::support::CardRequirement::Le(n) => {
+                    if count > n as usize {
+                        return Ok(FixpointCheck::Clash(format!(
+                            "data cardinality {predicate} at node {node} violated: {count} distinct data value(s) exceed the bound {n} (data values cannot be merged)"
+                        )));
+                    }
+                }
+                super::support::CardRequirement::NotEq(n) => {
+                    if count == n as usize {
+                        return self.branch_not_exact_data(node, &predicate, &card, n);
+                    }
+                }
+            }
+        }
+
         let mut constraints: Vec<(NodeId, String)> = self
             .store
             .class_facts()
             .filter_map(|(node, predicate)| {
-                let card = super::support::parse_object_cardinality(predicate, Some(&self.store))?;
-                let checkable = match card.op {
-                    // A `≥n` label can fall below its bound after merges; the
-                    // fixpoint check declines rather than re-expanding.
-                    super::support::CardinalityOp::Ge => true,
-                    super::support::CardinalityOp::Le | super::support::CardinalityOp::Eq => {
-                        card.n <= 1
-                    }
-                };
-                checkable.then(|| (self.store.rep(node), predicate.to_string()))
+                super::support::parse_object_cardinality(predicate, Some(&self.store))?;
+                Some((self.store.rep(node), predicate.to_string()))
             })
             .collect();
         constraints.sort();
@@ -927,121 +1556,243 @@ impl HyperTableauEngine {
             let Some(card) =
                 super::support::parse_object_cardinality(&predicate, Some(&self.store))
             else {
+                // A cardinality-shaped label the store cannot parse (e.g. an
+                // unresolved dotted role) must not be silently inert.
+                if super::support::is_cardinality_shaped(&predicate) {
+                    return Ok(FixpointCheck::Unknown(super::support::cardinality_reason(
+                        &predicate,
+                    )));
+                }
                 continue;
             };
-            let successors =
-                matcher::filler_successors(&self.store, node, &card.role, &card.filler);
-            if card.op == super::support::CardinalityOp::Ge {
-                if successors.len() < card.n as usize {
-                    return Ok(FixpointCheck::Unknown(format!(
-                        "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successor(s) but needs {} — ≥n no longer satisfied after merges or on a blocked/unexpanded node; fixpoint re-expansion is not implemented",
-                        successors.len(),
-                        card.n
-                    )));
-                }
-                continue;
-            }
-            if card.n == 0 {
-                if !successors.is_empty() {
-                    return Ok(FixpointCheck::Clash(format!(
-                        "cardinality {predicate} at node {node} violated: {} filler-successor(s) exist",
-                        successors.len()
-                    )));
-                }
-                continue;
-            }
-            if successors.len() <= 1 {
-                continue;
-            }
-            let mut neq_pair = None;
-            'pairs: for i in 0..successors.len() {
-                for j in (i + 1)..successors.len() {
-                    if self.store.is_neq(successors[i], successors[j]) {
-                        neq_pair = Some((successors[i], successors[j]));
-                        break 'pairs;
-                    }
-                }
-            }
-            if let Some((a, b)) = neq_pair {
+            let requirement = card.requirement();
+            if matches!(requirement, super::support::CardRequirement::False) {
                 return Ok(FixpointCheck::Clash(format!(
-                    "cardinality {predicate} at node {node} violated: {} filler-successors include provably distinct nodes {a} and {b}",
-                    successors.len()
+                    "cardinality {predicate} at node {node} is unsatisfiable (¬≥0)"
                 )));
             }
-            if successors.len() > 2 {
-                // Completeness, not laziness: deciding `k ≥ 3` needs a
-                // *selection* of pairs (a disjunction over merges) and only a
-                // complete search of it is sound. Declining keeps the fallback
-                // honest.
+            // A blocked node is a stand-in for its blocker: the blocker carries
+            // the same label and its own successor set is what the blocking
+            // checker compares. Expanding/merging on the blocked node would
+            // duplicate the blocker's work (and `create_witness` refuses a
+            // blocked source), so the cardinality obligation is discharged by
+            // the blocker — the standard blocking argument.
+            if self.node_is_blocked(node) {
+                continue;
+            }
+            let Some(successors) =
+                matcher::cardinality_successors(&self.store, node, &card.role, &card.filler)
+            else {
                 return Ok(FixpointCheck::Unknown(format!(
-                    "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successors but no provable inequality — the equality-disjunction decision is implemented only for exactly two successors (k ≥ 3 needs combinatorial pair selection)",
-                    successors.len()
+                    "unsupported fragment: cardinality {predicate} at node {node} — property-chain roles are outside OWL 2 DL in cardinality restrictions"
                 )));
-            }
-            return match self.merge_excess_successors(node, &predicate, &successors)? {
-                Some(outcome) => Ok(outcome),
-                None => Ok(FixpointCheck::Unknown(format!(
-                    "unsupported fragment: cardinality {predicate} at node {node} has exactly two filler-successors but no provable inequality, and the equality choice could not be applied"
-                ))),
             };
+            let count = successors.len();
+            match requirement {
+                super::support::CardRequirement::False => unreachable!("handled above"),
+                super::support::CardRequirement::Ge(n) => {
+                    if count >= n as usize {
+                        continue;
+                    }
+                    return self.reexpand_min_cardinality(
+                        node,
+                        &predicate,
+                        &card.role,
+                        &card.filler,
+                        n,
+                    );
+                }
+                super::support::CardRequirement::Le(n) => {
+                    if count <= n as usize {
+                        continue;
+                    }
+                    return self.merge_successors_to_bound(
+                        node,
+                        &predicate,
+                        &successors,
+                        n as usize,
+                    );
+                }
+                super::support::CardRequirement::Eq(n) => {
+                    if count < n as usize {
+                        return self.reexpand_min_cardinality(
+                            node,
+                            &predicate,
+                            &card.role,
+                            &card.filler,
+                            n,
+                        );
+                    }
+                    if count > n as usize {
+                        return self.merge_successors_to_bound(
+                            node,
+                            &predicate,
+                            &successors,
+                            n as usize,
+                        );
+                    }
+                    continue;
+                }
+                super::support::CardRequirement::NotEq(n) => {
+                    if count != n as usize {
+                        continue;
+                    }
+                    return self.branch_not_exact(node, &predicate, &card, n);
+                }
+            }
         }
         Ok(FixpointCheck::Clean)
     }
 
-    /// Decide the equality disjunction for a `≤1`/`=1` constraint with
-    /// **exactly two** remaining filler-successors and no provable `neq`.
+    /// Whether `node` is currently blocked (its obligations are discharged by
+    /// its blocker).
+    fn node_is_blocked(&self, node: NodeId) -> bool {
+        self.tableau
+            .nodes
+            .get(node)
+            .is_some_and(|n| self.blocking.is_blocked(n, &self.tableau.nodes).is_some())
+    }
+
+    /// Re-create the missing `≥n` witnesses at the fixpoint.
     ///
-    /// # Soundness
+    /// # Termination / soundness
     ///
-    /// The constraint says the two successors `x`, `y` denote one individual:
-    /// a model satisfies `≤1 R.C` on this node only by identifying them. There
-    /// is no second viable alternative — *not* merging is exactly the state
-    /// that already fails `≤1` — so a single-alternative choice is **complete**
-    /// for `k == 2`. Merging is applied through the ordinary head machinery
-    /// (`heads::apply_head_atoms` → `heads::apply_equality` → `merge_nodes`),
-    /// the reuse of the existing `[t₁ == t₂]` atom encoding: the `neq` guard
-    /// rejects a provably-distinct pair (we already screened those, so a clash
-    /// here means the branch really fails) and the merge is journaled
-    /// (`Tableau::merge_nodes_trail` + `GroundFactStore::merge_trail`), so an
-    /// enclosing choice point's E24 rewind restores both nodes.
+    /// The progress marker is the exact live count: `card-reexp:<label>@n<node>:k<count>`
+    /// is inserted in the branch-scoped `fired` set **before** the expansion.
+    /// If a later fixpoint reaches the same label at the same count, the
+    /// re-expansion already failed to raise the count — the fresh witness was
+    /// forced equal to an existing successor (functionality/inverse
+    /// functionality/HasKey), so `≥n` is genuinely violated and the branch
+    /// clashes. A successful expansion raises the count, so the next attempt
+    /// uses a new marker; the count is bounded by `n`, hence the recursion is
+    /// bounded. The marker is journaled with `fired`, so a backtrack past the
+    /// expansion re-enables the retry on the restored branch.
+    fn reexpand_min_cardinality(
+        &mut self,
+        node: NodeId,
+        predicate: &str,
+        role: &str,
+        filler: &str,
+        required: u32,
+    ) -> Result<FixpointCheck> {
+        let before = matcher::filler_successors(&self.store, node, role, filler).len();
+        let fingerprint = format!("card-reexp:{predicate}@n{node}:k{before}");
+        if self.fired.contains(&fingerprint) {
+            return Ok(FixpointCheck::Clash(format!(
+                "cardinality {predicate} at node {node} is violated: a re-expansion at {before} filler-successor(s) did not reach {required} — a fresh witness is forced equal to an existing successor (functionality/inverse functionality/HasKey)"
+            )));
+        }
+        if self.fired.insert(fingerprint.clone()) {
+            self.trail.push(TrailRecord::FiredInserted { fingerprint });
+        }
+        heads::expand_min_cardinality(self, node, role, filler, required)?;
+        if let Some(reason) = self.unsupported.clone() {
+            return Ok(FixpointCheck::Unknown(reason));
+        }
+        if let Some(clash) = self.pending_clash.take() {
+            return Ok(FixpointCheck::Clash(clash));
+        }
+        let after = matcher::filler_successors(&self.store, node, role, filler).len();
+        if after > before {
+            return Ok(FixpointCheck::Reexpanded);
+        }
+        Ok(FixpointCheck::Clash(format!(
+            "cardinality {predicate} at node {node} is violated: re-expansion could not add a distinct filler-successor ({after} < {required})"
+        )))
+    }
+
+    /// Decide the equality disjunction for a `≤n`/`=n` upper bound.
     ///
-    /// `branching::push_branch` with one alternative applies it directly and
-    /// stores no `BranchPoint` (same convention as a one-disjunct clause head),
-    /// so nothing here creates a decision below the fixpoint — invariant I8 is
-    /// satisfied: the choice is made at top level, and its undo is the enclosing
-    /// choice point's mark.
+    /// # Completeness
     ///
-    /// Returns `None` when the fingerprint says this constraint's merge was
-    /// already applied on the current branch (the count should then have
-    /// dropped; if it did not, the caller declines rather than loop).
-    fn merge_excess_successors(
+    /// When `k > n` successors exist and `n` is the bound, a model must
+    /// identify at least `k − n` of them. The decision is a **disjunction over
+    /// the unordered successor pairs**: branch on merging one pair, re-saturate,
+    /// and repeat at the next fixpoint while the count still exceeds `n`. Any
+    /// model satisfying the upper bound has an equivalence class containing at
+    /// least two counted successors, so at least one pair of that class can be
+    /// merged first; after the merge the same argument applies to the smaller
+    /// set. Enumerating every pair is therefore complete. Pairs already
+    /// certified `neq` are not alternatives (merging them is a clash); if no
+    /// mergeable pair remains the constraint is genuinely violated.
+    ///
+    /// Bound: [`MAX_CARDINALITY_MERGE_SUCCESSORS`] / [`MAX_CARDINALITY_MERGE_PAIRS`]
+    /// cap the alternative list of one decision. Above the cap the engine
+    /// declines with an actionable reason; the merge sequence itself is bounded
+    /// by the live node count because every merge destroys a node.
+    fn merge_successors_to_bound(
         &mut self,
         node: NodeId,
         predicate: &str,
         successors: &[NodeId],
-    ) -> Result<Option<FixpointCheck>> {
-        let [x, y] = successors else {
-            return Ok(None);
-        };
-        let fingerprint = format!("card-merge:{predicate}@n{node}");
-        if self.fired.contains(&fingerprint) {
-            return Ok(None);
+        bound: usize,
+    ) -> Result<FixpointCheck> {
+        if successors.len() > MAX_CARDINALITY_MERGE_SUCCESSORS {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} has {} filler-successors but the equality-disjunction work cap is {MAX_CARDINALITY_MERGE_SUCCESSORS} successors ({MAX_CARDINALITY_MERGE_PAIRS} pair alternatives) — the pairwise merge search would be combinatorial; decline rather than exhaust memory",
+                successors.len()
+            )));
         }
-        // The existing equality-atom constructor (`[X1 == X2]`, empty argument
-        // list); the synthetic binding maps its variables to the two
-        // successors, so `heads::apply_equality` resolves them as nodes without
-        // inventing a new encoding or a constant-name round trip.
-        let atom = crate::dl_clauses::DLAtom::equality_constraint("X1", "X2");
+        let mut alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> = Vec::new();
+        let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
+        'pairs: for i in 0..successors.len() {
+            for j in (i + 1)..successors.len() {
+                let (a, b) = (successors[i], successors[j]);
+                if self.store.rep(a) == self.store.rep(b)
+                    || self.store.is_neq(a, b)
+                    || heads::same_nominal(self, a, b)
+                {
+                    continue;
+                }
+                pairs.push((a, b));
+                if pairs.len() > MAX_CARDINALITY_MERGE_PAIRS {
+                    break 'pairs;
+                }
+            }
+        }
+        if pairs.is_empty() {
+            // Every remaining pair is provably distinct: `k ≤ n` is false and
+            // no equality choice can repair it.
+            return Ok(FixpointCheck::Clash(format!(
+                "cardinality {predicate} at node {node} violated: {} filler-successor(s) exceed the bound {bound} and every pair is provably distinct",
+                successors.len()
+            )));
+        }
+        let fingerprint = format!(
+            "card-merge:{predicate}@n{node}:k{}:s{}",
+            successors.len(),
+            successors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if self.fired.contains(&fingerprint) {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} — the equality choice for {} successors was already applied on this branch but the count did not drop",
+                successors.len()
+            )));
+        }
+        // One alternative per mergeable pair. The pair is encoded in a
+        // synthetic *merge token* (a class-atom shape bound to `X1`), because a
+        // `BranchPoint` carries a single binding for all alternatives. The
+        // token is intercepted by `heads::add_class` before any fact/label is
+        // stored: it calls `merge_nodes(a, b)` and reports the clash the merge
+        // created. This reuses the verified choice-point/backtrack machinery;
+        // chronological DFS over these alternatives is complete.
+        for (a, b) in &pairs {
+            let token = heads::card_merge_token(*a, *b);
+            alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+                &token, "X1",
+            )]);
+        }
         let clause = DLClause::new(
-            vec![atom.clone()],
+            alternatives.iter().flatten().cloned().collect(),
             Vec::new(),
             format!("card-merge:{predicate}@n{node}"),
         );
         let mut binding = matcher::Binding::new();
-        binding.insert("X1".to_string(), matcher::Term::Node(*x));
-        binding.insert("X2".to_string(), matcher::Term::Node(*y));
-        let alternatives = vec![vec![atom]];
-
+        binding.insert("X1".to_string(), matcher::Term::Node(node));
         let Some(first) = super::branching::push_branch(
             self,
             clause.clone(),
@@ -1050,7 +1801,9 @@ impl HyperTableauEngine {
             alternatives,
         )?
         else {
-            return Ok(None);
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} — equality choice could not be started"
+            )));
         };
         if self.fired.insert(fingerprint.clone()) {
             self.trail.push(TrailRecord::FiredInserted { fingerprint });
@@ -1058,21 +1811,87 @@ impl HyperTableauEngine {
         self.total_activations += 1;
         match heads::apply_head_atoms(self, &clause, &binding, &first)? {
             HeadOutcome::Ok => {}
-            HeadOutcome::Clash(reason) => return Ok(Some(FixpointCheck::Clash(reason))),
-            HeadOutcome::Unsupported(reason) => return Ok(Some(FixpointCheck::Unknown(reason))),
+            HeadOutcome::Clash(reason) => return Ok(FixpointCheck::Clash(reason)),
+            HeadOutcome::Unsupported(reason) => return Ok(FixpointCheck::Unknown(reason)),
         }
         if let Some(clash) = self.pending_clash.take() {
-            return Ok(Some(FixpointCheck::Clash(clash)));
+            return Ok(FixpointCheck::Clash(clash));
         }
-        // The general merge path now re-scans the survivor and reports a
-        // contradictory collapse as a clash, so `apply_head_atoms` above should
-        // already have returned `HeadOutcome::Clash`. Keep this store-level
-        // backstop for the equality choice: it catches a complement that only
-        // exists as two predicates on the union-find representative.
-        if let Some(clash) = self.merged_node_clash(self.store.rep(*x), predicate) {
-            return Ok(Some(FixpointCheck::Clash(clash)));
+        let _ = bound;
+        Ok(FixpointCheck::Merged)
+    }
+
+    /// Branch the `¬=n` requirement: when exactly `n` successors exist, a model
+    /// must either have at least `n+1` or at most `n−1`. The disjunction is
+    /// materialised as a top-level choice between the two dual cardinality
+    /// labels; applying one re-saturates and the fixpoint check re-evaluates
+    /// the original `¬=n` label (which is then satisfied).
+    fn branch_not_exact(
+        &mut self,
+        node: NodeId,
+        predicate: &str,
+        card: &super::support::ObjectCardinality,
+        n: u32,
+    ) -> Result<FixpointCheck> {
+        let fingerprint = format!("card-not-eq:{predicate}@n{node}:k{n}");
+        if self.fired.contains(&fingerprint) {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} — the ¬=n choice was already applied on this branch but the count did not change"
+            )));
         }
-        Ok(Some(FixpointCheck::Merged))
+        let mut alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> = Vec::new();
+        let ge_label = super::support::ObjectCardinality::render(
+            super::support::CardinalityOp::Ge,
+            n.saturating_add(1),
+            &card.role,
+            &card.filler,
+        );
+        alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+            &ge_label, "X1",
+        )]);
+        if n > 0 {
+            let le_label = super::support::ObjectCardinality::render(
+                super::support::CardinalityOp::Le,
+                n - 1,
+                &card.role,
+                &card.filler,
+            );
+            alternatives.push(vec![crate::dl_clauses::DLAtom::concept_assertion(
+                &le_label, "X1",
+            )]);
+        }
+        let clause = DLClause::new(
+            alternatives.iter().flatten().cloned().collect(),
+            Vec::new(),
+            format!("card-not-eq:{predicate}@n{node}"),
+        );
+        let mut binding = matcher::Binding::new();
+        binding.insert("X1".to_string(), matcher::Term::Node(node));
+        let Some(first) = super::branching::push_branch(
+            self,
+            clause.clone(),
+            binding.clone(),
+            fingerprint.clone(),
+            alternatives,
+        )?
+        else {
+            return Ok(FixpointCheck::Unknown(format!(
+                "unsupported fragment: cardinality {predicate} at node {node} — ¬=n has no dual alternative"
+            )));
+        };
+        if self.fired.insert(fingerprint.clone()) {
+            self.trail.push(TrailRecord::FiredInserted { fingerprint });
+        }
+        self.total_activations += 1;
+        match heads::apply_head_atoms(self, &clause, &binding, &first)? {
+            HeadOutcome::Ok => {}
+            HeadOutcome::Clash(reason) => return Ok(FixpointCheck::Clash(reason)),
+            HeadOutcome::Unsupported(reason) => return Ok(FixpointCheck::Unknown(reason)),
+        }
+        if let Some(clash) = self.pending_clash.take() {
+            return Ok(FixpointCheck::Clash(clash));
+        }
+        Ok(FixpointCheck::Branched)
     }
 
     /// Post-merge contradiction scan for the node the equality choice collapsed
@@ -1084,7 +1903,7 @@ impl HyperTableauEngine {
     /// defensive backstop for the E22 equality choice: it reads the union-find
     /// representative after the store merge. Only the survivor is scanned (the
     /// `away` node is unreachable after the union).
-    fn merged_node_clash(&self, merged: NodeId, predicate: &str) -> Option<String> {
+    pub(crate) fn merged_node_clash(&self, merged: NodeId, predicate: &str) -> Option<String> {
         if self.store.node_has_class(merged, "owl:Nothing")
             || self
                 .store
@@ -1112,6 +1931,11 @@ impl HyperTableauEngine {
         let Some(clause) = self.clauses.get(pos).cloned() else {
             return Ok(false);
         };
+        // A clause with a body cardinality atom is handled by the fixpoint
+        // deferred pass, where the exact count semantics are available.
+        if Self::clause_has_body_cardinality(&clause) {
+            return Ok(false);
+        }
         let bindings = matcher::match_clause(&clause, &self.store);
         let mut progressed = false;
         let disjunctive = Self::is_choice_clause(&clause);

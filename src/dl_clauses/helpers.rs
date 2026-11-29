@@ -271,11 +271,44 @@ impl HelperMethods for super::generator::DLClauseGenerator {
                 let predicate = format!("{{{}}}", individual_names.join(","));
                 Ok(DLAtom::new(predicate, vec![variable.to_string()]).with_negation(!is_body))
             }
-            _ => {
-                // Expression type not in the standard DL clause vocabulary;
-                // encoded as a synthetic predicate for visibility in clause dumps.
-                let predicate = format!("ComplexExpr_{:?}", std::mem::discriminant(expr));
-                Ok(DLAtom::new(predicate, vec![variable.to_string()]).with_negation(!is_body))
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("≥d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
+            }
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("≤d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
+            }
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("=d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
             }
         }
     }
@@ -665,6 +698,40 @@ impl super::generator::DLClauseGenerator {
                     .collect();
                 format!("({})", parts.join(" ⊔ "))
             }
+            ClassExpression::ObjectOneOf(individuals) => {
+                let names: Vec<String> = individuals
+                    .iter()
+                    .map(|ind| self.individual_to_string(ind))
+                    .collect();
+                format!("{{{}}}", names.join(","))
+            }
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "≥d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "≤d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "=d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
             _ => {
                 // Non-standard class expression encoded with discriminant prefix
                 format!("Complex_{:?}", std::mem::discriminant(expr))

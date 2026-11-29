@@ -72,9 +72,21 @@ fn three_way(unsat: [bool; 3], disjoint_with_a: bool) -> Result<()> {
 
     let mut generator = DLClauseGenerator::new();
     let clauses = generator.generate_clauses(&ont)?;
+    // E25 Phase 1: an all-named n-ary superclass union is compiled to the direct
+    // Horn clause `A(x) → (B ⊔ C ⊔ D)(x)`, so the decision lives on the union
+    // label path instead of an explicit disjunctive clause. The fixture must
+    // still expose *some* branching demand; either encoding is acceptable.
+    let union_label_head = |clauses: &[oxidowl::dl_clauses::DLClause]| {
+        clauses.iter().any(|clause| {
+            clause.head.len() == 1
+                && clause.head[0].arguments.len() == 1
+                && clause.head[0].predicate.contains('⊔')
+        })
+    };
     assert!(
-        !clauses.disjunctive_clauses.is_empty(),
-        "fixture must emit at least one disjunctive clause"
+        !clauses.disjunctive_clauses.is_empty()
+            || union_label_head(&clauses.deterministic_clauses),
+        "fixture must emit a branching construct (disjunctive clause or union pseudo-atom head)"
     );
 
     let expected = if disjoint_with_a {

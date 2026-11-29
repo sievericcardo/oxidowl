@@ -404,9 +404,31 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 (Some(atom), clauses)
             }
             ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
+                // E25 Phase 1 — binary-style compile for an **all-named**
+                // superclass union: emit the direct Horn clause
+                //
+                //   A(x) → (B1 ⊔ B2 ⊔ B3)(x)
+                //
+                // whose head is the union pseudo-atom, so the label split in
+                // `process_pending_unions` is the single decision. This drops
+                // both the guarded explicit disjunction (`A → B1 ∨ B2 ∨ B3`)
+                // and the `introduce_definition` round trip
+                // (`A → def:N`, `def:N → (⊔)`, `(⊔) → def:N`), which was the
+                // residual distinct-shape `O(clauses × store)` cross-firing.
+                //
+                // Complex operands are deliberately left on the old encoding:
+                // their `compile_union_member_expansions` clauses are part of
+                // the as-built label expansion, and removing the explicit
+                // disjunction first would need a deeper clausification
+                // follow-up (`docs/HYPERTABLEAU.md` §13.8 option (a)).
                 match &subclass_atom {
+                    Some(_) if named_union_operands(&axiom.superclass, 3).is_some() => {
+                        let atom =
+                            self.compile_class_expression_to_atom(&axiom.superclass, &var_x, false)?;
+                        (Some(atom), vec![])
+                    }
                     // Guard the union disjunction with the subclass:
-                    // A(x) → B(x) ∨ C(x) ∨ ... (superclass arm unchanged).
+                    // A(x) → B(x) ∨ C(x) ∨ ... (complex-operand arm).
                     Some(subclass_atom) => {
                         let mut union_clauses =
                             self.compile_union_disjunctive_clauses(ops, &var_x)?;

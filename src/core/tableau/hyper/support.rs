@@ -79,10 +79,66 @@ pub(crate) enum CardinalityOp {
 /// A parsed object-cardinality restriction label `op<n><role>.<filler>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObjectCardinality {
+    /// The label carried a leading complement (`¬≥…` / `¬≤…` / `¬=…`).
+    pub(crate) negated: bool,
     pub(crate) op: CardinalityOp,
     pub(crate) n: u32,
     pub(crate) role: String,
     pub(crate) filler: String,
+}
+
+/// The **logical** requirement contributed by a cardinality label, after
+/// dualising a negated label.
+///
+/// `¬≥n` is `≤(n−1)`, `¬≤n` is `≥(n+1)`, `¬=n` is the disjunction
+/// `≤(n−1) ∨ ≥(n+1)` (represented as [`CardRequirement::NotEq`], which the
+/// fixpoint engine branches over). A negated `≥0` is unsatisfiable
+/// ([`CardRequirement::False`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardRequirement {
+    /// At least `n` distinct filler-successors.
+    Ge(u32),
+    /// At most `n` distinct filler-successors.
+    Le(u32),
+    /// Exactly `n` distinct filler-successors.
+    Eq(u32),
+    /// Not exactly `n` — `≤(n−1) ∨ ≥(n+1)`.
+    NotEq(u32),
+    /// The label is unsatisfiable (`¬≥0`).
+    False,
+}
+
+impl ObjectCardinality {
+    /// The requirement after negating the parsed operator.
+    #[must_use]
+    pub(crate) fn requirement(&self) -> CardRequirement {
+        match (self.negated, self.op) {
+            (false, CardinalityOp::Ge) => CardRequirement::Ge(self.n),
+            (false, CardinalityOp::Le) => CardRequirement::Le(self.n),
+            (false, CardinalityOp::Eq) => CardRequirement::Eq(self.n),
+            (true, CardinalityOp::Ge) => {
+                if self.n == 0 {
+                    CardRequirement::False
+                } else {
+                    CardRequirement::Le(self.n - 1)
+                }
+            }
+            (true, CardinalityOp::Le) => CardRequirement::Ge(self.n.saturating_add(1)),
+            (true, CardinalityOp::Eq) => CardRequirement::NotEq(self.n),
+        }
+    }
+
+    /// Re-render the label for one of the dual requirements (used to queue a
+    /// violation label for a body max-cardinality atom).
+    #[must_use]
+    pub(crate) fn render(op: CardinalityOp, n: u32, role: &str, filler: &str) -> String {
+        let symbol = match op {
+            CardinalityOp::Ge => '≥',
+            CardinalityOp::Le => '≤',
+            CardinalityOp::Eq => '=',
+        };
+        format!("{symbol}{n}{role}.{filler}")
+    }
 }
 
 /// Strict parser for the object-cardinality labels
@@ -112,13 +168,10 @@ pub(crate) fn parse_object_cardinality(
     store: Option<&GroundFactStore>,
 ) -> Option<ObjectCardinality> {
     let base = strip_negation(predicate);
-    // A negated cardinality is not the positive `≥/≤/=` pseudo-atom: enforcing
-    // `¬≤1R.C` as `≤1R.C` would turn a satisfiable ontology inconsistent, and a
-    // body `¬≥2R.C` would be evaluated inverted. Decline the whole family so
-    // the factory falls back to the traditional engine.
-    if base != predicate {
-        return None;
-    }
+    // Negated labels are dualised at the *requirement* layer (`¬≥n` → `≤n−1`,
+    // `¬≤n` → `≥n+1`, `¬=n` → `≤n−1 ∨ ≥n+1`); the parser must therefore keep
+    // the polarity instead of rejecting it.
+    let negated = base != predicate;
     let mut chars = base.chars();
     let op = match chars.next()? {
         '≥' => CardinalityOp::Ge,
@@ -150,6 +203,7 @@ pub(crate) fn parse_object_cardinality(
         return None;
     }
     Some(ObjectCardinality {
+        negated,
         op,
         n,
         role: role.to_string(),
@@ -157,45 +211,168 @@ pub(crate) fn parse_object_cardinality(
     })
 }
 
-/// Non-inverse, non-chain role with no operator punctuation.
+/// Whether `role` is a supported role expression for a cardinality restriction.
+///
+/// OWL 2 DL allows a **simple** object property expression: an atomic role or
+/// its inverse. Property chains (`(R ∘ S)`) are not property expressions in a
+/// cardinality restriction (they occur only on the left of
+/// `SubObjectPropertyOf`), so such a label is outside the profile and declines.
+/// A dotted role is accepted only when the store resolves that exact predicate
+/// (the runtime caller passes the store); the guard pass (`store == None`) is
+/// permissive so the static scan does not reject a resolvable dotted role.
 fn is_supported_cardinality_role(role: &str, store: Option<&GroundFactStore>) -> bool {
-    if role.is_empty()
-        || role.starts_with("inv(")
-        || role.contains("inv(")
-        || role.chars().any(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '∘' | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '≤'
-                        | '≥'
-                        | '='
-                        | '∃'
-                        | '∀'
-                        | '⊓'
-                        | '⊔'
-                )
-        })
-    {
+    let role = if let Some(inner) = role.strip_prefix("inv(").and_then(|r| r.strip_suffix(')')) {
+        inner
+    } else {
+        role
+    };
+    if role.is_empty() || role.contains('∘') || role.contains('(') || role.contains(')') {
         return false;
     }
-    // A dotted role is only trusted when the store resolves that exact
-    // predicate (otherwise the first-`.` split applies and the role is the
-    // prefix before it). `split_restriction` already prefers store predicates.
-    if role.contains('.') {
-        return store.is_some_and(|store| store.has_predicate(role));
+    if role.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '[' | ']' | '{' | '}' | '≤' | '≥' | '=' | '∃' | '∀' | '⊓' | '⊔' | '¬'
+            )
+    }) {
+        return false;
+    }
+    if role.contains('.')
+        && let Some(store) = store
+    {
+        return store.has_predicate(role);
     }
     true
 }
 
-/// A supported cardinality filler: a plain class label or `owl:Thing`.
+/// A supported cardinality filler.
+///
+/// The filler is evaluated recursively by `matcher::node_satisfies`, so any
+/// class shape the engine can decide is admissible: a plain class, `owl:Thing`,
+/// a nominal `{a}`, an intersection/union, a nested `∃`/`∀`, or a nested
+/// cardinality. Opaque synthetic labels stay rejected.
 fn is_supported_cardinality_filler(filler: &str) -> bool {
-    is_bare_class_predicate(filler)
+    !filler.is_empty() && unsupported_class_predicate(filler).is_none()
+}
+
+/// A parsed **data**-cardinality label `op d<n><property>|<data-range>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DataCardinality {
+    pub(crate) negated: bool,
+    pub(crate) op: CardinalityOp,
+    pub(crate) n: u32,
+    pub(crate) property: String,
+    pub(crate) range: String,
+}
+
+impl DataCardinality {
+    #[must_use]
+    pub(crate) fn requirement(&self) -> CardRequirement {
+        match (self.negated, self.op) {
+            (false, CardinalityOp::Ge) => CardRequirement::Ge(self.n),
+            (false, CardinalityOp::Le) => CardRequirement::Le(self.n),
+            (false, CardinalityOp::Eq) => CardRequirement::Eq(self.n),
+            (true, CardinalityOp::Ge) => {
+                if self.n == 0 {
+                    CardRequirement::False
+                } else {
+                    CardRequirement::Le(self.n - 1)
+                }
+            }
+            (true, CardinalityOp::Le) => CardRequirement::Ge(self.n.saturating_add(1)),
+            (true, CardinalityOp::Eq) => CardRequirement::NotEq(self.n),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn render(op: CardinalityOp, n: u32, property: &str, range: &str) -> String {
+        let symbol = match op {
+            CardinalityOp::Ge => '≥',
+            CardinalityOp::Le => '≤',
+            CardinalityOp::Eq => '=',
+        };
+        format!("{symbol}d{n}{property}|{range}")
+    }
+}
+
+/// Whether `predicate` is a data-cardinality pseudo-atom (the `d` marker after
+/// the operator distinguishes it from the object form).
+#[must_use]
+pub(crate) fn is_data_cardinality_shaped(predicate: &str) -> bool {
+    let base = strip_negation(predicate);
+    let Some(rest) = base.strip_prefix(['≥', '≤', '=']) else {
+        return false;
+    };
+    rest.starts_with('d')
+}
+
+/// Parse `op d<n><property>|<data-range>` (optionally complemented).
+#[must_use]
+pub(crate) fn parse_data_cardinality(predicate: &str) -> Option<DataCardinality> {
+    let base = strip_negation(predicate);
+    let negated = base != predicate;
+    let mut chars = base.chars();
+    let op = match chars.next()? {
+        '≥' => CardinalityOp::Ge,
+        '≤' => CardinalityOp::Le,
+        '=' => CardinalityOp::Eq,
+        _ => return None,
+    };
+    let rest = chars.as_str().strip_prefix('d')?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 {
+        return None;
+    }
+    let n: u32 = rest[..digits].parse().ok()?;
+    if n > MAX_CARDINALITY_BOUND {
+        return None;
+    }
+    let (property, range) = rest[digits..].split_once('|')?;
+    let property = property.trim();
+    let range = range.trim();
+    if property.is_empty()
+        || range.is_empty()
+        || property.contains(char::is_whitespace)
+        || range.contains('|')
+        || property.chars().any(|c| {
+            matches!(
+                c,
+                '≤' | '≥' | '=' | '∃' | '∀' | '⊓' | '⊔' | '¬' | '(' | ')' | '{' | '}'
+            )
+        })
+    {
+        return None;
+    }
+    Some(DataCardinality {
+        negated,
+        op,
+        n,
+        property: property.to_string(),
+        range: range.to_string(),
+    })
+}
+
+/// The actionable reason for an unparsable data-cardinality label.
+#[must_use]
+pub(crate) fn data_cardinality_reason(predicate: &str) -> String {
+    format!(
+        "unsupported fragment: data cardinality restriction ({predicate}) — the label must parse as ≥d n P|D / ≤d n P|D / =d n P|D (optionally complemented)"
+    )
+}
+
+/// Whether the role is an inverse expression `inv(R)`.
+#[must_use]
+pub(crate) fn inverse_role_inner(role: &str) -> Option<&str> {
+    role.strip_prefix("inv(").and_then(|r| r.strip_suffix(')'))
+}
+
+/// Whether a cardinality role is a property chain (outside OWL 2 DL here).
+#[must_use]
+pub(crate) fn is_chain_role(role: &str) -> bool {
+    role.contains('∘') || role.starts_with('(')
 }
 
 /// `Some(reason)` when `predicate` cannot be used as a **body** class atom.
@@ -208,21 +385,24 @@ fn is_supported_cardinality_filler(filler: &str) -> bool {
 #[must_use]
 pub(crate) fn unsupported_body_predicate(predicate: &str) -> Option<String> {
     if is_cardinality_shaped(predicate) {
+        if is_data_cardinality_shaped(predicate) {
+            if let Some(n) = data_cardinality_bound_exceeded(predicate) {
+                return Some(cardinality_bound_reason(predicate, n));
+            }
+            return match parse_data_cardinality(predicate) {
+                Some(_) => None,
+                None => Some(data_cardinality_reason(predicate)),
+            };
+        }
         if let Some(n) = cardinality_bound_exceeded(predicate) {
             return Some(cardinality_bound_reason(predicate, n));
         }
+        // Body cardinalities use the same parser/requirement machinery as head
+        // labels. Their evaluation is deferred to the saturation fixpoint
+        // (`engine::process_body_cardinality_clauses`), where the exact
+        // `≥`/`≤`/`=`/`¬=` decision has the same semantics as the head side.
         return match parse_object_cardinality(predicate, None) {
-            Some(card)
-                if card.op == CardinalityOp::Ge
-                    || (matches!(card.op, CardinalityOp::Le | CardinalityOp::Eq)
-                        && card.n == 0) =>
-            {
-                None
-            }
-            Some(card) => Some(format!(
-                "unsupported fragment: cardinality restriction ({predicate}) in clause-body position — only ≥n, ≤0 and =0 are evaluated during matching (parsed op={:?}, n={})",
-                card.op, card.n
-            )),
+            Some(_) => None,
             None => Some(cardinality_reason(predicate)),
         };
     }
@@ -231,11 +411,15 @@ pub(crate) fn unsupported_body_predicate(predicate: &str) -> Option<String> {
 
 /// Whether `predicate` starts like a cardinality pseudo-atom (`≥`, `≤`, `=n`
 /// or the union machinery's `atLeast(`).
-fn is_cardinality_shaped(predicate: &str) -> bool {
+pub(crate) fn is_cardinality_shaped(predicate: &str) -> bool {
     let base = strip_negation(predicate);
     base.starts_with('≥')
         || base.starts_with('≤')
-        || (base.starts_with('=') && base.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+        || (base.starts_with('=')
+            && base
+                .chars()
+                .nth(1)
+                .is_some_and(|c| c.is_ascii_digit() || c == 'd'))
         || base.starts_with("atLeast(")
 }
 
@@ -264,6 +448,26 @@ fn cardinality_bound_exceeded(predicate: &str) -> Option<u32> {
     (n > MAX_CARDINALITY_BOUND).then_some(n)
 }
 
+/// E28 for the data form: the digit run follows the operator **and** the `d`
+/// marker.
+fn data_cardinality_bound_exceeded(predicate: &str) -> Option<u32> {
+    let base = strip_negation(predicate);
+    let mut chars = base.chars();
+    match chars.next()? {
+        '≥' | '≤' | '=' => {}
+        _ => return None,
+    }
+    let rest = chars.as_str().strip_prefix('d')?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 {
+        return None;
+    }
+    let n: u32 = rest[..digits].parse().ok()?;
+    (n > MAX_CARDINALITY_BOUND).then_some(n)
+}
+
 /// The actionable E28 decline reason for a bound above [`MAX_CARDINALITY_BOUND`].
 fn cardinality_bound_reason(predicate: &str, n: u32) -> String {
     format!(
@@ -271,9 +475,27 @@ fn cardinality_bound_reason(predicate: &str, n: u32) -> String {
     )
 }
 
-fn cardinality_reason(predicate: &str) -> String {
+pub(crate) fn cardinality_reason(predicate: &str) -> String {
+    let base = strip_negation(predicate);
+    // Give the chain and malformed-role cases a precise reason. Valid labels
+    // never reach this function (the parser accepts every supported shape).
+    let tail = base
+        .strip_prefix(['≥', '≤', '='])
+        .unwrap_or(base)
+        .trim_start_matches(|c: char| c.is_ascii_digit());
+    let (role, _) = tail.split_once('.').unwrap_or((tail, ""));
+    if is_chain_role(role) {
+        return format!(
+            "unsupported fragment: cardinality restriction ({predicate}) — a property chain role is outside OWL 2 DL in a cardinality restriction (only a simple object property expression or its inverse is allowed)"
+        );
+    }
+    if role.contains('.') {
+        return format!(
+            "unsupported fragment: cardinality restriction ({predicate}) — the dotted role cannot be resolved against the store (ambiguous role/filler split)"
+        );
+    }
     format!(
-        "unsupported fragment: cardinality restriction ({predicate}) — negated cardinality labels (¬≥…/¬≤…/¬=…) are not supported; the role must be atomic and non-inverse, the filler a plain class or owl:Thing, and the label must parse as ≥nR.C / ≤nR.C / =nR.C"
+        "unsupported fragment: cardinality restriction ({predicate}) — the label must parse as ≥nR.C / ≤nR.C / =nR.C (optionally complemented) over a simple or inverse role and a decidable filler"
     )
 }
 
@@ -318,17 +540,20 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
         ));
     }
     if is_cardinality_shaped(predicate) {
+        if is_data_cardinality_shaped(predicate) {
+            if let Some(n) = data_cardinality_bound_exceeded(predicate) {
+                return Some(cardinality_bound_reason(predicate, n));
+            }
+            return match parse_data_cardinality(predicate) {
+                Some(_) => None,
+                None => Some(data_cardinality_reason(predicate)),
+            };
+        }
         if let Some(n) = cardinality_bound_exceeded(predicate) {
             return Some(cardinality_bound_reason(predicate, n));
         }
         return match parse_object_cardinality(predicate, None) {
-            Some(card) => match card.op {
-                CardinalityOp::Ge => None,
-                CardinalityOp::Le | CardinalityOp::Eq if card.n <= 1 => None,
-                CardinalityOp::Le | CardinalityOp::Eq => Some(format!(
-                    "unsupported fragment: cardinality restriction ({predicate}) — ≤n/=n for n ≥ 2 is outside the bounded increment"
-                )),
-            },
+            Some(_) => None,
             None => Some(cardinality_reason(predicate)),
         };
     }
@@ -801,28 +1026,65 @@ mod tests {
             );
         }
 
-        // Rejected by the parser: inverse / chain roles, nominal and complex
-        // fillers, malformed tails. `=1R.(B ⊓ C)` is rejected deliberately —
-        // a complex filler would need its own expansion, which the bounded
-        // increment does not implement.
+        // Supported by the parser: inverse roles, nominal/complex fillers and
+        // the whole negated family (dualised at requirement level).
         for label in [
             "≥2inv(R).C",
-            "≥2(R ∘ S).C",
             "≥2R.{a}",
             "=1R.(B ⊓ C)",
             "≥2R.∃S.C",
+            "≤2R.C",
+            "=2R.C",
+            "≤10R.owl:Thing",
+            "¬≤1R.C",
+            "¬≥2R.C",
+            "¬=1R.C",
+        ] {
+            assert!(
+                parse_object_cardinality(label, None).is_some(),
+                "{label} must parse"
+            );
+            assert!(
+                unsupported_class_predicate(label).is_none(),
+                "{label} must be accepted by the head guard"
+            );
+        }
+
+        // Requirement dualisation.
+        assert_eq!(
+            parse_object_cardinality("¬≥2R.C", None)
+                .expect("parses")
+                .requirement(),
+            CardRequirement::Le(1)
+        );
+        assert_eq!(
+            parse_object_cardinality("¬≤1R.C", None)
+                .expect("parses")
+                .requirement(),
+            CardRequirement::Ge(2)
+        );
+        assert_eq!(
+            parse_object_cardinality("¬=2R.C", None)
+                .expect("parses")
+                .requirement(),
+            CardRequirement::NotEq(2)
+        );
+        assert_eq!(
+            parse_object_cardinality("¬≥0R.C", None)
+                .expect("parses")
+                .requirement(),
+            CardRequirement::False
+        );
+
+        // Rejected by the parser: property chains (outside OWL 2 DL in a
+        // cardinality restriction), malformed tails and above-cap bounds.
+        for label in [
+            "≥2(R ∘ S).C",
             "≥xR.C",
             "≥2R",
             "≥2R.",
             "≥2.C",
             "≥4294967296R.C",
-            // Negated cardinalities are not the positive pseudo-atom: the whole
-            // `¬≥/¬≤/¬=` family declines (enforcing `¬≤1` as `≤1` would be
-            // unsound; body `¬≥` would be inverted).
-            "¬≤1R.C",
-            "¬≥2R.C",
-            "¬=1R.C",
-            "¬¬≤1R.C",
         ] {
             assert!(
                 parse_object_cardinality(label, None).is_none(),
@@ -833,27 +1095,46 @@ mod tests {
                 "{label} must be rejected by the head guard"
             );
         }
-
-        // The negated family must be declined with an explicit reason.
-        for label in ["¬≤1R.C", "¬≥2R.C", "¬=1R.C"] {
-            let reason = unsupported_class_predicate(label).expect("negated cardinality declined");
-            assert!(reason.contains("negated cardinality labels"), "{reason}");
-        }
-
-        // `≤n`/`=n` for n ≥ 2 parse but are outside the increment.
-        for label in ["≤2R.C", "=2R.C", "≤10R.owl:Thing"] {
-            assert!(
-                parse_object_cardinality(label, None).is_some(),
-                "{label} parses"
-            );
-            let reason = unsupported_class_predicate(label).expect("must be declined");
-            assert!(reason.contains("n ≥ 2"), "{reason}");
-        }
+        let chain = unsupported_class_predicate("≥2(R ∘ S).C").expect("chain declined");
+        assert!(chain.contains("outside OWL 2 DL"), "{chain}");
 
         assert!(
             parse_object_cardinality("atLeast(1,R,C)", None).is_none(),
             "atLeast(...) is not the ≥nR.C form"
         );
+    }
+
+    #[test]
+    fn data_cardinality_labels_parse_and_dualise() {
+        for label in [
+            "≥d2P|xsd:int",
+            "≤d1P|xsd:string",
+            "=d0P|xsd:int",
+            "¬≥d1P|xsd:int",
+            "¬≤d2P|xsd:int",
+            "¬=d1P|xsd:int",
+        ] {
+            assert!(
+                parse_data_cardinality(label).is_some(),
+                "{label} must parse"
+            );
+            assert!(
+                unsupported_class_predicate(label).is_none(),
+                "{label} must be accepted"
+            );
+            assert!(
+                unsupported_body_predicate(label).is_none(),
+                "{label} must be accepted in body position"
+            );
+        }
+        assert_eq!(
+            parse_data_cardinality("¬≤d2P|xsd:int")
+                .expect("parses")
+                .requirement(),
+            CardRequirement::Ge(3)
+        );
+        assert!(parse_data_cardinality("≥d2P").is_none());
+        assert!(parse_data_cardinality("≥2P|xsd:int").is_none());
     }
 
     /// E28 boundary: `n = MAX_CARDINALITY_BOUND` still parses (and `≥` is a
@@ -911,14 +1192,16 @@ mod tests {
     }
 
     #[test]
-    fn body_cardinalities_only_accept_exact_monotone_shapes() {
-        for label in ["≥2R.C", "≥0R.C", "≤0R.C", "=0R.C"] {
-            assert!(
-                unsupported_body_predicate(label).is_none(),
-                "{label} must be evaluated during body matching"
-            );
-        }
+    fn body_cardinalities_use_the_same_exact_semantics_as_the_head() {
+        // Every decidable cardinality shape is deferred to the fixpoint body
+        // pass (`engine::process_body_cardinality_clauses`), where `≤1`/`=1`
+        // and the negated duals are evaluated with exact counts — not a naive
+        // early count.
         for label in [
+            "≥2R.C",
+            "≥0R.C",
+            "≤0R.C",
+            "=0R.C",
             "≤1R.C",
             "=1R.C",
             "≤2R.C",
@@ -929,10 +1212,12 @@ mod tests {
             "¬≤1R.C",
         ] {
             assert!(
-                unsupported_body_predicate(label).is_some(),
-                "{label} must stay declined in body position"
+                unsupported_body_predicate(label).is_none(),
+                "{label} must be evaluated at the fixpoint body pass"
             );
         }
+        // A property chain in a cardinality restriction stays outside OWL 2 DL.
+        assert!(unsupported_body_predicate("≥2(R ∘ S).C").is_some());
         // Non-cardinality predicates keep the head classification.
         assert!(unsupported_body_predicate("A").is_none());
         assert!(unsupported_body_predicate("∃R.C").is_none());

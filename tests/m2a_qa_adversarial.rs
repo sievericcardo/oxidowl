@@ -33,7 +33,7 @@ use oxidowl::{
         },
     },
     dl_clauses::DLClauseGenerator,
-    ontology::{ClassExpression, Ontology},
+    ontology::{ClassExpression, DataRange, Ontology},
 };
 
 const EX: &str = "http://ex.org/";
@@ -98,6 +98,32 @@ fn assert_parity(ont: &Ontology, expected: bool, label: &str) -> Result<()> {
     }
     assert_eq!(hyper, expected_v, "[{label}] hyper verdict");
     assert_eq!(traditional, expected, "[{label}] traditional verdict");
+    Ok(())
+}
+
+/// Contract for fixtures the hyper engine now decides: the verdict must match
+/// the written logical expectation (the traditional engine's unique-name
+/// divergence on equality shapes is reported, not asserted).
+fn assert_decided_contract(ont: &Ontology, expected: bool, label: &str) -> Result<()> {
+    let hyper = hyper_verdict(ont)?;
+    let traditional = traditional_verdict(ont)?;
+    println!(
+        "[{label}] hyper={} traditional={} expected={}",
+        hyper.label(),
+        traditional,
+        if expected {
+            "consistent"
+        } else {
+            "inconsistent"
+        },
+    );
+    match &hyper {
+        Verdict::Consistent => assert!(expected, "[{label}] expected inconsistent"),
+        Verdict::Inconsistent => assert!(!expected, "[{label}] expected consistent"),
+        Verdict::Unknown(reason) => {
+            panic!("[{label}] expected a verdict, got Unknown: {reason}")
+        }
+    }
     Ok(())
 }
 
@@ -3357,7 +3383,7 @@ fn e26_adversarial_merge_under_checkpoint_undoes_expression_labels_exactly() -> 
 /// here**: the equality-disjunction residual now decides that shape by merging
 /// the pair at the fixpoint (see `e22_le_one_without_neq_is_decided_consistent`
 /// and [`fixture_e22_le_one_without_neq`]).
-const STILL_DECLINED: &[&str] = &["e22_le_two", "e22_ge_two_nominal_filler"];
+const STILL_DECLINED: &[&str] = &["e22_complex_data_range"];
 
 /// `A ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`, `A(a)` — excess successors are not
 /// provably distinct (the equality-disjunction case). Now **decided**: the two
@@ -3400,19 +3426,23 @@ fn fixture_e22_le_two() -> Ontology {
     ont
 }
 
-/// `A ⊑ ≥2 R.{a}` — nominal filler is outside the bounded increment.
-fn fixture_e22_ge_two_nominal_filler() -> Ontology {
+/// `A ⊑ ≥2 P.(xsd:int ⊔ xsd:string)` — a complex data range is counted with
+/// the simple-datatype fragment only; the engine declines with a precise
+/// reason rather than guessing at datatype-space satisfiability.
+fn fixture_e22_complex_data_range() -> Ontology {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
-    let r = df.obj_prop(format!("{EX}R"));
+    let p = df.data_prop(format!("{EX}P"));
+    let xsd_int = df.data_range_dt("http://www.w3.org/2001/XMLSchema#int");
+    let xsd_string = df.data_range_dt("http://www.w3.org/2001/XMLSchema#string");
     let ind_a = df.named(format!("{EX}a"));
     let mut ont = df.build_ontology(vec![
         df.sub_class_of(
             a.clone(),
-            ClassExpression::ObjectMinCardinality {
-                property: r,
+            ClassExpression::DataMinCardinality {
+                property: p,
                 cardinality: 2,
-                filler: Box::new(ClassExpression::ObjectOneOf(vec![ind_a.clone()])),
+                filler: DataRange::DataUnionOf(vec![xsd_int, xsd_string]),
             },
         ),
         df.class_assertion(a, ind_a),
@@ -3421,17 +3451,12 @@ fn fixture_e22_ge_two_nominal_filler() -> Ontology {
     ont
 }
 
-/// Acceptance fixtures 9/10 must remain `Unknown` (never a verdict) with an
-/// actionable reason.
+/// The only remaining E22-family decline is the genuinely undecidable
+/// complex-data-range counting shape; it must stay `Unknown` with an
+/// actionable reason (never a verdict).
 #[test]
 fn e22_still_declined_shapes_are_unknown() -> Result<()> {
-    let cases = [
-        ("e22_le_two", fixture_e22_le_two()),
-        (
-            "e22_ge_two_nominal_filler",
-            fixture_e22_ge_two_nominal_filler(),
-        ),
-    ];
+    let cases = [("e22_complex_data_range", fixture_e22_complex_data_range())];
     for (label, ont) in cases {
         assert!(STILL_DECLINED.contains(&label), "{label} missing from set");
         report_disjunction(&ont, label)?;
@@ -3544,10 +3569,11 @@ fn probe_role_successors(
 /// The bounded increment may **not** assert `neq(x, y)`: the two successors
 /// pre-exist and may legally alias (`≥2` could add a compensating witness), so
 /// the functional merge is allowed and drops the live count below the bound.
-/// The fixpoint `≥n` check then declines with `Unknown` — sound, and the
-/// factory falls back to the traditional engine, which decides inconsistent.
+/// The fixpoint `≥n` re-expansion then creates a fresh witness, functionality
+/// forces it equal too, and the repeat-at-same-count guard reports the genuine
+/// violation → **inconsistent** (the traditional verdict).
 #[test]
-fn e22_probe1_ge_two_with_functionality_declines_unknown() -> Result<()> {
+fn e22_probe1_ge_two_with_functionality_is_inconsistent() -> Result<()> {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -3571,23 +3597,12 @@ fn e22_probe1_ge_two_with_functionality_declines_unknown() -> Result<()> {
         traditional, false,
         "traditional oracle: functionality + ≥2 R.C is inconsistent"
     );
-    match &hyper {
-        Verdict::Unknown(reason) => {
-            assert!(
-                !reason.trim().is_empty(),
-                "Unknown reason must be actionable"
-            );
-            assert!(
-                reason.contains("≥n no longer satisfied"),
-                "expected the fixpoint ≥n decline, got {reason}"
-            );
-        }
-        other => panic!(
-            "pre-existing successors may alias, so the merge must decline \
-             (Unknown), never decide: got {}",
-            other.label()
-        ),
-    }
+    assert_eq!(
+        hyper,
+        Verdict::Inconsistent,
+        "functionality forces the ≥2 successors together; the repeat-at-same-count \
+         guard must report the genuine violation"
+    );
     Ok(())
 }
 
@@ -3711,12 +3726,11 @@ fn hyper_verdict_plain(ont: &Ontology) -> Result<HyperResult> {
 /// clash → wrong `Inconsistent`.
 ///
 /// The `≤1 S` equality choice merges `x = y`; the `≥2 R.C` bound then has only
-/// one counted successor, so the fixpoint `≥n` re-check declines (`Unknown`,
-/// fixpoint re-expansion is not implemented). The traditional engine answers
-/// `false` via its unique-name assumption and is reported, not used as an
-/// oracle.
+/// one counted successor, so the fixpoint `≥n` re-expansion adds a compensating
+/// fresh witness → **consistent**. The traditional engine answers `false` via
+/// its unique-name assumption and is reported, not used as an oracle.
 #[test]
-fn e22_probe5_ge_two_preexisting_plus_le_other_role_has_no_spurious_clash() -> Result<()> {
+fn e22_probe5_ge_two_preexisting_plus_le_other_role_is_consistent() -> Result<()> {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -3742,22 +3756,12 @@ fn e22_probe5_ge_two_preexisting_plus_le_other_role_has_no_spurious_clash() -> R
     println!(
         "[e22_probe5] traditional={traditional} (reported only: unique-name assumption, not the oracle)"
     );
-    assert_ne!(
+    assert_eq!(
         hyper,
-        Verdict::Inconsistent,
-        "SPURIOUS CLASH: pre-existing successors may legally alias, so no \
-         neq(x, y) is entailed — a later ≤1 on a different role must not clash"
+        Verdict::Consistent,
+        "pre-existing successors may legally alias, and ≥2 re-expands a \
+         compensating witness after the ≤1 S merge — no spurious clash"
     );
-    match &hyper {
-        Verdict::Unknown(reason) => assert!(
-            !reason.trim().is_empty(),
-            "the equality-disjunction decline must carry an actionable reason"
-        ),
-        other => panic!(
-            "expected the equality-disjunction Unknown decline, got {}",
-            other.label()
-        ),
-    }
     Ok(())
 }
 
@@ -3882,10 +3886,10 @@ fn e22_probe8_le_zero_with_successor_is_inconsistent() -> Result<()> {
     Ok(())
 }
 
-/// **Probe 9** — `=1 R.C` → consistent; `=2 R.C` → `Unknown` (n ≥ 2 is
-/// outside the bounded increment, reason must be actionable).
+/// **Probe 9** — `=1 R.C` and `=2 R.C` are both decided consistent with the
+/// exact number of witnesses.
 #[test]
-fn e22_probe9_eq_one_decided_eq_two_declined() -> Result<()> {
+fn e22_probe9_eq_one_and_eq_two_are_decided() -> Result<()> {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
@@ -3907,16 +3911,7 @@ fn e22_probe9_eq_one_decided_eq_two_declined() -> Result<()> {
     ]);
     df.auto_declare(&mut eq2);
     let (hyper, traditional) = probe_report(&eq2, "e22_probe9b_eq2")?;
-    match hyper {
-        Verdict::Unknown(reason) => assert!(
-            !reason.trim().is_empty(),
-            "Unknown reason must be non-empty and actionable"
-        ),
-        other => panic!(
-            "e22_probe9b: expected Unknown for =2, got {}",
-            other.label()
-        ),
-    }
+    assert_eq!(hyper, Verdict::Consistent, "=2 must create two witnesses");
     println!("[e22_probe9b] traditional={traditional} (reported)");
     Ok(())
 }
@@ -5034,20 +5029,22 @@ fn fixture_m3_parity() -> Ontology {
     ont
 }
 
-/// Decline-path ontology: `≤2 R.C` (n ≥ 2) is outside the hyper fragment, so
-/// every phase-3 probe must decline and be re-asked on the traditional
-/// engine (`hyper_declines > 0`) while the hierarchy stays correct.
+/// Formerly-decline ontology: `≤2 R.C` (n ≥ 2) used to be outside the hyper
+/// fragment. It is now decided, so the phase-3 probes must **not** fall back
+/// (`hyper_declines == 0`) and the hyper hierarchy must equal the traditional
+/// reference. The fixture is retained (with its non-absorbed `≤2 R.C ⊑ D` GCI)
+/// as the regression pin that E22 no longer forces a fallback here.
 fn fixture_m3_decline() -> Ontology {
     let df = DF::new();
     let a = df.class_ce(format!("{EX}A"));
     let c = df.class_ce(format!("{EX}C"));
     let d = df.class_ce(format!("{EX}D"));
     let r = df.obj_prop(format!("{EX}R"));
-    let le_two_r_c = df.max_cardinality(2, r, c);
+    let le_two_r_c = df.max_cardinality(2, r, c.clone());
     let mut ont = df.build_ontology(vec![
         df.sub_class_of(a.clone(), le_two_r_c.clone()),
         df.sub_class_of(le_two_r_c, d),
-        df.sub_class_of(a, df.class_ce(format!("{EX}C"))),
+        df.sub_class_of(a, c),
     ]);
     df.auto_declare(&mut ont);
     ont
@@ -5277,9 +5274,9 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
         let result = reasoner.classify()?;
         let elapsed_ms = start.elapsed().as_millis();
         let stats = reasoner.get_statistics();
-        assert!(
-            stats.hyper_declines > 0,
-            "the ≤2 R.C fixture must decline at least one phase-3 probe under OXIDOWL_HYPER=1"
+        assert_eq!(
+            stats.hyper_declines, 0,
+            "≤2 R.C is decided now; phase-3 probes must not fall back"
         );
         assert_eq!(
             result.counters.real_tableau_budget_exhausted, 0,
@@ -5330,13 +5327,13 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
     println!("M3STATS(hyper child, declined + fallback)|{child_stats}");
 
     let declines = m3_stat(&child_stats, "hyper_declines").unwrap_or(0);
-    assert!(
-        declines > 0,
-        "hyper_declines must be > 0 on the decline path, got: {child_stats}"
+    assert_eq!(
+        declines, 0,
+        "≤2 R.C is decided; the hyper child must not fall back, got: {child_stats}"
     );
     assert_eq!(
         child_hier, trad_hier,
-        "fallback must produce the complete traditional hierarchy"
+        "the hyper hierarchy must equal the traditional reference"
     );
     Ok(())
 }
@@ -5595,7 +5592,7 @@ fn fixture_e31b_exact_one_two_fillers(neg_b: bool) -> Ontology {
 #[test]
 fn e31b_max_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
     let ont = fixture_e31b_max_one_two_fillers();
-    assert_unknown_contract(&ont, true, "e31b_max_one_two_fillers")?;
+    assert_decided_contract(&ont, true, "e31b_max_one_two_fillers")?;
 
     let tableau = expanded_tableau(&ont)?;
     let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
@@ -5617,7 +5614,7 @@ fn e31b_max_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
 #[test]
 fn e31b_max_one_with_existing_edge_stays_consistent() -> Result<()> {
     let ont = fixture_e31b_max_one_existing_edge(false);
-    assert_unknown_contract(&ont, true, "e31b_max_one_existing_edge")?;
+    assert_decided_contract(&ont, true, "e31b_max_one_existing_edge")?;
 
     let tableau = expanded_tableau(&ont)?;
     let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
@@ -5637,7 +5634,7 @@ fn e31b_max_one_with_existing_edge_stays_consistent() -> Result<()> {
 
 #[test]
 fn e31b_max_one_existing_edge_neg_b_is_inconsistent() -> Result<()> {
-    assert_unknown_contract(
+    assert_decided_contract(
         &fixture_e31b_max_one_existing_edge(true),
         false,
         "e31b_max_one_existing_edge_neg_b",
@@ -5647,7 +5644,7 @@ fn e31b_max_one_existing_edge_neg_b_is_inconsistent() -> Result<()> {
 #[test]
 fn e31b_max_two_three_fillers_merges_to_two() -> Result<()> {
     let ont = fixture_e31b_max_two_three_fillers();
-    assert_unknown_contract(&ont, true, "e31b_max_two_three_fillers")?;
+    assert_decided_contract(&ont, true, "e31b_max_two_three_fillers")?;
 
     let tableau = expanded_tableau(&ont)?;
     let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
@@ -5674,7 +5671,7 @@ fn e31b_max_two_three_fillers_merges_to_two() -> Result<()> {
 #[test]
 fn e31b_exact_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
     let ont = fixture_e31b_exact_one_two_fillers(false);
-    assert_unknown_contract(&ont, true, "e31b_exact_one_two_fillers")?;
+    assert_decided_contract(&ont, true, "e31b_exact_one_two_fillers")?;
 
     let tableau = expanded_tableau(&ont)?;
     let i_id = nominal_node_id(&tableau, &format!("{EX}i"));
@@ -5689,7 +5686,7 @@ fn e31b_exact_one_two_fillers_merges_and_stays_consistent() -> Result<()> {
 
 #[test]
 fn e31b_exact_one_neg_b_is_inconsistent() -> Result<()> {
-    assert_unknown_contract(
+    assert_decided_contract(
         &fixture_e31b_exact_one_two_fillers(true),
         false,
         "e31b_exact_one_neg_b",
@@ -5835,7 +5832,10 @@ fn e33_counting_antecedent_needs_two_distinct_successors() -> Result<()> {
         df.object_property_assertion(r.clone(), a.clone(), x.clone()),
         df.object_property_assertion(r, a.clone(), y.clone()),
         df.class_assertion(c.clone(), x.clone()),
-        df.class_assertion(c.clone(), y),
+        df.class_assertion(c.clone(), y.clone()),
+        // Without this the two successors may alias, so the ≥2 antecedent is
+        // not entailed and the fixture is (correctly) consistent.
+        df.different_individuals(vec![x.clone(), y]),
     ]);
     assert_parity(&two, false, "e33_counting_two_explicit_successors")?;
 

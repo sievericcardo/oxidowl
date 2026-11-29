@@ -33,6 +33,24 @@ use crate::ontology::{Class, ClassExpression, Literal};
 /// uses the same interval for its memory guard.
 const CARDINALITY_BUDGET_CHECK_INTERVAL: usize = 256;
 
+/// Prefix of the synthetic equality-choice token used by the E22 `≤n`/`=n`
+/// merge disjunction. The token is never stored as a fact: [`add_class`]
+/// intercepts it and performs the merge, so one `BranchPoint` can carry
+/// alternatives with different pair bindings.
+const CARD_MERGE_TOKEN_PREFIX: &str = "card-merge#";
+
+/// Mint the merge token for the successor pair `(a, b)`.
+pub(crate) fn card_merge_token(a: NodeId, b: NodeId) -> String {
+    format!("{CARD_MERGE_TOKEN_PREFIX}{a}:{b}")
+}
+
+/// Parse a merge token back into its node pair.
+fn parse_card_merge_token(predicate: &str) -> Option<(NodeId, NodeId)> {
+    let rest = predicate.strip_prefix(CARD_MERGE_TOKEN_PREFIX)?;
+    let (a, b) = rest.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
 /// E28: set `engine.unsupported` and report `true` when the periodic
 /// work-budget probe fires on `iteration`.
 ///
@@ -283,6 +301,16 @@ pub(crate) fn add_class(
     node: NodeId,
     predicate: &str,
 ) -> Result<Option<String>> {
+    // E22 equality choice: a merge token is an action, not a label. Applying it
+    // performs the journaled merge of the encoded pair and reports any clash
+    // the collapse created (`merge_nodes` re-scans the survivor).
+    if let Some((a, b)) = parse_card_merge_token(predicate) {
+        if let Some(clash) = merge_nodes(engine, a, b)? {
+            return Ok(Some(clash));
+        }
+        let survivor = engine.store.rep(a);
+        return Ok(engine.merged_node_clash(survivor, "card-merge"));
+    }
     // Soundness-first fragment guard: an unsupported class label (cardinality
     // restriction) is *not* derived — record why and let the loop surface
     // `Unknown` for the traditional fallback.
@@ -290,7 +318,41 @@ pub(crate) fn add_class(
         engine.unsupported = Some(reason);
         return Ok(None);
     }
-    let node = engine.store.rep(node);
+    // A positive nominal `{a}` in *head* position identifies the node with the
+    // named individual: merge it (a multi-name nominal `{a,b}` is a disjunction
+    // and declines). A negated nominal is handled by the class-level clash
+    // check (`¬{a}` vs `{a}`) only; it does not merge.
+    let mut node = engine.store.rep(node);
+    if !predicate.starts_with('¬')
+        && let Some(names) = nominal_filler_names(predicate)
+    {
+        if names.len() != 1 {
+            engine.unsupported = Some(format!(
+                "unsupported fragment: nominal label {predicate} in head position names {} individuals — the disjunction over which one the node denotes is not implemented",
+                names.len()
+            ));
+            return Ok(None);
+        }
+        let name = &names[0];
+        let Some(individual) = engine.store.individual(name) else {
+            engine.unsupported = Some(format!(
+                "unsupported fragment: nominal label {predicate} — individual {name} has no tableau node"
+            ));
+            return Ok(None);
+        };
+        let target = engine.store.rep(individual);
+        if target != node {
+            if engine.store.is_neq(node, target) {
+                return Ok(Some(format!(
+                    "nominal {predicate} forces node {node} equal to known-distinct node {target}"
+                )));
+            }
+            if let Some(clash) = merge_nodes(engine, node, target)? {
+                return Ok(Some(clash));
+            }
+            node = engine.store.rep(node);
+        }
+    }
     let _ = engine
         .store
         .insert_class_trail(node, predicate, &mut engine.trail);
@@ -619,21 +681,29 @@ pub(crate) fn expand_label(
         }
         return Ok(());
     }
-    // Object cardinality `≥n R.C` (and the `≥` half of `=n`): count the live
-    // filler-successors and create only the missing witnesses, then assert the
-    // counted witnesses pairwise distinct. `≤0`/`≤1` are constraints, not
-    // generative: they run at the saturation fixpoint
-    // (`engine::check_cardinality_constraints`), never inside head application.
+    // Object cardinality `≥n R.C` (and the `≥` half of `=n`, plus the dualised
+    // `¬≤n → ≥n+1`): count the live filler-successors and create only the
+    // missing witnesses, then assert the counted witnesses pairwise distinct.
+    // `≤`/`=` upper bounds are constraints, not generative: they run at the
+    // saturation fixpoint (`engine::check_cardinality_constraints`), never
+    // inside head application.
     if let Some(card) = support::parse_object_cardinality(predicate, Some(&engine.store)) {
-        match card.op {
-            support::CardinalityOp::Ge => {
-                expand_min_cardinality(engine, node, &card)?;
+        match card.requirement() {
+            support::CardRequirement::Ge(n) => {
+                expand_min_cardinality(engine, node, &card.role, &card.filler, n)?;
             }
-            support::CardinalityOp::Eq if card.n == 1 => {
-                expand_min_cardinality(engine, node, &card)?;
+            support::CardRequirement::Eq(n) if n > 0 => {
+                expand_min_cardinality(engine, node, &card.role, &card.filler, n)?;
             }
-            // `=0` needs no witnesses; `≤0`/`≤1` are fixpoint constraints.
-            support::CardinalityOp::Eq | support::CardinalityOp::Le => {}
+            support::CardRequirement::False => {
+                engine.pending_clash = Some(format!(
+                    "cardinality {predicate} at node {node} is unsatisfiable (¬≥0)"
+                ));
+            }
+            // `Eq(0)`, `Le(_)` and `NotEq(_)` are fixpoint constraints.
+            support::CardRequirement::Eq(_)
+            | support::CardRequirement::Le(_)
+            | support::CardRequirement::NotEq(_) => {}
         }
         return Ok(());
     }
@@ -668,25 +738,39 @@ pub(crate) fn expand_label(
 ///
 /// Counting is filler-aware and representative-normalised, so re-expansion
 /// after a merge is a no-op once `n` successors exist (idempotence).
-fn expand_min_cardinality(
+pub(crate) fn expand_min_cardinality(
     engine: &mut HyperTableauEngine,
     node: NodeId,
-    card: &support::ObjectCardinality,
+    role: &str,
+    filler: &str,
+    required: u32,
 ) -> Result<()> {
-    let pre_existing = matcher::filler_successors(&engine.store, node, &card.role, &card.filler);
-    let required = card.n as usize;
+    let required = required as usize;
+    // Nominal fillers name a *finite* set of individuals, so `≥n R.{a}` is
+    // satisfiable only for n ≤ |{a}|: the witnesses cannot be fresh.
+    if let Some(names) = nominal_filler_names(filler) {
+        return expand_nominal_min_cardinality(engine, node, role, &names, required);
+    }
+    let pre_existing = matcher::filler_successors(&engine.store, node, role, filler);
     // Strict surplus: aliasing among the extra successors is legal, so assert
     // nothing. Also assert nothing when the pre-existing set already meets the
     // bound: those successors may legally alias, so `neq` is **not** entailed.
     if pre_existing.len() >= required {
         return Ok(());
     }
+    let inverse = support::inverse_role_inner(role);
+    let (plain_role, inverse) = match inverse {
+        // `inv(R)(node, witness)` is `R(witness, node)`; `create_witness`
+        // stores the explicit `inv(R)` edge, which the counting helper reads.
+        Some(inner) => (inner, true),
+        None => (role, false),
+    };
     let mut created = Vec::new();
     for (iteration, _) in (pre_existing.len()..required).enumerate() {
         if cardinality_budget_declined(engine, iteration) {
             return Ok(());
         }
-        let Some(witness) = create_witness(engine, node, &card.role, false, &card.filler)? else {
+        let Some(witness) = create_witness(engine, node, plain_role, inverse, filler)? else {
             // Blocked source: mirror the ∃ expansion policy (the traditional
             // engine does not expand blocked nodes either).
             break;
@@ -724,6 +808,57 @@ fn expand_min_cardinality(
     Ok(())
 }
 
+/// The individual names of a nominal filler `{a}` / `{a,b,…}`, or `None` when
+/// `filler` is not a nominal.
+fn nominal_filler_names(filler: &str) -> Option<Vec<String>> {
+    let inner = filler.strip_prefix('{')?.strip_suffix('}')?;
+    let names: Vec<String> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Satisfy `≥n R.{a,…}` without creating fresh witnesses: the filler names a
+/// finite set, so `n` greater than the number of **distinct** named individuals
+/// is a genuine clash. Each required individual is connected by `role`.
+fn expand_nominal_min_cardinality(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+    role: &str,
+    names: &[String],
+    required: usize,
+) -> Result<()> {
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        let Some(individual) = engine.store.individual(name) else {
+            engine.unsupported = Some(format!(
+                "unsupported fragment: nominal cardinality filler {{{name}}} at node {node} — the individual has no tableau node (TBox-only nominal); declare or assert it in the ABox"
+            ));
+            return Ok(());
+        };
+        let individual = engine.store.rep(individual);
+        if seen.insert(individual) {
+            nodes.push(individual);
+        }
+    }
+    if required > nodes.len() {
+        engine.pending_clash = Some(format!(
+            "cardinality ≥{required}{role}.{{{}}} at node {node} violated: the nominal filler has only {} distinct individual(s)",
+            names.join(","),
+            nodes.len()
+        ));
+        return Ok(());
+    }
+    for &target in nodes.iter().take(required) {
+        add_role(engine, node, target, role)?;
+    }
+    Ok(())
+}
+
 /// Record `a ≠ b` when the pair denotes distinct nodes and is not already the
 /// same nominal (`same-rep` / same-nominal pairs are skipped).
 fn assert_certified_neq(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) {
@@ -734,7 +869,7 @@ fn assert_certified_neq(engine: &mut HyperTableauEngine, a: NodeId, b: NodeId) {
 }
 
 /// Whether two nodes carry the same nominal label (the same individual).
-fn same_nominal(engine: &HyperTableauEngine, a: NodeId, b: NodeId) -> bool {
+pub(crate) fn same_nominal(engine: &HyperTableauEngine, a: NodeId, b: NodeId) -> bool {
     match (
         engine.tableau.node_nominal(a),
         engine.tableau.node_nominal(b),

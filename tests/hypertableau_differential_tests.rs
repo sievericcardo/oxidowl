@@ -89,7 +89,7 @@ struct Case {
     expect: Expect,
 }
 
-/// The differential corpus (51 fixtures). Bodies are reused from the M1/M2a
+/// The differential corpus (58 fixtures). Bodies are reused from the M1/M2a
 /// suites wherever a fixture already pinned the shape.
 const CASES: &[Case] = &[
     // ── TBox chains ────────────────────────────────────────────────────────
@@ -505,6 +505,63 @@ const CASES: &[Case] = &[
                ObjectPropertyAssertion(:R :a :z) ClassAssertion(:A :a)",
         expect: Expect::Consistent,
     },
+    // ── E22 closure: inverse roles, negated, body, data, nominal filler ────
+    Case {
+        name: "card_inverse_le_one_predecessors_consistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
+               Declaration(NamedIndividual(:b)) Declaration(NamedIndividual(:x)) \
+               Declaration(NamedIndividual(:y)) \
+               SubClassOf(:A ObjectMaxCardinality(1 ObjectInverseOf(:R) :C)) \
+               ObjectPropertyAssertion(:R :x :b) ClassAssertion(:C :x) \
+               ObjectPropertyAssertion(:R :y :b) ClassAssertion(:C :y) \
+               ClassAssertion(:A :b)",
+        expect: Expect::Consistent,
+    },
+    Case {
+        name: "card_negated_le_one_is_ge_two_consistent",
+        body: "Declaration(Class(:B)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) \
+               Declaration(NamedIndividual(:b)) Declaration(NamedIndividual(:x)) \
+               Declaration(NamedIndividual(:y)) \
+               SubClassOf(:B ObjectComplementOf(ObjectMaxCardinality(1 :R :C))) \
+               ClassAssertion(:B :b) ObjectPropertyAssertion(:R :b :x) \
+               ClassAssertion(:C :x) ObjectPropertyAssertion(:R :b :y) \
+               ClassAssertion(:C :y)",
+        expect: Expect::Consistent,
+    },
+    Case {
+        name: "card_body_le_one_false_consistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(Class(:D)) \
+               Declaration(ObjectProperty(:R)) Declaration(NamedIndividual(:a)) \
+               SubClassOf(:A ObjectMinCardinality(2 :R :C)) \
+               SubClassOf(ObjectMaxCardinality(1 :R :C) :D) \
+               SubClassOf(:D owl:Nothing) ClassAssertion(:A :a)",
+        expect: Expect::Consistent,
+    },
+    Case {
+        name: "card_body_le_one_true_inconsistent",
+        body: "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(Class(:D)) \
+               Declaration(ObjectProperty(:R)) Declaration(NamedIndividual(:a)) \
+               SubClassOf(:A ObjectMaxCardinality(1 :R :C)) \
+               SubClassOf(ObjectMaxCardinality(1 :R :C) :D) \
+               SubClassOf(:D owl:Nothing) ClassAssertion(:A :a)",
+        expect: Expect::Inconsistent,
+    },
+    Case {
+        name: "data_min_two_consistent",
+        body: "Declaration(Class(:A)) Declaration(DataProperty(:P)) \
+               Declaration(NamedIndividual(:a)) \
+               SubClassOf(:A DataMinCardinality(2 :P xsd:int)) \
+               ClassAssertion(:A :a)",
+        expect: Expect::Consistent,
+    },
+    Case {
+        name: "nominal_filler_ge_two_inconsistent",
+        body: "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) \
+               Declaration(NamedIndividual(:a)) \
+               SubClassOf(:A ObjectMinCardinality(2 :R ObjectOneOf(:a))) \
+               ClassAssertion(:A :a)",
+        expect: Expect::Inconsistent,
+    },
 ];
 
 /// Cases where the hyper engine is allowed to return `Unknown` because the
@@ -525,12 +582,12 @@ const CASES: &[Case] = &[
 /// These are the only declines in this corpus. Any *new* decline for a case
 /// not listed here fails the gate: an unlisted decline means the engine
 /// silently lost a shape it used to decide.
-const DECLINE_ALLOWED: &[&str] = &[
-    "card_le_two_no_neq_equality_disjunction",
-    "nominal_one_of_assertion_consistent",
-    "nominal_equivalence_self_consistent",
-    "nominal_equivalence_merge_inconsistent",
-];
+/// Empty: every corpus case is decided (>0 declines fails the gate). The only
+/// remaining E22 declines are outside OWL 2 DL (property chain in a
+/// cardinality restriction) or genuinely undecidable for the counting fragment
+/// (complex data ranges); those are pinned by dedicated fixtures, not by this
+/// corpus.
+const DECLINE_ALLOWED: &[&str] = &[];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Classification {

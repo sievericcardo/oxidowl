@@ -358,14 +358,18 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
     }
     // Object cardinalities are evaluated from the live role index — never from
     // `node_has_class` (carrying the label does not by itself satisfy `≤`).
-    // Only the shapes the body guard accepts reach here: `≥n`, `≤0`, `=0`.
+    // The requirement is the dualised one (`¬≥n` → `≤n−1`, …), so a negated
+    // body atom is decided with the correct polarity.
     if let Some(card) = super::support::parse_object_cardinality(pred, Some(store)) {
-        let count = filler_successors(store, node, &card.role, &card.filler).len();
-        let n = card.n as usize;
-        return match card.op {
-            super::support::CardinalityOp::Ge => count >= n,
-            super::support::CardinalityOp::Le => count <= n,
-            super::support::CardinalityOp::Eq => count == n,
+        let count = cardinality_successors(store, node, &card.role, &card.filler)
+            .map(|successors| successors.len());
+        return match (card.requirement(), count) {
+            (super::support::CardRequirement::False, _) => false,
+            (_, None) => false,
+            (super::support::CardRequirement::Ge(n), Some(count)) => count >= n as usize,
+            (super::support::CardRequirement::Le(n), Some(count)) => count <= n as usize,
+            (super::support::CardRequirement::Eq(n), Some(count)) => count == n as usize,
+            (super::support::CardRequirement::NotEq(n), Some(count)) => count != n as usize,
         };
     }
     if store.node_has_class(node, pred) {
@@ -373,18 +377,17 @@ pub fn node_satisfies(store: &GroundFactStore, node: NodeId, pred: &str) -> bool
     }
     if let Some(rest) = pred.strip_prefix('∃') {
         let (role, filler) = split_restriction(rest, store);
-        return store
-            .role_tuples(role)
-            .iter()
-            .any(|&(f, t)| f == node && node_satisfies(store, t, filler));
+        return role_successors_under(store, node, role)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|target| node_satisfies(store, target, filler));
     }
     if let Some(rest) = pred.strip_prefix('∀') {
         let (role, filler) = split_restriction(rest, store);
-        return store
-            .role_tuples(role)
-            .iter()
-            .filter(|&&(f, _)| f == node)
-            .all(|&(_, t)| node_satisfies(store, t, filler));
+        return role_successors_under(store, node, role)
+            .unwrap_or_default()
+            .into_iter()
+            .all(|target| node_satisfies(store, target, filler));
     }
     // A top-level union in a clause body is the per-disjunct reading:
     // `(B ⊔ C)(x)` matches exactly when `B(x)` or `C(x)` already holds. This
@@ -427,22 +430,70 @@ pub(crate) fn filler_successors(
     role: &str,
     filler: &str,
 ) -> Vec<NodeId> {
+    cardinality_successors(store, node, role, filler).unwrap_or_default()
+}
+
+/// Distinct representative successors of `node` under a cardinality role
+/// expression, whose label satisfies `filler`.
+///
+/// Returns `None` for a role the store cannot evaluate (a property chain — a
+/// shape that is outside OWL 2 DL in a cardinality restriction). An inverse
+/// role `inv(R)` is counted through the **reverse** lookup: a successor `y`
+/// satisfies `inv(R)(node, y)` when the store holds `R(y, node)` (or the
+/// explicit `inv(R)(node, y)` fact created by an inverse existential).
+#[must_use]
+pub(crate) fn cardinality_successors(
+    store: &GroundFactStore,
+    node: NodeId,
+    role: &str,
+    filler: &str,
+) -> Option<Vec<NodeId>> {
     let node = store.rep(node);
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for &(from, to) in store.role_tuples(role) {
-        if store.rep(from) != node {
-            continue;
-        }
-        let to = store.rep(to);
-        if !seen.insert(to) {
-            continue;
-        }
-        if node_satisfies(store, to, filler) {
-            out.push(to);
+    for candidate in role_successors_under(store, node, role)? {
+        let candidate = store.rep(candidate);
+        if seen.insert(candidate) && node_satisfies(store, candidate, filler) {
+            out.push(candidate);
         }
     }
-    out
+    Some(out)
+}
+
+/// All representatives reachable from `node` under a simple or inverse role
+/// expression. `None` for a property chain (outside the cardinality profile).
+#[must_use]
+pub(crate) fn role_successors_under(
+    store: &GroundFactStore,
+    node: NodeId,
+    role: &str,
+) -> Option<Vec<NodeId>> {
+    let node = store.rep(node);
+    let mut out = Vec::new();
+    if let Some(inner) = super::support::inverse_role_inner(role) {
+        for &(from, to) in store.role_tuples(inner) {
+            if store.rep(to) == node {
+                out.push(store.rep(from));
+            }
+        }
+        // Explicit inverse facts (created by an inverse existential expansion)
+        // are stored under the `inv(R)` functor.
+        for &(from, to) in store.role_tuples(role) {
+            if store.rep(from) == node {
+                out.push(store.rep(to));
+            }
+        }
+        return Some(out);
+    }
+    if super::support::is_chain_role(role) {
+        return None;
+    }
+    for &(from, to) in store.role_tuples(role) {
+        if store.rep(from) == node {
+            out.push(store.rep(to));
+        }
+    }
+    Some(out)
 }
 
 /// Store-aware restriction split for a tail like `R.C`: try every dot

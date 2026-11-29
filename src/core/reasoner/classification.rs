@@ -2881,11 +2881,12 @@ mod oracle_policy_tests {
         Ok(())
     }
 
-    /// A `≤2 R.C` definition is outside the hyper fragment. The oracle must
-    /// decline, the default policy must re-ask the traditional engine, and the
-    /// resulting hierarchy must still be complete.
+    /// A `≤2 R.C` definition used to be outside the hyper fragment (E22). It is
+    /// now decided, so the oracle must return the logical verdict without
+    /// incrementing the decline counter, and the hierarchy must still be
+    /// complete.
     #[test]
-    fn declined_probe_falls_back_and_increments_decline_counter() -> Result<()> {
+    fn decided_probe_does_not_fall_back() -> Result<()> {
         let property = ObjectPropertyExpression::ObjectProperty(ObjectProperty {
             iri: IRI::new("http://example.org/test#R"),
         });
@@ -2917,13 +2918,13 @@ mod oracle_policy_tests {
         let (traditional, _) = classify_with_oracle(ontology.clone(), both_oracles()?.0)?;
         let (hyper, statistics) = classify_with_oracle(ontology, both_oracles()?.1)?;
 
-        assert!(
-            statistics.hyper_declines > 0,
-            "the ≤2 fragment decline must fall back to the traditional engine"
+        assert_eq!(
+            statistics.hyper_declines, 0,
+            "≤2 R.C is decided now; the hyper oracle must not decline"
         );
         assert_eq!(
             hyper.hierarchy, traditional.hierarchy,
-            "fallback must produce the complete traditional hierarchy"
+            "the hyper hierarchy must equal the traditional reference"
         );
         assert_eq!(hyper.counters.real_tableau_budget_exhausted, 0);
         Ok(())

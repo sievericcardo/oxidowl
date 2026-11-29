@@ -403,21 +403,23 @@ mod tests {
         );
     }
 
-    /// A `≤2 R.C` label is outside the engine fragment: the oracle must
-    /// decline (never coerce to Yes/No), and the decline must be reported as a
-    /// fragment decline, not budget exhaustion.
+    /// A **property chain** in a cardinality restriction is outside OWL 2 DL:
+    /// the oracle must decline (never coerce to Yes/No), and the decline must
+    /// be reported as a fragment decline, not budget exhaustion. (`≤2 R.C` used
+    /// to be the decline probe; it is decided since E22 closed.)
     #[test]
     fn unsupported_fragment_declines_without_budget_count() {
         let property = ObjectPropertyExpression::ObjectProperty(ObjectProperty {
             iri: IRI::new(&format!("{EX}R")),
         });
-        let at_most_two = ClassExpression::ObjectMaxCardinality {
+        let chain = ObjectPropertyExpression::PropertyChain(vec![property.clone(), property]);
+        let chained_max = ClassExpression::ObjectMaxCardinality {
             cardinality: 2,
-            property,
+            property: chain,
             filler: Box::new(class("C")),
         };
         let mut ontology = Ontology::new();
-        ontology.add_axiom(sub("A", at_most_two.clone()));
+        ontology.add_axiom(sub("A", chained_max.clone()));
         ontology.add_axiom(sub("A", class("B")));
 
         let oracle = oracle();
@@ -426,7 +428,7 @@ mod tests {
             .unwrap();
         assert!(
             matches!(verdict, ProbeVerdict::Unknown(_)),
-            "≤2 must decline, got {verdict:?}"
+            "a chain cardinality must decline, got {verdict:?}"
         );
         assert_eq!(oracle.take_probe_stats().budget_exhausted, 0);
     }
