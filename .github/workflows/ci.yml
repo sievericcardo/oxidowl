@@ -56,6 +56,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: clippy (lib + bins, warnings are errors)
         run: cargo clippy --lib --bins -- -D warnings
+      # Debug-only clippy hid an unused-in-release tripwire (`seed_count`/`pops`), so release clippy was red while CI stayed green.
+      - name: clippy (release profile)
+        run: cargo clippy --release --lib -- -D warnings
       - name: clippy (test targets, correctness lints)
         run: cargo clippy --tests -- -W clippy::correctness
 
@@ -84,6 +87,14 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         run: cargo test --workspace --no-fail-fast
+      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
+      # (compiled out in release). Linux-only to avoid doubling the release
+      # build across the OS matrix.
+      - name: E24 trail tests (release)
+        if: runner.os == 'Linux'
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --release --lib core::tableau::hyper::trail
 
   windows-check:
     name: windows check

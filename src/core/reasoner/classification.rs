@@ -16,6 +16,7 @@ use crate::{
                 RealisationResult,
             },
             statistics::ReasoningStatistics,
+            subsumption_oracle::ProbeBudget,
             tasks::ReasoningTaskService,
         },
         saturation::{
@@ -464,6 +465,12 @@ impl ClassificationService {
         // === PHASE 3: Tableau expansion for genuinely non-deterministic classes ===
         memory_guard.check()?; // after A8 / saturation, before the pairwise loop
         let phase3_start = Instant::now();
+        // §14.6: a hyper probe must never use the engine's 60 s default; the
+        // classification budget is the deadline, threaded through the task
+        // service into `HyperConfig::timeout`.
+        self.task_service.set_probe_budget(ProbeBudget {
+            deadline: Some(phase3_start + self.max_real_tableau_time),
+        });
         let mut tableau_checks = 0usize;
         let mut real_tableau_checks = 0usize;
         let mut classes_needing_tableau: HashSet<ClassExpression> = HashSet::new();
@@ -664,6 +671,9 @@ impl ClassificationService {
 
         counters.tableau_checks = tableau_checks;
         counters.real_tableau_checks = real_tableau_checks;
+        counters.real_tableau_budget_exhausted =
+            usize::try_from(self.task_service.take_probe_budget_exhausted()).unwrap_or(usize::MAX);
+        self.task_service.set_probe_budget(ProbeBudget::default());
         counters.classes_needing_tableau = classes_needing_tableau.len();
         counters.classes_avoiding_tableau =
             named_count.saturating_sub(classes_needing_tableau.len());
@@ -2675,5 +2685,248 @@ impl ClassificationService {
         }
 
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod oracle_policy_tests {
+    //! M3 phase 1: a declined probe under `DeclinePolicy::Fail` aborts
+    //! classification *before* either cache is written, so no partial hierarchy
+    //! can ever be served (`docs/HYPERTABLEAU.md` §14.1.4).
+
+    use super::*;
+    use crate::{
+        cache::{CacheConfig, CacheManager},
+        core::reasoner::{
+            subsumption_oracle::{ProbeBudget, ProbeVerdict, SubsumptionOracle},
+            tableau::TableauFactory,
+            tasks::ReasoningTaskService,
+        },
+        ontology::{
+            Axiom, Class, ClassExpression, IRI, Individual, ObjectProperty,
+            ObjectPropertyExpression, Ontology, SubClassOfAxiom,
+        },
+    };
+    use std::sync::{Arc, RwLock};
+
+    fn class(name: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(name)))
+    }
+
+    /// A `≥2 R.C` superclass is genuinely non-deterministic, and the
+    /// `≥2 R.C ⊑ D` GCI makes `D` a phase-3 candidate for `A` — so the
+    /// `A ⊑ D` probe is the one that must reach the oracle.
+    fn ontology() -> Ontology {
+        let cardinality = ClassExpression::ObjectMinCardinality {
+            cardinality: 2,
+            property: ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                iri: IRI::new("http://example.org/test#R"),
+            }),
+            filler: Box::new(class("http://example.org/test#C")),
+        };
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: class("http://example.org/test#A"),
+            superclass: cardinality.clone(),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 1,
+            subclass: cardinality,
+            superclass: class("http://example.org/test#D"),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 2,
+            subclass: class("http://example.org/test#A"),
+            superclass: class("http://example.org/test#C"),
+            annotations: Vec::new(),
+        }));
+        ontology
+    }
+
+    #[derive(Debug)]
+    struct DecliningOracle;
+
+    impl SubsumptionOracle for DecliningOracle {
+        fn subsumes(
+            &self,
+            _ontology: &Ontology,
+            _subclass: &ClassExpression,
+            _superclass: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn satisfiable(
+            &self,
+            _ontology: &Ontology,
+            _class: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn instance_of(
+            &self,
+            _ontology: &Ontology,
+            _individual: &Individual,
+            _class: &ClassExpression,
+        ) -> Result<ProbeVerdict> {
+            Ok(ProbeVerdict::Unknown("forced decline".to_string()))
+        }
+
+        fn engine_name(&self) -> &'static str {
+            "declining-stub"
+        }
+    }
+
+    #[test]
+    fn strict_decline_aborts_before_writing_any_cache() {
+        let factory =
+            TableauFactory::new(crate::config::ReasonerConfig::default()).expect("factory");
+        let mut tasks = ReasoningTaskService::new(factory);
+        tasks.set_subsumption_oracle(Arc::new(DecliningOracle));
+        tasks.set_decline_policy(crate::core::reasoner::subsumption_oracle::DeclinePolicy::Fail);
+
+        let mut service = ClassificationService::new(tasks);
+        let ontology = Arc::new(RwLock::new(ontology()));
+        let mut cache = CacheManager::new(CacheConfig::default());
+        let mut statistics = ReasoningStatistics::new();
+
+        let result = service.classify(&ontology, &mut statistics, &mut cache);
+        assert!(
+            result.is_err(),
+            "Fail policy must propagate the declined phase-3 probe"
+        );
+        assert!(
+            service.cached_classification().is_none(),
+            "no partial hierarchy may be published on the service"
+        );
+        assert!(
+            cache.get_classification_result(&ontology).is_none(),
+            "no partial hierarchy may be published in the CacheManager"
+        );
+    }
+
+    // ── M3 phase 3: hyper oracle behind the classification loop ────────────
+
+    fn classify_with_oracle(
+        ontology: Ontology,
+        oracle: Arc<dyn SubsumptionOracle>,
+    ) -> Result<(ClassificationResult, ReasoningStatistics)> {
+        let factory = TableauFactory::new(crate::config::ReasonerConfig::default())?;
+        let mut tasks = ReasoningTaskService::new(factory);
+        tasks.set_subsumption_oracle(oracle);
+        let mut service = ClassificationService::new(tasks);
+        let ontology = Arc::new(RwLock::new(ontology));
+        let mut cache = CacheManager::new(CacheConfig::default());
+        let mut statistics = ReasoningStatistics::new();
+        let result = service.classify(&ontology, &mut statistics, &mut cache)?;
+        Ok((result, statistics))
+    }
+
+    fn both_oracles() -> Result<(Arc<dyn SubsumptionOracle>, Arc<dyn SubsumptionOracle>)> {
+        let factory = TableauFactory::new(crate::config::ReasonerConfig::default())?;
+        Ok((
+            factory.traditional_subsumption_oracle(ProbeBudget::default())?,
+            factory.hyper_subsumption_oracle(ProbeBudget::default())?,
+        ))
+    }
+
+    /// `A ⊑ ≥2 R.C`, `≥2 R.C ⊑ D`, `A ⊑ C` — the `≥2` shape is genuinely
+    /// non-deterministic and the hyper engine decides it, so this fixture
+    /// exercises a real phase-3 probe on both engines.
+    #[test]
+    fn hyper_and_traditional_classification_hierarchies_match() -> Result<()> {
+        let ontology = ontology();
+        let (traditional, _) = classify_with_oracle(ontology.clone(), both_oracles()?.0)?;
+        let (hyper, hyper_statistics) = classify_with_oracle(ontology, both_oracles()?.1)?;
+
+        assert!(
+            traditional.counters.real_tableau_checks > 0,
+            "fixture must reach the phase-3 probe: {:?}",
+            traditional.counters
+        );
+        assert_eq!(
+            hyper.hierarchy, traditional.hierarchy,
+            "hyper and traditional hierarchies must be equal as map-of-sets"
+        );
+        assert_eq!(hyper.equivalents, traditional.equivalents);
+        assert_eq!(hyper.unsat, traditional.unsat);
+        assert_eq!(
+            hyper.counters.real_tableau_checks, traditional.counters.real_tableau_checks,
+            "both engines must probe the same pairs"
+        );
+        assert_eq!(hyper_statistics.hyper_declines, 0);
+        assert_eq!(hyper.counters.real_tableau_budget_exhausted, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn hyper_phase3_probe_count_is_bounded_and_budget_clean() -> Result<()> {
+        let ontology = ontology();
+        let (result, statistics) = classify_with_oracle(ontology, both_oracles()?.1)?;
+
+        let named = result.hierarchy.len();
+        let cap = named.saturating_mul(named).min(512);
+        assert!(
+            result.counters.real_tableau_checks <= cap,
+            "{} probes exceed min(N²={}, 512)",
+            result.counters.real_tableau_checks,
+            named.saturating_mul(named)
+        );
+        assert_eq!(result.counters.real_tableau_budget_exhausted, 0);
+        assert_eq!(statistics.hyper_declines, 0);
+        Ok(())
+    }
+
+    /// A `≤2 R.C` definition used to be outside the hyper fragment (E22). It is
+    /// now decided, so the oracle must return the logical verdict without
+    /// incrementing the decline counter, and the hierarchy must still be
+    /// complete.
+    #[test]
+    fn decided_probe_does_not_fall_back() -> Result<()> {
+        let property = ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+            iri: IRI::new("http://example.org/test#R"),
+        });
+        let at_most_two = ClassExpression::ObjectMaxCardinality {
+            cardinality: 2,
+            property,
+            filler: Box::new(class("http://example.org/test#C")),
+        };
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: class("http://example.org/test#A"),
+            superclass: at_most_two.clone(),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 1,
+            subclass: at_most_two,
+            superclass: class("http://example.org/test#D"),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 2,
+            subclass: class("http://example.org/test#A"),
+            superclass: class("http://example.org/test#C"),
+            annotations: Vec::new(),
+        }));
+
+        let (traditional, _) = classify_with_oracle(ontology.clone(), both_oracles()?.0)?;
+        let (hyper, statistics) = classify_with_oracle(ontology, both_oracles()?.1)?;
+
+        assert_eq!(
+            statistics.hyper_declines, 0,
+            "≤2 R.C is decided now; the hyper oracle must not decline"
+        );
+        assert_eq!(
+            hyper.hierarchy, traditional.hierarchy,
+            "the hyper hierarchy must equal the traditional reference"
+        );
+        assert_eq!(hyper.counters.real_tableau_budget_exhausted, 0);
+        Ok(())
     }
 }

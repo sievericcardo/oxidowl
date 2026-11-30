@@ -283,3 +283,222 @@ fn functional_ontology_iri_still_provides_default_prefix_when_none_declared() {
         ont.axioms()
     );
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Comma-as-delimiter regression (tokenizer)
+//
+// `,` outside `<...>` / quoted strings must behave exactly like whitespace: a
+// plain token delimiter that never glues onto an IRI. It used to fall into the
+// tokenizer's catch-all arm, so `ClassAssertion(:A, :x)` produced the class IRI
+// `http://ex.org/A,` — assertions silently targeted entities no `Declaration`
+// ever introduced, which masked ontology inconsistencies.
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// The `(class, individual)` IRIs of the single `ClassAssertion` in `ont`.
+fn only_class_assertion(ont: &Ontology) -> (String, String) {
+    ont.axioms()
+        .iter()
+        .find_map(|ax| match ax {
+            Axiom::ClassAssertion(a) => {
+                let class = match &a.class {
+                    ClassExpression::Class(c) => c.iri.as_str().to_string(),
+                    other => panic!("expected a named class, got {other:?}"),
+                };
+                let individual = match &a.individual {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named individual, got {other:?}"),
+                };
+                Some((class, individual))
+            }
+            _ => None,
+        })
+        .expect("ontology must contain a ClassAssertion")
+}
+
+/// `ClassAssertion(:A, :x)` — the comma must delimit, not glue: the class IRI
+/// is `http://ex.org/A` (no trailing comma) and the individual is `http://ex.org/x`.
+#[test]
+fn functional_comma_separated_class_assertion_has_clean_iris() {
+    let ont = parse_functional(concat!(
+        "Prefix(:=<http://ex.org/>)\n",
+        "Ontology(<http://ex.org/ontology>)\n",
+        "ClassAssertion(:A, :x)\n",
+    ))
+    .expect("comma-separated ClassAssertion must parse");
+
+    let (class, individual) = only_class_assertion(&ont);
+    assert_eq!(
+        class,
+        "http://ex.org/A",
+        "class IRI must not carry a trailing comma; axioms: {:?}",
+        ont.axioms()
+    );
+    assert_eq!(
+        individual,
+        "http://ex.org/x",
+        "individual IRI must not carry a trailing comma; axioms: {:?}",
+        ont.axioms()
+    );
+}
+
+#[test]
+fn functional_comma_separated_object_property_assertion_has_clean_iris() {
+    let ont = parse_functional(concat!(
+        "Prefix(:=<http://ex.org/>)\n",
+        "Ontology(<http://ex.org/ontology>)\n",
+        "ObjectPropertyAssertion(:p, :a, :b)\n",
+    ))
+    .expect("comma-separated ObjectPropertyAssertion must parse");
+
+    let (prop, source, target) = ont
+        .axioms()
+        .iter()
+        .find_map(|ax| match ax {
+            Axiom::ObjectPropertyAssertion(a) => {
+                let prop = match &a.property {
+                    ObjectPropertyExpression::ObjectProperty(p) => p.iri.as_str().to_string(),
+                    other => panic!("expected a named object property, got {other:?}"),
+                };
+                let source = match &a.source {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named source, got {other:?}"),
+                };
+                let target = match &a.target {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named target, got {other:?}"),
+                };
+                Some((prop, source, target))
+            }
+            _ => None,
+        })
+        .expect("ontology must contain an ObjectPropertyAssertion");
+
+    assert_eq!(
+        prop, "http://ex.org/p",
+        "property IRI must not contain a comma"
+    );
+    assert_eq!(
+        source, "http://ex.org/a",
+        "source IRI must not contain a comma"
+    );
+    assert_eq!(
+        target, "http://ex.org/b",
+        "target IRI must not contain a comma"
+    );
+}
+
+#[test]
+fn functional_comma_separated_data_property_assertion_preserves_commas_in_literals() {
+    let ont = parse_functional(concat!(
+        "Prefix(:=<http://ex.org/>)\n",
+        "Ontology(<http://ex.org/ontology>)\n",
+        "DataPropertyAssertion(:p, :x, \"a,b\")\n",
+    ))
+    .expect("comma-separated DataPropertyAssertion must parse");
+
+    let (prop, individual, value) = ont
+        .axioms()
+        .iter()
+        .find_map(|ax| match ax {
+            Axiom::DataPropertyAssertion(a) => {
+                let prop = match &a.property {
+                    DataPropertyExpression::DataProperty(p) => p.iri.as_str().to_string(),
+                    other => panic!("expected a named data property, got {other:?}"),
+                };
+                let individual = match &a.individual {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named individual, got {other:?}"),
+                };
+                Some((prop, individual, a.value.value.clone()))
+            }
+            _ => None,
+        })
+        .expect("ontology must contain a DataPropertyAssertion");
+
+    assert_eq!(
+        prop, "http://ex.org/p",
+        "property IRI must not contain a comma"
+    );
+    assert_eq!(
+        individual, "http://ex.org/x",
+        "individual IRI must not contain a comma"
+    );
+    assert_eq!(
+        value, "a,b",
+        "commas inside the quoted literal must survive tokenization"
+    );
+}
+
+#[test]
+fn functional_comma_separated_negative_assertions_have_clean_iris() {
+    let ont = parse_functional(concat!(
+        "Prefix(:=<http://ex.org/>)\n",
+        "Ontology(<http://ex.org/ontology>)\n",
+        "NegativeObjectPropertyAssertion(:p, :a, :b)\n",
+        "NegativeDataPropertyAssertion(:q, :x, \"v\")\n",
+    ))
+    .expect("comma-separated negative assertions must parse");
+
+    let (nprop, nsource, ntarget) = ont
+        .axioms()
+        .iter()
+        .find_map(|ax| match ax {
+            Axiom::NegativeObjectPropertyAssertion(a) => {
+                let prop = match &a.property {
+                    ObjectPropertyExpression::ObjectProperty(p) => p.iri.as_str().to_string(),
+                    other => panic!("expected a named object property, got {other:?}"),
+                };
+                let source = match &a.source {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named source, got {other:?}"),
+                };
+                let target = match &a.target {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named target, got {other:?}"),
+                };
+                Some((prop, source, target))
+            }
+            _ => None,
+        })
+        .expect("ontology must contain a NegativeObjectPropertyAssertion");
+    assert_eq!(
+        nprop, "http://ex.org/p",
+        "property IRI must not contain a comma"
+    );
+    assert_eq!(
+        nsource, "http://ex.org/a",
+        "source IRI must not contain a comma"
+    );
+    assert_eq!(
+        ntarget, "http://ex.org/b",
+        "target IRI must not contain a comma"
+    );
+
+    let (dprop, dindividual, dvalue) = ont
+        .axioms()
+        .iter()
+        .find_map(|ax| match ax {
+            Axiom::NegativeDataPropertyAssertion(a) => {
+                let prop = match &a.property {
+                    DataPropertyExpression::DataProperty(p) => p.iri.as_str().to_string(),
+                    other => panic!("expected a named data property, got {other:?}"),
+                };
+                let individual = match &a.individual {
+                    Individual::Named(n) => n.iri.as_str().to_string(),
+                    other => panic!("expected a named individual, got {other:?}"),
+                };
+                Some((prop, individual, a.value.value.clone()))
+            }
+            _ => None,
+        })
+        .expect("ontology must contain a NegativeDataPropertyAssertion");
+    assert_eq!(
+        dprop, "http://ex.org/q",
+        "property IRI must not contain a comma"
+    );
+    assert_eq!(
+        dindividual, "http://ex.org/x",
+        "individual IRI must not contain a comma"
+    );
+    assert_eq!(dvalue, "v", "literal value must be intact");
+}

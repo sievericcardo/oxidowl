@@ -147,13 +147,25 @@ impl ReasoningConfig {
 }
 
 /// Tableau algorithm types
+///
+/// All three options are currently served by the **traditional tableau
+/// engine**: [`crate::core::reasoner::TableauFactory`] builds a
+/// `TraditionalTableauRunner` for consistency, subsumption and
+/// satisfiability checks regardless of this setting. The hypertableau
+/// adapter is experimental (it seeds only concept names, so it cannot
+/// detect ABox inconsistency) and is retained for future work; selecting it
+/// logs a one-time warning and delegates to the traditional engine so the
+/// answers stay sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableauAlgorithm {
     /// Traditional tableau algorithm
     Traditional,
-    /// Hypertableau algorithm (2-5x faster, uses structural sharing)
+    /// Experimental hypertableau option — currently **delegates to the
+    /// traditional engine** (the adapter is retained but not used for
+    /// reasoning; see the enum docs).
     Hypertableau,
-    /// Profile-optimized algorithms
+    /// Profile-optimized option — currently also served by the traditional
+    /// engine.
     ProfileOptimised,
 }
 

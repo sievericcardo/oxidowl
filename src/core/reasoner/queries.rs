@@ -828,67 +828,33 @@ impl QueryProcessor {
         }
     }
 
-    /// Check satisfiability using tableau reasoning
+    /// Check satisfiability using tableau reasoning.
+    ///
+    /// F3: route through the same structured probe the rest of the reasoner
+    /// uses (`TableauFactory::create_algorithm_for_satisfiability_typed`,
+    /// which attaches the typed expression to a `Generated` witness). The
+    /// previous implementation only attached the probe when `nodes` was empty,
+    /// but `load_ontology` always creates a `Root` node; the label was therefore
+    /// never added and the handler answered `true` unconditionally. A `Root`
+    /// label would in any case have been clash-exempt, so this probe must use
+    /// the builder's witness rather than the root node.
     fn check_satisfiability_with_tableau(
         &self,
         class_expr: &ClassExpression,
         ontology: &Ontology,
     ) -> Result<bool> {
-        use crate::config::ReasoningConfig;
-        use crate::core::tableau::Tableau;
-        use crate::core::tableau::executor::TableauExecutor;
+        use crate::config::ReasonerConfig;
+        use crate::core::reasoner::tableau::TableauFactory;
         use crate::core::tableau::state::TableauState;
 
-        // Create tableau configuration
-        let config = ReasoningConfig::default();
+        let factory = TableauFactory::new(ReasonerConfig::default())?;
+        let mut tableau =
+            factory.create_algorithm_for_satisfiability_typed(ontology, class_expr)?;
 
-        // Create a new tableau with ontology reference
-        let ontology_arc = std::sync::Arc::new(ontology.clone());
-        let mut tableau = Tableau::new(config, ontology_arc.clone());
-
-        // Load the ontology into the tableau (generates DL clauses, etc.)
-        tableau.load_ontology(ontology)?;
-
-        // Add the class expression as a concept to the root node
-        // First create the root node if it doesn't exist
-        if tableau.nodes.is_empty() {
-            let root_id = tableau.add_node(crate::core::tableau::node::NodeType::Root)?;
-
-            // Add the class expression to the root node
-            let concept_label = self.class_expression_to_concept_label(class_expr);
-            tableau.add_concept_to_node(root_id, concept_label)?;
-        }
-
-        // Run tableau expansion
-        let final_state = TableauExecutor::run(&mut tableau)?;
-
-        // Check the final state
-        match final_state {
+        match tableau.run()? {
             TableauState::Satisfiable => Ok(true),
             TableauState::Unsatisfiable => Ok(false),
-            TableauState::Unknown => {
-                // Phase A: an interrupted tableau proves nothing — surface an
-                // error instead of silently claiming satisfiability. (This
-                // helper builds its tableau with `ReasoningConfig::default()`,
-                // which has no timeout, so this branch is defensive.)
-                Err(Error::reasoning("Tableau returned unknown result"))
-            }
-        }
-    }
-
-    /// Convert `ClassExpression` to `ConceptLabel` for tableau
-    fn class_expression_to_concept_label(
-        &self,
-        class_expr: &ClassExpression,
-    ) -> crate::core::tableau::node::ConceptLabel {
-        use crate::core::tableau::node::ConceptLabel;
-
-        match class_expr {
-            ClassExpression::Class(class) => ConceptLabel::Atomic(class.iri.as_str().to_string()),
-            _ => {
-                // For complex expressions, wrap in Complex variant
-                ConceptLabel::Complex(Box::new(class_expr.clone()))
-            }
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
         }
     }
 
@@ -1389,5 +1355,66 @@ impl QueryProcessor {
 impl Default for QueryProcessor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod satisfiability_tests {
+    use super::*;
+    use crate::ontology::{Class, IRI, axioms::SubClassOfAxiom};
+
+    fn class(name: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(name)))
+    }
+
+    /// `C ⊑ B`, `C ⊑ ¬B`: `C` is unsatisfiable, while `D` is unconstrained.
+    fn chain_ontology() -> Ontology {
+        let c = class("http://ex.org/C");
+        let b = class("http://ex.org/B");
+        let not_b = ClassExpression::ObjectComplementOf(Box::new(b.clone()));
+
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: c.clone(),
+            superclass: b,
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 1,
+            subclass: c,
+            superclass: not_b,
+            annotations: Vec::new(),
+        }));
+        ontology
+    }
+
+    fn is_class_satisfiable_response(class_iri: &str, ontology: &Ontology) -> Result<String> {
+        let request = format!(
+            r#"<IsClassSatisfiable kb="test"><Class IRI="{class_iri}"/></IsClassSatisfiable>"#
+        );
+        QueryProcessor::new().process_owllink_request(&request, ontology)
+    }
+
+    /// F3: a class made unsatisfiable by a non-local chain must not be
+    /// answered `true` just because the ontology has a Root node.
+    #[test]
+    fn owllink_unsatisfiable_chain_answers_false() {
+        let response = is_class_satisfiable_response("http://ex.org/C", &chain_ontology())
+            .expect("OWLlink IsClassSatisfiable request");
+        assert!(
+            response.contains(r#"result="false""#),
+            "expected result=\"false\" for the unsatisfiable chain, got: {response}"
+        );
+    }
+
+    #[test]
+    fn owllink_satisfiable_class_answers_true() {
+        let response = is_class_satisfiable_response("http://ex.org/D", &chain_ontology())
+            .expect("OWLlink IsClassSatisfiable request");
+        assert!(
+            response.contains(r#"result="true""#),
+            "expected result=\"true\" for the unconstrained class, got: {response}"
+        );
     }
 }

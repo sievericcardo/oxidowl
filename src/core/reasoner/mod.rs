@@ -28,6 +28,7 @@ pub mod property_hierarchy;
 pub mod queries;
 pub mod results;
 pub mod statistics;
+pub mod subsumption_oracle;
 pub mod tableau;
 pub mod tasks;
 #[cfg(feature = "sparql-store")]

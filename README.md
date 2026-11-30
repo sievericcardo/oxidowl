@@ -6,15 +6,15 @@ A high-performance Description Logic reasoner for OWL 2 DL ontologies, implement
 [![Release](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml/badge.svg)](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml)
 [![License: LGPL-3.0-or-later](https://img.shields.io/badge/License-LGPL%20v3%2B-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version 2.1.0](https://img.shields.io/badge/version-2.1.0-green.svg)](Cargo.toml)
+[![Version 2.1.1](https://img.shields.io/badge/version-2.1.1-green.svg)](Cargo.toml)
 
 ## Overview
 
 OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), supporting most of OWL 2 DL. It is built on [horned-owl](https://github.com/phillord/horned-owl) and was inspired by [HermiT](https://github.com/owlcs/hermit-reasoner) and [Konclude](https://github.com/konclude/Konclude).
 
-**Current status — v2.1.0** (Rust edition 2024, MSRV 1.88):
+**Current status — v2.1.1** (Rust edition 2024, MSRV 1.88):
 
-- **2173 tests passing / 0 failed** across 96 test targets (`cargo test --workspace --no-fail-fast`); `cargo fmt --all -- --check` and `cargo clippy --lib --bins -- -D warnings` are clean.
+- **2551 tests passing / 0 failed / 11 ignored** across **106 test targets** (`cargo test --workspace --no-fail-fast` prints **108 `test result:` lines = 106 targets + 2 subprocess self-spawn lines** — the `hypertableau_m1_tests` child and the `lib.rs` oracle env-switch child; raw 2553 → unique 2551); `cargo fmt --all -- --check`, `cargo clippy --lib --bins -- -D warnings` **and the ultimate gate `cargo clippy --release --lib -- -D warnings`** (required since 2026-11-28 — the debug-only CI clippy job had hidden a red release profile) are clean.
 - Feature builds verified: default, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
 ## Table of Contents
@@ -22,7 +22,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 - [ OxidOWL](#-oxidowl)
   - [Overview](#overview)
   - [Table of Contents](#table-of-contents)
-  - [What's New in 2.1.0](#whats-new-in-210)
+  - [What's New in 2.1.1](#whats-new-in-211)
   - [Feature Matrix](#feature-matrix)
   - [Installation](#installation)
     - [Prerequisites](#prerequisites)
@@ -45,8 +45,9 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
   - [Acknowledgments](#acknowledgments)
   - [Support](#support)
 
-## What's New in 2.1.0
+## What's New in 2.1.1
 
+- **Consistency parity (2.1.1)**: `TableauAlgorithm::Hypertableau` now always **delegates to the traditional tableau** for consistency/subsumption/satisfiability (one-time warning; the toy adapter is retained as experimental); ABox consistency enforces **`FunctionalObjectProperty` / `InverseFunctionalObjectProperty` / `FunctionalDataProperty`** and **`EquivalentDataProperties`** in the traditional RBox pass; a **query-time consistency gate** makes `get_instances`/`get_types` (core and OWL API) return `Err("Inconsistent ontology: this query cannot be answered")` on an inconsistent ontology (HermiT-style) while `is_instance_of`/`is_entailed`/`has_type` stay vacuous; functional-syntax **`,` is a real delimiter** outside `<...>`/strings (no comma-suffixed IRIs; commas inside IRIs/literals preserved); **numeric literals compare by value** (`"05"^^xsd:int == "5"^^xsd:int`, boolean `true`/`1`).
 - **OWLReasoner surface completed**: type/relationship queries, same/different individuals, `precompute_inferences`, Declaration/AnnotationAssertion/Rule entailment, snapshot-backed property values (inverse, subproperty, chain, derived).
 - **Recursive `owl:imports` closure** (`file://` + HTTP, cycle-safe, best-effort) resolved at load time.
 - **DL-safe SWRL forward-chaining materializer** wired into ontology install (rules materialize before the first query) with an explicit `materialize_swrl_rules()` entry point.
@@ -66,7 +67,9 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment |
+| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the traditional engine is the default. The true clause-driven hypertableau engine (E19) is opt-in at **M1 + M2a** — M2a adds disjunctive backtracking with real union-label splitting plus a **default-deny fragment guard** that declines what is not yet implemented (cardinalities beyond E22's bounded increment, opaque data-cardinality `ComplexExpr_*` labels (E27), witness unions) and falls back to the traditional engine; **witness chains and complex-operand union ancestors plus named-operand unions are decided by both engines (E20/E23 closed via E26 expression-keyed forward chaining; the E27 guard hardening makes data-cardinality labels decline instead of being accepted inert)**; choice-point cost was replaced by an undo/trailing log (E24) instead of whole-state snapshots, and provably-empty disjuncts are now filtered before branching (E25 `partial` — the measured exponential wall is gone for the tested shapes; residual: the duplicate encoding was unified by layer-2 phase 0 (2026-11-28, `docs/HYPERTABLEAU.md` §13) — one decision per n-ary union — but E25 phases 1–4 (backjumping) are designed in §13 and deferred: no general backjumping yet, and the distinct-clause shape remains quadratic); M2b/M2c residuals pending; **M3 phases 1+3 and M4 delivered (2026-11-29)** — the factory default **deliberately stays traditional** (no full-parity claim); hyper classification 0.05–0.32× traditional and the M4 both-decide perf gate **0.046×** (≤1.5×); residuals: **E28** (unbounded cardinality `n`), **E25 phases 1–4** (designed in `docs/HYPERTABLEAU.md` §13, deferred); **E33 closed (2026-11-29, §12.10)** — traditional backward-existential / `≥2` / nominal-merge gaps fixed by the post-saturation pass, M4 now `TRADITIONAL_WRONG=0` — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
+| ABox consistency (functional / inverse-functional / data-functional) | **Stable** | Traditional RBox pass: distinct values on a functional/inverse-functional/data-functional property clash; equal/duplicate values stay consistent; sub-properties and `EquivalentDataProperties` covered |
+| Query-time inconsistency policy | **Stable** | `get_instances`/`get_types` (core + OWL API) return `Err("Inconsistent ontology: this query cannot be answered")` on an inconsistent ontology; `is_instance_of`/`is_entailed`/`has_type` stay vacuous; `explain_inconsistency` uses the unchecked path |
 | CLI (18 subcommands + HermiT-style flags) | **Stable** | See [Quick Start](#quick-start); there is **no** `swrl` or `benchmark` subcommand (SWRL materializes at load time; benchmarks run via `cargo bench`) |
 | Recursive `owl:imports` | **Stable** | `file://` + HTTP, cycle-safe, best-effort (failed import warns and continues) |
 | SWRL materialization | **Stable (DL-safe subset)** | Forward chaining at load time / `materialize_swrl_rules()`; see [limitations](#known-limitations--experimental-features) |
@@ -220,25 +223,75 @@ Runnable examples: [examples/library_usage.rs](examples/library_usage.rs), [exam
 
 ## Algorithm Selection: Traditional vs Hypertableau
 
-Oxidowl ships two tableau engines. Select via `config.reasoning.tableau_algorithm`:
+`config.reasoning.tableau_algorithm` accepts `Traditional`, `Hypertableau` and
+`ProfileOptimised`. The complete, default engine is the traditional tableau.
+A true clause-driven hypertableau engine is under active implementation
+(`ISSUE.md` E19; design `docs/HYPERTABLEAU.md`): **M1** (existential-head
+clausification + Horn-fragment hyperresolution + ABox seeding) and **M2a**
+(disjunctive backtracking with real union-label splitting) are available
+opt-in via `OXIDOWL_HYPER=1` / `create_for_consistency_hyper`. M2a ships
+together with a **default-deny fragment guard**: anything the engine does not
+yet implement — cardinality restrictions beyond E22's bounded increment (`≥n`/`≤0`/`≤1`/`=1`
+with atomic non-inverse/non-chain roles are **decided** since 2026-11-28 — E22 `partial`;
+equality disjunction, n ≥ 2, negated, inverse/chain, body-position and data cardinalities
+still decline), opaque data-cardinality
+`ComplexExpr_*` labels (E27 — the guard now classifies by positive shape instead
+of accepting any `foo(...)` label as a data range), and a union label on an anonymous
+(witness) node — is declined with `Unknown` and the factory falls back to the
+traditional engine, so the engine never answers a construct it cannot decide.
+**E20 and E23 are `closed` (2026-11-28) via E26 expression-keyed forward
+chaining**: witness chains to `owl:Nothing` on existential witnesses and
+complex-operand union subclasses/equivalences (`(B ⊔ ∃R.C) ⊑ E`,
+`(B⊔C⊔∃R.C) ⊑ E`, `A ≡ B ⊔ ∃R.C`) are now **inconsistent in both engines**
+(per-disjunct forward clauses + expression-keyed rules; over-derivation controls
+and cycle pins green); M1's 69-case differential table now carries **no**
+fragment-declined case (`min_cardinality_consistent` is decided since the E22
+bounded increment). The remaining known declines/limits are the **E22 `partial`
+residuals** (equality disjunction, fixpoint under-satisfaction, n ≥ 2, inverse/
+chain/nominal/complex fillers, negated, body-position, data), **E28**
+(unbounded cardinality `n`), and **E25 layer 2** (phase 0 unified the
+duplicate encoding; phases 1–4 backjumping designed in §13, deferred;
+distinct shape still ~quadratic).
+Choice-point cost was replaced by an undo/trailing log (E24): each choice point
+marks an append-only trail instead of cloning the whole mutable state, and
+`BranchSnapshot` survives only as a debug-build per-backtrack equality oracle
+(retained for the M4 soak; deletion is a post-M4 change). Disjunctive scaling was a known
+limit (E25): independent disjunctions multiplied rather than add (4 → 40 → 364 → 3280 →
+22911 dual-run comparisons for N = 1…5, then a 60 s budget `Unknown(timeout)` from N = 6) —
+**layer-1 mitigation applied (`E25 partial`)**: provably-empty disjuncts are now filtered
+before branching (conservative `owl:Nothing` named-superclass closure, both clause and
+union-label encodings), so dual-run comparisons are 0 at every N on the probe shapes and the
+60 s burn is gone; residual: the duplicate encoding was unified by layer-2 phase 0
+(2026-11-28, `docs/HYPERTABLEAU.md` §13) — one decision per n-ary union —
+while E25 phases 1–4 (binary-style compile, per-fact `u32` provenance,
+`backtrack_to`, failure caching) are designed in §13 and deferred; no general
+backjumping yet, and the distinct-clause shape remains quadratic. No full-parity claim is
+made. M2b/M2c residuals (equality-disjunction heads, full ABox/RBox
+clause atoms, cardinalities beyond the E22 bounded increment,
+HasValue/HasSelf/nominals/datatypes, blocking and witness reuse) remain;
+**M3 phases 1 + 3 and M4 are implemented (2026-11-29)** — the 51-case
+differential corpus is green (**AGREE 46, HYPER_DECLINES 5 (all allowlisted),
+HYPER_WRONG 0, TRADITIONAL_WRONG 0** — E33 closed), the
+both-decide perf gate measures **0.046×** traditional (hyper median 0.167 ms
+vs 3.596 ms; gate ≤1.5×) and hyper classification measures 0.05–0.32× — the
+switch condition is documented, but the factory default **deliberately stays
+traditional**. Residuals: **E28** (unbounded cardinality `n`),
+**E25 phases 1–4** (designed in `docs/HYPERTABLEAU.md` §13, deferred); **E33 is
+closed (2026-11-29, `docs/HYPERTABLEAU.md` §12.10)** — the post-saturation pass
+decides backward-existential, `≥2 R.C` and nominal antecedents, with the
+nominal-equivalence hyper decline left as an M2c residual. The old `src/core/hypergraph/` prototype
+is deprecated.
 
 ```rust
 use oxidowl::config::{ReasonerConfig, TableauAlgorithm};
 
 let mut config = ReasonerConfig::default();
-config.reasoning.tableau_algorithm = TableauAlgorithm::Hypertableau; // disjointness-heavy
-// config.reasoning.tableau_algorithm = TableauAlgorithm::Traditional; // safe default
+config.reasoning.tableau_algorithm = TableauAlgorithm::Traditional; // the effective engine
+// config.reasoning.tableau_algorithm = TableauAlgorithm::Hypertableau; // M1/M2a opt-in: OXIDOWL_HYPER=1
 ```
 
-| Ontology characteristic | Recommended | Indicative speedup* |
-|---|---|---|
-| Many disjoint classes (>10) | Hypertableau | ~3–9× |
-| Complex class expressions (<50) | Hypertableau | ~8–13% |
-| Large linear taxonomy (>50 classes) | Traditional | ~2–5× |
-| Many equivalent classes (>10) | Traditional | ~2–7× |
-| General purpose / unknown | Traditional | Safer default |
-
-\* Figures are indicative measurements from earlier benchmark runs, not guarantees — measure on your hardware.
+Historical benchmark figures comparing the two engines predate this delegation
+and no longer describe distinguishable code paths — measure on your hardware.
 
 ## Performance
 
@@ -249,6 +302,15 @@ Wall-clock measurements from the 2026-11-15 realtime wave **on the development m
 | Greenhouse SMOL command | Timeout at 300 s / 900 s | **9.33 s** (4× Healthy, 0 ERROR, 3 moist + 1 thirsty, 8 "Plant is Healthy") |
 | `tosemServices` | Hang | **2.85 s** (17 ISSA + 3 SELECT, 4 states exact) |
 | `oxidowl get_instances` probe | — | First query **14.6 ms**; cached **0.2–1.8 ms** |
+
+**2.1.1 re-measurement (2026-11-26)** — same commands against the consumer `semantic-objects` build with local oxidowl **2.1.1** (historical 2.1.0 figures above unchanged):
+
+| Benchmark | 2.1.1 wall | vs. 2.1.0 | Output check |
+|---|---|---|---|
+| Greenhouse SMOL command (exact 11 `-i` command) | **9.68 s** (exit 0, 2017 lines) | +3.7 % (9.33 s → within run noise) | 4 plants, 4 pumps, 4 Healthy / 0 ERROR, 3 moist + 1 thirsty, 8 "Plant is Healthy", 0 panics, **0 "Inconsistent ontology"** |
+| `tosemServices` (`commands.txt` line 3, `-j rdfs` + Rust binary) | **2.62 s** (exit 0) | −8 % (2.85 s → within run noise) | 17 `execute ISSA` + 3 SELECT, 4 service states, 0 errors, **0 "Inconsistent ontology"** |
+
+Both fixtures are **consistent**, so the 2.1.1 query-time consistency gate never fires on them (the `Inconsistent ontology` error is covered by oxidowl's own regression/CLI tests).
 
 Techniques used: single-tableau `get_instances` + snapshot cache; blocking signature cache / label-version skip / root+nominal blocker exclusion; FNV-1a hashing + two-pointer subset checks; changed-node clause checks; functional-merge gating; fast clause LRU; fixed-pattern datatype regex cache; lazy consumer reasoner init.
 
@@ -264,15 +326,16 @@ Techniques used: single-tableau `get_instances` + snapshot cache; blocking signa
 
 ## Testing
 
-- **2173 tests passing, 0 failed, 10 ignored** (3 intentional tests + 7 doctests) across **96 test targets** (`cargo test --workspace --no-fail-fast`).
-- `cargo fmt --all -- --check` clean; `cargo clippy --lib --bins -- -D warnings` clean (0 warnings).
+- **2551 tests passing, 0 failed, 11 ignored** (11 ignored = 7 doctests + 2 differential-parity + 1 `choice_point_scaling_probe` + 1 owl2-conformance-extended) across **106 test targets** — `cargo test --workspace` prints **108 `test result:` lines** = 106 targets + **2 subprocess self-spawn lines** (`hypertableau_m1_tests` child + `lib.rs` oracle env-switch child); raw 2553 → unique 2551 (`cargo test --workspace --no-fail-fast`).
+- `cargo fmt --all -- --check` clean; `cargo clippy --lib --bins -- -D warnings` clean (0 warnings); **`cargo clippy --release --lib -- -D warnings` clean (0 warnings)** — required since 2026-11-28: the debug-only CI clippy job had hidden a red release profile (E26's debug-only tripwire variables were release-red until fixed).
 
 Key suites: W3C OWL 2 conformance (`owl2_conformance_suite`, `owl2_conformance_extended_tests`), SWRL (`swrl_reasoning_tests`, `swrl_extended_tests`), imports (`imports_closure_tests`, `import_resolution_tests`), entailment (`check_entailment_tests`), instance queries (`instance_query_phase_a_tests`), plus RDF-star, SHACL, profile and format suites (JSON-LD, N3, RDFa, HDT, Binary RDF).
 
 ```bash
 cargo test --workspace --no-fail-fast   # full suite (what CI runs)
 cargo fmt --all -- --check              # formatting gate
-cargo clippy --lib --bins -- -D warnings  # lint gate
+cargo clippy --lib --bins -- -D warnings  # lint gate (debug)
+cargo clippy --release --lib -- -D warnings  # release-profile lint gate (added 2026-11-28)
 cargo doc --no-deps                     # docs build
 cargo check --all-features              # feature-matrix builds (CI also checks server,sparql / ml / profiling)
 cargo bench                             # criterion benchmarks
@@ -289,7 +352,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 
 **CI** (`.github/workflows/ci.yml`) runs on every push/PR:
 
-- `cargo fmt --check` and `cargo clippy --lib --bins -- -D warnings`
+- `cargo fmt --check` and `cargo clippy --lib --bins -- -D warnings`, plus the required **`cargo clippy --release --lib -- -D warnings`** gate (added 2026-11-28 — the debug-only clippy job class had hidden a red release profile until E26's debug-only tripwire variables surfaced it)
 - Full test suite on **Ubuntu and macOS**
 - Conformance / parity / SWRL / imports suites
 - Feature-matrix checks: `server`, `server,sparql`, `ml`, `profiling`, `all-features`
@@ -306,16 +369,23 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **Full Kani verification is not in CI**: 103 `#[kani::proof]` harnesses compile and can be verified manually (`cargo kani list` / `cargo kani --harness …`), but running the full verification suite in CI is not wired up because of CBMC's cost.
 - **SWRL materializer**: DL-safe subset only — complex class predicates are exact-structural, no property chains as predicates, builtins are filters (no output binding), symmetric/transitive/domain/range not applied during matching, anonymous individuals excluded, negative assertions not derived.
 - **Realisation/query residuals**: anonymous-headed complex GCIs not evaluated; `getTypes` bounded defined-candidate policy; `getInstances` `direct` flag is accepted but ignored.
+- **Hypertableau (E19)**: the old `src/core/hypergraph/` prototype is deprecated. A true clause-driven engine is under implementation: M1 (existential-head clauses + Horn-fragment hyperresolution + ABox seeding) and M2a (disjunctive backtracking, real union-label splitting, default-deny fragment guard) are opt-in via `OXIDOWL_HYPER=1`/`create_for_consistency_hyper`. The guard declines what is not yet implemented — cardinality restrictions beyond **E22's bounded increment** (`≥n`/`≤0`/`≤1`/`=1` with atomic non-inverse/non-chain roles are **decided** since 2026-11-28 — E22 `partial` (see below); equality disjunction, n ≥ 2, negated, inverse/chain, body-position and data cardinalities still decline), opaque data-cardinality `ComplexExpr_*` labels (**E27** — positive shape classification: `ComplexExpr_*`/`Complex_*` rejected, data-range functors narrowed to IRI-shaped `functor(var)`, only the inert `atMost(1,R,⊤)` marker accepted), and a union label on an anonymous witness — and falls back to the traditional engine, so no full-parity claim is made (M1's 69-case differential table now carries **no** fragment-declined case — `min_cardinality_consistent` is decided since the E22 bounded increment). **E20 and E23 are `closed` (2026-11-28) via E26 expression-keyed forward chaining**: named antecedents stay in `concept_unfolding_rules`, complex antecedents live in a structurally-keyed `expression_rules` index drained iteratively at the two sanctioned choke points; witness chains (`A ⊑ ∃R.C`, `C ⊑ D`, `D ⊑ ⊥`, `A(i)`) and complex-operand unions (`(B ⊔ ∃R.C) ⊑ E`, `(B⊔C⊔∃R.C) ⊑ E`, `A ≡ B ⊔ ∃R.C`) are now inconsistent in **both** engines, backed by the non-Root bottom-clash widening in `executor.rs` (Root exempt). **E22 `partial` (2026-11-28)**: object cardinalities with atomic non-inverse/non-chain roles are decided for `≥n`, `≤0`, `≤1`/`=1` (post-saturation check) and `=0`/`=1` — `≥n` creates missing witnesses and certifies distinctness only among **created** witnesses; residuals decline to `Unknown`: equality disjunction (`≤1`/`=1` with ≥2 successors and no provable inequality), `≥n` under-satisfied at the fixpoint, n ≥ 2, inverse/chain/nominal/complex fillers, negated `¬≥/¬≤/¬=`, body-position `≤1`/`=1`, data cardinalities (E27). When hyper declines, the traditional fallback decides — including via its documented unique-name assumption, so a logically consistent equality-disjunction shape can surface as `inconsistent` at the product level (a known limitation of the fallback, not of E22's fragment). **E28 `open` (medium)**: `A ⊑ ≥1000000 R.C` + `A(a)` drives both engines to ~2.6 GB with no verdict in 30–40 s (unbounded `O(n²)` `neq` loop, no `n` cap; pre-existing, not introduced by E22) — candidate fix is a parse-time cap plus a periodic budget check on both engines. **Residual list after E22/E26/E27:** the E22 `partial` residuals above, **E28**, **E25 layer 2** (phase 0 unified the duplicate encoding 2026-11-28; phases 1–4 — binary-style compile, per-fact `u32` provenance, `backtrack_to`, failure caching — designed in §13 and deferred; no general backjumping / conflict analysis yet, distinct-clause shape ~quadratic), and the declared `Unknown` declines (residual E22 cardinals, witness unions, opaque labels, complement-of-union). Choice-point cost is an undo/trailing log (E24) — the whole-state `BranchSnapshot` is retained only as a debug-build per-backtrack equality oracle until after M4. Disjunctive scaling was a known limit (E25): independent disjunctions multiplied rather than add, burning the full 60 s budget from N ≥ 6 before `Unknown(timeout)` → traditional fallback. **Layer-1 mitigation applied (E25 `partial`)**: provably-empty disjuncts are filtered before branching, so dual-run comparisons are 0 at every N on the probe shapes and the 60 s burn is gone for those shapes; residual in one clause — the duplicate encoding was unified by layer-2 phase 0 (2026-11-28, `docs/HYPERTABLEAU.md` §13), but E25 phases 1–4 (binary-style compile, per-fact `u32` provenance, `backtrack_to`, failure caching) are designed in §13 and deferred: no general backjumping / conflict analysis yet, and the distinct-clause shape remains ~quadratic. M2b/M2c residuals (equality-disjunction heads, full ABox/RBox clause atoms, cardinalities beyond the E22 bounded increment, HasValue/HasSelf/nominals/datatypes, blocking/witness reuse) remain; M3 realisation/property-value depth is partial (phases 1 + 3 delivered 2026-11-29) and M4 is **implemented** (differential corpus + perf gate + factory documentation + hypergraph deprecation) with the product default **deliberately staying traditional**. **E33 `closed` (2026-11-29)** — traditional forward-chaining gaps exposed by M4 (backward existential `∃R.C ⊑ A`; `≥2 R.C ⊑ D` chains; nominal equivalence merge) are fixed by a role-keyed post-saturation pass plus a Nominal-rule inequality check (`docs/HYPERTABLEAU.md` §12.10); the nominal shape remains a hyper decline (M2c residual). Residuals: **E28** unbounded cardinality `n`; **E25 phases 1–4** deferred (§13).
+- **Query gate contract (2.1.1)**: on an inconsistent ontology `get_instances`/`get_types` fail with `Inconsistent ontology: this query cannot be answered` (HermiT-style) — CLI `query`, OWLlink, REST and `ReasoningService` surface the error, while `is_instance_of`/`is_entailed`/`has_type` remain vacuous and `explain_inconsistency` still answers.
+- **First-query consistency tableau + O(n²) blocking (R3)**: the first query per reasoner runs one memoised consistency tableau (published afterwards as the realisation snapshot — at most one tableau per reasoner); a pathological 2000-link subclass chain still costs 8.13–8.18 s in debug builds (O(n²) blocking-signature rebuild; improved from 9.12–9.21 s by E26, −10.6 %) — a separate performance workstream.
+- **`≤n` data rule vs §8b race (R6)**: the `≤n` cardinality rule still merges value-distinct data successors, but the functional clash wins the race because role rules run before the queued rule on every expansion-loop iteration.
+- **Numeric literal equality residuals**: same-datatype numerics compare through `f64` (integers > 2^53 with distinct lexical forms can compare value-equal — spec-appropriate), date/time literals stay lexical, and `"NaN"^^xsd:double` is now unequal to itself (XSD-correct).
+- **SMOL consumer `-j rdfs` / `-j owl`**: these are RDFS/OWL-RL **materialization** subsets, not full DL consistency checkers; the REPL `consistency` command and `owl_query` use `BridgedReasoner`/OxidOWL, which now detects this class of inconsistency, and `rdf_mapping` maps `owl:FunctionalProperty`/`InverseFunctionalProperty`/`FunctionalDataProperty` correctly.
 - **Other build/hot-path limits**: the tableau is effectively single-threaded on measured workloads (429 static-node iterations on `tosemServices` is a future short-circuit target), and `--no-default-features` does not compile (unsupported).
 
 ## Contributing
 
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork the repository, create a feature branch, add tests, run `cargo test --workspace`, `cargo fmt --all -- --check` and `cargo clippy --lib --bins -- -D warnings`, then open a pull request.
+We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork the repository, create a feature branch, add tests, run `cargo test --workspace`, `cargo fmt --all -- --check`, `cargo clippy --lib --bins -- -D warnings` and `cargo clippy --release --lib -- -D warnings`, then open a pull request.
 
 ## Roadmap
 
-**Implemented in 2.1.0**
+**Implemented in 2.1.1**
 
+- [x] HermiT consistency drift fix: Hypertableau delegation to the traditional engine, functional / inverse-functional / data-functional + `EquivalentDataProperties` ABox consistency, query-time inconsistency gate, functional-syntax comma delimiter, numeric literal value equality (2205 tests / 98 targets)
 - [x] Realtime performance wave (single-tableau instance queries, snapshot caches, blocking/hash optimizations)
 - [x] CI/CD: GitHub Actions CI + tagged releases with binaries and SHA-256 checksums (Docker image built but not pushed)
 - [x] 20-format support with shared `Auto` detection (incl. JSON-LD, RDFa, HDT, Binary RDF, N3)

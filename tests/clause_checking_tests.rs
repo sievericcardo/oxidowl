@@ -100,6 +100,7 @@ fn create_deterministic_clause(
     let variables: HashSet<String> = vec!["x".to_string()].into_iter().collect();
 
     DLClause {
+        existential_head_vars: Vec::new(),
         head,
         body,
         variables,
@@ -122,6 +123,7 @@ fn create_negative_clause(id: &str, body_predicates: Vec<&str>) -> DLClause {
     let variables: HashSet<String> = vec!["x".to_string()].into_iter().collect();
 
     DLClause {
+        existential_head_vars: Vec::new(),
         head: vec![], // Empty head = ⊥
         body,
         variables,
@@ -398,6 +400,7 @@ fn test_empty_node() {
 fn test_clause_with_empty_body() {
     // Clause with empty body (always applies): → C(x)
     let clause = DLClause {
+        existential_head_vars: Vec::new(),
         head: vec![DLAtom {
             predicate: "C".to_string(),
             arguments: vec!["x".to_string()],

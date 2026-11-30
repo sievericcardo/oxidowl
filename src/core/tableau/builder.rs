@@ -275,43 +275,110 @@ impl TableauBuilder {
         super::Tableau::from_ontology(Arc::new(ontology.clone()), self.config.clone())
     }
 
-    /// Build a tableau for subsumption checking  
+    /// Build a satisfiability witness carrying a structured probe label.
+    ///
+    /// The witness node is deliberately **not** `NodeType::Root`: [`Root`] labels
+    /// are clash-exempt TBox encodings (they may look complementary without
+    /// being a real contradiction), so a probe label on a Root node would never
+    /// produce the clash that makes `A ⊓ ¬B` unsatisfiable. `Generated` is the
+    /// usual anonymous-witness node type (existential successors), which is
+    /// clash-checked and forward-chained exactly like a real individual.
+    ///
+    /// [`Root`]: crate::core::tableau::NodeType::Root
+    fn build_probe_tableau(
+        &self,
+        ontology: &Ontology,
+        probe: ConceptLabel,
+    ) -> Result<super::Tableau> {
+        let mut tableau =
+            super::Tableau::from_ontology(Arc::new(ontology.clone()), self.config.clone())?;
+
+        let witness = tableau.add_node(crate::core::tableau::NodeType::Generated)?;
+        tableau.add_concept_to_node(witness, probe)?;
+
+        Ok(tableau)
+    }
+
+    /// Build a tableau for subsumption checking from typed expressions.
+    ///
+    /// `A ⊑ B` iff `A ⊓ ¬B` is unsatisfiable, so the probe is attached as a
+    /// single structured `ObjectIntersectionOf` label and decomposed by the
+    /// ordinary conjunction rule. Never round-trip through `Display`/`parse`:
+    /// `ConceptLabel::parse` only understands a leading `!`, so a formatted
+    /// `and(A, not(B))` would become one opaque atomic name.
+    pub fn build_for_subsumption_typed(
+        &self,
+        ontology: &Ontology,
+        sub: &ClassExpression,
+        super_: &ClassExpression,
+    ) -> Result<super::Tableau> {
+        let probe = ConceptLabel::Complex(Box::new(ClassExpression::ObjectIntersectionOf(vec![
+            sub.clone(),
+            ClassExpression::ObjectComplementOf(Box::new(super_.clone())),
+        ])));
+
+        self.build_probe_tableau(ontology, probe)
+    }
+
+    /// Build a tableau for subsumption checking.
+    ///
+    /// Legacy string entry point: accepts a bare (or `<…>`-wrapped) class IRI
+    /// and an optional `not(<iri>)` wrapper. Complex `Display` forms cannot be
+    /// round-tripped through [`ConceptLabel::parse`] and are rejected — use
+    /// [`Self::build_for_subsumption_typed`] with the typed expressions.
     pub fn build_for_subsumption(
         &self,
         ontology: &Ontology,
         sub_str: &str,
         super_str: &str,
     ) -> Result<super::Tableau> {
-        // For subsumption checking A ⊑ B, we create a tableau with A ⊓ ¬B and check for unsatisfiability
-        let negated_super = format!("not({super_str})");
-        let conjunction = format!("and({sub_str}, {negated_super})");
-        let concept_label = ConceptLabel::parse(&conjunction);
-        let mut tableau =
-            super::Tableau::from_ontology(Arc::new(ontology.clone()), self.config.clone())?;
+        let sub = Self::parse_simple_class_expression(sub_str).ok_or_else(|| {
+            crate::Error::reasoning(format!(
+                "build_for_subsumption: cannot parse subclass expression \
+                 {sub_str:?}; use the typed builder instead"
+            ))
+        })?;
+        let super_ = Self::parse_simple_class_expression(super_str).ok_or_else(|| {
+            crate::Error::reasoning(format!(
+                "build_for_subsumption: cannot parse superclass expression \
+                 {super_str:?}; use the typed builder instead"
+            ))
+        })?;
 
-        // Add the conjunction A ⊓ ¬B to check subsumption
-        let root_node = tableau.add_node(crate::core::tableau::NodeType::Root)?;
-        tableau.add_concept_to_node(root_node, concept_label)?;
-
-        Ok(tableau)
+        self.build_for_subsumption_typed(ontology, &sub, &super_)
     }
 
-    /// Build a tableau for satisfiability checking of a class expression
+    /// Build a tableau for satisfiability checking of a typed class expression.
+    ///
+    /// The expression is attached as a structured [`ConceptLabel::Complex`] so
+    /// the completion rules see its real shape (intersection, complement,
+    /// restrictions, …) rather than an opaque atomic name.
+    pub fn build_for_satisfiability_typed(
+        &self,
+        ontology: &Ontology,
+        class: &ClassExpression,
+    ) -> Result<super::Tableau> {
+        self.build_probe_tableau(ontology, ConceptLabel::Complex(Box::new(class.clone())))
+    }
+
+    /// Build a tableau for satisfiability checking of a class expression.
+    ///
+    /// Legacy string entry point: accepts a bare (or `<…>`-wrapped) class IRI
+    /// and an optional `not(<iri>)` wrapper. Complex `Display` forms are
+    /// rejected — use [`Self::build_for_satisfiability_typed`].
     pub fn build_for_satisfiability(
         &self,
         ontology: &Ontology,
         class_str: &str,
     ) -> Result<super::Tableau> {
-        // Parse the class expression and build tableau
-        let concept_label = ConceptLabel::parse(class_str);
-        let mut tableau =
-            super::Tableau::from_ontology(Arc::new(ontology.clone()), self.config.clone())?;
+        let class = Self::parse_simple_class_expression(class_str).ok_or_else(|| {
+            crate::Error::reasoning(format!(
+                "build_for_satisfiability: cannot parse class expression \
+                 {class_str:?}; use the typed builder instead"
+            ))
+        })?;
 
-        // Add the class expression as an initial concept to check satisfiability
-        let root_node = tableau.add_node(crate::core::tableau::NodeType::Root)?;
-        tableau.add_concept_to_node(root_node, concept_label)?;
-
-        Ok(tableau)
+        self.build_for_satisfiability_typed(ontology, &class)
     }
 
     /// Build a tableau for instance checking (individual membership in class)
@@ -421,11 +488,9 @@ impl TableauBuilder {
         sub: &ClassExpression,
         super_: &ClassExpression,
     ) -> Result<super::Tableau> {
-        let sub_str = &format!("{sub}");
-        let super_str = &format!("{super_}");
         TableauBuilder::new(config)
             .from_ontology(ontology)?
-            .build_for_subsumption(ontology, sub_str, super_str)
+            .build_for_subsumption_typed(ontology, sub, super_)
     }
 
     /// Static constructor for classification  

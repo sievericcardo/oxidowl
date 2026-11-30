@@ -485,12 +485,18 @@ impl Reasoner {
             };
         }
         let guard = read_lock(ontology, "core: reading ontology for tableau merge map")?;
-        let mut tableau = self.tableau_factory.create_algorithm_instance(&guard)?;
-        let state = tableau.run()?;
+        // §14.3: same engine selection as the consistency path.
+        let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+        let state = runner.run()?;
         if state != TableauState::Satisfiable {
             return Ok(None);
         }
-        Ok(Some(tableau.snapshot().individual_nodes))
+        Ok(Some(
+            runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable)
+                .individual_nodes,
+        ))
     }
 
     /// Check if the ontology is consistent.
@@ -548,6 +554,44 @@ impl Reasoner {
         Ok(value)
     }
 
+    /// Ensure the loaded ontology is consistent before answering a *query*
+    /// (HermiT parity: `InconsistentOntologyException`).
+    ///
+    /// Ontology consistency is a precondition of query answering: on an
+    /// inconsistent ontology every axiom is entailed, so an instance/type
+    /// answer would be vacuous (all or nothing). The check is memoised by
+    /// [`Reasoner::is_consistent`] (version-stamped), and an already-completed
+    /// realisation snapshot answers it without a second tableau run — a
+    /// satisfiable completed tableau over the same axioms proves consistency,
+    /// an unsatisfiable one disproves it.
+    ///
+    /// Returns `Ok(())` when no ontology is loaded (the empty ontology is
+    /// consistent).
+    pub fn ensure_consistent_for_query(&self) -> Result<()> {
+        // Fast path: the one-shot realisation snapshot, when present, already
+        // decided satisfiability for exactly these axioms.
+        if let Ok(slot) = self.snapshot_cache.lock()
+            && let Some(snapshot) = slot.as_ref()
+        {
+            return if snapshot.satisfiable {
+                Ok(())
+            } else {
+                Err(Self::inconsistent_ontology_error())
+            };
+        }
+        if self.is_consistent()? {
+            Ok(())
+        } else {
+            Err(Self::inconsistent_ontology_error())
+        }
+    }
+
+    /// The error a query method returns for an inconsistent ontology (HermiT
+    /// raises `InconsistentOntologyException` for the same situation).
+    fn inconsistent_ontology_error() -> Error {
+        Error::reasoning("Inconsistent ontology: this query cannot be answered")
+    }
+
     /// Run the pre-check + tableau consistency computation (uncached).
     fn compute_consistency(&self) -> Result<bool> {
         if let Some(ontology) = &self.ontology {
@@ -577,6 +621,20 @@ impl Reasoner {
             // Update statistics
             let _node_count = tableau.get_node_count();
             let _backtrack_count = tableau.get_backtrack_count();
+
+            // Publish a completed run as the one-shot realisation snapshot when
+            // the cache is still empty: the consistency tableau and the
+            // realisation tableau are the *same* build, so every later
+            // instance/type query reuses this run instead of paying for a
+            // second tableau (at most one tableau per reasoner). A timed-out /
+            // aborted (`Unknown`) run proves nothing and is never published.
+            if !matches!(state, TableauState::Unknown)
+                && let Some(snapshot) = tableau.completed_snapshot()
+                && let Ok(mut slot) = self.snapshot_cache.lock()
+                && slot.is_none()
+            {
+                *slot = Some(std::sync::Arc::new(snapshot));
+            }
 
             // A timed-out / resource-aborted tableau (`Unknown`) proves
             // nothing: surface an error instead of claiming consistency.
@@ -771,11 +829,31 @@ impl Reasoner {
 
     /// Get instances of a class.
     ///
+    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// inconsistent ontology entails every axiom, so the instance set would be
+    /// vacuous. An inconsistent ontology therefore yields `Err` (see
+    /// [`Reasoner::ensure_consistent_for_query`]); internal callers that must
+    /// keep working on an inconsistent ontology — notably
+    /// [`Reasoner::explain_inconsistency`] — use
+    /// [`Reasoner::get_instances_unchecked`].
+    ///
     /// Every call is counted in [`ReasoningStatistics::instance_queries`] and
     /// contributes its wall time to [`ReasoningStatistics::total_reasoning_time`];
     /// both surface through [`Reasoner::get_statistics`]. The query strategy is
     /// documented on [`Self::get_instances_inner`].
     pub fn get_instances(
+        &mut self,
+        class: &ClassExpression,
+        direct: bool,
+    ) -> Result<Vec<Individual>> {
+        self.ensure_consistent_for_query()?;
+        self.get_instances_unchecked(class, direct)
+    }
+
+    /// [`Reasoner::get_instances`] **without** the consistency gate, for
+    /// internal callers that run precisely *because* the ontology is
+    /// inconsistent (explanations must not fail on the case they explain).
+    fn get_instances_unchecked(
         &mut self,
         class: &ClassExpression,
         direct: bool,
@@ -922,12 +1000,18 @@ impl Reasoner {
                 ontology_ref,
                 "core: reading ontology for realization snapshot",
             )?;
-            let mut instance = self.tableau_factory.create_algorithm_instance(&guard)?;
-            let state = instance.run()?;
+            // §14.3: route through the same engine-selection predicate as the
+            // consistency run; never `create_algorithm_instance`, which always
+            // builds the traditional tableau.
+            let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+            let state = runner.run()?;
             if state == TableauState::Unknown {
                 return Err(Error::reasoning("Tableau returned unknown result"));
             }
-            std::sync::Arc::new(instance.snapshot())
+            let snapshot = runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable);
+            std::sync::Arc::new(snapshot)
         };
 
         // Publish; if another thread won the race in the meantime, keep its
@@ -952,12 +1036,16 @@ impl Reasoner {
         ontology_ref: &OntologyRef,
     ) -> Result<std::sync::Arc<TableauSnapshot>> {
         let guard = read_lock(ontology_ref, "core: reading ontology for fresh snapshot")?;
-        let mut instance = self.tableau_factory.create_algorithm_instance(&guard)?;
-        let state = instance.run()?;
+        let mut runner = self.tableau_factory.create_for_consistency(&guard)?;
+        let state = runner.run()?;
         if state == TableauState::Unknown {
             return Err(Error::reasoning("Tableau returned unknown result"));
         }
-        Ok(std::sync::Arc::new(instance.snapshot()))
+        Ok(std::sync::Arc::new(
+            runner
+                .completed_snapshot()
+                .unwrap_or_else(TableauSnapshot::unsatisfiable),
+        ))
     }
 
     /// Drop the cached realisation snapshot and the memoised consistency
@@ -1123,8 +1211,16 @@ impl Reasoner {
         }
     }
 
-    /// Get types of an individual
+    /// Get types of an individual.
+    ///
+    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// inconsistent ontology entails every axiom, so the type set would be
+    /// vacuous. An inconsistent ontology therefore yields `Err` (see
+    /// [`Reasoner::ensure_consistent_for_query`]); [`Reasoner::is_instance_of`]
+    /// stays vacuous on purpose, because an inconsistent ontology *does* entail
+    /// every membership.
     pub fn get_types(&self, individual: &Individual, direct: bool) -> Result<Vec<ClassExpression>> {
+        self.ensure_consistent_for_query()?;
         if let Some(ontology_ref) = &self.ontology {
             let ontology = read_lock(ontology_ref, "core: reading ontology for get_types")?;
             let mut types = Vec::new();
@@ -2052,8 +2148,8 @@ impl Reasoner {
                             for class2 in &disjoint.classes {
                                 if class1 != class2 {
                                     // Look for individuals in both classes
-                                    let instances1 = self.get_instances(class1, true)?;
-                                    let instances2 = self.get_instances(class2, true)?;
+                                    let instances1 = self.get_instances_unchecked(class1, true)?;
+                                    let instances2 = self.get_instances_unchecked(class2, true)?;
 
                                     for ind1 in &instances1 {
                                         for ind2 in &instances2 {

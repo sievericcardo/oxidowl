@@ -13,6 +13,33 @@ pub struct Individual(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Variable(pub usize);
 
+/// Scope-local existential (fresh-individual) variable in a clause head
+/// (hypertableau design §2.1).
+///
+/// An existential head var is *not* a free variable: it is existentially
+/// interpreted in the model — each activation of the owning clause binds it to
+/// a **fresh** individual (tableau node) that no other activation reuses.
+///
+/// Naming convention: the local name starts with `?e_` (typically
+/// `?e_<clause-id>_<n>`), so it can never collide with the ordinary body/head
+/// variables (uppercase-name convention collected by [`DLClause::new`]) and it
+/// can be recognised syntactically. [`DLClause::validate_existential_scope`]
+/// enforces that a `?e_…` name never appears in a body atom (soundness
+/// invariant I5) and that every filler mentions its variable exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExistentialHeadVar {
+    /// Scope-local name, conventionally `?e_<clause-id>_<n>`.
+    pub name: String,
+    /// Role of the generating edge (canonical predicate name, `inv(R)` form
+    /// allowed).
+    pub role: String,
+    /// True if the edge is `R⁻(y, x)` rather than `R(x, y)`.
+    pub inverse: bool,
+    /// Filler: a positive unary atom `C(?e_…)` (or a data-restriction /
+    /// pseudo-atom) that must mention `name` exactly once as its argument.
+    pub filler: DLAtom,
+}
+
 /// A DL clause with head and body atoms
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DLClause {
@@ -20,6 +47,10 @@ pub struct DLClause {
     pub head: Vec<DLAtom>,
     /// Body atoms (conditions)
     pub body: Vec<DLAtom>,
+    /// Existentially quantified head variables (scope = this clause; one
+    /// activation of the clause = one fresh individual per var). Empty for
+    /// ordinary Horn clauses.
+    pub existential_head_vars: Vec<ExistentialHeadVar>,
     /// Variables used in the clause
     pub variables: HashSet<String>,
     /// Clause identifier
@@ -233,9 +264,56 @@ impl DLClause {
         Self {
             head,
             body,
+            existential_head_vars: Vec::new(),
             variables,
             id,
         }
+    }
+
+    /// Attach scope-local existential head variables (hypertableau §2.1).
+    ///
+    /// Panics in debug builds if [`Self::validate_existential_scope`] fails —
+    /// a `?e_…` variable in the body or an ill-formed filler would be a
+    /// clausification bug (soundness invariant I5).
+    #[must_use]
+    pub fn with_existential_head_vars(mut self, vars: Vec<ExistentialHeadVar>) -> Self {
+        self.existential_head_vars = vars;
+        debug_assert!(
+            self.validate_existential_scope(),
+            "DLClause {}: existential head var scope violated (I5)",
+            self.id
+        );
+        self
+    }
+
+    /// Soundness invariant I5: every existential head var (a) is named with the
+    /// `?e_` scope-local prefix, (b) never appears in a body atom, and (c) its
+    /// filler is a positive unary atom mentioning the variable exactly once.
+    ///
+    /// Ordinary head/body variables are unaffected: `DLClause::new` only
+    /// collects uppercase-initial names, so `?e_…` never lands in
+    /// [`DLClause::variables`].
+    #[must_use]
+    pub fn validate_existential_scope(&self) -> bool {
+        self.existential_head_vars.iter().all(|ev| {
+            let named_scoped = ev.name.starts_with("?e_");
+            let not_in_body = !self
+                .body
+                .iter()
+                .any(|atom| atom.arguments.contains(&ev.name) || atom.predicate.contains(&ev.name));
+            let filler_ok = ev.filler.is_positive
+                && ev.filler.arguments.len() == 1
+                && ev.filler.arguments[0] == ev.name
+                && !ev.filler.predicate.contains('?');
+            named_scoped && not_in_body && filler_ok
+        })
+    }
+
+    /// Whether this clause introduces at least one fresh individual per
+    /// activation (forward-existential clause).
+    #[must_use]
+    pub fn has_existential_head(&self) -> bool {
+        !self.existential_head_vars.is_empty()
     }
 
     /// Check if this is a deterministic clause (at most one head atom)
@@ -245,6 +323,9 @@ impl DLClause {
     }
 
     /// Check if this is a disjunctive clause (multiple head atoms)
+    ///
+    /// Existential head vars are orthogonal: they never make a clause
+    /// disjunctive — classification uses the *ordinary* head atoms only.
     #[must_use]
     pub fn is_disjunctive(&self) -> bool {
         self.head.len() > 1
@@ -257,6 +338,9 @@ impl DLClause {
     }
 
     /// Check if this is a constraint (no head atoms)
+    ///
+    /// A forward-existential clause has a (binary) head atom, so it is never a
+    /// constraint even though it carries existential head vars.
     #[must_use]
     pub fn is_constraint(&self) -> bool {
         self.head.is_empty()

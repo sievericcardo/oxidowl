@@ -5,8 +5,25 @@
 
 use crate::Result;
 use crate::core::tableau::equivalence::{ConceptId, EquivalenceClosure};
-use crate::ontology::{Axiom, Ontology};
+use crate::ontology::{Axiom, ClassExpression, Ontology};
 use std::collections::{HashMap, HashSet};
+
+/// E23: the disjointness components of a class expression.
+///
+/// `DisjointClasses(B ⊔ C, D)` means `B` and `C` are each disjoint with `D`,
+/// not that `B ⊔ C` as an opaque concept is disjoint with `D`. An all-named
+/// union therefore expands to its disjuncts for the disjointness map (the CL
+/// layer emits the equivalent `B ⊓ D ⊑ ⊥` / `C ⊓ D ⊑ ⊥` constraints). A union
+/// with any complex operand stays opaque, matching the declinable clause shape.
+fn disjoint_components(expr: &ClassExpression) -> Vec<ConceptId> {
+    if let ClassExpression::ObjectUnionOf(ops) = expr
+        && ops.len() >= 2
+        && ops.iter().all(|op| matches!(op, ClassExpression::Class(_)))
+    {
+        return ops.iter().map(ConceptId::from_class_expression).collect();
+    }
+    vec![ConceptId::from_class_expression(expr)]
+}
 
 /// Tracks disjointness relationships between concepts
 ///
@@ -51,11 +68,15 @@ impl DisjointnessMap {
                     // Add pairwise disjointness for all pairs
                     for i in 0..disj.classes.len() {
                         for j in (i + 1)..disj.classes.len() {
-                            let c1 = ConceptId::from_class_expression(&disj.classes[i]);
-                            let c2 = ConceptId::from_class_expression(&disj.classes[j]);
+                            let left = disjoint_components(&disj.classes[i]);
+                            let right = disjoint_components(&disj.classes[j]);
 
-                            log::trace!("Adding disjoint pair: {c1:?} ⊥ {c2:?}");
-                            map.add_disjoint_pair(c1, c2);
+                            for c1 in &left {
+                                for c2 in &right {
+                                    log::trace!("Adding disjoint pair: {c1:?} ⊥ {c2:?}");
+                                    map.add_disjoint_pair(c1.clone(), c2.clone());
+                                }
+                            }
                         }
                     }
                 }

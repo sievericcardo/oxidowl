@@ -327,6 +327,31 @@ pub trait AxiomCompiler: HelperMethods + UnionDisjunctiveCompiler {
     ) -> Result<Vec<DLClause>>;
 }
 
+/// Operands of an `ObjectUnionOf` with at least `min_arity` operands, **iff
+/// every** operand is a named class (`B ⊔ C ⊔ D`).
+///
+/// E23: a `⊔` in subclass/equivalence position used to compile to an
+/// empty-bodied, free-variable disjunction the engine cannot ground. When all
+/// operands are named, the union is equivalent to one unary forward clause per
+/// disjunct (`B ⊑ E`, `C ⊑ E`, …), which is both grounded and decidable by the
+/// traditional per-node checker.
+///
+/// Complex operands (`∃R.C`, `⊓`, a nested `⊔`, cardinality, complement, …)
+/// deliberately return `None`: the caller keeps the existing clause shape so
+/// `hyper::support::scan_unsupported` still **declines** it instead of silently
+/// dropping reasoning.
+fn named_union_operands(expr: &ClassExpression, min_arity: usize) -> Option<&[ClassExpression]> {
+    match expr {
+        ClassExpression::ObjectUnionOf(ops)
+            if ops.len() >= min_arity
+                && ops.iter().all(|op| matches!(op, ClassExpression::Class(_))) =>
+        {
+            Some(ops.as_slice())
+        }
+        _ => None,
+    }
+}
+
 // Implement the axiom compiler trait for DLClauseGenerator
 impl AxiomCompiler for super::generator::DLClauseGenerator {
     /// Compile `SubClassOf` axiom
@@ -337,45 +362,129 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
         let var_x = self.fresh_variable();
         let mut all_clauses = Vec::new();
 
+        // E23: `(B ⊔ C) ⊑ E` is classically equivalent to `B ⊑ E ∧ C ⊑ E`.
+        // When every operand is a named class, emit those per-disjunct forward
+        // clauses after the superclass atom is compiled and drop the
+        // ungrounded union clause (and its auxiliary definition).
+        let named_union_subclass =
+            named_union_operands(&axiom.subclass, 2).map(<[ClassExpression]>::to_vec);
+
         // Check if we should introduce definitions for complex expressions
         let (subclass_atom, mut subclass_def_clauses) = match &axiom.subclass {
             // Introduce definitions for complex subclass expressions
             ClassExpression::ObjectIntersectionOf(ops) if ops.len() > 2 => {
-                self.introduce_definition(&axiom.subclass, &var_x)?
+                let (atom, clauses) = self.introduce_definition(&axiom.subclass, &var_x)?;
+                (Some(atom), clauses)
             }
+            // All-named union: no single subclass atom — the per-disjunct
+            // forward clauses below replace both the definition and the
+            // free-variable disjunction.
+            ClassExpression::ObjectUnionOf(_) if named_union_subclass.is_some() => (None, vec![]),
             ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
-                // Generate comprehensive disjunctive clauses for ObjectUnionOf
+                // Complex operands: keep the existing (declinable) shape.
                 let union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
                 all_clauses.extend(union_clauses);
-                self.introduce_definition(&axiom.subclass, &var_x)?
+                let (atom, clauses) = self.introduce_definition(&axiom.subclass, &var_x)?;
+                (Some(atom), clauses)
             }
             ClassExpression::ObjectSomeValuesFrom { .. } => {
-                self.introduce_definition(&axiom.subclass, &var_x)?
+                let (atom, clauses) = self.introduce_definition(&axiom.subclass, &var_x)?;
+                (Some(atom), clauses)
             }
             _ => {
                 let atom = self.compile_class_expression_to_atom(&axiom.subclass, &var_x, true)?;
-                (atom, vec![])
+                (Some(atom), vec![])
             }
         };
 
         let (superclass_atom, mut superclass_def_clauses) = match &axiom.superclass {
             // Introduce definitions for complex superclass expressions
             ClassExpression::ObjectIntersectionOf(ops) if ops.len() > 2 => {
-                self.introduce_definition(&axiom.superclass, &var_x)?
+                let (atom, clauses) = self.introduce_definition(&axiom.superclass, &var_x)?;
+                (Some(atom), clauses)
             }
             ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
-                // Generate comprehensive disjunctive clauses for ObjectUnionOf
-                let union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
-                all_clauses.extend(union_clauses);
-                self.introduce_definition(&axiom.superclass, &var_x)?
+                // E25 Phase 1 — binary-style compile for an **all-named**
+                // superclass union: emit the direct Horn clause
+                //
+                //   A(x) → (B1 ⊔ B2 ⊔ B3)(x)
+                //
+                // whose head is the union pseudo-atom, so the label split in
+                // `process_pending_unions` is the single decision. This drops
+                // both the guarded explicit disjunction (`A → B1 ∨ B2 ∨ B3`)
+                // and the `introduce_definition` round trip
+                // (`A → def:N`, `def:N → (⊔)`, `(⊔) → def:N`), which was the
+                // residual distinct-shape `O(clauses × store)` cross-firing.
+                //
+                // Complex operands are deliberately left on the old encoding:
+                // their `compile_union_member_expansions` clauses are part of
+                // the as-built label expansion, and removing the explicit
+                // disjunction first would need a deeper clausification
+                // follow-up (`docs/HYPERTABLEAU.md` §13.8 option (a)).
+                match &subclass_atom {
+                    Some(_) if named_union_operands(&axiom.superclass, 3).is_some() => {
+                        let atom = self.compile_class_expression_to_atom(
+                            &axiom.superclass,
+                            &var_x,
+                            false,
+                        )?;
+                        (Some(atom), vec![])
+                    }
+                    // Guard the union disjunction with the subclass:
+                    // A(x) → B(x) ∨ C(x) ∨ ... (complex-operand arm).
+                    Some(subclass_atom) => {
+                        let mut union_clauses =
+                            self.compile_union_disjunctive_clauses(ops, &var_x)?;
+                        for clause in &mut union_clauses {
+                            if clause.body.is_empty() && clause.head.len() > 1 {
+                                clause.body.push(subclass_atom.clone());
+                            }
+                        }
+                        all_clauses.extend(union_clauses);
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.superclass, &var_x)?;
+                        (Some(atom), clauses)
+                    }
+                    // Named-union subclass: guard the superclass disjunction
+                    // with each disjunct instead (one grounded clause each).
+                    None => {
+                        let subclass_disjuncts = named_union_subclass
+                            .as_deref()
+                            .expect("named union subclass operands are present");
+                        let mut union_clauses =
+                            self.compile_union_disjunctive_clauses(ops, &var_x)?;
+                        let mut disjunctions: Vec<DLClause> = Vec::new();
+                        for clause in union_clauses.drain(..) {
+                            if clause.body.is_empty() && clause.head.len() > 1 {
+                                disjunctions.push(clause);
+                            } else {
+                                // Complex-operand expansions are already
+                                // grounded and need no subclass guard.
+                                all_clauses.push(clause);
+                            }
+                        }
+                        for disjunct in subclass_disjuncts {
+                            let guard =
+                                self.compile_class_expression_to_atom(disjunct, &var_x, true)?;
+                            for clause in &disjunctions {
+                                let mut guarded = clause.clone();
+                                guarded.body.push(guard.clone());
+                                guarded.id = self.next_clause_id();
+                                all_clauses.push(guarded);
+                            }
+                        }
+                        (None, vec![])
+                    }
+                }
             }
             ClassExpression::ObjectSomeValuesFrom { .. } => {
-                self.introduce_definition(&axiom.superclass, &var_x)?
+                let (atom, clauses) = self.introduce_definition(&axiom.superclass, &var_x)?;
+                (Some(atom), clauses)
             }
             _ => {
                 let atom =
                     self.compile_class_expression_to_atom(&axiom.superclass, &var_x, false)?;
-                (atom, vec![])
+                (Some(atom), vec![])
             }
         };
 
@@ -383,13 +492,29 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
         all_clauses.append(&mut subclass_def_clauses);
         all_clauses.append(&mut superclass_def_clauses);
 
-        // Add main subsumption clause: Subclass(X) → Superclass(X)
-        let main_clause = DLClause::new(
-            vec![superclass_atom],
-            vec![subclass_atom],
-            self.next_clause_id(),
-        );
-        all_clauses.push(main_clause);
+        if let Some(subclass_disjuncts) = &named_union_subclass {
+            // Per-disjunct forward clauses: B(x) → E(x), C(x) → E(x), ...
+            if let Some(superclass_atom) = &superclass_atom {
+                for disjunct in subclass_disjuncts {
+                    let body_atom =
+                        self.compile_class_expression_to_atom(disjunct, &var_x, true)?;
+                    all_clauses.push(DLClause::new(
+                        vec![superclass_atom.clone()],
+                        vec![body_atom],
+                        self.next_clause_id(),
+                    ));
+                }
+            }
+        } else if let (Some(subclass_atom), Some(superclass_atom)) =
+            (subclass_atom, superclass_atom)
+        {
+            // Add main subsumption clause: Subclass(X) → Superclass(X)
+            all_clauses.push(DLClause::new(
+                vec![superclass_atom],
+                vec![subclass_atom],
+                self.next_clause_id(),
+            ));
+        }
 
         Ok(all_clauses)
     }
@@ -415,6 +540,11 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 let mut pair_clauses: Vec<DLClause> = Vec::new();
 
                 // --- Compile side i ---
+                // E23: `X ≡ B ⊔ C ⊔ D` with all-named operands is compiled as
+                // one forward clause per disjunct (`B ⊑ X`, …) plus the
+                // guarded `X ⊑ B ⊔ C ⊔ D` disjunction — never as an
+                // empty-bodied free-variable clause.
+                let named_union_i = named_union_operands(&axiom.classes[i], 3);
                 let (first_atom_body, mut first_bundle) = match &axiom.classes[i] {
                     ClassExpression::ObjectSomeValuesFrom { .. }
                     | ClassExpression::ObjectAllValuesFrom { .. }
@@ -423,24 +553,33 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                     | ClassExpression::ObjectMinCardinality { .. }
                     | ClassExpression::ObjectMaxCardinality { .. }
                     | ClassExpression::ObjectExactCardinality { .. } => {
-                        self.introduce_definition(&axiom.classes[i], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[i], &var_x)?;
+                        (Some(atom), clauses)
                     }
                     ClassExpression::ObjectIntersectionOf(ops) if ops.len() > 2 => {
-                        self.introduce_definition(&axiom.classes[i], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[i], &var_x)?;
+                        (Some(atom), clauses)
                     }
+                    ClassExpression::ObjectUnionOf(_) if named_union_i.is_some() => (None, vec![]),
                     ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
+                        // Complex operands: keep the existing (declinable) shape.
                         let union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
                         pair_clauses.extend(union_clauses);
-                        self.introduce_definition(&axiom.classes[i], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[i], &var_x)?;
+                        (Some(atom), clauses)
                     }
                     _ => {
                         let a =
                             self.compile_class_expression_to_atom(&axiom.classes[i], &var_x, true)?;
-                        (a, vec![])
+                        (Some(a), vec![])
                     }
                 };
 
                 // --- Compile side j ---
+                let named_union_j = named_union_operands(&axiom.classes[j], 3);
                 let (other_atom_body, mut extra_clauses) = match &axiom.classes[j] {
                     ClassExpression::ObjectSomeValuesFrom { .. }
                     | ClassExpression::ObjectAllValuesFrom { .. }
@@ -449,20 +588,28 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                     | ClassExpression::ObjectMinCardinality { .. }
                     | ClassExpression::ObjectMaxCardinality { .. }
                     | ClassExpression::ObjectExactCardinality { .. } => {
-                        self.introduce_definition(&axiom.classes[j], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[j], &var_x)?;
+                        (Some(atom), clauses)
                     }
                     ClassExpression::ObjectIntersectionOf(ops) if ops.len() > 2 => {
-                        self.introduce_definition(&axiom.classes[j], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[j], &var_x)?;
+                        (Some(atom), clauses)
                     }
+                    ClassExpression::ObjectUnionOf(_) if named_union_j.is_some() => (None, vec![]),
                     ClassExpression::ObjectUnionOf(ops) if ops.len() > 2 => {
+                        // Complex operands: keep the existing (declinable) shape.
                         let union_clauses = self.compile_union_disjunctive_clauses(ops, &var_x)?;
                         pair_clauses.extend(union_clauses);
-                        self.introduce_definition(&axiom.classes[j], &var_x)?
+                        let (atom, clauses) =
+                            self.introduce_definition(&axiom.classes[j], &var_x)?;
+                        (Some(atom), clauses)
                     }
                     _ => {
                         let a =
                             self.compile_class_expression_to_atom(&axiom.classes[j], &var_x, true)?;
-                        (a, vec![])
+                        (Some(a), vec![])
                     }
                 };
 
@@ -474,20 +621,100 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 // Using same variable as the body atoms so the clause is well-formed.
                 // first_atom_body / other_atom_body are already positive (is_positive=true);
                 // we reuse them directly in both body and head positions.
+                match (&first_atom_body, &other_atom_body) {
+                    (Some(first), Some(other)) => {
+                        // Ci(x) → Cj(x):  body=[atom_i], head=[atom_j]
+                        pair_clauses.push(DLClause::new(
+                            vec![other.clone()],
+                            vec![first.clone()],
+                            self.next_clause_id(),
+                        ));
 
-                // Ci(x) → Cj(x):  body=[atom_i], head=[atom_j]
-                pair_clauses.push(DLClause::new(
-                    vec![other_atom_body.clone()],
-                    vec![first_atom_body.clone()],
-                    self.next_clause_id(),
-                ));
-
-                // Cj(x) → Ci(x):  body=[atom_j], head=[atom_i]
-                pair_clauses.push(DLClause::new(
-                    vec![first_atom_body.clone()],
-                    vec![other_atom_body.clone()],
-                    self.next_clause_id(),
-                ));
+                        // Cj(x) → Ci(x):  body=[atom_j], head=[atom_i]
+                        pair_clauses.push(DLClause::new(
+                            vec![first.clone()],
+                            vec![other.clone()],
+                            self.next_clause_id(),
+                        ));
+                    }
+                    // Side i is an all-named union: B ⊑ Cj for every disjunct,
+                    // and Cj ⊑ B ⊔ C ⊔ D as a guarded disjunction.
+                    (None, Some(other)) => {
+                        let ops = named_union_i.expect("named union operands for side i");
+                        for op in ops {
+                            let op_atom =
+                                self.compile_class_expression_to_atom(op, &var_x, true)?;
+                            pair_clauses.push(DLClause::new(
+                                vec![other.clone()],
+                                vec![op_atom],
+                                self.next_clause_id(),
+                            ));
+                        }
+                        let head: Vec<DLAtom> = ops
+                            .iter()
+                            .map(|op| self.compile_class_expression_to_atom(op, &var_x, false))
+                            .collect::<Result<Vec<_>>>()?;
+                        pair_clauses.push(DLClause::new(
+                            head,
+                            vec![other.clone()],
+                            self.next_clause_id(),
+                        ));
+                    }
+                    // Side j is an all-named union.
+                    (Some(first), None) => {
+                        let ops = named_union_j.expect("named union operands for side j");
+                        for op in ops {
+                            let op_atom =
+                                self.compile_class_expression_to_atom(op, &var_x, true)?;
+                            pair_clauses.push(DLClause::new(
+                                vec![first.clone()],
+                                vec![op_atom],
+                                self.next_clause_id(),
+                            ));
+                        }
+                        let head: Vec<DLAtom> = ops
+                            .iter()
+                            .map(|op| self.compile_class_expression_to_atom(op, &var_x, false))
+                            .collect::<Result<Vec<_>>>()?;
+                        pair_clauses.push(DLClause::new(
+                            head,
+                            vec![first.clone()],
+                            self.next_clause_id(),
+                        ));
+                    }
+                    // Both sides are all-named unions: each disjunct implies
+                    // the other union.
+                    (None, None) => {
+                        let ops_i = named_union_i.expect("named union operands for side i");
+                        let ops_j = named_union_j.expect("named union operands for side j");
+                        let head_j: Vec<DLAtom> = ops_j
+                            .iter()
+                            .map(|op| self.compile_class_expression_to_atom(op, &var_x, false))
+                            .collect::<Result<Vec<_>>>()?;
+                        let head_i: Vec<DLAtom> = ops_i
+                            .iter()
+                            .map(|op| self.compile_class_expression_to_atom(op, &var_x, false))
+                            .collect::<Result<Vec<_>>>()?;
+                        for op in ops_i {
+                            let op_atom =
+                                self.compile_class_expression_to_atom(op, &var_x, true)?;
+                            pair_clauses.push(DLClause::new(
+                                head_j.clone(),
+                                vec![op_atom],
+                                self.next_clause_id(),
+                            ));
+                        }
+                        for op in ops_j {
+                            let op_atom =
+                                self.compile_class_expression_to_atom(op, &var_x, true)?;
+                            pair_clauses.push(DLClause::new(
+                                head_i.clone(),
+                                vec![op_atom],
+                                self.next_clause_id(),
+                            ));
+                        }
+                    }
+                }
 
                 clauses.extend(pair_clauses);
             }
@@ -503,31 +730,90 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
     ) -> Result<Vec<DLClause>> {
         let mut clauses = Vec::new();
 
-        // Generate disjointness constraints for each pair
+        // Generate disjointness constraints for each pair.
+        //
+        // E23: an all-named `⊔` operand is expanded per disjunct. For
+        // `DisjointClasses(B ⊔ C, D)` the constraint `¬((B⊔C)(x) ∧ D(x))`
+        // becomes the grounded pair `B(x) ∧ D(x) → ⊥`, `C(x) ∧ D(x) → ⊥`.
+        // Complex operands keep the existing pseudo-atom constraint (which the
+        // hyper fragment guard declines).
         for i in 0..axiom.classes.len() {
             for j in (i + 1)..axiom.classes.len() {
                 let var_x = self.fresh_variable();
+                let a_union = named_union_operands(&axiom.classes[i], 2);
+                let b_union = named_union_operands(&axiom.classes[j], 2);
 
-                let a_atom =
-                    self.compile_class_expression_to_atom(&axiom.classes[i], &var_x, true)?;
-                let b_atom =
-                    self.compile_class_expression_to_atom(&axiom.classes[j], &var_x, true)?;
+                let emit_constraint =
+                    |clauses: &mut Vec<DLClause>, a_atom: DLAtom, b_atom: DLAtom, id: String| {
+                        // Constraint: ¬(A(x) ∧ B(x))
+                        clauses.push(DLClause::new(vec![], vec![a_atom, b_atom], id));
+                    };
 
-                // Constraint: ¬(A(x) ∧ B(x))
-                let clause = DLClause::new(
-                    vec![], // Empty head (constraint)
-                    vec![a_atom, b_atom],
-                    self.next_clause_id(),
-                );
-
-                clauses.push(clause);
+                match (a_union, b_union) {
+                    (Some(a_ops), Some(b_ops)) => {
+                        for a_op in a_ops {
+                            let a_atom =
+                                self.compile_class_expression_to_atom(a_op, &var_x, true)?;
+                            for b_op in b_ops {
+                                let b_atom =
+                                    self.compile_class_expression_to_atom(b_op, &var_x, true)?;
+                                emit_constraint(
+                                    &mut clauses,
+                                    a_atom.clone(),
+                                    b_atom,
+                                    self.next_clause_id(),
+                                );
+                            }
+                        }
+                    }
+                    (Some(a_ops), None) => {
+                        let b_atom =
+                            self.compile_class_expression_to_atom(&axiom.classes[j], &var_x, true)?;
+                        for a_op in a_ops {
+                            let a_atom =
+                                self.compile_class_expression_to_atom(a_op, &var_x, true)?;
+                            emit_constraint(
+                                &mut clauses,
+                                a_atom,
+                                b_atom.clone(),
+                                self.next_clause_id(),
+                            );
+                        }
+                    }
+                    (None, Some(b_ops)) => {
+                        let a_atom =
+                            self.compile_class_expression_to_atom(&axiom.classes[i], &var_x, true)?;
+                        for b_op in b_ops {
+                            let b_atom =
+                                self.compile_class_expression_to_atom(b_op, &var_x, true)?;
+                            emit_constraint(
+                                &mut clauses,
+                                a_atom.clone(),
+                                b_atom,
+                                self.next_clause_id(),
+                            );
+                        }
+                    }
+                    (None, None) => {
+                        let a_atom =
+                            self.compile_class_expression_to_atom(&axiom.classes[i], &var_x, true)?;
+                        let b_atom =
+                            self.compile_class_expression_to_atom(&axiom.classes[j], &var_x, true)?;
+                        emit_constraint(&mut clauses, a_atom, b_atom, self.next_clause_id());
+                    }
+                }
             }
         }
 
-        // Generate comprehensive coverage disjunctions for complex expressions
+        // Coverage disjunctions are only meaningful (and only emitted) for
+        // unions with complex operands: they are not implied by disjointness
+        // itself, and the all-named case is handled by the per-disjunct
+        // constraints above. Keeping the old shape for complex operands makes
+        // the fragment guard decline rather than silently drop reasoning.
         for class_expr in &axiom.classes {
-            // Generate comprehensive union disjunctive clauses for ObjectUnionOf expressions
-            if let ClassExpression::ObjectUnionOf(union_classes) = class_expr {
+            if let ClassExpression::ObjectUnionOf(union_classes) = class_expr
+                && named_union_operands(class_expr, 2).is_none()
+            {
                 let var_x = self.fresh_variable();
                 clauses.extend(self.compile_union_disjunctive_clauses(union_classes, &var_x)?);
             }

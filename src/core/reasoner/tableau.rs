@@ -47,6 +47,70 @@ pub struct TableauSnapshot {
 }
 
 impl TableauSnapshot {
+    /// The canonical snapshot of an unsatisfiable run.
+    ///
+    /// Both engines publish an unsatisfiable run through the one-shot E17
+    /// snapshot slot (`docs/HYPERTABLEAU.md` §14.3): readers branch on
+    /// `satisfiable` first, so an empty model with `satisfiable: false` is
+    /// exactly the traditional shape (labels/edges of an inconsistent run are
+    /// not queryable and every vacuous-truth policy must behave identically).
+    #[must_use]
+    pub fn unsatisfiable() -> Self {
+        Self {
+            satisfiable: false,
+            edges: Vec::new(),
+            individual_nodes: HashMap::new(),
+            data_edges: Vec::new(),
+            node_concepts: Vec::new(),
+        }
+    }
+
+    /// Build a snapshot from a completed [`Tableau`].
+    ///
+    /// Shared by [`TableauAlgorithmInstance::snapshot`] (realisation queries)
+    /// and [`TraditionalTableauRunner::completed_snapshot`] (publishing a
+    /// consistency run as the shared realisation snapshot): the two runs build
+    /// the *same* tableau, so one snapshot serves both.
+    pub(crate) fn from_tableau(tableau: &Tableau) -> Self {
+        let mut individual_nodes: HashMap<String, usize> = HashMap::new();
+        for (i, node) in tableau.nodes().iter().enumerate() {
+            for concept in &node.concepts {
+                if let ConceptLabel::Nominal(name) = concept {
+                    individual_nodes.insert(name.clone(), i);
+                }
+            }
+        }
+
+        let edges = tableau
+            .edges()
+            .iter()
+            .map(|e| (e.from, e.to, e.role.to_string()))
+            .collect();
+
+        let mut data_edges: Vec<(usize, String, Literal)> = Vec::new();
+        for edge in tableau.edges() {
+            if let Some(target) = tableau.nodes().get(edge.to) {
+                for concept in &target.concepts {
+                    if let ConceptLabel::DataValue(lit) = concept {
+                        data_edges.push((edge.from, edge.role.to_string(), lit.clone()));
+                    }
+                }
+            }
+        }
+
+        // Per-node label sets for the instance-query evaluator
+        // (`TableauSnapshot::node_labeled_as` / `Reasoner::snapshot_instance_of`).
+        let node_concepts = tableau.nodes().iter().map(|n| n.concepts.clone()).collect();
+
+        TableauSnapshot {
+            satisfiable: tableau.is_satisfiable(),
+            edges,
+            individual_nodes,
+            data_edges,
+            node_concepts,
+        }
+    }
+
     /// Whether the completed tableau contains an edge `from --role--> to`.
     #[must_use]
     pub fn has_edge(&self, from: usize, to: usize, role: &str) -> bool {
@@ -142,49 +206,7 @@ impl TableauAlgorithmInstance {
     /// carries the nominal labels of both merged nodes.
     #[must_use]
     pub fn snapshot(&self) -> TableauSnapshot {
-        let mut individual_nodes: HashMap<String, usize> = HashMap::new();
-        for (i, node) in self.tableau.nodes().iter().enumerate() {
-            for concept in &node.concepts {
-                if let ConceptLabel::Nominal(name) = concept {
-                    individual_nodes.insert(name.clone(), i);
-                }
-            }
-        }
-
-        let edges = self
-            .tableau
-            .edges()
-            .iter()
-            .map(|e| (e.from, e.to, e.role.to_string()))
-            .collect();
-
-        let mut data_edges: Vec<(usize, String, Literal)> = Vec::new();
-        for edge in self.tableau.edges() {
-            if let Some(target) = self.tableau.nodes().get(edge.to) {
-                for concept in &target.concepts {
-                    if let ConceptLabel::DataValue(lit) = concept {
-                        data_edges.push((edge.from, edge.role.to_string(), lit.clone()));
-                    }
-                }
-            }
-        }
-
-        // Per-node label sets for the instance-query evaluator
-        // (`TableauSnapshot::node_labeled_as` / `Reasoner::snapshot_instance_of`).
-        let node_concepts = self
-            .tableau
-            .nodes()
-            .iter()
-            .map(|n| n.concepts.clone())
-            .collect();
-
-        TableauSnapshot {
-            satisfiable: self.tableau.is_satisfiable(),
-            edges,
-            individual_nodes,
-            data_edges,
-            node_concepts,
-        }
+        TableauSnapshot::from_tableau(&self.tableau)
     }
 
     /// Whether the node carries a concept label equal to the given class
@@ -226,9 +248,50 @@ pub trait TableauRunner: Send + Sync {
 
     /// Check if the tableau is completed (no more expansions possible)
     fn is_completed(&self) -> bool;
+
+    /// A read-only snapshot of the *completed* tableau, when the runner owns
+    /// one.
+    ///
+    /// The consistency tableau and the realisation tableau are the same build
+    /// (`TableauBuilder::build_for_consistency`), so a completed consistency
+    /// run can be published as the reasoner's one-shot realisation snapshot
+    /// and reused by every later instance/type query — at most one tableau per
+    /// reasoner instead of one per concern. Runners that do not own a tableau
+    /// (the experimental hypertableau adapter) keep the default `None`.
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        None
+    }
+
+    /// Which engine this runner actually executes — `"traditional"` for the
+    /// default path, `"hyper"` for the opt-in hypertableau M1 engine
+    /// (`OXIDOWL_HYPER=1`). Additive default method: existing implementors
+    /// keep compiling unchanged; used by the factory env-switch tests.
+    fn engine_name(&self) -> &'static str {
+        "traditional"
+    }
 }
 
-/// Factory for creating and configuring tableau algorithms
+/// Factory for creating and configuring tableau algorithms.
+///
+/// **Engine switch condition** (`docs/HYPERTABLEAU.md` §7): the clause-driven
+/// hypertableau engine may replace the traditional tableau only when the
+/// differential gate is green — `tests/hypertableau_differential_tests.rs`
+/// with `HYPER_WRONG == 0`, no decline outside the declared fragment, and a
+/// median debug wall time ≤ 1.5× traditional on the subset both engines
+/// decide. The M4 run (2026-11-29) recorded 47 corpus cases: 41 `AGREE`,
+/// 5 declared-fragment `HYPER_DECLINES`, 0 `HYPER_WRONG`, 1
+/// `TRADITIONAL_WRONG` on a shape the traditional engine cannot derive, and
+/// `0.046×` the traditional median. The gate is **green**.
+///
+/// **Current status — honest:** green does **not** mean switched. By design
+/// M4 keeps the factory default **traditional**: no reasoning task selects the
+/// hyper engine unless `OXIDOWL_HYPER=1` is set or a caller uses
+/// [`TableauFactory::create_for_consistency_hyper`]. The differential suite is
+/// a corpus gate, not a full replacement proof — [`TableauAlgorithm::Hypertableau`]
+/// still resolves to the traditional engine with the one-time delegation
+/// warning, and the deprecated `src/core/hypergraph/` prototype remains
+/// compiled but unused for reasoning. Flipping the default is a separate,
+/// deliberate change.
 #[derive(Debug)]
 pub struct TableauFactory {
     /// Builder for creating tableau instances
@@ -245,77 +308,155 @@ impl TableauFactory {
         })
     }
 
-    /// Create a tableau runner for consistency checking
-    pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for consistency checking");
-                let runner =
-                    super::hypertableau_adapter::HypertableauRunner::for_consistency(ontology)?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for consistency checking");
-                let tableau = self.tableau_builder.build_for_consistency(ontology)?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
-        }
+    /// One-time warning: the hypertableau adapter is experimental and every
+    /// reasoning task is delegated to the traditional engine for soundness.
+    fn warn_hypertableau_delegation() {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            log::warn!(
+                "TableauAlgorithm::Hypertableau is experimental: the hypertableau adapter \
+                 cannot seed ABoxes (no individuals, assertions or functionality), so all \
+                 consistency/subsumption/satisfiability checks are delegated to the \
+                 traditional tableau engine for soundness"
+            );
+        });
     }
 
-    /// Create a tableau runner for subsumption checking
+    /// Whether the configuration asked for the (experimental) hypertableau
+    /// adapter, which is delegated to the traditional engine.
+    #[inline]
+    fn hypertableau_selected(&self) -> bool {
+        self.config.reasoning.tableau_algorithm == TableauAlgorithm::Hypertableau
+    }
+
+    /// Opt-in switch for the clause-driven hypertableau M1 engine
+    /// (`docs/HYPERTABLEAU.md`): the factory builds the hyper runner **only**
+    /// when `OXIDOWL_HYPER=1` is set. The default path (no env var) is byte
+    /// for byte the traditional behaviour, with no extra warnings.
+    #[inline]
+    pub(crate) fn hyper_env_enabled() -> bool {
+        std::env::var("OXIDOWL_HYPER").is_ok_and(|v| v == "1")
+    }
+
+    /// Create a tableau runner for consistency checking.
+    ///
+    /// Default: always the traditional tableau, whatever [`TableauAlgorithm`]
+    /// says — the experimental hypertableau *adapter* passes only bare concept
+    /// names to its expansion engine, so it can neither expand AND/OR/SOME
+    /// rules nor detect ABox inconsistency (it is retained and still covered
+    /// by its own tests, but never selected for reasoning).
+    ///
+    /// Opt-in: with `OXIDOWL_HYPER=1` (or via
+    /// [`Self::create_for_consistency_hyper`]) the new clause-driven
+    /// hypertableau engine is selected instead; if that engine declines the
+    /// input (declared fragment, budget) the factory falls back to the
+    /// traditional runner — soundness first.
+    ///
+    /// **M4 switch condition and status.** The switch is gated on
+    /// `tests/hypertableau_differential_tests.rs`: 0 `HYPER_WRONG`, declines
+    /// only for the declared fragment, and a median debug wall time ≤1.5× the
+    /// traditional median. That gate is **green** (2026-11-29; 47 cases,
+    /// 0 hyper-wrong, 0.046× median ratio), but the factory default is
+    /// intentionally **unchanged**: the hyper engine still requires the
+    /// `OXIDOWL_HYPER=1` opt-in or the explicit
+    /// [`Self::create_for_consistency_hyper`] constructor. A green corpus is
+    /// not a decision to flip the product default; that remains a separate
+    /// change with its own soak.
+    pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
+        if Self::hyper_env_enabled() {
+            let started = std::time::Instant::now();
+            match HyperTableauRunner::build(ontology, self.config.reasoning.timeout) {
+                Ok(runner) => {
+                    log::info!(
+                        "Creating hypertableau (hyperresolution) runner for consistency checking \
+                         (OXIDOWL_HYPER=1)"
+                    );
+                    return Ok(Box::new(runner));
+                }
+                Err(err) => {
+                    // A configured timeout is a contract, not a fragment
+                    // decline: once the budget is spent, falling back to a
+                    // second engine would restart the clock and could still
+                    // answer a boolean instead of surfacing `Err`. Fragment
+                    // declines (plenty of budget left) keep the soundness-first
+                    // fallback.
+                    if self
+                        .config
+                        .reasoning
+                        .timeout
+                        .is_some_and(|timeout| started.elapsed() >= timeout)
+                    {
+                        log::warn!(
+                            "hypertableau M1 engine ran out of its configured budget ({err}); \
+                             surfacing the timeout instead of falling back"
+                        );
+                        return Err(err);
+                    }
+                    log::warn!(
+                        "hypertableau M1 engine declined this ontology ({err}); falling back to \
+                         the traditional tableau"
+                    );
+                }
+            }
+        }
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
+        }
+        log::info!("Creating traditional tableau runner for consistency checking");
+        let tableau = self.tableau_builder.build_for_consistency(ontology)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
+    }
+
+    /// Test/advanced-API constructor: run the **hypertableau M1 engine**
+    /// explicitly (no env var required). Fails with an error when the engine
+    /// reports `Unknown` (non-Horn fragment or budget exceeded) — callers are
+    /// expected to fall back to [`Self::create_for_consistency`].
+    pub fn create_for_consistency_hyper(
+        &self,
+        ontology: &Ontology,
+    ) -> Result<Box<dyn TableauRunner>> {
+        log::info!("Creating hypertableau (hyperresolution) runner for consistency checking");
+        Ok(Box::new(HyperTableauRunner::build(
+            ontology,
+            self.config.reasoning.timeout,
+        )?))
+    }
+
+    /// Create a tableau runner for subsumption checking.
+    ///
+    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
     pub fn create_for_subsumption(
         &self,
         ontology: &Ontology,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
     ) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for subsumption checking");
-                let runner = super::hypertableau_adapter::HypertableauRunner::for_subsumption(
-                    ontology, subclass, superclass,
-                )?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for subsumption checking");
-                // Convert ClassExpression to string for the current tableau builder interface
-                let subclass_str = &format!("{subclass}");
-                let superclass_str = &format!("{superclass}");
-                let tableau = self.tableau_builder.build_for_subsumption(
-                    ontology,
-                    subclass_str,
-                    superclass_str,
-                )?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
         }
+        log::info!("Creating traditional tableau runner for subsumption checking");
+        let tableau = self
+            .tableau_builder
+            .build_for_subsumption_typed(ontology, subclass, superclass)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
-    /// Create a tableau runner for satisfiability checking
+    /// Create a tableau runner for satisfiability checking.
+    ///
+    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
     pub fn create_for_satisfiability(
         &self,
         ontology: &Ontology,
         class_expr: &ClassExpression,
     ) -> Result<Box<dyn TableauRunner>> {
-        match self.config.reasoning.tableau_algorithm {
-            TableauAlgorithm::Hypertableau => {
-                log::info!("Creating hypertableau runner for satisfiability checking");
-                let runner = super::hypertableau_adapter::HypertableauRunner::for_satisfiability(
-                    ontology, class_expr,
-                )?;
-                Ok(Box::new(runner))
-            }
-            TableauAlgorithm::Traditional | TableauAlgorithm::ProfileOptimised => {
-                log::info!("Creating traditional tableau runner for satisfiability checking");
-                // Convert ClassExpression to string for the current tableau builder interface
-                let class_str = &format!("{class_expr}");
-                let tableau = self
-                    .tableau_builder
-                    .build_for_satisfiability(ontology, class_str)?;
-                Ok(Box::new(TraditionalTableauRunner::new(tableau)))
-            }
+        if self.hypertableau_selected() {
+            Self::warn_hypertableau_delegation();
         }
+        log::info!("Creating traditional tableau runner for satisfiability checking");
+        let tableau = self
+            .tableau_builder
+            .build_for_satisfiability_typed(ontology, class_expr)?;
+        Ok(Box::new(TraditionalTableauRunner::new(tableau)))
     }
 
     /// Create a tableau runner for instance checking
@@ -366,6 +507,19 @@ impl TableauFactory {
         let tableau = self
             .tableau_builder
             .build_for_satisfiability(ontology, class_iri)?;
+        Ok(TableauAlgorithmInstance::new(tableau))
+    }
+
+    /// Create a tableau algorithm instance for satisfiability checking from a
+    /// typed class expression (no `Display`/`parse` round-trip).
+    pub fn create_algorithm_for_satisfiability_typed(
+        &self,
+        ontology: &Ontology,
+        class: &ClassExpression,
+    ) -> Result<TableauAlgorithmInstance> {
+        let tableau = self
+            .tableau_builder
+            .build_for_satisfiability_typed(ontology, class)?;
         Ok(TableauAlgorithmInstance::new(tableau))
     }
 
@@ -430,6 +584,100 @@ impl TableauRunner for TraditionalTableauRunner {
             TableauState::Satisfiable | TableauState::Unsatisfiable
         )
     }
+
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        Some(TableauSnapshot::from_tableau(&self.tableau))
+    }
+}
+
+/// Consistency runner backed by the **opt-in** hypertableau M1 engine
+/// (`docs/HYPERTABLEAU.md`): clause-driven hyperresolution over a
+/// `Tableau`-shaped state. Selected by [`TableauFactory::create_for_consistency`]
+/// only when `OXIDOWL_HYPER=1`, or explicitly through
+/// [`TableauFactory::create_for_consistency_hyper`].
+///
+/// The engine decides during construction (seeding + saturation), so `run()`
+/// replays the decided state and the runner is idempotent. On
+/// `Unknown` (non-Horn fragment / budget) construction fails and the factory
+/// falls back to the traditional engine.
+pub struct HyperTableauRunner {
+    state: TableauState,
+    snapshot: Option<TableauSnapshot>,
+    node_count: usize,
+}
+
+impl HyperTableauRunner {
+    /// Run the hyper engine to a decision.
+    ///
+    /// `reasoning_timeout` is the caller's [`ReasoningConfig::timeout`]; when
+    /// `Some`, it overrides the engine's 60 s default so an interrupted run
+    /// surfaces as `Unknown` → `Err` instead of being silently answered
+    /// `Satisfiable`. `None` keeps [`HyperConfig::default`] unchanged.
+    pub(crate) fn build(
+        ontology: &Ontology,
+        reasoning_timeout: Option<std::time::Duration>,
+    ) -> Result<Self> {
+        use crate::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
+        let mut config = HyperConfig::default();
+        if let Some(timeout) = reasoning_timeout {
+            config.timeout = Some(timeout);
+        }
+        match HyperTableauEngine::check_consistency_with(ontology, config)? {
+            HyperResult::Satisfiable(snapshot) => {
+                let node_count = snapshot.node_concepts.len();
+                Ok(Self {
+                    state: TableauState::Satisfiable,
+                    snapshot: Some(snapshot),
+                    node_count,
+                })
+            }
+            HyperResult::Unsatisfiable => Ok(Self {
+                state: TableauState::Unsatisfiable,
+                // §14.3: publish an unsat snapshot like the traditional runner
+                // so every `satisfiable`-guarded reader (and the vacuous-truth
+                // instance policy) takes the same branch on both engines.
+                snapshot: Some(TableauSnapshot::unsatisfiable()),
+                node_count: 0,
+            }),
+            HyperResult::Unknown(reason) => Err(crate::Error::reasoning(format!(
+                "hypertableau M1 engine cannot decide this ontology: {reason}"
+            ))),
+        }
+    }
+}
+
+impl TableauRunner for HyperTableauRunner {
+    fn run(&mut self) -> Result<TableauState> {
+        Ok(self.state)
+    }
+
+    fn get_node_count(&self) -> usize {
+        self.node_count
+    }
+
+    fn get_backtrack_count(&self) -> usize {
+        0
+    }
+
+    fn get_max_depth(&self) -> usize {
+        0
+    }
+
+    fn is_consistent(&self) -> bool {
+        !matches!(self.state, TableauState::Unsatisfiable)
+    }
+
+    fn is_completed(&self) -> bool {
+        true
+    }
+
+    fn completed_snapshot(&self) -> Option<TableauSnapshot> {
+        self.snapshot.clone()
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "hyper"
+    }
 }
 
 /// Reasoning task types
@@ -447,4 +695,56 @@ pub enum ReasoningTask {
         individual: Individual,
         class: ClassExpression,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ontology::{Axiom, Class, ClassAssertionAxiom, IRI, SubClassOfAxiom};
+
+    fn class(name: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(name)))
+    }
+
+    #[test]
+    fn hyper_unsatisfiable_run_publishes_an_unsat_snapshot() {
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: 0,
+            subclass: class("http://example.org/test#A"),
+            superclass: ClassExpression::Class(Class::nothing()),
+            annotations: Vec::new(),
+        }));
+        ontology.add_axiom(Axiom::ClassAssertion(ClassAssertionAxiom {
+            id: 0,
+            class: class("http://example.org/test#A"),
+            individual: Individual::named(IRI::new("http://example.org/test#a")),
+            annotations: Vec::new(),
+        }));
+
+        let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
+        let mut runner = factory
+            .create_for_consistency_hyper(&ontology)
+            .expect("hyper runner");
+        assert_eq!(
+            runner.run().expect("run"),
+            TableauState::Unsatisfiable,
+            "A ⊑ owl:Nothing + A(a) is inconsistent"
+        );
+
+        // §14.3: the hyper runner must publish an unsatisfiable snapshot just
+        // like the traditional runner; `None` now means only "no run happened".
+        let snapshot = runner
+            .completed_snapshot()
+            .expect("unsatisfiable runs must publish a snapshot");
+        assert!(!snapshot.satisfiable);
+        assert!(snapshot.edges.is_empty());
+        assert!(snapshot.individual_nodes.is_empty());
+        assert!(snapshot.data_edges.is_empty());
+        assert!(snapshot.node_concepts.is_empty());
+
+        let empty = TableauSnapshot::unsatisfiable();
+        assert!(!empty.satisfiable);
+        assert!(empty.node_concepts.is_empty());
+    }
 }

@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use crate::dl_clauses::types::{DLAtom, DLClause};
+use crate::dl_clauses::types::{DLAtom, DLClause, ExistentialHeadVar};
 
 /// Trait containing helper methods for DL clause generation
 pub trait HelperMethods {
@@ -271,11 +271,44 @@ impl HelperMethods for super::generator::DLClauseGenerator {
                 let predicate = format!("{{{}}}", individual_names.join(","));
                 Ok(DLAtom::new(predicate, vec![variable.to_string()]).with_negation(!is_body))
             }
-            _ => {
-                // Expression type not in the standard DL clause vocabulary;
-                // encoded as a synthetic predicate for visibility in clause dumps.
-                let predicate = format!("ComplexExpr_{:?}", std::mem::discriminant(expr));
-                Ok(DLAtom::new(predicate, vec![variable.to_string()]).with_negation(!is_body))
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("≥d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
+            }
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("≤d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
+            }
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                let property_name = self.data_property_expression_to_string(property);
+                let range_name = self.data_range_to_string(filler);
+                Ok(DLAtom::new(
+                    format!("=d{cardinality}{property_name}|{range_name}"),
+                    vec![variable.to_string()],
+                )
+                .with_negation(!is_body))
             }
         }
     }
@@ -447,16 +480,10 @@ impl HelperMethods for super::generator::DLClauseGenerator {
             ClassExpression::ObjectSomeValuesFrom { property, filler } => {
                 // def:N(x) ↔ ∃R.C(x)
                 //
-                // The BACKWARD direction (∃R.C ⊑ def:N) is encoded as a Horn DL clause:
+                // BACKWARD direction (∃R.C ⊑ def:N) — unchanged Horn DL clause:
                 //   R(x,y) ∧ C(y) → def:N(x)
-                // This allows the clause checker to derive def:N when a role filler is found.
-                //
-                // The FORWARD direction (def:N ⊑ ∃R.C) is an existential introduction and
-                // cannot be expressed as a single-head Horn DL clause.  It is instead handled
-                // by the tableau's concept-unfolding mechanism: when the def:N concept label
-                // (or its equivalent named class) is added to a node the SOME rule is queued
-                // via `Tableau::concept_unfolding_rules`.  We therefore deliberately omit a
-                // forward DL clause here to avoid generating an incorrect disjunctive clause.
+                // This allows the clause checker to derive def:N when a role
+                // filler is found.
                 let var_y = self.fresh_variable();
                 let property_name = self.object_property_expression_to_string(property);
                 let property_atom = DLAtom::role_assertion(&property_name, variable, &var_y);
@@ -469,6 +496,52 @@ impl HelperMethods for super::generator::DLClauseGenerator {
                     vec![property_atom, filler_atom],
                     self.next_clause_id(),
                 ));
+
+                // FORWARD direction (def:N ⊑ ∃R.C) — the hypertableau M1
+                // `introduce_definition` gap closure (`docs/HYPERTABLEAU.md`
+                // §2.1/§2.2). The clause carries a **scope-local existential
+                // head variable** `?e_<clause-id>_0` bound to a fresh
+                // individual per activation:
+                //
+                //   def:N(x) → [∃?e: R(x, ?e)], C(?e)
+                //
+                // Concretely the ordinary head is the (binary) generating
+                // role atom `R(x, ?e)` and the filler `C(?e)` rides in
+                // `ExistentialHeadVar::filler`. Two deliberate shape choices:
+                //
+                // * the head is **binary**, so the traditional per-node
+                //   `ClauseChecker` skips the clause (binary atoms are
+                //   evaluated at tableau level only when the head is empty)
+                //   — emitting a unary head would make every node carrying
+                //   `def:N` "violate" the clause and clash, changing the
+                //   traditional engine's verdicts;
+                // * `is_disjunctive`/`is_constraint`/`is_fact` semantics are
+                //   untouched: one ordinary head atom, non-empty body.
+                //
+                // `DataSomeValuesFrom` is deliberately NOT given a forward
+                // clause here: a data existential would need a fresh *literal*
+                // drawn from the filler range (range value generation +
+                // datatype tagging), which the M1 representation does not
+                // support — deferred to M2 with the datatype wave.
+                let forward_clause_id = self.next_clause_id();
+                let var_e = format!("?e_{forward_clause_id}_0");
+                let existential_filler =
+                    self.compile_class_expression_to_atom(filler, &var_e, true)?;
+                let existential = ExistentialHeadVar {
+                    name: var_e.clone(),
+                    role: property_name.clone(),
+                    inverse: false,
+                    filler: existential_filler,
+                };
+                let forward_head = DLAtom::role_assertion(&property_name, variable, &var_e);
+                def_clauses.push(
+                    DLClause::new(
+                        vec![forward_head],
+                        vec![def_atom.clone()],
+                        forward_clause_id,
+                    )
+                    .with_existential_head_vars(vec![existential]),
+                );
             }
             _ => {
                 // For other expressions, generate a simple equivalence
@@ -625,6 +698,40 @@ impl super::generator::DLClauseGenerator {
                     .collect();
                 format!("({})", parts.join(" ⊔ "))
             }
+            ClassExpression::ObjectOneOf(individuals) => {
+                let names: Vec<String> = individuals
+                    .iter()
+                    .map(|ind| self.individual_to_string(ind))
+                    .collect();
+                format!("{{{}}}", names.join(","))
+            }
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "≥d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "≤d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => format!(
+                "=d{cardinality}{}|{}",
+                self.data_property_expression_to_string(property),
+                self.data_range_to_string(filler)
+            ),
             _ => {
                 // Non-standard class expression encoded with discriminant prefix
                 format!("Complex_{:?}", std::mem::discriminant(expr))

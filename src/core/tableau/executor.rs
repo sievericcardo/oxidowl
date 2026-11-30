@@ -4,6 +4,7 @@
 //! rule application, and completion checking.
 
 use super::{
+    MAX_CARDINALITY_BOUND,
     node::{ConceptLabel, NodeId, NodeType, RoleLabel},
     state::{Clash, ClashType, TableauState},
 };
@@ -18,6 +19,15 @@ use crate::{
 };
 use log::{debug, trace, warn};
 use std::{sync::Arc, time::Instant};
+
+/// E28: re-check the configured memory budget every this many witness
+/// creations / pairwise-`neq` assertions inside a cardinality rule.
+///
+/// The rule runs between the main loop's budget samples, so a large (but
+/// parse-accepted) `n` could otherwise allocate its entire `O(n²)` inequality
+/// set before the next sample. The hyper engine uses the same interval for its
+/// fact/inequality work budget.
+const CARDINALITY_LOOP_CHECK_INTERVAL: usize = 256;
 
 /// Tableau execution engine
 pub struct TableauExecutor;
@@ -36,8 +46,8 @@ pub struct TableauExecutor;
 /// value the per-sweep extraction produced for the same axiom, so `RBox`
 /// semantics — role inclusions, transitivity, symmetry, reflexivity, inverse
 /// pairs, property chains, domain/range, data-property `RBox`, functional /
-/// inverse-functional merging, `HasKey`, and the role-constraint clashes — are
-/// unchanged.
+/// inverse-functional merging, functional data-property value clashes,
+/// `HasKey`, and the role-constraint clashes — are unchanged.
 #[derive(Debug, Default)]
 pub struct RBoxCache {
     /// `TransitiveObjectProperty(P)` role names.
@@ -54,6 +64,10 @@ pub struct RBoxCache {
     pub functional: Vec<String>,
     /// `InverseFunctionalObjectProperty(P)` role names.
     pub inverse_functional: Vec<String>,
+    /// `FunctionalDataProperty(P)` data-role names. Enforced in
+    /// `TableauExecutor::apply_role_rules` (§8b): a node whose two data
+    /// successors for `P` carry distinct literal values is a clash.
+    pub functional_data: Vec<String>,
     /// `(sub, super)` role inclusions from `SubObjectPropertyOf` (simple) and
     /// `EquivalentObjectProperties` (both directions).
     pub inclusions: Vec<(String, String)>,
@@ -65,7 +79,8 @@ pub struct RBoxCache {
     pub domains: Vec<(String, ClassExpression)>,
     /// `(role, class)` from `ObjectPropertyRange`.
     pub ranges: Vec<(String, ClassExpression)>,
-    /// `(sub, super)` from `SubDataPropertyOf`.
+    /// `(sub, super)` data-role inclusions from `SubDataPropertyOf` and
+    /// `EquivalentDataProperties` (both directions).
     pub data_inclusions: Vec<(String, String)>,
     /// `(role, class)` from `DataPropertyDomain`.
     pub data_domains: Vec<(String, ClassExpression)>,
@@ -102,6 +117,9 @@ impl RBoxCache {
                 }
                 Axiom::ReflexiveObjectProperty(a) => cache.reflexive.push(a.property.to_string()),
                 Axiom::FunctionalObjectProperty(a) => cache.functional.push(a.property.to_string()),
+                Axiom::FunctionalDataProperty(a) => {
+                    cache.functional_data.push(a.property.to_string());
+                }
                 Axiom::InverseFunctionalObjectProperty(a) => {
                     cache.inverse_functional.push(a.property.to_string());
                 }
@@ -121,6 +139,29 @@ impl RBoxCache {
                         for j in (i + 1)..names.len() {
                             cache.inclusions.push((names[i].clone(), names[j].clone()));
                             cache.inclusions.push((names[j].clone(), names[i].clone()));
+                        }
+                    }
+                }
+                Axiom::EquivalentDataProperties(a) => {
+                    // Equivalent data properties are bidirectional *data*-role
+                    // inclusions (the data twin of `EquivalentObjectProperties`
+                    // above): every asserted value of one property counts under
+                    // the other through §7b's `data_inclusions` materialisation,
+                    // so `FunctionalDataProperty(P)` + `EquivalentDataProperties(P,Q)`
+                    // clashes on two distinct `Q` values for one individual.
+                    let names: Vec<String> = a
+                        .properties
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect();
+                    for i in 0..names.len() {
+                        for j in (i + 1)..names.len() {
+                            cache
+                                .data_inclusions
+                                .push((names[i].clone(), names[j].clone()));
+                            cache
+                                .data_inclusions
+                                .push((names[j].clone(), names[i].clone()));
                         }
                     }
                 }
@@ -391,7 +432,14 @@ impl TableauExecutor {
 
             // Get next rule application
             let Some(rule_app) = Arc::make_mut(&mut tableau.pending_queue).pop_front() else {
-                // Queue exhausted: the tableau is complete (nothing left to expand).
+                // Queue exhausted: the tableau is saturated. E33: evaluate the
+                // rules whose antecedent is a role-successor/nominal shape
+                // rather than a label. A derivation through the normal
+                // `add_concept_to_node` path may queue rules and dirty nodes,
+                // so re-enter the fixpoint; otherwise the tableau is complete.
+                if tableau.evaluate_complex_antecedent_rules()? {
+                    continue;
+                }
                 debug!("Tableau is complete and satisfiable");
                 tableau.state = TableauState::Satisfiable;
                 break;
@@ -439,6 +487,12 @@ impl TableauExecutor {
 
             // Check if tableau is complete
             if Self::is_complete(tableau) {
+                // E33: the queue is empty and every node is fully expanded —
+                // decide the role-successor/nominal antecedents before closing
+                // the branch (see the queue-empty arm above).
+                if tableau.evaluate_complex_antecedent_rules()? {
+                    continue;
+                }
                 debug!("Tableau is complete and satisfiable");
                 tableau.state = TableauState::Satisfiable;
                 break;
@@ -624,6 +678,16 @@ impl TableauExecutor {
     /// Apply the SOME rule (existential quantification)
     /// Expands ∃R.C by creating a new successor node with R-edge and adding C to it.
     ///
+    /// Reuse rule (E31): a non-nominal filler `C` reuses an existing R-successor
+    /// **only when that successor already satisfies `C`** (via
+    /// [`super::Tableau::node_satisfies_expression`], the same label/intersection
+    /// test the forward rules use). Otherwise a fresh successor carrying `C` is
+    /// created. Gating reuse on the filler keeps activation idempotent for a
+    /// repeated `∃R.B` while still materialising a second witness for
+    /// `∃R.B1 ⊓ ∃R.E`: the old `existing_successors.is_empty()` test reused the
+    /// first successor unconditionally and silently dropped the second filler, so
+    /// `Functional(R)` never got the two successors it must merge.
+    ///
     /// When the filler is a single nominal `{a}`, the successor is *not* a fresh
     /// generated node: it reuses (or creates) the nominal node for `a`, so that
     /// `∃R.{a}` (and `≥1 R.{a}`) interacts correctly with `≤n R.…` — the nominal
@@ -657,10 +721,19 @@ impl TableauExecutor {
 
                     // We must create/attach a successor iff:
                     //  - the filler is a nominal and it is not already an R-successor, or
-                    //  - the filler is not a nominal and there is no R-successor at all.
+                    //  - the filler is not a nominal and no R-successor already satisfies it.
+                    //
+                    // The non-nominal test is filler-aware (E31): reusing the first
+                    // successor whenever *any* exists silently discarded a second,
+                    // disjoint filler (`A ⊑ ∃R.B1`, `A ⊑ ∃R.E`) and hid the
+                    // functionality clash that forces the two witnesses equal.
                     let need_new = match nominal_target {
                         Some(target) => !existing_successors.contains(&target),
-                        None => existing_successors.is_empty(),
+                        None => !existing_successors.iter().any(|&succ| {
+                            tableau.nodes.get(succ).is_some_and(|n| {
+                                super::Tableau::node_satisfies_expression(n, filler)
+                            })
+                        }),
                     };
 
                     if need_new {
@@ -709,65 +782,18 @@ impl TableauExecutor {
                             tableau.add_concept_to_node(new_node_id, all_label)?;
                         }
 
-                        // Also check whether creating this successor violates any ≤n R.X
-                        // constraint at the source node (with n = 0 meaning no successors allowed).
-                        // Collect MaxCardinality concepts that restrict role `role_name`.
-                        let max_card_violations: Vec<(u32, ClassExpression)> = tableau
-                            .nodes
-                            .get(node_id)
-                            .map(|n| {
-                                n.concepts
-                                    .iter()
-                                    .filter_map(|c| {
-                                        if let ConceptLabel::Complex(expr) = c
-                                            && let ClassExpression::ObjectMaxCardinality {
-                                                property: p,
-                                                cardinality,
-                                                filler: f,
-                                            } = &**expr
-                                            && Self::prop_matches_role(p, role_name.as_str())
-                                        {
-                                            return Some((*cardinality, *f.clone()));
-                                        }
-                                        None
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        for (max_n, max_filler) in max_card_violations {
-                            // Count how many R-successors now have the filler (top filler
-                            // `owl:Thing` matches every successor).
-                            let count = Self::collect_object_successors(
-                                tableau,
-                                node_id,
-                                &role_name,
-                                &max_filler,
-                            )
-                            .len();
-
-                            if count > max_n as usize {
-                                // MaxCardinality violated – register a clash
-                                let clash = Clash {
-                                    clash_type: ClashType::Concept {
-                                        concept: format!(
-                                            "≤{max_n} {role_name}.{max_filler:?} violated"
-                                        ),
-                                        node: node_id,
-                                    },
-                                    nodes: vec![node_id],
-                                    dependencies: Arc::new(DependencySet::new()),
-                                    explanation: format!(
-                                        "Node {node_id} has ≤{max_n}R.C but {count} R-successors with C"
-                                    ),
-                                };
-                                tableau.clash_detector.add_clash(clash);
-                                tableau.statistics.increment_clashes();
-                                log::warn!(
-                                    "MaxCardinality clash at node {node_id}: ≤{max_n} successors allowed, {count} present"
-                                );
-                            }
-                        }
+                        // A fresh successor can push the source past a `≤n R.X`
+                        // constraint. Do **not** decide that here: an inline clash
+                        // would skip the merge that `≤n` is entitled to perform
+                        // (E31b regression: `≤1 R.⊤` + `∃R.B` + `∃R.C` was reported
+                        // inconsistent although the two witnesses may be one node).
+                        // Re-queue the AtMost rule instead; it runs
+                        // `resolve_max_cardinality`, which merges excess successors
+                        // through `Choice::AtMostMerge` (with backtracking) and only
+                        // clashes when no two successors can be merged. This is the
+                        // same obligation path the `≥n` rule uses after minting
+                        // witnesses.
+                        Self::re_queue_max_rules_for_role(tableau, node_id, &role_name)?;
 
                         debug!(
                             "Applied SOME rule at node {node_id}: created successor node {new_node_id}"
@@ -821,6 +847,50 @@ impl TableauExecutor {
                     debug!("ALL rule called on non-universal concept");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// E28: reject a cardinality bound above [`MAX_CARDINALITY_BOUND`] before
+    /// the rule allocates witnesses or the quadratic `neq` set.
+    ///
+    /// The hyper engine rejects the same bound at parse time (shared constant),
+    /// so neither the engine nor its traditional fallback can be driven into
+    /// the multi-gigabyte `O(n²)` allocation by an adversarial `n`.
+    fn ensure_supported_cardinality_bound(cardinality: u32) -> Result<()> {
+        if cardinality > MAX_CARDINALITY_BOUND {
+            debug!(
+                "rejecting cardinality bound {cardinality}: exceeds MAX_CARDINALITY_BOUND ({MAX_CARDINALITY_BOUND})"
+            );
+            return Err(Error::reasoning(
+                "cardinality bound exceeds the supported maximum",
+            ));
+        }
+        Ok(())
+    }
+
+    /// E28: the in-rule memory guard for a cardinality expansion, created only
+    /// when the bound is large enough for the periodic check to matter (a
+    /// sub-256 loop cannot cross the guard's 300 ms sampling interval).
+    fn cardinality_loop_guard(
+        tableau: &super::Tableau,
+        cardinality: u32,
+    ) -> Option<crate::performance::MemoryGuard> {
+        (cardinality as usize >= CARDINALITY_LOOP_CHECK_INTERVAL).then(|| {
+            crate::performance::MemoryGuard::from_max_memory_mb(tableau.config.max_memory_mb)
+        })
+    }
+
+    /// E28: sample the guard when `iteration` is on the shared 256-step
+    /// cadence. No-op when the expansion was too small to need a guard.
+    fn check_cardinality_loop_budget(
+        guard: &mut Option<crate::performance::MemoryGuard>,
+        iteration: usize,
+    ) -> Result<()> {
+        if iteration.is_multiple_of(CARDINALITY_LOOP_CHECK_INTERVAL)
+            && let Some(guard) = guard.as_mut()
+        {
+            guard.check()?;
         }
         Ok(())
     }
@@ -887,6 +957,7 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &ClassExpression,
     ) -> Result<()> {
+        Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = Self::prop_to_role_name(property);
 
         // A single-nominal filler `≥1 R.{a}` is witnessed by the nominal node itself
@@ -947,8 +1018,16 @@ impl TableauExecutor {
         let role_label = RoleLabel::Atomic(role_name.clone());
         let filler_label = ConceptLabel::Complex(Box::new(filler.clone()));
 
+        // E28: the witness loop and the `n(n−1)/2` inequality loop run between
+        // the main loop's budget samples. Sample the configured memory budget
+        // every 256 iterations so a large bound fails in a controlled way
+        // instead of exhausting memory. The shared constant caps `n`; this is
+        // the in-loop guard.
+        let mut memory_guard = Self::cardinality_loop_guard(tableau, cardinality);
+
         let mut created: Vec<NodeId> = Vec::with_capacity(needed);
-        for _ in 0..needed {
+        for iteration in 0..needed {
+            Self::check_cardinality_loop_budget(&mut memory_guard, iteration)?;
             let new_node_id = tableau.add_node(NodeType::Generated)?;
             tableau.add_edge(node_id, new_node_id, role_label.clone())?;
             tableau.add_concept_to_node(new_node_id, filler_label.clone())?;
@@ -964,9 +1043,12 @@ impl TableauExecutor {
                 .chain(created.iter())
                 .copied()
                 .collect();
+            let mut pair_checks = 0usize;
             for i in 0..all_witnesses.len() {
                 for j in (i + 1)..all_witnesses.len() {
+                    Self::check_cardinality_loop_budget(&mut memory_guard, pair_checks)?;
                     tableau.add_inequality(all_witnesses[i], all_witnesses[j]);
+                    pair_checks += 1;
                 }
             }
 
@@ -1032,6 +1114,7 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &ClassExpression,
     ) -> Result<()> {
+        Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = Self::prop_to_role_name(property);
 
         // Nominal-aware merging: two successors that carry the same nominal
@@ -1251,9 +1334,46 @@ impl TableauExecutor {
         target: NodeId,
         source: NodeId,
     ) -> Result<()> {
+        Self::merge_nodes_inner(tableau, target, source, None)
+    }
+
+    /// Additive trail-aware sibling of [`Self::merge_nodes`] (E24 Phase B2,
+    /// design `docs/HYPERTABLEAU.md` §11.3).
+    ///
+    /// Runs the **same forward sequence** as [`Self::merge_nodes`] and journals
+    /// every mutation into `trail` in forward order, so the trail's LIFO undo
+    /// sees each record's own post-state. The traditional [`Self::merge_nodes`]
+    /// is a thin wrapper over the shared `merge_nodes_inner(..., None)`; its
+    /// signature and behaviour are unchanged.
+    ///
+    /// The store half is `GroundFactStore::merge_trail`; this function only
+    /// touches [`super::Tableau`]. `pending_queue` growth from the queueing
+    /// `add_concept_to_node` calls is **not journaled**: `pending_queue ≡ ∅`
+    /// is the §11.4 checkpoint invariant, and the caller clears it exactly like
+    /// `hyper::heads::merge_nodes` does.
+    #[allow(dead_code)] // E24 Phase B2 additive path: tested now, wired later.
+    pub(crate) fn merge_nodes_trail(
+        tableau: &mut super::Tableau,
+        target: NodeId,
+        source: NodeId,
+        trail: &mut super::hyper::trail::Trail,
+    ) -> Result<()> {
+        Self::merge_nodes_inner(tableau, target, source, Some(trail))
+    }
+
+    fn merge_nodes_inner(
+        tableau: &mut super::Tableau,
+        target: NodeId,
+        source: NodeId,
+        mut trail: Option<&mut super::hyper::trail::Trail>,
+    ) -> Result<()> {
         if target == source {
             return Ok(());
         }
+        debug_assert!(
+            trail.is_none() || (target < tableau.nodes.len() && source < tableau.nodes.len()),
+            "merge_nodes_trail: node id out of range"
+        );
 
         // Snapshot pre-merge state for the merge journal.
         let target_concepts = tableau
@@ -1302,43 +1422,185 @@ impl TableauExecutor {
             .map(|(i, e)| (i, e.from, e.to))
             .collect();
 
-        // Copy all concepts from source to target
+        // Copy all concepts from source to target. The forward call is the
+        // *queueing* variant (`add_concept_to_node`); on a nominal target it
+        // can also unfold named superclasses, so the journal diff records
+        // every label the call added, not just `concept` itself.
         for concept in source_concepts.iter().cloned() {
-            tableau.add_concept_to_node(target, concept)?;
+            if trail.is_none() {
+                tableau.add_concept_to_node(target, concept)?;
+                continue;
+            }
+            let label_version_old = tableau.nodes[target].label_version;
+            let concepts_before = tableau.nodes[target].concepts.clone();
+            let dirty_len_before = tableau.dirty_nodes.len();
+            tableau.add_concept_to_node(target, concept.clone())?;
+            let dirty_pushes = tableau.dirty_nodes.len() - dirty_len_before;
+            debug_assert!(
+                dirty_pushes <= 1,
+                "merge_nodes_trail: add_concept_to_node pushed {dirty_pushes} dirty entries"
+            );
+            let added: Vec<ConceptLabel> = tableau.nodes[target]
+                .concepts
+                .difference(&concepts_before)
+                .cloned()
+                .collect();
+            debug_assert_eq!(
+                dirty_pushes,
+                usize::from(added.contains(&concept)),
+                "merge_nodes_trail: dirty_nodes growth does not match the copied label"
+            );
+            let trail = trail.as_deref_mut().expect("trail checked above");
+            for label in added {
+                // The single dirty push (if any) belongs to the label passed
+                // to `add_concept_to_node`; labels added by named-superclass
+                // unfolding go through `seed_concept` and never touch
+                // `dirty_nodes`.
+                let dirty_pushed = dirty_pushes == 1 && label == concept;
+                trail.push(super::hyper::trail::TrailRecord::LabelAdded {
+                    node: target,
+                    label,
+                    label_version_old,
+                    dirty_pushed,
+                });
+            }
         }
+
+        // E34: the survivor's label set is final here (all copied labels are
+        // in place, and `source`'s copy is complete). Re-run the per-atom
+        // clash checks the ordinary dirty-node sweep performs, so a merge that
+        // combined `C` and `¬C` (in any primitive/complex rendering) or put
+        // `owl:Nothing` on a non-Root node fails the branch instead of being
+        // reported consistent. `source` is still intact for the explanation;
+        // its labels are cleared below as before.
+        Self::record_merged_node_clash(tableau, target, source);
 
         // Redirect all edges pointing to source to point to target instead
-        for edge in &mut tableau.edges {
-            if edge.to == source {
-                edge.to = target;
-            }
-            if edge.from == source {
-                edge.from = target;
-            }
-        }
-
-        // Update role successors in all nodes
-        for node in &mut tableau.nodes {
-            for successors in node.role_successors.values_mut() {
-                if successors.contains(&source) {
-                    successors.remove(&source);
-                    successors.insert(target);
+        for (idx, edge) in tableau.edges.iter_mut().enumerate() {
+            if edge.to == source || edge.from == source {
+                let (from_old, to_old) = (edge.from, edge.to);
+                if let Some(trail) = trail.as_deref_mut() {
+                    trail.push(super::hyper::trail::TrailRecord::EdgeRedirected {
+                        idx,
+                        from: from_old,
+                        to: to_old,
+                        source,
+                        target,
+                    });
+                }
+                if edge.to == source {
+                    edge.to = target;
+                }
+                if edge.from == source {
+                    edge.from = target;
                 }
             }
         }
 
-        // Keep the individual→node map consistent: any individual that pointed at the
-        // merged-away node now resolves to the surviving node.
-        for node_id in tableau.individual_map.values_mut() {
-            if *node_id == source {
-                *node_id = target;
+        // Update role successors in all nodes. The traditional (`trail = None`)
+        // path keeps the allocation-light pre-B2 body; only the journaled path
+        // snapshots role keys.
+        match trail.as_deref_mut() {
+            None => {
+                for node in &mut tableau.nodes {
+                    for successors in node.role_successors.values_mut() {
+                        if successors.contains(&source) {
+                            successors.remove(&source);
+                            successors.insert(target);
+                        }
+                    }
+                }
+            }
+            Some(trail) => {
+                for node_id in 0..tableau.nodes.len() {
+                    // Snapshot the role keys: the trail push needs
+                    // `&mut trail` while the successor set is mutably
+                    // borrowed.
+                    let roles: Vec<Arc<str>> = tableau.nodes[node_id]
+                        .role_successors
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for role in roles {
+                        let Some(successors) =
+                            tableau.nodes[node_id].role_successors.get_mut(&role)
+                        else {
+                            continue;
+                        };
+                        if !successors.contains(&source) {
+                            continue;
+                        }
+                        let target_already = successors.contains(&target);
+                        trail.push(super::hyper::trail::TrailRecord::SuccessorMoved {
+                            node: node_id,
+                            role: role.clone(),
+                            source,
+                            target,
+                            target_already,
+                        });
+                        successors.remove(&source);
+                        successors.insert(target);
+                    }
+                }
+            }
+        }
+
+        // Keep the individual→node map consistent: any individual that pointed
+        // at the merged-away node now resolves to the surviving node. The
+        // traditional path keeps the original `values_mut` walk; the journaled
+        // path collects the keys it must record.
+        match trail.as_deref_mut() {
+            None => {
+                for node_id in tableau.individual_map.values_mut() {
+                    if *node_id == source {
+                        *node_id = target;
+                    }
+                }
+            }
+            Some(trail) => {
+                let remapped_keys: Vec<String> = tableau
+                    .individual_map
+                    .iter()
+                    .filter(|(_, node_id)| **node_id == source)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in remapped_keys {
+                    let old = tableau.individual_map[&key];
+                    debug_assert_eq!(
+                        old, source,
+                        "merge_nodes_trail: individual_map value changed mid-remap"
+                    );
+                    trail.push(super::hyper::trail::TrailRecord::IndividualMapRemapped {
+                        key: key.clone(),
+                        old,
+                    });
+                    tableau.individual_map.insert(key, target);
+                }
             }
         }
 
         // Remap inequality atoms: `source` and `target` now denote the same individual.
-        Self::remap_inequalities(tableau, source, target);
+        Self::remap_inequalities_inner(tableau, source, target, trail.as_deref_mut());
 
-        // Mark source node as merged (by clearing its concepts and marking as clashed)
+        // Mark source node as merged (by clearing its concepts and marking as
+        // clashed). The pre-clear snapshot is journal-only: the traditional
+        // path pays no clone.
+        if let Some(trail) = trail.as_deref_mut()
+            && let Some(source_node) = tableau.nodes.get(source)
+        {
+            let labels: Vec<ConceptLabel> = source_node.concepts.iter().cloned().collect();
+            let label_version_old = source_node.label_version;
+            let status_old = source_node.status.clone();
+            trail.push(super::hyper::trail::TrailRecord::LabelsCleared {
+                node: source,
+                labels,
+                label_version_old,
+            });
+            trail.push(super::hyper::trail::TrailRecord::StatusChanged {
+                node: source,
+                old: status_old,
+            });
+        }
         if let Some(source_node) = tableau.nodes.get_mut(source) {
             source_node.concepts.clear();
             source_node.status.clashed = true;
@@ -1367,21 +1629,63 @@ impl TableauExecutor {
             source_status,
             edge_changes,
         });
+        if let Some(trail) = trail {
+            trail.push(super::hyper::trail::TrailRecord::MergeLogPushed);
+        }
 
         Ok(())
     }
 
-    /// Rewrite inequality atoms after merging `source` into `target`: any pair mentioning
-    /// `source` is redirected to `target`, and the (source, target) pair is dropped since
-    /// the two nodes now denote the same individual.
-    fn remap_inequalities(tableau: &mut super::Tableau, source: NodeId, target: NodeId) {
+    /// Rewrite inequality atoms after merging `source` into `target`: any pair
+    /// mentioning `source` is redirected to `target`, and the (source, target)
+    /// pair is dropped since the two nodes now denote the same individual.
+    /// Journals the source-mentioning rewrites when `trail` is active (E24
+    /// Phase B2).
+    ///
+    /// `new_pre_existed` is computed by a pre-query **inside** this helper
+    /// (never supplied by a caller, P1). Distinct canonical pairs that mention
+    /// `source` map to distinct pairs that do not, so the only possible
+    /// collisions are with pairs that never mention `source` and are therefore
+    /// present in the pre-merge set throughout: querying
+    /// `tableau.inequalities` before the hand-over is exact.
+    fn remap_inequalities_inner(
+        tableau: &mut super::Tableau,
+        source: NodeId,
+        target: NodeId,
+        trail: Option<&mut super::hyper::trail::Trail>,
+    ) {
+        // The journaled path is the only one that builds `changes` / pays the
+        // `contains` pre-query; the traditional path allocates nothing extra.
+        let journal = trail.is_some();
         let mut next = std::collections::HashSet::with_capacity(tableau.inequalities.len());
+        let mut changes = Vec::new();
         for &(a, b) in &tableau.inequalities {
             let na = if a == source { target } else { a };
             let nb = if b == source { target } else { b };
             if na != nb {
-                next.insert((na.min(nb), na.max(nb)));
+                let pair = (na.min(nb), na.max(nb));
+                if journal && (a == source || b == source) {
+                    let new_pre_existed = tableau.inequalities.contains(&pair);
+                    changes.push(super::hyper::trail::InequalityRewrite {
+                        old: (a, b),
+                        new: Some(pair),
+                        new_pre_existed,
+                    });
+                }
+                next.insert(pair);
+            } else if journal && (a == source || b == source) {
+                // Collapsed to `a == b`.
+                changes.push(super::hyper::trail::InequalityRewrite {
+                    old: (a, b),
+                    new: None,
+                    new_pre_existed: false,
+                });
             }
+        }
+        if !changes.is_empty()
+            && let Some(trail) = trail
+        {
+            trail.push(super::hyper::trail::TrailRecord::InequalitiesRemapped { changes });
         }
         tableau.inequalities = next;
     }
@@ -2013,6 +2317,36 @@ impl TableauExecutor {
                         if node_id != 0 {
                             let nominal_node = tableau.get_or_create_nominal_node(individual)?;
                             if node_id != nominal_node {
+                                // E33: `x ∈ {a}` entails `x = a`. If the two
+                                // nodes are already known distinct
+                                // (DifferentIndividuals, a negative assertion,
+                                // or AtLeast witness distinctness), the merge
+                                // is forced equality over a known inequality —
+                                // a real contradiction. `merge_nodes` itself
+                                // does not re-check inequalities (its AtMost
+                                // caller screens candidates first), so raise
+                                // the clash here instead of merging distinct
+                                // individuals into one.
+                                if tableau.are_inequal(node_id, nominal_node) {
+                                    let clash = Clash {
+                                        clash_type: ClashType::ClauseViolation {
+                                            clause_id: "nominal_merge_inequality".to_string(),
+                                            node: nominal_node,
+                                            description: format!(
+                                                "ObjectOneOf membership forces node {node_id} = {nominal_node}, but they are known distinct"
+                                            ),
+                                        },
+                                        nodes: vec![node_id, nominal_node],
+                                        dependencies: Arc::new(DependencySet::new()),
+                                        explanation: "ObjectOneOf membership contradicts a DifferentIndividuals/negative-assertion/witness inequality".to_string(),
+                                    };
+                                    tableau.clash_detector.add_clash(clash);
+                                    tableau.statistics.increment_clashes();
+                                    log::debug!(
+                                        "NOMINAL rule at node {node_id}: merge into {nominal_node} contradicts a known inequality"
+                                    );
+                                    return Ok(());
+                                }
                                 // Redirect edges/concepts from `node_id` into `nominal_node`.
                                 Self::merge_nodes(tableau, nominal_node, node_id)?;
                                 log::debug!(
@@ -2484,6 +2818,7 @@ impl TableauExecutor {
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
         use crate::core::reasoner::datatype_validation::RangeValue;
+        Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
         let existing = Self::collect_data_successors(tableau, node_id, &role_name, filler);
         let needed = (cardinality as usize).saturating_sub(existing.len());
@@ -2502,8 +2837,12 @@ impl TableauExecutor {
                 }
             }
 
+            // E28: same periodic memory-budget check as the object ≥-rule.
+            let mut memory_guard = Self::cardinality_loop_guard(tableau, cardinality);
+
             let mut seed = 0usize;
-            for _ in 0..needed {
+            for iteration in 0..needed {
+                Self::check_cardinality_loop_budget(&mut memory_guard, iteration)?;
                 let value = tableau
                     .datatype_validator
                     .generate_distinct_literal_for_range(filler, seed, &minted);
@@ -2541,9 +2880,12 @@ impl TableauExecutor {
             }
 
             let all: Vec<NodeId> = existing.iter().chain(created.iter()).copied().collect();
+            let mut pair_checks = 0usize;
             for i in 0..all.len() {
                 for j in (i + 1)..all.len() {
+                    Self::check_cardinality_loop_budget(&mut memory_guard, pair_checks)?;
                     tableau.add_inequality(all[i], all[j]);
+                    pair_checks += 1;
                 }
             }
 
@@ -2565,6 +2907,7 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
+        Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
 
         // Two successors carrying value-equal literals denote the same data value and
@@ -3238,6 +3581,7 @@ impl TableauExecutor {
             reflexive,
             functional,
             inverse_functional,
+            functional_data,
             inclusions,
             inverse_pairs,
             chains,
@@ -3475,6 +3819,31 @@ impl TableauExecutor {
             // inverse-functional P is functional on inv(P): merge the P-predecessors of a
             // shared target. We reuse the same machinery over the predecessor sets.
             if Self::merge_forced_equal_predecessors(tableau, p)? {
+                changed = true;
+            }
+        }
+
+        // ── 8b. Functional *data* properties: two distinct values on one node clash. ──
+        // `FunctionalDataProperty(P)` forces `P(x, v1) ∧ P(x, v2) ⇒ v1 = v2` in the
+        // literal value space. Data successors are value nodes and are never merged, so
+        // the enforcement is a *clash*: a node with two `P` successors whose literals
+        // differ (`DatatypeValidator::literal_values_equal`) makes the ontology
+        // inconsistent. Value-equal successors — a repeated assertion or a `hasValue`
+        // that restates an asserted value — do **not** clash.
+        //
+        // Sub-data-properties are covered by §7b: `Q ⊑ P` materialises the `P` edge
+        // onto the very same data successor, so `Q`-asserted values are counted under
+        // `P` here. Successors without a concrete literal (range witnesses minted by
+        // `∃P.D`) carry no value to compare and are skipped: incomplete, never unsound.
+        //
+        // Phase E gating as in §8: `multi_successor_roles` only ever *over*-approximates,
+        // so a role that never reached a second successor per node is skipped outright
+        // (the common case: one value per individual).
+        for p in functional_data {
+            if !tableau.multi_successor_roles.contains(p.as_str()) {
+                continue;
+            }
+            if Self::check_functional_data_property(tableau, p)? {
                 changed = true;
             }
         }
@@ -4116,6 +4485,63 @@ impl TableauExecutor {
         Ok(changed)
     }
 
+    /// Enforce `FunctionalDataProperty(role)`: register a datatype clash at every node
+    /// that has two data successors for `role` carrying *value-distinct* literals.
+    ///
+    /// Data successors are never merged (they denote literal values, not individuals),
+    /// so functionality over a data property is decided by clashing instead of by the
+    /// forced-equality merge used for object properties. Returns `Ok(true)` when at
+    /// least one clash was registered, so the caller re-enters the expansion loop and
+    /// clash detection / backtracking see it.
+    fn check_functional_data_property(tableau: &mut super::Tableau, role: &str) -> Result<bool> {
+        use crate::core::reasoner::datatype_validation::DatatypeValidator;
+
+        let mut changed = false;
+        let node_count = tableau.nodes.len();
+        for n in 0..node_count {
+            if tableau.nodes[n].status.clashed {
+                continue;
+            }
+            // (successor, literal) pairs of *concrete* values, collected first so the
+            // clash registration below can borrow the tableau mutably. Sorted by node id
+            // so the reported pair is deterministic.
+            let mut values: Vec<(NodeId, crate::ontology::Literal)> = Vec::new();
+            if let Some(succs) = tableau.nodes[n].role_successors.get(role) {
+                let mut successors: Vec<NodeId> = succs.iter().copied().collect();
+                successors.sort_unstable();
+                for s in successors {
+                    if let Some(lit) = tableau.nodes.get(s).and_then(Self::data_value_of) {
+                        values.push((s, lit.clone()));
+                    }
+                }
+            }
+            let mut node_clashed = false;
+            for i in 0..values.len() {
+                for j in (i + 1)..values.len() {
+                    if DatatypeValidator::literal_values_equal(&values[i].1, &values[j].1) {
+                        continue;
+                    }
+                    Self::add_datatype_clash(
+                        tableau,
+                        n,
+                        format!(
+                            "FunctionalDataProperty({role}) violated at node {n}: values \
+                             {} (data node {}) and {} (data node {}) are distinct",
+                            values[i].1, values[i].0, values[j].1, values[j].0
+                        ),
+                    );
+                    changed = true;
+                    node_clashed = true;
+                    break;
+                }
+                if node_clashed {
+                    break;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     /// Check whether the current tableau violates any DL clause that (a) has an empty head
     /// (a contradiction) and (b) contains at least one binary (role) atom. Such clauses are
     /// evaluated at the tableau level — against the edge set — because their body atoms
@@ -4164,6 +4590,153 @@ impl TableauExecutor {
             && tableau.nodes.iter().all(|node| node.status.fully_expanded)
     }
 
+    /// Whether `name` denotes `owl:Nothing` in either spelling the tableau
+    /// uses (the full IRI from `ClassExpression::Class`/seeding, the short
+    /// `owl:` form from the clause layer).
+    fn is_owl_nothing_name(name: &str) -> bool {
+        name == "owl:Nothing" || name == "http://www.w3.org/2002/07/owl#Nothing"
+    }
+
+    /// Whether `name` denotes `owl:Thing` in either spelling.
+    fn is_owl_thing_name(name: &str) -> bool {
+        name == "owl:Thing" || name == "http://www.w3.org/2002/07/owl#Thing"
+    }
+
+    /// Whether the node carries a bottom label: `owl:Nothing`, `¬owl:Thing`
+    /// or a complex expression denoting bottom.
+    fn node_has_bottom_label(node: &super::node::TableauNode) -> bool {
+        node.concepts.iter().any(|c| match c {
+            ConceptLabel::Atomic(name) => Self::is_owl_nothing_name(name),
+            ConceptLabel::NegatedAtomic(name) => Self::is_owl_thing_name(name),
+            ConceptLabel::Complex(expr) => Self::is_bottom_concept(expr),
+            _ => false,
+        })
+    }
+
+    /// The **single** definition of "this node's label set is contradictory"
+    /// for the concept clash: a named class and its complement in any of the
+    /// renderings the tableau mixes — `Atomic`/`NegatedAtomic`,
+    /// `Complex(Class)`/`Complex(ObjectComplementOf(Class))`, and a cross pair
+    /// such as `Atomic(C)` with `Complex(¬C)` — plus a structural
+    /// `Complex(C)`/`Complex(¬C)` pair for non-named expressions.
+    ///
+    /// Returns `(concept, explanation)` for the offending pair. Shared by
+    /// [`Self::detect_clashes`] (dirty-node sweep) and
+    /// [`Self::record_merged_node_clash`] (E34 post-merge re-scan) so the two
+    /// paths cannot disagree about what a clash is.
+    ///
+    /// Cost: `O(|labels|)` for the named-class half (two string sets) plus
+    /// `O(c²)` only over the non-named `Complex` labels `c`.
+    fn node_concept_clash(node: &super::node::TableauNode) -> Option<(String, String)> {
+        let mut positive: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut negative: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut complex: Vec<&ClassExpression> = Vec::new();
+        for label in &node.concepts {
+            match label {
+                ConceptLabel::Atomic(name) => {
+                    positive.insert(name.as_str());
+                }
+                ConceptLabel::NegatedAtomic(name) => {
+                    negative.insert(name.as_str());
+                }
+                ConceptLabel::Complex(expr) => match expr.as_ref() {
+                    ClassExpression::Class(class) => {
+                        positive.insert(class.iri.as_str());
+                    }
+                    ClassExpression::ObjectComplementOf(inner) => match inner.as_ref() {
+                        ClassExpression::Class(class) => {
+                            negative.insert(class.iri.as_str());
+                        }
+                        _ => complex.push(expr),
+                    },
+                    _ => complex.push(expr),
+                },
+                _ => {}
+            }
+        }
+        if let Some(base) = positive.intersection(&negative).min() {
+            let base = (*base).to_string();
+            return Some((
+                format!("{base} and ¬{base}"),
+                format!("Node {} has both {base} and ¬{base}", node.id),
+            ));
+        }
+        for (index, left) in complex.iter().enumerate() {
+            for right in &complex[index + 1..] {
+                let is_complement = match (left, right) {
+                    (ClassExpression::ObjectComplementOf(inner), other)
+                    | (other, ClassExpression::ObjectComplementOf(inner)) => **inner == **other,
+                    _ => false,
+                };
+                if is_complement {
+                    return Some((
+                        "C and ¬C".to_string(),
+                        format!("Node {} has a concept and its complement", node.id),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// E34: re-scan the **final** label set of a merge survivor for the two
+    /// contradictions a label copy can create: complementary concepts (mixed
+    /// primitive renderings included) and `owl:Nothing`/`¬owl:Thing` on a
+    /// non-`Root` node.
+    ///
+    /// `detect_clashes` runs on the next loop iteration, but only for dirty
+    /// nodes and only over the shapes its per-node checks enumerate. A merge
+    /// can combine `Atomic(C)` with `Complex(¬C)` — the survivor is dirty but
+    /// `has_concept_clash` sees only atomic pairs and the complex pass sees
+    /// only complex pairs — so the merge itself must raise the clash.
+    ///
+    /// Raised through the ordinary [`ClashDetector`] so backtracking and
+    /// explanations treat it exactly like a clash found by `detect_clashes`.
+    /// Idempotent: if the survivor already has a recorded clash (an earlier
+    /// sweep or this merge) nothing is added, and `detect_clashes` skips nodes
+    /// that already carry one, so the pair is not reported twice.
+    ///
+    /// Cost: one label-set scan per merge (`O(|labels|)` plus `O(c²)` over
+    /// non-named complex labels), **not** per node per loop iteration; merges
+    /// themselves are O(1) per forced-equality/`≤n` collapse.
+    fn record_merged_node_clash(
+        tableau: &mut super::Tableau,
+        survivor: NodeId,
+        merged_away: NodeId,
+    ) {
+        let Some(node) = tableau.nodes.get(survivor) else {
+            return;
+        };
+        if node.node_type == NodeType::Root {
+            return;
+        }
+        if !tableau.clash_detector.clashes_for_node(survivor).is_empty() {
+            return;
+        }
+        let clash = if Self::node_has_bottom_label(node) {
+            Some((
+                "owl:Nothing".to_string(),
+                format!("Node {survivor} is subsumed by owl:Nothing"),
+            ))
+        } else {
+            Self::node_concept_clash(node)
+        };
+        let Some((concept, explanation)) = clash else {
+            return;
+        };
+        log::warn!("E34 post-merge clash at node {survivor} (merged {merged_away}): {explanation}");
+        tableau.clash_detector.add_clash(Clash {
+            clash_type: ClashType::Concept {
+                concept,
+                node: survivor,
+            },
+            nodes: vec![survivor],
+            dependencies: Arc::new(DependencySet::new()),
+            explanation: format!("merge of node {merged_away} into {survivor}: {explanation}"),
+        });
+        tableau.statistics.increment_clashes();
+    }
+
     /// Detect clashes in the tableau
     /// This is an expensive operation and should only be called at initialization
     /// or when specifically needed (not after every rule application)
@@ -4197,20 +4770,34 @@ impl TableauExecutor {
                 continue; // Skip root – TBox encoding artifacts would produce false positives
             }
 
-            // Check for concept clashes (C and ¬C)
-            if node.has_concept_clash() {
+            // E34: a merge (or an earlier pass) may already have recorded a
+            // clash for this node. The branch is already closed; re-reporting
+            // the same pair would only inflate the detector and statistics.
+            if !tableau.clash_detector.clashes_for_node(i).is_empty() {
+                continue;
+            }
+
+            // E34: one shared definition of the concept clash, used here and in
+            // the post-merge re-scan (`record_merged_node_clash`). It covers
+            // atomic/negated pairs, `Complex(Class)` complements and the mixed
+            // atomic/complex renderings (`has_concept_clash` missed the last).
+            if let Some((concept, explanation)) = Self::node_concept_clash(node) {
                 let clash = Clash {
-                    clash_type: ClashType::Concept {
-                        concept: "unknown".to_string(),
-                        node: i,
-                    },
+                    clash_type: ClashType::Concept { concept, node: i },
                     nodes: vec![i],
                     dependencies: Arc::new(DependencySet::new()),
-                    explanation: "Complementary concepts found".to_string(),
+                    explanation,
                 };
                 tableau.clash_detector.add_clash(clash);
                 tableau.statistics.increment_clashes();
             }
+
+            // Bottom clash: `⊥` denotes the empty set, so *any* non-Root node
+            // labelled owl:Nothing (or ¬owl:Thing) is a clash. E20/E26: the
+            // widened named-unfold gate can chase a chain to `⊥` on a
+            // `Generated` existential witness, which is exactly as impossible
+            // as on a nominal. Root stays exempt (§12.3.3 / R8).
+            let has_bottom = Self::node_has_bottom_label(node);
 
             // Nominal clashes: a node labelled `{a}` that is also required to be in
             // owl:Nothing (bottom), or that is required to be in `¬{a}`, is a clash.
@@ -4223,16 +4810,24 @@ impl TableauExecutor {
                     _ => None,
                 })
                 .collect();
+            if has_bottom && nominal_names.is_empty() {
+                let clash = Clash {
+                    clash_type: ClashType::Concept {
+                        concept: "owl:Nothing".to_string(),
+                        node: i,
+                    },
+                    nodes: vec![i],
+                    dependencies: Arc::new(DependencySet::new()),
+                    explanation: format!(
+                        "Node {i} is a Generated/Individual node subsumed by owl:Nothing"
+                    ),
+                };
+                tableau.clash_detector.add_clash(clash);
+                tableau.statistics.increment_clashes();
+                log::warn!("Bottom clash at node {i}: node is subsumed by owl:Nothing");
+            }
             if !nominal_names.is_empty() {
                 // 1) Bottom on a nominal node: `{a}` and owl:Nothing / ¬owl:Thing.
-                let has_bottom = node.concepts.iter().any(|c| match c {
-                    ConceptLabel::Atomic(name) => name == "http://www.w3.org/2002/07/owl#Nothing",
-                    ConceptLabel::NegatedAtomic(name) => {
-                        name == "http://www.w3.org/2002/07/owl#Thing"
-                    }
-                    ConceptLabel::Complex(expr) => Self::is_bottom_concept(expr),
-                    _ => false,
-                });
                 if has_bottom {
                     let clash = Clash {
                         clash_type: ClashType::Nominal {
@@ -4291,48 +4886,6 @@ impl TableauExecutor {
                         "Nominal clash at node {i}: nominal {:?} and its complement",
                         nominal_names[0]
                     );
-                }
-            }
-
-            // Check for Complex concept clashes (C and ObjectComplementOf(C))
-            let complex_concepts: Vec<&ClassExpression> = node
-                .concepts
-                .iter()
-                .filter_map(|concept| {
-                    if let super::node::ConceptLabel::Complex(class_expr) = concept {
-                        Some(&**class_expr)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for idx1 in 0..complex_concepts.len() {
-                for idx2 in (idx1 + 1)..complex_concepts.len() {
-                    let expr1 = complex_concepts[idx1];
-                    let expr2 = complex_concepts[idx2];
-
-                    // Check if one is ObjectComplementOf the other
-                    let is_complement = match (expr1, expr2) {
-                        (ClassExpression::ObjectComplementOf(inner), other)
-                        | (other, ClassExpression::ObjectComplementOf(inner)) => **inner == *other,
-                        _ => false,
-                    };
-
-                    if is_complement {
-                        let clash = Clash {
-                            clash_type: ClashType::Concept {
-                                concept: "C and ¬C".to_string(),
-                                node: i,
-                            },
-                            nodes: vec![i],
-                            dependencies: Arc::new(DependencySet::new()),
-                            explanation: format!("Node {i} has a concept and its complement"),
-                        };
-                        tableau.clash_detector.add_clash(clash);
-                        tableau.statistics.increment_clashes();
-                        log::warn!("Complement clash detected at node {i}: C and ¬C");
-                    }
                 }
             }
 
@@ -4533,6 +5086,7 @@ mod phase_e_tests {
 
         // Clause: B(x) ← A(x) — violated as soon as A is present without B.
         let clause = DLClause {
+            existential_head_vars: Vec::new(),
             head: vec![DLAtom::concept_assertion("http://ex.org/B", "x")],
             body: vec![DLAtom::concept_assertion("http://ex.org/A", "x")],
             variables: HashSet::from(["x".to_string()]),
@@ -4571,5 +5125,127 @@ mod phase_e_tests {
             tableau.clash_detector.has_clashes(),
             "a label change must re-check the node and detect the violation"
         );
+    }
+}
+
+#[cfg(test)]
+mod e34_merge_clash_tests {
+    use super::*;
+    use crate::core::tableau::node::TableauNode;
+
+    fn named(iri: &str) -> ClassExpression {
+        ClassExpression::Class(Class::new(IRI::new(iri)))
+    }
+
+    fn node_with(labels: Vec<ConceptLabel>) -> TableauNode {
+        let mut node = TableauNode::new(0, NodeType::Nominal);
+        for label in labels {
+            node.add_concept(label);
+        }
+        node
+    }
+
+    /// The shared predicate must see the same contradiction through every
+    /// primitive renderings the tableau mixes: plain atomic/negated, the
+    /// complex class/complement pair, and **mixed** atomic-vs-complex, which
+    /// the old `has_concept_clash` + complex-only pair loop each missed on
+    /// their own.
+    #[test]
+    fn concept_clash_covers_mixed_renderings() {
+        let c = "http://ex.org/C".to_string();
+        let d = "http://ex.org/D".to_string();
+        let complex_not_c = ConceptLabel::Complex(Box::new(ClassExpression::ObjectComplementOf(
+            Box::new(named(&c)),
+        )));
+
+        let cases = [
+            (
+                "atomic / negated atomic",
+                vec![
+                    ConceptLabel::Atomic(c.clone()),
+                    ConceptLabel::NegatedAtomic(c.clone()),
+                ],
+                true,
+            ),
+            (
+                "complex class / complex complement",
+                vec![
+                    ConceptLabel::Complex(Box::new(named(&c))),
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectComplementOf(Box::new(
+                        named(&c),
+                    )))),
+                ],
+                true,
+            ),
+            (
+                "atomic class / complex complement",
+                vec![ConceptLabel::Atomic(c.clone()), complex_not_c.clone()],
+                true,
+            ),
+            (
+                "complex class / negated atomic",
+                vec![
+                    ConceptLabel::Complex(Box::new(named(&c))),
+                    ConceptLabel::NegatedAtomic(c.clone()),
+                ],
+                true,
+            ),
+            (
+                "same polarity is not a clash",
+                vec![
+                    ConceptLabel::Atomic(c.clone()),
+                    ConceptLabel::Complex(Box::new(named(&c))),
+                ],
+                false,
+            ),
+            (
+                "different classes are not a clash",
+                vec![
+                    ConceptLabel::Complex(Box::new(named(&c))),
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectComplementOf(Box::new(
+                        named(&d),
+                    )))),
+                ],
+                false,
+            ),
+        ];
+
+        for (label, labels, expect) in cases {
+            let node = node_with(labels);
+            assert_eq!(
+                TableauExecutor::node_concept_clash(&node).is_some(),
+                expect,
+                "{label}"
+            );
+        }
+    }
+
+    /// `owl:Nothing` (and `¬owl:Thing`) is a clash in both spellings; a
+    /// complement of an unrelated class or a positive named class is not.
+    #[test]
+    fn bottom_label_detection_covers_both_spellings() {
+        for label in [
+            ConceptLabel::Atomic("owl:Nothing".to_string()),
+            ConceptLabel::Atomic("http://www.w3.org/2002/07/owl#Nothing".to_string()),
+            ConceptLabel::NegatedAtomic("owl:Thing".to_string()),
+            ConceptLabel::NegatedAtomic("http://www.w3.org/2002/07/owl#Thing".to_string()),
+            ConceptLabel::Complex(Box::new(named("http://www.w3.org/2002/07/owl#Nothing"))),
+        ] {
+            let node = node_with(vec![label.clone()]);
+            assert!(
+                TableauExecutor::node_has_bottom_label(&node),
+                "expected bottom for {label:?}"
+            );
+        }
+        for label in [
+            ConceptLabel::Atomic("http://ex.org/C".to_string()),
+            ConceptLabel::NegatedAtomic("http://ex.org/C".to_string()),
+        ] {
+            let node = node_with(vec![label.clone()]);
+            assert!(
+                !TableauExecutor::node_has_bottom_label(&node),
+                "not bottom for {label:?}"
+            );
+        }
     }
 }

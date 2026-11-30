@@ -4,6 +4,13 @@
 //! and the existing tableau-based reasoning infrastructure. It translates
 //! ontology structures into hypertableau format and provides a unified
 //! interface through the `TableauRunner` trait.
+//!
+//! **Deprecated infrastructure (M4, 2026-11-29):** this adapter drives the
+//! prototype `src/core/hypergraph/` completion loop, not the supported
+//! `src/core/tableau/hyper/` engine, and is never selected for reasoning
+//! (see [`crate::core::reasoner::TableauFactory`]). It is retained so the
+//! prototype keeps compiling; removal is deferred.
+#![allow(deprecated)]
 
 use crate::{
     Result,

@@ -355,6 +355,7 @@ mod tests {
 
     fn make_clause(body: Vec<DLAtom>, head: Vec<DLAtom>) -> DLClause {
         DLClause {
+            existential_head_vars: Vec::new(),
             body,
             head,
             id: "test".to_string(),

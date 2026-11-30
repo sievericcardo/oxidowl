@@ -79,6 +79,10 @@ pub struct ClassificationCounters {
     pub tableau_checks: usize,
     /// Of the above, how many actually invoked a full tableau.
     pub real_tableau_checks: usize,
+    /// Probes whose per-probe budget was exhausted (`Unknown`), as opposed to
+    /// the 512-check/250 ms caps silently skipping them. Must be `0` in every
+    /// differential run (`docs/HYPERTABLEAU.md` §14.5.4).
+    pub real_tableau_budget_exhausted: usize,
 }
 
 impl ClassificationResult {

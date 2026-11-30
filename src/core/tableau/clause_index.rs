@@ -367,6 +367,7 @@ mod tests {
 
     fn create_test_clause(id: &str, body_preds: Vec<&str>, head_preds: Vec<&str>) -> DLClause {
         DLClause {
+            existential_head_vars: Vec::new(),
             id: id.to_string(),
             body: body_preds
                 .iter()
@@ -579,6 +580,7 @@ mod tests {
         let mut clause_set = create_test_clause_set();
         // A body-less clause (always applies to every node).
         clause_set.deterministic_clauses.push(DLClause {
+            existential_head_vars: Vec::new(),
             id: "c5".to_string(),
             body: vec![],
             head: vec![create_test_atom("H", vec!["x"])],

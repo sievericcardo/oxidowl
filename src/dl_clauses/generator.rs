@@ -76,29 +76,31 @@ impl DLClauseGenerator {
             }
 
             for clause in clauses {
-                if clause.is_fact() {
+                if clause.is_disjunctive() {
+                    disjunctive_clauses.push(clause);
+                } else if clause.is_fact() {
                     // Convert single-head facts to ABox facts
                     if !clause.head.is_empty() {
                         abox_facts.extend(clause.head);
                     }
-                } else if clause.is_disjunctive() {
-                    disjunctive_clauses.push(clause);
                 } else {
                     deterministic_clauses.push(clause);
                 }
             }
         }
 
-        // Apply advanced optimizations
-        debug!(
-            "Applying absorption optimization to {} deterministic clauses",
-            deterministic_clauses.len()
-        );
-        self.apply_absorption(&mut deterministic_clauses);
-        debug!(
-            "After absorption: {} deterministic clauses",
-            deterministic_clauses.len()
-        );
+        // NOTE (E32 review B-MAJOR-2): `apply_absorption` used to merge two
+        // single-head forward clauses with the same body (`C ⊑ D`, `C ⊑ E`)
+        // into one clause with two *head-position* atoms. That representation is
+        // a disjunctive DL head, not the conjunction the merge intended, so
+        // every consumer had to guess: the hyper engine branched over the two
+        // consequences (dropping one), while the traditional checker read the
+        // complement display convention as an absence constraint. Besides being
+        // unsound, the pairing made the hyper verdict depend on clause *order*
+        // and parity — `(A₁⊔B₁) ⊓ … ⊓ (Aₙ⊔Bₙ) ⊑ owl:Nothing` with every `Aᵢ`
+        // asserted came out `Satisfiable` for odd n. The merge is therefore not
+        // performed: forward consequences stay one unit clause each, which both
+        // engines already decide exactly.
 
         // Apply structural transformation optimizations
         self.apply_structural_transformations(&mut deterministic_clauses);
@@ -126,54 +128,6 @@ impl DLClauseGenerator {
             prefixes: self.prefixes.clone(),
             statistics,
         })
-    }
-
-    /// Apply absorption optimization
-    /// Absorption tries to merge clauses to reduce their number and improve efficiency
-    fn apply_absorption(&self, clauses: &mut Vec<DLClause>) {
-        // Absorption rule: C ⊑ D and C ⊑ E becomes C ⊑ D ⊓ E
-        let mut i = 0;
-        while i < clauses.len() {
-            let mut j = i + 1;
-            while j < clauses.len() {
-                if self.can_absorb(&clauses[i], &clauses[j])
-                    && let Some(absorbed) = self.absorb_clauses(&clauses[i], &clauses[j])
-                {
-                    clauses[i] = absorbed;
-                    clauses.remove(j);
-                    continue;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-    }
-
-    /// Check if two clauses can be absorbed
-    fn can_absorb(&self, clause1: &DLClause, clause2: &DLClause) -> bool {
-        // Can absorb if both have single positive body atom and same body
-        clause1.body.len() == 1
-            && clause2.body.len() == 1
-            && clause1.body[0] == clause2.body[0]
-            && clause1.head.len() == 1
-            && clause2.head.len() == 1
-    }
-
-    /// Absorb two clauses into one
-    fn absorb_clauses(&self, clause1: &DLClause, clause2: &DLClause) -> Option<DLClause> {
-        if !self.can_absorb(clause1, clause2) {
-            return None;
-        }
-
-        // Create new clause with combined head
-        let mut combined_head = clause1.head.clone();
-        combined_head.extend(clause2.head.clone());
-
-        Some(DLClause::new(
-            combined_head,
-            clause1.body.clone(),
-            format!("absorbed_{}", clause1.id),
-        ))
     }
 
     /// Apply structural transformation optimizations

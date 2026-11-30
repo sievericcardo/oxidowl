@@ -1864,6 +1864,86 @@ impl TableauOWLReasoner {
         *cache = Some(phc);
         Ok(())
     }
+
+    /// Consistency gate for query answering on the OWL API surface.
+    ///
+    /// HermiT parity: an inconsistent ontology makes `getInstances` /
+    /// `getTypes` fail (`InconsistentOntologyException`), because every axiom
+    /// is entailed and a concrete answer would be vacuous. The answer is
+    /// memoised by the core reasoner, and the lock is released before the
+    /// caller continues (the reasoner mutex is not re-entrant).
+    fn ensure_consistent_for_query(&self) -> Result<()> {
+        let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+            message: format!("Lock poisoned: {e}"),
+        })?;
+        reasoner.ensure_consistent_for_query()
+    }
+
+    /// [`OWLReasoner::get_types`] **without** the consistency gate, for internal
+    /// callers that must keep answering on an inconsistent ontology — notably the
+    /// disjoint-type candidate filter of `get_different_individuals`, which
+    /// already refuses to fabricate differences there.
+    fn get_types_unchecked(
+        &self,
+        individual: &Individual,
+        direct: bool,
+    ) -> Result<NodeSet<ClassExpression>> {
+        self.ensure_classified()?;
+        let cache = self
+            .cached_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = cache.as_ref().unwrap();
+
+        let mut result: HashSet<Node<ClassExpression>> = HashSet::new();
+        if let Some(types) = cache.type_map.get(individual) {
+            let mut all_types = types.clone();
+            if direct {
+                // Direct types: keep a type `t` only if the individual is not an
+                // instance of any *proper subclass* of `t`. Equivalently, remove
+                // `t` when another type `other` in the set is a strict subclass
+                // of `t` (in the transitive subclass closure).
+                let to_remove: HashSet<_> = all_types
+                    .iter()
+                    .filter(|t| {
+                        all_types.iter().any(|other| {
+                            other != *t && Self::collect_strict_subclasses(cache, t).contains(other)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                all_types.retain(|t| !to_remove.contains(t));
+            }
+            for t in all_types {
+                result.insert(Node::singleton(t));
+            }
+        }
+
+        // ── owl:Thing is a type of every individual (OWL API parity) ───────
+        // For `direct = false` it is always present; for `direct = true` it
+        // only survives when the individual has no more specific type (a
+        // singleton `owl:Thing` node is then the whole answer).
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
+        let has_thing = result.iter().any(|n| n.contains(&thing));
+        if direct {
+            let has_other = result
+                .iter()
+                .any(|n| n.get_entities().iter().any(|c| *c != thing));
+            if has_other {
+                // Drop the pure `owl:Thing` node; a node that also carries an
+                // equivalent of `owl:Thing` keeps its other members.
+                result.retain(|n| !(n.contains(&thing) && n.get_entities().len() == 1));
+            } else if !has_thing {
+                result.insert(Node::singleton(thing));
+            }
+        } else if !has_thing {
+            result.insert(Node::singleton(thing));
+        }
+
+        Ok(NodeSet::new(result))
+    }
 }
 
 impl OWLReasoner for TableauOWLReasoner {
@@ -2089,6 +2169,9 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_instances(&self, class: &ClassExpression, direct: bool) -> Result<NodeSet<Individual>> {
+        // HermiT parity: `InconsistentOntologyException` — an inconsistent ontology
+        // entails every axiom, so the instance set would be vacuous.
+        self.ensure_consistent_for_query()?;
         // ── owl:Thing / owl:Nothing fast paths (OWL API parity) ────────────
         // Every individual of the signature — named **and** anonymous,
         // including those that only occur in property assertions — is an
@@ -2208,61 +2291,10 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_types(&self, individual: &Individual, direct: bool) -> Result<NodeSet<ClassExpression>> {
-        self.ensure_classified()?;
-        let cache = self
-            .cached_hierarchy
-            .lock()
-            .map_err(|e| crate::Error::Internal {
-                message: format!("Lock poisoned: {e}"),
-            })?;
-        let cache = cache.as_ref().unwrap();
-
-        let mut result: HashSet<Node<ClassExpression>> = HashSet::new();
-        if let Some(types) = cache.type_map.get(individual) {
-            let mut all_types = types.clone();
-            if direct {
-                // Direct types: keep a type `t` only if the individual is not an
-                // instance of any *proper subclass* of `t`. Equivalently, remove
-                // `t` when another type `other` in the set is a strict subclass
-                // of `t` (in the transitive subclass closure).
-                let to_remove: HashSet<_> = all_types
-                    .iter()
-                    .filter(|t| {
-                        all_types.iter().any(|other| {
-                            other != *t && Self::collect_strict_subclasses(cache, t).contains(other)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                all_types.retain(|t| !to_remove.contains(t));
-            }
-            for t in all_types {
-                result.insert(Node::singleton(t));
-            }
-        }
-
-        // ── owl:Thing is a type of every individual (OWL API parity) ───────
-        // For `direct = false` it is always present; for `direct = true` it
-        // only survives when the individual has no more specific type (a
-        // singleton `owl:Thing` node is then the whole answer).
-        let thing = ClassExpression::Class(crate::ontology::Class::thing());
-        let has_thing = result.iter().any(|n| n.contains(&thing));
-        if direct {
-            let has_other = result
-                .iter()
-                .any(|n| n.get_entities().iter().any(|c| *c != thing));
-            if has_other {
-                // Drop the pure `owl:Thing` node; a node that also carries an
-                // equivalent of `owl:Thing` keeps its other members.
-                result.retain(|n| !(n.contains(&thing) && n.get_entities().len() == 1));
-            } else if !has_thing {
-                result.insert(Node::singleton(thing));
-            }
-        } else if !has_thing {
-            result.insert(Node::singleton(thing));
-        }
-
-        Ok(NodeSet::new(result))
+        // HermiT parity: `InconsistentOntologyException` — an inconsistent ontology
+        // entails every axiom, so a type answer would be vacuous.
+        self.ensure_consistent_for_query()?;
+        self.get_types_unchecked(individual, direct)
     }
 
     fn get_same_individuals(&self, individual: &Individual) -> Result<Node<Individual>> {
@@ -2357,7 +2389,9 @@ impl OWLReasoner for TableauOWLReasoner {
         }
 
         // Most-specific realised types of the queried individual.
-        let my_types = self.get_types(individual, true)?.get_flattened();
+        // `get_types_unchecked`: this filter must keep working on an inconsistent
+        // ontology (it never *fabricates* a difference from unsatisfiable types).
+        let my_types = self.get_types_unchecked(individual, true)?.get_flattened();
         // Unsatisfiable classes can never be realised types of a consistent
         // ontology's individual; treating them as "disjoint with everything"
         // would fabricate differences on an inconsistent ontology.
@@ -2389,7 +2423,7 @@ impl OWLReasoner for TableauOWLReasoner {
             let mut memo: HashMap<(ClassExpression, ClassExpression), bool> = HashMap::new();
             let mut checks = 0usize;
             'candidates: for other in &candidates {
-                let its_types = viable(self.get_types(other, true)?.get_flattened());
+                let its_types = viable(self.get_types_unchecked(other, true)?.get_flattened());
                 for mine in &my_types {
                     for theirs in &its_types {
                         if mine == theirs {

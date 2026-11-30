@@ -7,7 +7,9 @@
 //! tableau executor (`executor.rs`).
 
 use crate::ontology::datatypes::DatatypeManager;
-use crate::ontology::{DataRange, FacetRestriction, IRI, Literal, OWL2Datatype, Ontology};
+use crate::ontology::{
+    DataRange, DatatypeCategory, FacetRestriction, IRI, Literal, OWL2Datatype, Ontology,
+};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -1292,10 +1294,13 @@ impl DatatypeValidator {
     /// Datatype value equality: two literals denote the same value iff their lexical
     /// forms map to the same value-space element under their datatypes.
     ///
-    /// `"5"^^xsd:int` equals `"5"^^xsd:integer` (numeric value equality) but
-    /// `"05"^^xsd:int` also equals `"5"^^xsd:int` — numeric lexical forms are
-    /// canonicalised through their numeric value. String literals compare by lexical
-    /// form (plus language tag).
+    /// `"5"^^xsd:int` equals `"5"^^xsd:integer` (numeric value equality) and
+    /// `"05"^^xsd:int` also equals `"5"^^xsd:int` — same-datatype numerics are
+    /// compared through their numeric value, same-datatype booleans through the
+    /// normalised value space (`true`/`1`, `false`/`0`). String literals
+    /// compare by lexical form (plus language tag); date/time literals also
+    /// compare lexically for now (timezone canonicalisation is deliberately
+    /// not yet implemented).
     #[must_use]
     pub fn literal_values_equal(a: &Literal, b: &Literal) -> bool {
         if a.language.is_some() || b.language.is_some() {
@@ -1304,14 +1309,45 @@ impl DatatypeValidator {
         match (&a.datatype, &b.datatype) {
             (Some(da), Some(db)) => {
                 if da == db {
-                    return a.value == b.value;
+                    // Same datatype: compare in the datatype's value space.
+                    let Some(dt) = OWL2Datatype::from_iri(&IRI::new(da.as_str())) else {
+                        // Non-built-in datatype: lexical is all we can do.
+                        return a.value == b.value;
+                    };
+                    return match dt.category() {
+                        DatatypeCategory::Numeric => {
+                            match (a.value.parse::<f64>(), b.value.parse::<f64>()) {
+                                (Ok(x), Ok(y)) => x.partial_cmp(&y) == Some(Ordering::Equal),
+                                // Unparsable numeric spelling (fallback):
+                                // compare lexically rather than diverge.
+                                _ => a.value == b.value,
+                            }
+                        }
+                        DatatypeCategory::Boolean => {
+                            fn normalised(v: &str) -> Option<bool> {
+                                match v {
+                                    "true" | "1" => Some(true),
+                                    "false" | "0" => Some(false),
+                                    _ => None,
+                                }
+                            }
+                            match (normalised(&a.value), normalised(&b.value)) {
+                                (Some(x), Some(y)) => x == y,
+                                // Ill-formed boolean (fallback): lexical.
+                                _ => a.value == b.value,
+                            }
+                        }
+                        // Date/time (lexical for now — see the doc above),
+                        // strings and everything else: lexical comparison.
+                        _ => a.value == b.value,
+                    };
                 }
                 let ia = IRI::new(da.as_str());
                 let ib = IRI::new(db.as_str());
                 if Self::datatypes_compatible(&ia, &ib)
                     && let (Ok(x), Ok(y)) = (a.value.parse::<f64>(), b.value.parse::<f64>())
                 {
-                    return x.partial_cmp(&y) == Some(std::cmp::Ordering::Equal);
+                    return x.partial_cmp(&y) == Some(Ordering::Equal);
                 }
                 false
             }
@@ -1600,5 +1636,51 @@ mod tests {
             &int_iri,
             &decimal_iri
         ));
+    }
+
+    /// Same-datatype numerics compare in the *value* space:
+    /// `"05"^^xsd:int` and `"5"^^xsd:int` denote one value.
+    #[test]
+    fn literal_values_equal_same_datatype_numeric_uses_value_space() {
+        let xsd_int = IRI::new("http://www.w3.org/2001/XMLSchema#int");
+        let a = Literal::with_datatype("05".to_string(), xsd_int.clone());
+        let b = Literal::with_datatype("5".to_string(), xsd_int);
+        assert!(
+            DatatypeValidator::literal_values_equal(&a, &b),
+            "\"05\"^^xsd:int must equal \"5\"^^xsd:int in the value space"
+        );
+
+        let c = Literal::with_datatype(
+            "6".to_string(),
+            IRI::new("http://www.w3.org/2001/XMLSchema#int"),
+        );
+        assert!(
+            !DatatypeValidator::literal_values_equal(&b, &c),
+            "\"5\"^^xsd:int must not equal \"6\"^^xsd:int"
+        );
+    }
+
+    /// Same-datatype booleans normalise `true`/`1` and `false`/`0`.
+    #[test]
+    fn literal_values_equal_boolean_normalises_true_and_one() {
+        let xsd_bool = IRI::new("http://www.w3.org/2001/XMLSchema#boolean");
+        let one = Literal::with_datatype("1".to_string(), xsd_bool.clone());
+        let true_lit = Literal::with_datatype("true".to_string(), xsd_bool.clone());
+        let zero = Literal::with_datatype("0".to_string(), xsd_bool.clone());
+        let false_lit = Literal::with_datatype("false".to_string(), xsd_bool);
+
+        assert!(DatatypeValidator::literal_values_equal(&one, &true_lit));
+        assert!(DatatypeValidator::literal_values_equal(&zero, &false_lit));
+        assert!(!DatatypeValidator::literal_values_equal(&one, &false_lit));
+    }
+
+    /// Strings (and other non-numeric/non-boolean datatypes) stay lexical.
+    #[test]
+    fn literal_values_equal_strings_compare_lexically() {
+        let xsd_string = IRI::new("http://www.w3.org/2001/XMLSchema#string");
+        let x = Literal::with_datatype("x".to_string(), xsd_string.clone());
+        let y = Literal::with_datatype("y".to_string(), xsd_string);
+        assert!(!DatatypeValidator::literal_values_equal(&x, &y));
+        assert!(DatatypeValidator::literal_values_equal(&x, &x));
     }
 }
