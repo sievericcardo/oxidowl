@@ -5,13 +5,33 @@
 //! instance/type/property queries read the same shape for the traditional
 //! and the hypertableau engine (query integration itself is M3).
 
+use super::seeding::RoleDisplay;
 use crate::core::reasoner::tableau::TableauSnapshot;
 use crate::core::tableau::Tableau;
 
 /// Snapshot of the final tableau state (labels, edges, data values,
 /// nominal→node map).
+#[cfg(test)]
 pub(crate) fn snapshot(tableau: &Tableau) -> TableauSnapshot {
     TableauSnapshot::from_tableau(tableau)
+}
+
+/// Snapshot with clause-local role predicates reverse-mapped to the canonical
+/// `ObjectPropertyExpression` / `DataPropertyExpression` `Display` forms the
+/// query readers use (`IRI`, `inv(IRI)`).
+///
+/// The hyper engine runs over clause predicates (`R`, `ns0:R`, …) and
+/// normalises the seeded tableau edges to that form; publishing them raw would
+/// make every property-value / instance query miss (`closure.contains(role)`).
+pub(crate) fn snapshot_with_roles(tableau: &Tableau, roles: &RoleDisplay) -> TableauSnapshot {
+    let mut snapshot = TableauSnapshot::from_tableau(tableau);
+    for (_, _, role) in &mut snapshot.edges {
+        *role = roles.display(role);
+    }
+    for (_, role, _) in &mut snapshot.data_edges {
+        *role = roles.display(role);
+    }
+    snapshot
 }
 
 #[cfg(test)]

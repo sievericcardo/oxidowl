@@ -109,6 +109,11 @@ pub(crate) fn apply_head(
             .iter()
             .map(|(var, term)| format!("{var}={}", term.repr()))
             .collect();
+        // E25 §13.9.3: collect the conflicting premises' provenance. Both body
+        // atoms of a `DisjointClasses` constraint are plain class facts, so the
+        // conflict set can name the culprit decision exactly.
+        let premise = matcher::binding_provenance(clause, binding, &engine.store);
+        engine.record_clash_conflict(&[premise.prov], premise.degraded);
         return Ok(HeadOutcome::Clash(format!(
             "constraint clause {} satisfied with {}",
             clause.id,
@@ -119,7 +124,6 @@ pub(crate) fn apply_head(
             }
         )));
     }
-
     // ── Existential head vars: fresh individuals (M1 fresh-only) ───────────
     let mut extended = binding.clone();
     for ev in &clause.existential_head_vars {
@@ -353,9 +357,12 @@ pub(crate) fn add_class(
             node = engine.store.rep(node);
         }
     }
-    let _ = engine
-        .store
-        .insert_class_trail(node, predicate, &mut engine.trail);
+    let _ = engine.store.insert_class_trail_prov(
+        node,
+        predicate,
+        engine.current_prov,
+        &mut engine.trail,
+    );
 
     // A top-level `⊔` label is queued for the *top-level* split pre-pass. Never
     // split here: this function runs inside clause-head application, where a
@@ -372,15 +379,20 @@ pub(crate) fn add_class(
 
     // Clash: bottom.
     if predicate == "owl:Nothing" || predicate == "http://www.w3.org/2002/07/owl#Nothing" {
+        engine.record_clash_conflict(&[engine.current_prov], false);
         return Ok(Some(format!("individual at node {node} is in owl:Nothing")));
     }
     // Clash: complementary labels C ∧ ¬C (string-level duality — the clause
     // layer renders complements with the `¬` prefix).
     if let Some(base) = predicate.strip_prefix('¬') {
         if engine.store.node_has_class(node, base) {
+            let other = engine.store.class_prov(node, base);
+            engine.record_clash_conflict(&[engine.current_prov, other], false);
             return Ok(Some(format!("node {node} carries both {base} and ¬{base}")));
         }
     } else if engine.store.node_has_class(node, &format!("¬{predicate}")) {
+        let other = engine.store.class_prov(node, &format!("¬{predicate}"));
+        engine.record_clash_conflict(&[engine.current_prov, other], false);
         return Ok(Some(format!(
             "node {node} carries both {predicate} and ¬{predicate}"
         )));
@@ -401,9 +413,13 @@ pub(crate) fn add_role(
     predicate: &str,
 ) -> Result<()> {
     let (from, to) = (engine.store.rep(from), engine.store.rep(to));
-    let _ = engine
-        .store
-        .insert_role_trail(from, to, predicate, &mut engine.trail);
+    let _ = engine.store.insert_role_trail_prov(
+        from,
+        to,
+        predicate,
+        engine.current_prov,
+        &mut engine.trail,
+    );
     let present = engine.tableau.nodes.get(from).is_some_and(|n| {
         n.role_successors
             .get(predicate)
@@ -437,9 +453,13 @@ pub(crate) fn add_data(
             "value {value} of data property {predicate} at node {node} is outside its declared range"
         )));
     }
-    let _ = engine
-        .store
-        .insert_data_trail(node, predicate, value.clone(), &mut engine.trail);
+    let _ = engine.store.insert_data_trail_prov(
+        node,
+        predicate,
+        value.clone(),
+        engine.current_prov,
+        &mut engine.trail,
+    );
 
     // Reuse an existing value-equal data successor if one exists.
     let successors: Vec<NodeId> = engine
@@ -590,7 +610,20 @@ pub(crate) fn merge_nodes(
     engine
         .tableau
         .merge_nodes_trail(survivor, away, &mut engine.trail)?;
-    engine.store.merge_trail(away, survivor, &mut engine.trail);
+    engine.store.merge_trail_with_decision(
+        away,
+        survivor,
+        // E25 §13.10: the merge decision is the **top open point** under which
+        // the merge fired (0 when no trail is active). A merge's applicability
+        // depends on the whole current path, so using the last activation's
+        // decision would under-approximate the cone.
+        engine
+            .branch_stack
+            .last()
+            .map(|point| point.id)
+            .unwrap_or(0),
+        &mut engine.trail,
+    );
     // E34: the tableau half's post-merge re-scan is the general clash check.
     let clash = engine
         .tableau

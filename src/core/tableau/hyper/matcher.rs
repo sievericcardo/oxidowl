@@ -347,6 +347,142 @@ fn bind_or_check(binding: &mut Binding, var: &str, term: Term) -> bool {
     }
 }
 
+/// E25 premise provenance of one activation (`docs/HYPERTABLEAU.md` §13.9.2).
+///
+/// `prov` is the maximum decision id over the store facts that grounded the
+/// body; `degraded` is the conservative fallback: any premise this helper
+/// cannot attribute (equality/`neq`, a structural pseudo-atom, a generated
+/// witness node, a cardinality) forces `conflict := top`, i.e. chronological
+/// backtracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PremiseProvenance {
+    pub prov: u32,
+    pub degraded: bool,
+}
+
+impl PremiseProvenance {
+    #[must_use]
+    pub fn seed() -> Self {
+        Self {
+            prov: 0,
+            degraded: false,
+        }
+    }
+
+    #[must_use]
+    pub fn top() -> Self {
+        Self {
+            prov: super::fact_store::PROVENANCE_TOP,
+            degraded: true,
+        }
+    }
+
+    fn with_fact(self, prov: u32) -> Self {
+        Self {
+            prov: self.prov.max(prov),
+            degraded: self.degraded || prov == super::fact_store::PROVENANCE_TOP,
+        }
+    }
+}
+
+/// Compute the provenance cone of the body facts matched by `binding`.
+///
+/// This is the `max(premises)` half of the §13.9.2 write rule. Plain unary
+/// class facts and binary role/data facts are attributed through the store's
+/// per-fact provenance (O(1) map lookups); everything else degrades. The helper
+/// never scans an index, so it adds O(body atoms) to an activation.
+#[must_use]
+pub fn binding_provenance(
+    clause: &DLClause,
+    binding: &Binding,
+    store: &GroundFactStore,
+) -> PremiseProvenance {
+    let mut result = PremiseProvenance::seed();
+    for atom in &clause.body {
+        if is_equality_atom(atom) {
+            // Equality/neq premises are union-find derived (§13.9.2 fallback).
+            return PremiseProvenance::top();
+        }
+        match atom.arguments.len() {
+            1 => {
+                let pred = atom.predicate.as_str();
+                if pred == "owl:Thing" || pred == "http://www.w3.org/2002/07/owl#Thing" {
+                    continue;
+                }
+                if is_structural_predicate(pred) {
+                    return PremiseProvenance::top();
+                }
+                let Some(term) = premise_term(&atom.arguments[0], binding, store) else {
+                    return PremiseProvenance::top();
+                };
+                match term {
+                    Term::Node(node) => {
+                        if !store.node_has_class(node, pred) {
+                            return PremiseProvenance::top();
+                        }
+                        if !store.has_individual(node) {
+                            // Generated witness label: blocking-sensitive.
+                            return PremiseProvenance::top();
+                        }
+                        result = result.with_fact(store.class_prov(node, pred));
+                    }
+                    // A literal in unary position is a data-range test.
+                    Term::Value(_) => return PremiseProvenance::top(),
+                }
+            }
+            2 => {
+                let Some(from) = premise_term(&atom.arguments[0], binding, store) else {
+                    return PremiseProvenance::top();
+                };
+                let Some(to) = premise_term(&atom.arguments[1], binding, store) else {
+                    return PremiseProvenance::top();
+                };
+                match (from, to) {
+                    (Term::Node(from), Term::Node(to)) => {
+                        if !store
+                            .role_tuples(&atom.predicate)
+                            .iter()
+                            .any(|&(f, t)| f == store.rep(from) && t == store.rep(to))
+                        {
+                            return PremiseProvenance::top();
+                        }
+                        if !store.has_individual(from) || !store.has_individual(to) {
+                            return PremiseProvenance::top();
+                        }
+                        result = result.with_fact(store.role_prov(from, to, &atom.predicate));
+                    }
+                    (Term::Node(node), Term::Value(value)) => {
+                        let present = store
+                            .data_tuples(&atom.predicate)
+                            .iter()
+                            .any(|(n, lit)| *n == store.rep(node) && value_matches(lit, &value));
+                        if !present {
+                            return PremiseProvenance::top();
+                        }
+                        if !store.has_individual(node) {
+                            return PremiseProvenance::top();
+                        }
+                        result = result.with_fact(store.data_prov(node, &atom.predicate, &value));
+                    }
+                    _ => return PremiseProvenance::top(),
+                }
+            }
+            _ => return PremiseProvenance::top(),
+        }
+    }
+    result
+}
+
+/// Resolve an atom argument to a concrete term (binding first, then ground
+/// constant), or `None` when it is unbound.
+fn premise_term(arg: &str, binding: &Binding, store: &GroundFactStore) -> Option<Term> {
+    if is_variable(arg) {
+        binding.get(arg).cloned()
+    } else {
+        resolve_term(arg, binding, store)
+    }
+}
+
 /// Whether `node` satisfies (possibly structural) predicate `pred`.
 ///
 /// Plain predicates consult the class index; `∃`/`∀`/intersection/nominal

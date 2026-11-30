@@ -43,7 +43,7 @@
 
 #![allow(dead_code)] // Phase A: wired by the engine in E24 Phase B.
 
-use super::fact_store::{GroundFactStore, StoreMergeUndo};
+use super::fact_store::{Fact, GroundFactStore, StoreMergeUndo};
 use crate::core::tableau::node::NodeId;
 use crate::core::tableau::{ConceptLabel, NodeStatus, Tableau};
 use crate::ontology::Literal;
@@ -291,6 +291,10 @@ pub(crate) enum TrailRecord {
 
     /// The round-robin bucket cursor moved. Scalar chain of old values.
     BucketCursorMoved { old: usize },
+
+    /// E25 §13.9.5: a **live** fact's provenance was raised (merge path).
+    /// Undo restores the recorded old `u32` by assignment.
+    ProvenanceUpdated { fact: Fact, old: u32 },
 }
 
 impl TrailRecord {
@@ -615,6 +619,10 @@ impl TrailRecord {
             TrailRecord::BucketCursorMoved { old } => {
                 *ctx.bucket_cursor = old;
             }
+
+            TrailRecord::ProvenanceUpdated { fact, old } => {
+                ctx.store.set_fact_prov_raw(&fact, old);
+            }
         }
     }
 }
@@ -764,6 +772,7 @@ impl Trail {
                 TrailRecord::PendingUnionQueued { .. } => "PendingUnionQueued",
                 TrailRecord::PendingUnionPopped { .. } => "PendingUnionPopped",
                 TrailRecord::BucketCursorMoved { .. } => "BucketCursorMoved",
+                TrailRecord::ProvenanceUpdated { .. } => "ProvenanceUpdated",
             })
             .collect()
     }

@@ -25,7 +25,10 @@ use crate::Result;
 use crate::core::tableau::node::RoleLabel;
 use crate::core::tableau::{ConceptLabel, NodeType, Tableau};
 use crate::dl_clauses::{DLClauseGenerator, DLClauseSet};
-use crate::ontology::{Axiom, DataRange, IRI, Ontology};
+use crate::ontology::{
+    Axiom, ClassExpression, DataPropertyExpression, DataRange, IRI, ObjectPropertyExpression,
+    Ontology,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,6 +58,15 @@ pub(crate) struct SeededState {
     pub class_iris: HashMap<String, IRI>,
     /// data-property predicates and range-predicate heads → declared ranges
     pub ranges: Vec<RangeDecl>,
+    /// Clause predicate (prefix/local short form) → canonical
+    /// `ObjectPropertyExpression` / `DataPropertyExpression` Display string.
+    ///
+    /// The clause layer mints every role functor with `iri_to_string`
+    /// (`R`, `ns0:R`, …) while the query readers compare edge labels against
+    /// the full-IRI `Display` form (`http://ex.org/R`, `inv(http://ex.org/R)`).
+    /// Seeding shortens the tableau's own edges to clause form; this map is the
+    /// reverse direction, applied when the model snapshot is extracted.
+    pub role_display: RoleDisplay,
     /// The full DL clause set of the ontology (the engine drives the
     /// deterministic clauses; the disjunctive list gates the M1 fragment).
     pub clause_set: DLClauseSet,
@@ -71,6 +83,175 @@ pub(crate) struct SeededState {
     /// from `owl:Nothing`. Complex classes and paths through non-named
     /// superclasses (GCIs such as `B1 ⊓ E ⊑ ⊥`) are never included.
     pub unsatisfiable_classes: std::collections::HashSet<String>,
+}
+
+/// Reverse map from clause-layer role predicates to the canonical role
+/// `Display` strings the reasoner's snapshot readers use.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RoleDisplay {
+    map: HashMap<String, String>,
+}
+
+impl RoleDisplay {
+    /// Register a named object property under every form a clause/tableau edge
+    /// can carry: short, full, and both inverse spellings. Calling this for an
+    /// inverse expression registers the underlying named property (its inverse
+    /// form is already covered).
+    fn insert_object(&mut self, expr: &ObjectPropertyExpression, generator: &DLClauseGenerator) {
+        match expr {
+            ObjectPropertyExpression::ObjectProperty(prop) => {
+                let short = generator.iri_to_string(&prop.iri);
+                let full = ObjectPropertyExpression::ObjectProperty(prop.clone()).to_string();
+                let inverse_short = format!("inv({short})");
+                let inverse_full =
+                    ObjectPropertyExpression::InverseObjectProperty(prop.clone()).to_string();
+                self.map.insert(short, full.clone());
+                self.map.insert(full.clone(), full);
+                self.map.insert(inverse_short, inverse_full.clone());
+                self.map.insert(inverse_full.clone(), inverse_full);
+            }
+            ObjectPropertyExpression::InverseObjectProperty(prop) => {
+                self.insert_object(
+                    &ObjectPropertyExpression::ObjectProperty(prop.clone()),
+                    generator,
+                );
+            }
+            ObjectPropertyExpression::PropertyChain(chain) => {
+                for link in chain {
+                    self.insert_object(link, generator);
+                }
+            }
+        }
+    }
+
+    /// Register a named data property under its short and full forms.
+    fn insert_data(&mut self, expr: &DataPropertyExpression, generator: &DLClauseGenerator) {
+        let DataPropertyExpression::DataProperty(prop) = expr;
+        let short = generator.iri_to_string(&prop.iri);
+        let full = DataPropertyExpression::DataProperty(prop.clone()).to_string();
+        self.map.insert(short, full.clone());
+        self.map.insert(full.clone(), full);
+    }
+
+    /// Record a fallback mapping for a role observed on a seeded tableau edge
+    /// whose property did not appear in the signature walk.
+    fn insert_edge_form(&mut self, short: String, full: String) {
+        self.map.entry(short).or_insert(full);
+    }
+
+    /// Resolve a clause/tableau role string back to its canonical Display form.
+    pub(crate) fn display(&self, role: &str) -> String {
+        self.map
+            .get(role)
+            .cloned()
+            .unwrap_or_else(|| role.to_string())
+    }
+}
+
+/// Recursively collect the role expressions nested inside a class expression.
+fn collect_class_expression_roles(
+    expr: &ClassExpression,
+    roles: &mut RoleDisplay,
+    generator: &DLClauseGenerator,
+) {
+    match expr {
+        ClassExpression::Class(_) | ClassExpression::ObjectOneOf(_) => {}
+        ClassExpression::ObjectIntersectionOf(operands)
+        | ClassExpression::ObjectUnionOf(operands) => {
+            for operand in operands {
+                collect_class_expression_roles(operand, roles, generator);
+            }
+        }
+        ClassExpression::ObjectComplementOf(operand) => {
+            collect_class_expression_roles(operand, roles, generator);
+        }
+        ClassExpression::ObjectSomeValuesFrom { property, filler }
+        | ClassExpression::ObjectAllValuesFrom { property, filler } => {
+            roles.insert_object(property, generator);
+            collect_class_expression_roles(filler, roles, generator);
+        }
+        ClassExpression::ObjectHasValue { property, .. }
+        | ClassExpression::ObjectHasSelf { property } => {
+            roles.insert_object(property, generator);
+        }
+        ClassExpression::ObjectMinCardinality {
+            property, filler, ..
+        }
+        | ClassExpression::ObjectMaxCardinality {
+            property, filler, ..
+        }
+        | ClassExpression::ObjectExactCardinality {
+            property, filler, ..
+        } => {
+            roles.insert_object(property, generator);
+            collect_class_expression_roles(filler, roles, generator);
+        }
+        ClassExpression::DataSomeValuesFrom { property, .. }
+        | ClassExpression::DataAllValuesFrom { property, .. }
+        | ClassExpression::DataHasValue { property, .. }
+        | ClassExpression::DataMinCardinality { property, .. }
+        | ClassExpression::DataMaxCardinality { property, .. }
+        | ClassExpression::DataExactCardinality { property, .. } => {
+            roles.insert_data(property, generator);
+        }
+    }
+}
+
+/// Collect every role expression carried by an axiom. Property axioms and
+/// assertions are covered by [`Ontology::signature`], but class expressions
+/// nest roles too (`A ⊑ ∃R.C`, `HasKey`) and the signature walk does not
+/// descend into them.
+fn collect_axiom_roles(axiom: &Axiom, roles: &mut RoleDisplay, generator: &DLClauseGenerator) {
+    match axiom {
+        Axiom::SubClassOf(ax) => {
+            collect_class_expression_roles(&ax.subclass, roles, generator);
+            collect_class_expression_roles(&ax.superclass, roles, generator);
+        }
+        Axiom::EquivalentClasses(ax) => {
+            for expr in &ax.classes {
+                collect_class_expression_roles(expr, roles, generator);
+            }
+        }
+        Axiom::DisjointClasses(ax) => {
+            for expr in &ax.classes {
+                collect_class_expression_roles(expr, roles, generator);
+            }
+        }
+        Axiom::DisjointUnion(ax) => {
+            collect_class_expression_roles(&ax.class, roles, generator);
+            for expr in &ax.disjoint_classes {
+                collect_class_expression_roles(expr, roles, generator);
+            }
+        }
+        Axiom::ClassAssertion(ax) => {
+            collect_class_expression_roles(&ax.class, roles, generator);
+        }
+        Axiom::ObjectPropertyDomain(ax) => {
+            roles.insert_object(&ax.property, generator);
+            collect_class_expression_roles(&ax.domain, roles, generator);
+        }
+        Axiom::ObjectPropertyRange(ax) => {
+            roles.insert_object(&ax.property, generator);
+            collect_class_expression_roles(&ax.range, roles, generator);
+        }
+        Axiom::DataPropertyDomain(ax) => {
+            roles.insert_data(&ax.property, generator);
+            collect_class_expression_roles(&ax.domain, roles, generator);
+        }
+        Axiom::DataPropertyRange(ax) => {
+            roles.insert_data(&ax.property, generator);
+        }
+        Axiom::HasKey(ax) => {
+            collect_class_expression_roles(&ax.class, roles, generator);
+            for property in &ax.object_properties {
+                roles.insert_object(property, generator);
+            }
+            for property in &ax.data_properties {
+                roles.insert_data(property, generator);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Seed the hyper state from `ontology`.
@@ -93,6 +274,29 @@ pub(crate) fn seed(
     let mut generator = DLClauseGenerator::new();
     let clause_set: DLClauseSet = generator.generate_clauses(ontology)?;
 
+    // ── Role Display reverse map ───────────────────────────────────────────
+    // Build the short → canonical-Display map *before* normalising the seeded
+    // edges. The signature supplies property axioms/assertions; the axiom walk
+    // adds roles nested inside class expressions (which the signature does not
+    // descend into).
+    let mut role_display = RoleDisplay::default();
+    let signature = ontology.signature()?;
+    for property in &signature.object_properties {
+        role_display.insert_object(
+            &ObjectPropertyExpression::ObjectProperty(property.clone()),
+            &generator,
+        );
+    }
+    for property in &signature.data_properties {
+        role_display.insert_data(
+            &DataPropertyExpression::DataProperty(property.clone()),
+            &generator,
+        );
+    }
+    for axiom in ontology.axioms() {
+        collect_axiom_roles(axiom, &mut role_display, &generator);
+    }
+
     // ── 0. Normalise edge role labels to the clause layer's short form ─────
     // `process_axiom` builds edges with `ObjectPropertyExpression::Display`
     // (the full IRI), while every DL clause predicate is the prefix-shortened
@@ -108,7 +312,12 @@ pub(crate) fn seed(
         }
     };
     for edge in tableau.edges.iter_mut() {
+        let full = edge.role.to_string();
         edge.role = short(&edge.role);
+        // Defensive: a role that never appeared in the signature/class walk
+        // (a built-in or an untyped edge) still round-trips to its seeded
+        // Display form instead of leaking the clause-local name.
+        role_display.insert_edge_form(edge.role.to_string(), full);
     }
     tableau.rebuild_role_successors();
 
@@ -126,6 +335,17 @@ pub(crate) fn seed(
                 ConceptLabel::Nominal(name) => {
                     store.register_individual(name.clone(), id);
                     nominal_of.insert(name.clone(), id);
+                    // A nominal node denotes its individual, so `{a}(a)` is a
+                    // tautology. Seed the corresponding clause-layer class
+                    // fact (prefix-shortened form, same renderer as
+                    // `ObjectOneOf`), otherwise a GCI whose body is `{a}` can
+                    // never fire on the node and `{a} ⊑ ¬{a}` would be missed.
+                    let clause_name = if name.starts_with("_:") {
+                        name.clone()
+                    } else {
+                        generator.iri_to_string(&IRI::new(name))
+                    };
+                    let _ = store.insert_class(id, format!("{{{clause_name}}}"));
                 }
                 ConceptLabel::Atomic(name) => {
                     let _ = store.insert_class(id, name.clone());
@@ -249,9 +469,13 @@ pub(crate) fn seed(
     }
 
     // ── 6. Class predicate → IRI map (labels for derived facts) ─────────────
+    // Use the full signature, not only `Declaration` axioms: tests and parsed
+    // ontologies routinely omit declarations, and a derived `C(witness)` must
+    // still be published as the complex `Class(IRI)` label the snapshot
+    // readers compare against.
     let mut class_iris = HashMap::new();
-    for (iri, _) in ontology.classes() {
-        class_iris.insert(generator.iri_to_string(&iri), iri);
+    for class in &signature.classes {
+        class_iris.insert(generator.iri_to_string(&class.iri), class.iri.clone());
     }
 
     // ── 7. Declared data ranges (clash checks on data-fact insertion) ───────
@@ -285,6 +509,7 @@ pub(crate) fn seed(
         store,
         class_iris,
         ranges,
+        role_display,
         clause_set,
         generator,
         unsatisfiable_classes,

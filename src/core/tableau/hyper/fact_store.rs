@@ -53,6 +53,11 @@ impl Fact {
     }
 }
 
+/// `u32` provenance sentinel for an **unattributable** derivation cone
+/// (`docs/HYPERTABLEAU.md` §13.9.2): a conflict that touches this must degrade
+/// to chronological backtracking (`conflict := top`).
+pub(crate) const PROVENANCE_TOP: u32 = u32::MAX;
+
 /// Insertion outcome of [`GroundFactStore::insert`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
@@ -131,6 +136,18 @@ pub(crate) struct NeqMergeOp {
     pub(crate) new_pre_existed: bool,
 }
 
+/// One provenance restore of a merge (E25 §13.9.5).
+///
+/// `fact` is a **post-merge** key (the target-side fact) or a **pre-merge**
+/// source fact; `old` is the value to restore (`None` removes the key, meaning
+/// the post-merge fact did not exist before and the undo's fact restore removes
+/// it).
+#[derive(Debug, Clone)]
+pub(crate) struct ProvenanceMergeOp {
+    pub(crate) fact: Fact,
+    pub(crate) old: Option<u32>,
+}
+
 /// Exact pre-merge delta of [`GroundFactStore::merge_trail`] (design
 /// `docs/HYPERTABLEAU.md` §11.3, invariant U3).
 ///
@@ -158,6 +175,9 @@ pub(crate) struct StoreMergeUndo {
     pub(crate) neq_ops: Vec<NeqMergeOp>,
     /// `individual_nodes` names whose value was `source` pre-merge.
     pub(crate) individuals: Vec<String>,
+    /// Provenance restores for every source fact removed and every target-side
+    /// fact rewritten/raised by this merge (U3/U4 discipline, E25 §13.9.5).
+    pub(crate) prov_ops: Vec<ProvenanceMergeOp>,
 }
 
 /// Ground fact store with per-functor indexes, equality representatives and
@@ -186,6 +206,10 @@ pub struct GroundFactStore {
     /// by `Nominal` labels and the clause-level short form produced by
     /// `individual_to_string`)
     individual_nodes: HashMap<String, NodeId>,
+    /// E25 per-fact provenance: the maximum decision id in the fact's
+    /// derivation cone (`0` = seed-level, [`PROVENANCE_TOP`] = unattributable).
+    /// One `u32` per fact, never per decision × fact (§13.9.6).
+    provenance: HashMap<Fact, u32>,
 }
 
 impl GroundFactStore {
@@ -221,10 +245,20 @@ impl GroundFactStore {
 
     /// Insert a class fact (node resolved through the union-find first).
     pub fn insert_class(&mut self, node: NodeId, predicate: impl Into<String>) -> InsertOutcome {
+        self.insert_class_with_prov(node, predicate, 0)
+    }
+
+    /// [`Self::insert_class`] seeded with an explicit provenance value.
+    pub(crate) fn insert_class_with_prov(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        prov: u32,
+    ) -> InsertOutcome {
         self.ensure_node(node);
         let node = self.rep(node);
         let predicate = predicate.into();
-        self.insert(Fact::Class { node, predicate })
+        self.insert_with_prov(Fact::Class { node, predicate }, prov)
     }
 
     /// Insert a role fact (endpoints resolved through the union-find first).
@@ -234,15 +268,29 @@ impl GroundFactStore {
         to: NodeId,
         predicate: impl Into<String>,
     ) -> InsertOutcome {
+        self.insert_role_with_prov(from, to, predicate, 0)
+    }
+
+    /// [`Self::insert_role`] seeded with an explicit provenance value.
+    pub(crate) fn insert_role_with_prov(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        predicate: impl Into<String>,
+        prov: u32,
+    ) -> InsertOutcome {
         self.ensure_node(from);
         self.ensure_node(to);
         let (from, to) = (self.rep(from), self.rep(to));
         let predicate = predicate.into();
-        self.insert(Fact::Role {
-            from,
-            to,
-            predicate,
-        })
+        self.insert_with_prov(
+            Fact::Role {
+                from,
+                to,
+                predicate,
+            },
+            prov,
+        )
     }
 
     /// Insert a data fact (node resolved through the union-find first).
@@ -252,18 +300,42 @@ impl GroundFactStore {
         predicate: impl Into<String>,
         value: Literal,
     ) -> InsertOutcome {
+        self.insert_data_with_prov(node, predicate, value, 0)
+    }
+
+    /// [`Self::insert_data`] seeded with an explicit provenance value.
+    pub(crate) fn insert_data_with_prov(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        value: Literal,
+        prov: u32,
+    ) -> InsertOutcome {
         self.ensure_node(node);
         let node = self.rep(node);
         let predicate = predicate.into();
-        self.insert(Fact::Data {
-            node,
-            predicate,
-            value,
-        })
+        self.insert_with_prov(
+            Fact::Data {
+                node,
+                predicate,
+                value,
+            },
+            prov,
+        )
     }
 
-    /// Insert any fact with dedup; returns whether it was new.
+    /// Insert any fact with dedup; returns whether it was new. Seeds the
+    /// fact's provenance at `0` (see `Self::insert_with_prov` for derived
+    /// facts).
     pub fn insert(&mut self, fact: Fact) -> InsertOutcome {
+        self.insert_with_prov(fact, 0)
+    }
+
+    /// Insert any fact with dedup and an explicit provenance value.
+    ///
+    /// A duplicate keeps the **first writer's** cone (raising it later is an
+    /// optimisation, not a requirement — §13.9.2).
+    pub(crate) fn insert_with_prov(&mut self, fact: Fact, prov: u32) -> InsertOutcome {
         let fact = match fact {
             Fact::Class { node, predicate } => {
                 self.ensure_node(node);
@@ -301,6 +373,7 @@ impl GroundFactStore {
         if !self.facts.insert(fact.clone()) {
             return InsertOutcome::Duplicate;
         }
+        self.provenance.insert(fact.clone(), prov);
         self.predicates.insert(fact.predicate().to_string());
         match fact {
             Fact::Class { node, predicate } => {
@@ -358,6 +431,54 @@ impl GroundFactStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.facts.is_empty()
+    }
+
+    /// E25 provenance of one already-normalised fact (`0` when the key is
+    /// absent — every inserted fact gets an entry, so absence means seed-level
+    /// in practice).
+    #[must_use]
+    pub(crate) fn fact_prov(&self, fact: &Fact) -> u32 {
+        self.provenance.get(fact).copied().unwrap_or(0)
+    }
+
+    /// E25 provenance of the class fact `predicate(node)`.
+    #[must_use]
+    pub(crate) fn class_prov(&self, node: NodeId, predicate: &str) -> u32 {
+        self.fact_prov(&Fact::Class {
+            node: self.rep(node),
+            predicate: predicate.to_string(),
+        })
+    }
+
+    /// E25 provenance of the role fact `predicate(from, to)`.
+    #[must_use]
+    pub(crate) fn role_prov(&self, from: NodeId, to: NodeId, predicate: &str) -> u32 {
+        self.fact_prov(&Fact::Role {
+            from: self.rep(from),
+            to: self.rep(to),
+            predicate: predicate.to_string(),
+        })
+    }
+
+    /// E25 provenance of the data fact `predicate(node, value)`.
+    #[must_use]
+    pub(crate) fn data_prov(&self, node: NodeId, predicate: &str, value: &Literal) -> u32 {
+        self.fact_prov(&Fact::Data {
+            node: self.rep(node),
+            predicate: predicate.to_string(),
+            value: value.clone(),
+        })
+    }
+
+    /// Every live fact's provenance entry (E25 I-BJ3 debug assertion).
+    #[cfg(debug_assertions)]
+    pub(crate) fn provenance_entries(&self) -> impl Iterator<Item = (&Fact, u32)> {
+        self.provenance.iter().map(|(fact, prov)| (fact, *prov))
+    }
+
+    /// Overwrite one fact's provenance (trail undo path only).
+    pub(crate) fn set_fact_prov_raw(&mut self, fact: &Fact, prov: u32) {
+        self.provenance.insert(fact.clone(), prov);
     }
 
     /// Whether any fact with this functor has ever been inserted — the
@@ -530,6 +651,36 @@ impl GroundFactStore {
                 *node = target;
             }
         }
+        // Rewrite provenance keys with the facts, keeping the max cone.
+        let old_prov = std::mem::take(&mut self.provenance);
+        for (fact, prov) in old_prov {
+            let fact = match fact {
+                Fact::Class { node, predicate } => Fact::Class {
+                    node: if node == source { target } else { node },
+                    predicate,
+                },
+                Fact::Role {
+                    from,
+                    to,
+                    predicate,
+                } => Fact::Role {
+                    from: if from == source { target } else { from },
+                    to: if to == source { target } else { to },
+                    predicate,
+                },
+                Fact::Data {
+                    node,
+                    predicate,
+                    value,
+                } => Fact::Data {
+                    node: if node == source { target } else { node },
+                    predicate,
+                    value,
+                },
+            };
+            let entry = self.provenance.entry(fact).or_insert(0);
+            *entry = (*entry).max(prov);
+        }
         let neq = std::mem::take(&mut self.neq);
         for (a, b) in neq {
             let a = if a == source { target } else { a };
@@ -586,6 +737,18 @@ impl GroundFactStore {
     /// records nothing and is exactly invertible.
     #[allow(dead_code)] // Wired into the engine loop in E24 Phase B2; tested now.
     pub(crate) fn merge_trail(&mut self, source: NodeId, target: NodeId, trail: &mut Trail) {
+        self.merge_trail_with_decision(source, target, 0, trail);
+    }
+
+    /// [`Self::merge_trail`] carrying the E25 merge decision id (the open
+    /// choice point under which the merge fires; `0` when none).
+    pub(crate) fn merge_trail_with_decision(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        merge_decision: u32,
+        trail: &mut Trail,
+    ) {
         let rep_old_len = self.rep.len();
         self.ensure_node(source);
         self.ensure_node(target);
@@ -605,6 +768,10 @@ impl GroundFactStore {
 
         let source_classes = self.class_by_node.get(&source).cloned();
         let target_classes = self.class_by_node.get(&target).cloned();
+        // E25 §13.9.2: every merge rewrite/raise is provenance-`max`ed with the
+        // open decision under which the merge fired, and the old values are
+        // journaled for exact undo.
+        let mut prov_ops: Vec<ProvenanceMergeOp> = Vec::new();
 
         // ── class facts: one source entry per predicate, rewritten or dropped
         // at its position ──────────────────────────────────────────────────
@@ -624,7 +791,27 @@ impl GroundFactStore {
                     removed,
                     "merge_trail: missing source class fact {old_fact:?}"
                 );
-                let inserted = self.facts.insert(new_fact);
+                let old_prov = self.provenance.remove(&old_fact).unwrap_or(0);
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: old_fact.clone(),
+                    old: Some(old_prov),
+                });
+                let prior_prov = self.provenance.get(&new_fact).copied();
+                let inserted = self.facts.insert(new_fact.clone());
+                let new_prov = merge_decision.max(old_prov).max(prior_prov.unwrap_or(0));
+                self.provenance.insert(new_fact.clone(), new_prov);
+                if let Some(prior) = prior_prov
+                    && new_prov > prior
+                {
+                    trail.push(TrailRecord::ProvenanceUpdated {
+                        fact: new_fact.clone(),
+                        old: prior,
+                    });
+                }
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: new_fact,
+                    old: prior_prov,
+                });
                 let bucket = self
                     .class_by_pred
                     .get_mut(predicate)
@@ -705,7 +892,27 @@ impl GroundFactStore {
                     removed,
                     "merge_trail: missing source role fact {old_fact:?}"
                 );
-                let inserted = self.facts.insert(new_fact);
+                let old_prov = self.provenance.remove(&old_fact).unwrap_or(0);
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: old_fact.clone(),
+                    old: Some(old_prov),
+                });
+                let prior_prov = self.provenance.get(&new_fact).copied();
+                let inserted = self.facts.insert(new_fact.clone());
+                let new_prov = merge_decision.max(old_prov).max(prior_prov.unwrap_or(0));
+                self.provenance.insert(new_fact.clone(), new_prov);
+                if let Some(prior) = prior_prov
+                    && new_prov > prior
+                {
+                    trail.push(TrailRecord::ProvenanceUpdated {
+                        fact: new_fact.clone(),
+                        old: prior,
+                    });
+                }
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: new_fact,
+                    old: prior_prov,
+                });
                 if inserted {
                     bucket[index] = (new_from, new_to);
                     ops.push(RoleIndexOp::Rewrite {
@@ -765,7 +972,27 @@ impl GroundFactStore {
                     removed,
                     "merge_trail: missing source data fact {old_fact:?}"
                 );
-                let inserted = self.facts.insert(new_fact);
+                let old_prov = self.provenance.remove(&old_fact).unwrap_or(0);
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: old_fact.clone(),
+                    old: Some(old_prov),
+                });
+                let prior_prov = self.provenance.get(&new_fact).copied();
+                let inserted = self.facts.insert(new_fact.clone());
+                let new_prov = merge_decision.max(old_prov).max(prior_prov.unwrap_or(0));
+                self.provenance.insert(new_fact.clone(), new_prov);
+                if let Some(prior) = prior_prov
+                    && new_prov > prior
+                {
+                    trail.push(TrailRecord::ProvenanceUpdated {
+                        fact: new_fact.clone(),
+                        old: prior,
+                    });
+                }
+                prov_ops.push(ProvenanceMergeOp {
+                    fact: new_fact,
+                    old: prior_prov,
+                });
                 if inserted {
                     bucket[index] = (target, value.clone());
                     ops.push(DataIndexOp::Rewrite {
@@ -851,6 +1078,7 @@ impl GroundFactStore {
             data_ops,
             neq_ops,
             individuals,
+            prov_ops,
         };
         trail.push(TrailRecord::StoreMergeUndo(Box::new(undo)));
 
@@ -890,6 +1118,7 @@ impl GroundFactStore {
             data_ops,
             neq_ops,
             individuals,
+            prov_ops,
         } = undo;
 
         for group in class_ops.iter().rev() {
@@ -1073,6 +1302,20 @@ impl GroundFactStore {
                 self.class_by_node.remove(target);
             }
         }
+
+        // Provenance restores last: the fact undo above has already
+        // re-inserted/removed the keys these ops name. Assignment restores are
+        // idempotent with an overlapping `ProvenanceUpdated` record.
+        for op in prov_ops.iter().rev() {
+            match op.old {
+                Some(prov) => {
+                    self.provenance.insert(op.fact.clone(), prov);
+                }
+                None => {
+                    self.provenance.remove(&op.fact);
+                }
+            }
+        }
     }
 }
 
@@ -1101,10 +1344,22 @@ impl GroundFactStore {
         predicate: impl Into<String>,
         trail: &mut Trail,
     ) -> InsertOutcome {
+        self.insert_class_trail_prov(node, predicate, 0, trail)
+    }
+
+    /// [`Self::insert_class_with_prov`], journaling growth and a
+    /// genuinely-new fact (E25 provenance variant).
+    pub(crate) fn insert_class_trail_prov(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        prov: u32,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
         let predicate = predicate.into();
         let old_len = self.rep.len();
         let first_pred_use = !self.predicates.contains(&predicate);
-        let outcome = self.insert_class(node, predicate.clone());
+        let outcome = self.insert_class_with_prov(node, predicate.clone(), prov);
         if self.rep.len() > old_len {
             trail.push(TrailRecord::RepAppended { old_len });
         }
@@ -1126,10 +1381,23 @@ impl GroundFactStore {
         predicate: impl Into<String>,
         trail: &mut Trail,
     ) -> InsertOutcome {
+        self.insert_role_trail_prov(from, to, predicate, 0, trail)
+    }
+
+    /// [`Self::insert_role_with_prov`], journaling growth and a
+    /// genuinely-new fact (E25 provenance variant).
+    pub(crate) fn insert_role_trail_prov(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        predicate: impl Into<String>,
+        prov: u32,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
         let predicate = predicate.into();
         let old_len = self.rep.len();
         let first_pred_use = !self.predicates.contains(&predicate);
-        let outcome = self.insert_role(from, to, predicate.clone());
+        let outcome = self.insert_role_with_prov(from, to, predicate.clone(), prov);
         if self.rep.len() > old_len {
             trail.push(TrailRecord::RepAppended { old_len });
         }
@@ -1152,10 +1420,23 @@ impl GroundFactStore {
         value: Literal,
         trail: &mut Trail,
     ) -> InsertOutcome {
+        self.insert_data_trail_prov(node, predicate, value, 0, trail)
+    }
+
+    /// [`Self::insert_data_with_prov`], journaling growth and a
+    /// genuinely-new fact (E25 provenance variant).
+    pub(crate) fn insert_data_trail_prov(
+        &mut self,
+        node: NodeId,
+        predicate: impl Into<String>,
+        value: Literal,
+        prov: u32,
+        trail: &mut Trail,
+    ) -> InsertOutcome {
         let predicate = predicate.into();
         let old_len = self.rep.len();
         let first_pred_use = !self.predicates.contains(&predicate);
-        let outcome = self.insert_data(node, predicate.clone(), value.clone());
+        let outcome = self.insert_data_with_prov(node, predicate.clone(), value.clone(), prov);
         if self.rep.len() > old_len {
             trail.push(TrailRecord::RepAppended { old_len });
         }
@@ -1200,6 +1481,13 @@ impl GroundFactStore {
             return Some(format!(
                 "facts: live-only {only_live:?}, snapshot-only {only_snapshot:?}"
             ));
+        }
+        if self.provenance != other.provenance {
+            let only_live = self
+                .provenance
+                .iter()
+                .find(|(fact, prov)| other.provenance.get(*fact) != Some(prov));
+            return Some(format!("provenance: first diff at {only_live:?}"));
         }
         for (predicate, bucket) in &self.class_by_pred {
             match other.class_by_pred.get(predicate) {
@@ -1322,6 +1610,8 @@ impl GroundFactStore {
         if !self.facts.insert(fact.clone()) {
             return InsertOutcome::Duplicate;
         }
+        // Provenance is restored separately by the merge undo's `prov_ops`.
+        self.provenance.insert(fact.clone(), 0);
         self.predicates.insert(fact.predicate().to_string());
         match fact {
             Fact::Class { node, predicate } => {
@@ -1374,6 +1664,7 @@ impl GroundFactStore {
         // release, and a mutation inside it would half-apply the undo.
         let removed = self.facts.remove(&fact);
         debug_assert!(removed, "trail: missing class fact {fact:?}");
+        self.provenance.remove(&fact);
 
         match self.class_by_pred.get_mut(predicate) {
             Some(bucket) => {
@@ -1415,6 +1706,7 @@ impl GroundFactStore {
         };
         let removed = self.facts.remove(&fact);
         debug_assert!(removed, "trail: missing role fact {fact:?}");
+        self.provenance.remove(&fact);
 
         match self.role_by_pred.get_mut(predicate) {
             Some(bucket) => {
@@ -1442,6 +1734,7 @@ impl GroundFactStore {
         };
         let removed = self.facts.remove(&fact);
         debug_assert!(removed, "trail: missing data fact {fact:?}");
+        self.provenance.remove(&fact);
 
         match self.data_by_pred.get_mut(predicate) {
             Some(bucket) => {
@@ -1542,6 +1835,7 @@ impl GroundFactStore {
             rep,
             neq,
             individual_nodes,
+            provenance,
         } = self;
         let Self {
             facts: other_facts,
@@ -1553,6 +1847,7 @@ impl GroundFactStore {
             rep: other_rep,
             neq: other_neq,
             individual_nodes: other_individual_nodes,
+            provenance: other_provenance,
         } = other;
         facts == other_facts
             && class_by_pred == other_class_by_pred
@@ -1563,6 +1858,7 @@ impl GroundFactStore {
             && rep == other_rep
             && neq == other_neq
             && individual_nodes == other_individual_nodes
+            && provenance == other_provenance
     }
 
     /// Content-wise (order-insensitive) equality for the `merge` ≡
@@ -1610,6 +1906,7 @@ impl GroundFactStore {
             && self.rep == other.rep
             && self.neq == other.neq
             && self.individual_nodes == other.individual_nodes
+            && self.provenance == other.provenance
     }
 }
 

@@ -31,6 +31,20 @@ use crate::core::tableau::{MergeRecord, TableauEdge};
 #[cfg(debug_assertions)]
 use std::collections::{HashMap, HashSet};
 
+/// E25 monotone decision identifier (§13.9.1). Assigned only in
+/// [`push_branch`], never journaled, never reused; `0` is reserved for
+/// seed-level facts.
+pub(crate) type DecisionId = u32;
+
+/// The provenance written by one activation: `max(decision, premise_prov)`,
+/// with the unattributable sentinel absorbing everything (§13.9.2).
+fn activation_prov(premise_prov: u32, decision: Option<DecisionId>) -> u32 {
+    if premise_prov == super::fact_store::PROVENANCE_TOP {
+        return premise_prov;
+    }
+    decision.map_or(premise_prov, |id| premise_prov.max(id))
+}
+
 /// Full pre-checkpoint state, captured **only under `debug_assertions`** as
 /// the dual-run oracle. It is never a restore source.
 #[cfg(debug_assertions)]
@@ -84,6 +98,10 @@ pub(crate) struct BranchPoint {
     pub(crate) binding: Binding,
     pub(crate) alternatives: Vec<Vec<DLAtom>>,
     pub(crate) fingerprint: String,
+    /// E25 §13.9.1: dense, monotone decision id (never a trail mark).
+    pub(crate) id: DecisionId,
+    /// `max` provenance of the clause body facts at push time (E25 §13.9.2).
+    pub(crate) premise_prov: u32,
     /// Trail checkpoint taken at push time. `backtrack` rewinds exactly here.
     pub(crate) mark: usize,
     /// Dual-run oracle (debug only); never restored.
@@ -96,6 +114,7 @@ pub(crate) fn push_branch(
     clause: DLClause,
     binding: Binding,
     fingerprint: String,
+    premise_prov: u32,
     mut alternatives: Vec<Vec<DLAtom>>,
 ) -> Result<Option<Vec<DLAtom>>> {
     if alternatives.is_empty() {
@@ -110,6 +129,14 @@ pub(crate) fn push_branch(
         engine.trail.activate();
         debug_assert!(engine.trail.is_active());
         let mark = engine.trail.mark();
+        // I-BJ1: allocate the id here and nowhere else; the counter is monotone
+        // and never journaled.
+        debug_assert!(
+            engine.next_decision_id < super::fact_store::PROVENANCE_TOP - 1,
+            "decision id space exhausted"
+        );
+        engine.next_decision_id += 1;
+        let id = engine.next_decision_id;
         // The snapshot and the mark must describe the same state, so capture
         // strictly after the mark (the mark itself mutates nothing).
         #[cfg(debug_assertions)]
@@ -119,6 +146,8 @@ pub(crate) fn push_branch(
             binding,
             alternatives,
             fingerprint,
+            id,
+            premise_prov,
             mark,
             #[cfg(debug_assertions)]
             snapshot,
@@ -129,6 +158,13 @@ pub(crate) fn push_branch(
         {
             engine.debug_choice_points += 1;
         }
+        engine.current_decision = Some(id);
+        engine.current_prov = activation_prov(premise_prov, Some(id));
+    } else {
+        // A single surviving alternative is applied directly with no choice
+        // point, exactly like a one-disjunct clause head.
+        engine.current_decision = None;
+        engine.current_prov = premise_prov;
     }
     Ok(Some(first))
 }
@@ -137,12 +173,43 @@ pub(crate) fn push_branch(
 /// alternative. Release builds use the trail only; debug builds additionally
 /// verify the restored state against the captured snapshot.
 pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
-    let Some(mut point) = engine.branch_stack.pop() else {
+    let Some(point) = engine.branch_stack.pop() else {
         // No open mark remains: no record can ever be undone again.
         engine.trail.clear();
         return Ok(false);
     };
+    rewind_to_point(engine, point)
+}
 
+/// E25 §13.9.4 — non-chronological backtrack to `target`.
+///
+/// Pops every point **above** `target` and discards it without a per-point
+/// undo (all their records sit above `target.mark`, so the single
+/// [`Trail::undo_to`] below removes them), then re-enters the existing
+/// `backtrack` re-apply path: fingerprint re-fix above the mark,
+/// `total_activations += 1`, re-push with the **same id and mark**, and the
+/// dual-run comparison against the target's own snapshot. Sound because the
+/// discarded decisions are not in the clash's provenance cone (§13.10).
+pub(crate) fn backtrack_to(engine: &mut HyperTableauEngine, target: DecisionId) -> Result<bool> {
+    let mut found = None;
+    while let Some(point) = engine.branch_stack.pop() {
+        if point.id == target {
+            found = Some(point);
+            break;
+        }
+        // Discarded without undo: its records are above `target.mark`.
+    }
+    let Some(point) = found else {
+        // The target is not open (or already discarded): nothing to re-apply.
+        engine.trail.clear();
+        return Ok(false);
+    };
+    rewind_to_point(engine, point)
+}
+
+/// Shared "one rewind, one alternative" path used by both chronological and
+/// conflict-directed backtracking (I-BJ5).
+fn rewind_to_point(engine: &mut HyperTableauEngine, mut point: BranchPoint) -> Result<bool> {
     {
         let mut ctx = UndoContext {
             store: &mut engine.store,
@@ -174,6 +241,7 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
                 point.mark
             );
         }
+        debug_assert_provenance_open(engine);
     }
 
     // Defensive: points are only pushed with alternatives remaining, but keep
@@ -185,6 +253,13 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
         return Ok(false);
     }
     let next = point.alternatives.remove(0);
+    // The last alternative is now committed: the point is not re-pushed, but
+    // the branch it opens stays live and every fact derived below keeps this
+    // decision id. Record it so I-BJ3 accepts the id as live-but-not-open.
+    #[cfg(debug_assertions)]
+    if point.alternatives.is_empty() {
+        engine.committed_decisions.insert(point.id);
+    }
     // The fingerprint sits *above* this point's mark (inserted after
     // `push_branch`), so the undo removed it; re-insert as a new record above
     // the mark with the same mark-alignment discipline (§11.6).
@@ -199,18 +274,25 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
     engine.total_activations += 1;
     if !point.alternatives.is_empty() {
         // This direct `BranchPoint` push bypasses `push_branch`, so assert the
-        // same checkpoint invariants here. Re-push with the **same mark**.
+        // same checkpoint invariants here. Re-push with the **same id and
+        // mark** (I-BJ1).
         engine.debug_assert_checkpoint_invariants();
         engine.branch_stack.push(BranchPoint {
             clause: point.clause.clone(),
             binding: point.binding.clone(),
             alternatives: point.alternatives,
             fingerprint: point.fingerprint.clone(),
+            id: point.id,
+            premise_prov: point.premise_prov,
             mark: point.mark,
             #[cfg(debug_assertions)]
             snapshot: point.snapshot,
         });
     }
+    // Re-applying this decision's alternative derives facts with
+    // `max(premise_prov, id)` (E25 §13.9.2).
+    engine.current_decision = Some(point.id);
+    engine.current_prov = activation_prov(point.premise_prov, Some(point.id));
     match heads::apply_head_atoms(engine, &point.clause, &point.binding, &next)? {
         HeadOutcome::Ok => Ok(true),
         HeadOutcome::Clash(reason) => {
@@ -225,6 +307,26 @@ pub(crate) fn backtrack(engine: &mut HyperTableauEngine) -> Result<bool> {
 }
 
 // ── dual-run oracle (debug only) ─────────────────────────────────────────
+
+/// E25 I-BJ3: after an undo, every live fact's provenance names an **open**
+/// decision (or is seed-level / unattributable). A closed decision here would
+/// mean a fact outlived the choice point it depends on — exactly the stale-cone
+/// state that makes a later `max(conflict)` jump past a relevant decision.
+#[cfg(debug_assertions)]
+fn debug_assert_provenance_open(engine: &HyperTableauEngine) {
+    let open: HashSet<DecisionId> = engine.branch_stack.iter().map(|point| point.id).collect();
+    for (fact, prov) in engine.store.provenance_entries() {
+        if prov == 0 || prov == super::fact_store::PROVENANCE_TOP {
+            continue;
+        }
+        assert!(
+            open.contains(&prov) || engine.committed_decisions.contains(&prov),
+            "E25 I-BJ3 violated: live fact {fact:?} has provenance {prov}, which is neither an \
+             open decision {open:?} nor a committed decision {:?}",
+            engine.committed_decisions
+        );
+    }
+}
 
 /// Compare the trail-restored live state against the capture-time snapshot.
 ///

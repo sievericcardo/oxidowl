@@ -140,6 +140,9 @@ pub struct HyperTableauEngine {
     pub(crate) tableau: Tableau,
     pub(crate) store: GroundFactStore,
     pub(crate) class_iris: HashMap<String, IRI>,
+    /// Clause predicate → canonical role Display, for model extraction
+    /// (`model::snapshot`). Built once by seeding and never mutated.
+    pub(crate) role_display: super::seeding::RoleDisplay,
     pub(crate) ranges: Vec<RangeDecl>,
     /// Prefix-aware renderer shared with seeding; used only to mint query
     /// witness predicates (§14.1.3) with the same prefix map as the clauses.
@@ -199,7 +202,69 @@ pub struct HyperTableauEngine {
     /// alternative branches. Incremented for the first alternative in
     /// `process_clause` and for every alternative re-applied by `backtrack`.
     pub(crate) total_activations: u64,
+    /// E25 I-BJ1: monotone decision-id counter. Assigned **only** in
+    /// `branching::push_branch`, never journaled, never reused (a trail mark
+    /// can name a different decision after `undo_to`/`clear`, so provenance
+    /// must not be mark-based — §13.9.1).
+    pub(crate) next_decision_id: u32,
+    /// The open decision whose alternative is currently being applied
+    /// (`None` for a Horn activation or a single-alternative head).
+    pub(crate) current_decision: Option<u32>,
+    /// Provenance written to every fact this activation derives:
+    /// `max(decision, prov(premises))` (§13.9.2).
+    pub(crate) current_prov: u32,
+    /// E25 conflict set of the live clash (`None` = unattributable → degrade to
+    /// chronological backtracking, §13.9.3).
+    pub(crate) clash_conflict: Option<ClashConflict>,
+    /// Debug-only count of clashes whose conflict set was collected.
+    #[cfg(debug_assertions)]
+    pub(crate) debug_conflicts_collected: u64,
+    /// Debug-only count of non-chronological jumps (`culprit != top`).
+    #[cfg(debug_assertions)]
+    pub(crate) debug_backjumps: u64,
+    /// Debug-only set of decision ids whose **last** alternative was committed:
+    /// the point is no longer on `branch_stack`, but the branch it opened is
+    /// still live and its facts keep that id. Never journaled; it only feeds
+    /// the I-BJ3 assertion and the conflict-dispatch open-set check.
+    #[cfg(debug_assertions)]
+    pub(crate) committed_decisions: HashSet<u32>,
     started: Instant,
+}
+
+/// E25 conflict set of a live clash (§13.9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClashConflict {
+    /// Provably seed-level: no decision in any branch can remove the clash
+    /// (§13.9.2) → immediate `Unsatisfiable`, zero backtracks.
+    SeedLevel,
+    /// Positive decision ids that contributed (only their maxima are stored).
+    /// Culprit = `max(ids)`.
+    Decisions(Vec<u32>),
+}
+
+impl ClashConflict {
+    /// Build from premise maxes. `degraded` forces `None` (unattributable).
+    fn from_maxes(maxes: &[u32], degraded: bool) -> Option<Self> {
+        if degraded || maxes.contains(&super::fact_store::PROVENANCE_TOP) {
+            return None;
+        }
+        let mut ids: Vec<u32> = maxes.iter().copied().filter(|&id| id != 0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            Some(ClashConflict::SeedLevel)
+        } else {
+            Some(ClashConflict::Decisions(ids))
+        }
+    }
+
+    /// The culprit decision (`max` of the set), or `None` for seed-level.
+    fn culprit(&self) -> Option<u32> {
+        match self {
+            ClashConflict::SeedLevel => None,
+            ClashConflict::Decisions(ids) => ids.iter().copied().max(),
+        }
+    }
 }
 
 /// Canonical, order-insensitive operand form used by the E25 layer-2 dedup
@@ -290,6 +355,7 @@ impl HyperTableauEngine {
             store,
             class_iris,
             ranges,
+            role_display,
             clause_set,
             generator,
             unsatisfiable_classes,
@@ -318,6 +384,7 @@ impl HyperTableauEngine {
             tableau,
             store,
             class_iris,
+            role_display,
             ranges,
             generator,
             unsatisfiable_classes,
@@ -341,6 +408,16 @@ impl HyperTableauEngine {
             clash: None,
             unsupported,
             total_activations: 0,
+            next_decision_id: 0,
+            current_decision: None,
+            current_prov: 0,
+            clash_conflict: None,
+            #[cfg(debug_assertions)]
+            debug_conflicts_collected: 0,
+            #[cfg(debug_assertions)]
+            debug_backjumps: 0,
+            #[cfg(debug_assertions)]
+            committed_decisions: HashSet::new(),
             started: Instant::now(),
         };
 
@@ -679,7 +756,7 @@ impl HyperTableauEngine {
 
         self.tableau.state = TableauState::Satisfiable;
         self.stats.activations = self.fired.len();
-        let snapshot = model::snapshot(&self.tableau);
+        let snapshot = model::snapshot_with_roles(&self.tableau, &self.role_display);
         Ok(HyperResult::Satisfiable(snapshot))
     }
 
@@ -691,9 +768,53 @@ impl HyperTableauEngine {
     /// branch) or writes the clash/unsupported outcome of the next
     /// alternative. Returning `Ok(None)` means "continue the outer loop".
     fn resolve_clash(&mut self) -> Result<Option<HyperResult>> {
+        // E25 §13.9.3: consume the conflict set collected at the clash site.
+        let conflict = self.clash_conflict.take();
+        #[cfg(debug_assertions)]
+        if conflict.is_some() {
+            self.debug_conflicts_collected += 1;
+        }
         self.clash = None;
         self.pending_clash = None;
-        if super::branching::backtrack(self)? {
+
+        // E25 Phase 3 conflict dispatch.
+        //
+        // * provably seed-level → immediate `Unsatisfiable`, zero backtracks;
+        // * culprit == top → today's `backtrack`, byte-for-byte (compatibility
+        //   clause keeping the chronological baseline fixtures green);
+        // * culprit below the top → `backtrack_to(culprit)` (one undo, one
+        //   re-apply);
+        // * unattributable (`None`) → chronological `backtrack` (I-BJ4).
+        let jumped = match &conflict {
+            Some(ClashConflict::SeedLevel) => {
+                self.tableau.state = TableauState::Unsatisfiable;
+                return Ok(Some(HyperResult::Unsatisfiable));
+            }
+            Some(conflict) => match conflict.culprit() {
+                Some(culprit) => {
+                    let top = self.branch_stack.last().map(|point| point.id);
+                    // I-BJ3 correction: a conflict may name a **committed**
+                    // decision whose last alternative is applied (the point is
+                    // no longer on the stack, but its branch is live). There is
+                    // nothing to backtrack to for that id, so degrade to
+                    // chronological backtracking of the nearest open ancestor.
+                    let culprit_open = self.branch_stack.iter().any(|point| point.id == culprit);
+                    match top {
+                        Some(top) if top != culprit && culprit_open => {
+                            #[cfg(debug_assertions)]
+                            {
+                                self.debug_backjumps += 1;
+                            }
+                            super::branching::backtrack_to(self, culprit)?
+                        }
+                        _ => super::branching::backtrack(self)?,
+                    }
+                }
+                None => super::branching::backtrack(self)?,
+            },
+            None => super::branching::backtrack(self)?,
+        };
+        if jumped {
             if let Some(reason) = self.unsupported.take() {
                 return Ok(Some(HyperResult::Unknown(reason)));
             }
@@ -702,6 +823,14 @@ impl HyperTableauEngine {
         }
         self.tableau.state = TableauState::Unsatisfiable;
         Ok(Some(HyperResult::Unsatisfiable))
+    }
+
+    /// Record the E25 conflict set of the live clash from premise provenance
+    /// maxima (`docs/HYPERTABLEAU.md` §13.9.3). `degraded` (unattributable
+    /// premise) clears the set so the resolver falls back to chronological
+    /// backtracking (I-BJ4).
+    pub(crate) fn record_clash_conflict(&mut self, maxes: &[u32], degraded: bool) {
+        self.clash_conflict = ClashConflict::from_maxes(maxes, degraded);
     }
 
     /// Whether `atom` is a disjunct the E25 filter may discard: a **single,
@@ -838,6 +967,8 @@ impl HyperTableauEngine {
                     self.trail.push(TrailRecord::FiredInserted { fingerprint });
                 }
                 self.total_activations += 1;
+                let label_prov = self.store.class_prov(node, &predicate);
+                self.record_clash_conflict(&[label_prov], false);
                 self.clash = Some(format!(
                     "union {predicate} at node {node} has no satisfiable disjunct (every operand is provably empty)"
                 ));
@@ -861,6 +992,9 @@ impl HyperTableauEngine {
             binding.insert("X1".to_string(), matcher::Term::Node(node));
             let alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> =
                 head.iter().map(|atom| vec![atom.clone()]).collect();
+            // The union label fact is the single premise of this split; its
+            // provenance is the base cone of every operand derived below.
+            let label_prov = self.store.class_prov(node, &predicate);
             // `split_union` guarantees ≥2 operands and the empty case is
             // handled above, so at least one alternative remains. A single
             // remaining alternative (E25 filtered the rest) is applied
@@ -876,6 +1010,7 @@ impl HyperTableauEngine {
                 clause.clone(),
                 binding.clone(),
                 fingerprint.clone(),
+                label_prov,
                 alternatives,
             )?
             else {
@@ -1173,6 +1308,12 @@ impl HyperTableauEngine {
                         self.trail.push(TrailRecord::FiredInserted { fingerprint });
                     }
                     self.total_activations += 1;
+                    // A body-cardinality premise is the equality/`neq` fallback
+                    // (`docs/HYPERTABLEAU.md` §13.9.2): its derived facts carry
+                    // the unattributable sentinel, so conflicts stay
+                    // chronological.
+                    self.current_decision = None;
+                    self.current_prov = super::fact_store::PROVENANCE_TOP;
                     match heads::apply_head(self, &clause, &binding)? {
                         HeadOutcome::Ok => {}
                         HeadOutcome::Clash(reason) => {
@@ -1192,6 +1333,7 @@ impl HyperTableauEngine {
                     clause.clone(),
                     binding.clone(),
                     fingerprint.clone(),
+                    super::fact_store::PROVENANCE_TOP,
                     alternatives,
                 )?
                 else {
@@ -1453,6 +1595,7 @@ impl HyperTableauEngine {
             clause.clone(),
             binding.clone(),
             fingerprint.clone(),
+            super::fact_store::PROVENANCE_TOP,
             alternatives,
         )?
         else {
@@ -1798,6 +1941,7 @@ impl HyperTableauEngine {
             clause.clone(),
             binding.clone(),
             fingerprint.clone(),
+            super::fact_store::PROVENANCE_TOP,
             alternatives,
         )?
         else {
@@ -1872,6 +2016,7 @@ impl HyperTableauEngine {
             clause.clone(),
             binding.clone(),
             fingerprint.clone(),
+            super::fact_store::PROVENANCE_TOP,
             alternatives,
         )?
         else {
@@ -1945,6 +2090,8 @@ impl HyperTableauEngine {
                 continue;
             }
             progressed = true;
+            // E25 §13.9.2: `max(premises)` for the facts this activation derives.
+            let premise = matcher::binding_provenance(&clause, &binding, &self.store);
             if disjunctive {
                 // E25: discard provably empty named-class disjuncts. Only a
                 // single bare class atom can be filtered (see
@@ -1966,6 +2113,7 @@ impl HyperTableauEngine {
                             .push(TrailRecord::FiredInserted { fingerprint: fp });
                     }
                     self.total_activations += 1;
+                    self.record_clash_conflict(&[premise.prov], premise.degraded);
                     self.clash = Some(format!(
                         "clause {} has no satisfiable disjunct (every head atom is provably empty)",
                         clause.id
@@ -1977,6 +2125,7 @@ impl HyperTableauEngine {
                     clause.clone(),
                     binding.clone(),
                     fp.clone(),
+                    premise.prov,
                     alternatives,
                 )? {
                     if self.fired.insert(fp.clone()) {
@@ -2007,6 +2156,8 @@ impl HyperTableauEngine {
                     .push(TrailRecord::FiredInserted { fingerprint: fp });
             }
             self.total_activations += 1;
+            self.current_decision = None;
+            self.current_prov = premise.prov;
             match heads::apply_head(self, &clause, &binding)? {
                 HeadOutcome::Ok => {}
                 HeadOutcome::Clash(reason) => {

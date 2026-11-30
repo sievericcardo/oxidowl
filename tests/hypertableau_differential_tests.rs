@@ -42,6 +42,7 @@
 use oxidowl::Result;
 use oxidowl::config::{ReasonerConfig, ReasoningConfig, TableauAlgorithm};
 use oxidowl::core::reasoner::Reasoner;
+use oxidowl::core::reasoner::tableau::TableauFactory;
 use oxidowl::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
 use oxidowl::ontology::{Ontology, OntologyFormat};
 use oxidowl::parsers::parse_str;
@@ -350,6 +351,16 @@ const CASES: &[Case] = &[
                EquivalentClasses(:A ObjectOneOf(:a)) ClassAssertion(:A :a)",
         expect: Expect::Consistent,
     },
+    // `{a} ⊑ ¬{a}`: the nominal node denotes `a`, so it satisfies both its own
+    // oneOf fact and the complement the GCI forces — a genuine contradiction.
+    // The hyper engine seeds `{a}(a)` for every nominal node and clashes on the
+    // complementary labels; traditional already decided inconsistent.
+    Case {
+        name: "nominal_complement_of_itself_inconsistent",
+        body: "Declaration(NamedIndividual(:a)) \
+               SubClassOf(ObjectOneOf(:a) ObjectComplementOf(ObjectOneOf(:a)))",
+        expect: Expect::Inconsistent,
+    },
     // ── SameIndividual / DifferentIndividuals ──────────────────────────────
     Case {
         name: "same_individual_merge_consistent",
@@ -588,6 +599,141 @@ const CASES: &[Case] = &[
 /// (complex data ranges); those are pinned by dedicated fixtures, not by this
 /// corpus.
 const DECLINE_ALLOWED: &[&str] = &[];
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Snapshot role names (§5 model extraction)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Every role string in the published snapshot must be the canonical
+/// `ObjectPropertyExpression` / `DataPropertyExpression` `Display` form the
+/// query readers compare against (`IRI`, `inv(IRI)`), never a clause-local
+/// predicate (`R`, `ns0:R`).
+///
+/// Fixture covers a named role, a sub-property, an explicit inverse edge, a
+/// chain-derived edge and a data property. It is consistent, so the snapshot is
+/// populated (an unsatisfiable run publishes an empty snapshot).
+#[test]
+fn snapshot_roles_are_canonical_display_forms() -> Result<()> {
+    let onto = parse(
+        "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C)) \
+         Declaration(ObjectProperty(:R)) Declaration(ObjectProperty(:S)) \
+         Declaration(ObjectProperty(:T)) Declaration(DataProperty(:p)) \
+         Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+         Declaration(NamedIndividual(:c)) \
+         SubObjectPropertyOf(:R :S) \
+         SubClassOf(:A ObjectSomeValuesFrom(ObjectInverseOf(:R) :B)) \
+         SubObjectPropertyOf(ObjectPropertyChain(:R :T) :S) \
+         ObjectPropertyAssertion(:R :a :b) ObjectPropertyAssertion(:T :b :c) \
+         DataPropertyAssertion(:p :a \"1\"^^xsd:integer) \
+         ClassAssertion(:A :a)",
+    );
+
+    let result = HyperTableauEngine::check_consistency(&onto)?;
+    let HyperResult::Satisfiable(snapshot) = result else {
+        panic!("snapshot-role fixture must be decided consistent, got {result:?}");
+    };
+
+    let object_forms: std::collections::HashSet<String> = [
+        "http://ex.org/R",
+        "http://ex.org/S",
+        "http://ex.org/T",
+        "inv(http://ex.org/R)",
+        "inv(http://ex.org/S)",
+        "inv(http://ex.org/T)",
+        // `snapshot.edges` mirrors every tableau edge, including the one into a
+        // data-successor node; its role is the DataPropertyExpression Display.
+        "http://ex.org/p",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    for (from, to, role) in &snapshot.edges {
+        assert!(
+            object_forms.contains(role),
+            "snapshot edge {from}->{to} carries clause-local role {role:?}; readers only \
+             match canonical Display forms {object_forms:?}"
+        );
+    }
+    for (from, role, value) in &snapshot.data_edges {
+        assert_eq!(
+            role, "http://ex.org/p",
+            "snapshot data edge {from}->{value} carries clause-local role {role:?}"
+        );
+    }
+
+    // The fixture must actually exercise the mapped shapes, not just pass on an
+    // empty edge set: sub-property/chain `S(a,c)`, the inverse-labelled edge and
+    // the data value.
+    assert!(
+        snapshot
+            .edges
+            .iter()
+            .any(|(_, _, role)| role == "http://ex.org/S"),
+        "chain/sub-property edge must be materialised under the canonical S IRI: {:?}",
+        snapshot.edges
+    );
+    assert!(
+        snapshot
+            .edges
+            .iter()
+            .any(|(_, _, role)| role.starts_with("inv(")),
+        "the inverse assertion must materialise an inv(...) edge: {:?}",
+        snapshot.edges
+    );
+    assert!(
+        snapshot
+            .data_edges
+            .iter()
+            .any(|(_, role, _)| role == "http://ex.org/p"),
+        "data edge must be materialised under the canonical p IRI"
+    );
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Timeout contract (configured `ReasoningConfig.timeout`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A configured `ReasoningConfig.timeout` is plumbed into `HyperConfig`: the
+/// hyper runner must surface an exhausted budget as `Err`, never `Satisfiable`.
+/// The default (no configured timeout) path is unchanged, and the traditional
+/// engine's own timeout contract is untouched.
+#[test]
+fn hyper_runner_honours_reasoning_timeout() -> Result<()> {
+    let onto = parse(
+        "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) \
+         Declaration(NamedIndividual(:a)) \
+         SubClassOf(:A ObjectSomeValuesFrom(:R :A)) ClassAssertion(:A :a)",
+    );
+
+    let mut tiny = ReasonerConfig::default();
+    tiny.reasoning.timeout = Some(Duration::from_nanos(1));
+    let factory = TableauFactory::new(tiny)?;
+    assert!(
+        factory.create_for_consistency_hyper(&onto).is_err(),
+        "a tiny configured timeout must make the hyper runner return Err, not a boolean"
+    );
+
+    // No configured timeout: the runner still builds and reports `hyper`.
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let hyper = factory.create_for_consistency_hyper(&onto)?;
+    assert_eq!(hyper.engine_name(), "hyper");
+
+    // Traditional is unchanged: the same tiny timeout still surfaces as Err.
+    let mut tiny = ReasonerConfig::default();
+    tiny.reasoning.timeout = Some(Duration::from_nanos(1));
+    let factory = TableauFactory::new(tiny)?;
+    let mut traditional = factory.tableau_builder().build_for_consistency(&onto)?;
+    assert!(
+        matches!(
+            traditional.run(),
+            Ok(oxidowl::core::tableau::TableauState::Unknown) | Err(_)
+        ),
+        "traditional tiny-timeout run must remain a non-answer (Unknown/Err), not a boolean"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Classification {

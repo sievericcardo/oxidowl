@@ -55,6 +55,45 @@ pub fn choice_points_for_consistency(ontology: &Ontology) -> crate::Result<(Hype
     Ok((result, engine.debug_choice_points))
 }
 
+/// E25 Phase-2 provenance probe (debug only).
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+pub struct ProvenanceProbe {
+    pub result: HyperResult,
+    pub dual_run_checks: u64,
+    pub conflicts_collected: u64,
+    pub backjumps: u64,
+    /// Live facts whose provenance names a decision that is no longer open
+    /// (I-BJ3 violation). The engine also asserts this after every backtrack;
+    /// this count lets a fixture pin it on the final state.
+    pub stale_provenance: usize,
+}
+
+/// Run `ontology` and report the E25 provenance instrumentation.
+#[cfg(debug_assertions)]
+pub fn provenance_probe(ontology: &Ontology) -> crate::Result<ProvenanceProbe> {
+    let mut engine = HyperTableauEngine::new(ontology, HyperConfig::default())?;
+    let result = engine.run_in_place()?;
+    let open: HashSet<u32> = engine.branch_stack.iter().map(|point| point.id).collect();
+    let stale_provenance = engine
+        .store
+        .provenance_entries()
+        .filter(|(_, prov)| {
+            *prov != 0
+                && *prov != super::fact_store::PROVENANCE_TOP
+                && !open.contains(prov)
+                && !engine.committed_decisions.contains(prov)
+        })
+        .count();
+    Ok(ProvenanceProbe {
+        result,
+        dual_run_checks: engine.debug_dual_run_checks,
+        conflicts_collected: engine.debug_conflicts_collected,
+        backjumps: engine.debug_backjumps,
+        stale_provenance,
+    })
+}
+
 /// A standalone E24 engine state: the same fields `UndoContext` mutates.
 ///
 /// Node ids are shared between the store and the tableau, exactly as in the

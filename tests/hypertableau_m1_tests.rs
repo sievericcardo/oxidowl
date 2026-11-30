@@ -893,7 +893,12 @@ fn existential_witnesses_are_fresh_per_activation() {
             let r_edges: Vec<(usize, usize)> = snapshot
                 .edges
                 .iter()
-                .filter(|(_, _, role)| role == "R")
+                .filter(|(_, _, role)| {
+                    // The snapshot publishes canonical Display forms
+                    // (`http://ex.org/R`); accept the local name too so this
+                    // fixture stays independent of the prefix map.
+                    role == "R" || role.ends_with("/R") || role.ends_with("#R")
+                })
                 .map(|(from, to, _)| (*from, *to))
                 .collect();
             assert!(

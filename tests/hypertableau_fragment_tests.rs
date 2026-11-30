@@ -297,10 +297,7 @@ fn superclass_named_union_compiles_to_one_direct_union_head() -> Result<()> {
     let b1 = df.class_ce(format!("{EX}B1"));
     let b2 = df.class_ce(format!("{EX}B2"));
     let b3 = df.class_ce(format!("{EX}B3"));
-    let mut ont = df.build_ontology(vec![df.sub_class_of(
-        a,
-        df.union_of(vec![b1, b2, b3]),
-    )]);
+    let mut ont = df.build_ontology(vec![df.sub_class_of(a, df.union_of(vec![b1, b2, b3]))]);
     df.auto_declare(&mut ont);
 
     let mut generator = DLClauseGenerator::new();
@@ -337,8 +334,7 @@ fn superclass_named_union_compiles_to_one_direct_union_head() -> Result<()> {
         "exactly one direct union-pseudo head clause expected, saw {union_heads:?}"
     );
     assert_eq!(
-        union_heads[0].head[0].predicate,
-        "(B1 ⊔ B2 ⊔ B3)",
+        union_heads[0].head[0].predicate, "(B1 ⊔ B2 ⊔ B3)",
         "the single head must be the union pseudo-atom"
     );
     assert_eq!(

@@ -423,8 +423,11 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 // follow-up (`docs/HYPERTABLEAU.md` §13.8 option (a)).
                 match &subclass_atom {
                     Some(_) if named_union_operands(&axiom.superclass, 3).is_some() => {
-                        let atom =
-                            self.compile_class_expression_to_atom(&axiom.superclass, &var_x, false)?;
+                        let atom = self.compile_class_expression_to_atom(
+                            &axiom.superclass,
+                            &var_x,
+                            false,
+                        )?;
                         (Some(atom), vec![])
                     }
                     // Guard the union disjunction with the subclass:

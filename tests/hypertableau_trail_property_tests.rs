@@ -30,7 +30,7 @@ use helpers::df::DF;
 use oxidowl::core::tableau::hyper::test_support::Harness;
 #[cfg(debug_assertions)]
 use oxidowl::core::tableau::hyper::test_support::{
-    choice_points_for_consistency, dual_run_checks_for_consistency,
+    choice_points_for_consistency, dual_run_checks_for_consistency, provenance_probe,
 };
 use oxidowl::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
 use oxidowl::ontology::Ontology;
@@ -1014,8 +1014,181 @@ fn disjoint_classes_conflict_still_backtracks_chronologically() {
     );
 }
 
-/// E22 equality-disjunction choice: the merge is **journaled**, not a stored
-/// decision, so an enclosing `⊔` choice point's rewind restores both nodes.
+/// E25 Phase 3 — multi-point `DisjointClasses` conflict backjumps to the
+/// culprit decision instead of walking every newer choice point.
+///
+/// `N` independent ternary unions `Aj ⊑ Xj ⊔ Yj ⊔ Zj`, every `Xj ⊑ C`, every
+/// `Xj ⊑ D`, `DisjointClasses(C, D)`, `Aj(ij)`. All first disjuncts are applied
+/// by the union pre-pass before the constraint sweep, so the clash premises
+/// (`C`, `D` on one individual) trace only to **that** individual's decision.
+/// The culprit is below the top point, so the resolver must perform a
+/// non-chronological jump (one `undo_to(culprit.mark)`), not pop one point per
+/// alternative.
+#[cfg(debug_assertions)]
+#[test]
+fn multi_point_gci_conflict_backjumps_to_the_culprit() {
+    const N: usize = 8;
+    let df = DF::new();
+    let c = df.class_ce(ex("C"));
+    let d = df.class_ce(ex("D"));
+    let mut total_backjumps = 0u64;
+    let mut max_checks = 0u64;
+    for clash_index in 0..N {
+        let mut axioms = vec![df.disjoint_classes(vec![c.clone(), d.clone()])];
+        for index in 0..N {
+            let a = df.class_ce(ex(&format!("A{index}")));
+            let x = df.class_ce(ex(&format!("X{index}")));
+            let y = df.class_ce(ex(&format!("Y{index}")));
+            let z = df.class_ce(ex(&format!("Z{index}")));
+            let i = df.named(ex(&format!("i{index}")));
+            axioms.push(df.sub_class_of(a.clone(), df.union_of(vec![x.clone(), y, z])));
+            if index == clash_index {
+                // Only this decision's chosen disjunct derives the disjoint
+                // labels, so the clash's cone is exactly that decision.
+                axioms.push(df.sub_class_of(x.clone(), c.clone()));
+                axioms.push(df.sub_class_of(x, d.clone()));
+            }
+            axioms.push(df.class_assertion(a, i));
+        }
+        let mut ontology = df.build_ontology(axioms);
+        df.auto_declare(&mut ontology);
+
+        let probe = provenance_probe(&ontology).expect("engine run under the probe");
+        println!(
+            "[E25 backjump N={N} clash={clash_index}] verdict={} checks={} backjumps={} conflicts={} stale={}",
+            verdict_label(&probe.result),
+            probe.dual_run_checks,
+            probe.backjumps,
+            probe.conflicts_collected,
+            probe.stale_provenance
+        );
+        assert!(
+            matches!(probe.result, HyperResult::Satisfiable(_)),
+            "every union has a non-clashing disjunct, so the ontology is satisfiable; got {:?}",
+            probe.result
+        );
+        assert_eq!(probe.stale_provenance, 0, "I-BJ3 after a non-top jump");
+        assert!(
+            probe.dual_run_checks <= 4 * N as u64,
+            "backjumping must keep the re-apply budget linear (≤4N); got {} comparisons",
+            probe.dual_run_checks
+        );
+        total_backjumps += probe.backjumps;
+        max_checks = max_checks.max(probe.dual_run_checks);
+    }
+    assert!(
+        total_backjumps >= 1,
+        "at least one clash ordering has its culprit below the top point, so a \
+         non-chronological jump must occur (chronological baseline: 0)"
+    );
+    println!("[E25 backjump summary] total_backjumps={total_backjumps} max_checks={max_checks}");
+}
+
+/// E25 Phase 3 — a provably seed-level clash while a decision is open is decided
+/// **immediately unsatisfiable**: no alternative of any decision can remove it.
+///
+/// The ABox union assertion `ObjectUnionOf(B1 B2)(i)` seeds the split queue, so
+/// the union pre-pass opens one decision before the first clause sweep. The
+/// seeded `C(i)`, `D(i)` and `DisjointClasses(C, D)` then clash with a
+/// provenance-free (seed-level) conflict set. Chronologically the engine walks
+/// back into the union decision and re-derives the clash; after Phase 3 the
+/// dual-run count must be exactly `0`.
+#[cfg(debug_assertions)]
+#[test]
+fn seed_level_conflict_is_immediately_unsatisfiable() {
+    let df = DF::new();
+    let b1 = df.class_ce(ex("B1"));
+    let b2 = df.class_ce(ex("B2"));
+    let c = df.class_ce(ex("C"));
+    let d = df.class_ce(ex("D"));
+    let i = df.named(ex("i"));
+    let mut ontology = df.build_ontology(vec![
+        df.class_assertion(df.union_of(vec![b1, b2]), i.clone()),
+        df.class_assertion(c.clone(), i.clone()),
+        df.class_assertion(d.clone(), i.clone()),
+        df.disjoint_classes(vec![c, d]),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let probe = provenance_probe(&ontology).expect("engine run under the probe");
+    println!(
+        "[E25 seed-level] verdict={} checks={} choice_points={}",
+        verdict_label(&probe.result),
+        probe.dual_run_checks,
+        choice_points_for_consistency(&ontology)
+            .expect("choice-point probe")
+            .1
+    );
+    assert!(
+        matches!(probe.result, HyperResult::Unsatisfiable),
+        "the seeded disjointness clash is unavoidable; got {:?}",
+        probe.result
+    );
+    assert_eq!(
+        probe.dual_run_checks, 0,
+        "a seed-level conflict must not backtrack (checks must be 0)"
+    );
+    let (_, choice_points) = choice_points_for_consistency(&ontology).expect("choice-point probe");
+    assert!(
+        choice_points >= 1,
+        "the fixture must have a decision open when the seed-level clash fires"
+    );
+}
+
+/// E25 Phase-2 pin: per-fact provenance is plumbed through a real backtracking
+/// run without moving the verdict, and no live fact's provenance names a
+/// closed decision (I-BJ3).
+///
+/// The engine asserts I-BJ3 internally after **every** backtrack; this fixture
+/// additionally pins that the code path really ran (`dual_run_checks > 0`) and
+/// that a conflict set was collected at the clash. Its culprit is the top
+/// point, so Phase 3 must still take the **chronological** path
+/// (`backjumps == 0`) — the compatibility pin.
+#[cfg(debug_assertions)]
+#[test]
+fn provenance_stays_open_across_a_backtracking_run() {
+    let df = DF::new();
+    let a = df.class_ce("http://ex.org/A");
+    let b1 = df.class_ce("http://ex.org/B1");
+    let b2 = df.class_ce("http://ex.org/B2");
+    let b3 = df.class_ce("http://ex.org/B3");
+    let c = df.class_ce("http://ex.org/C");
+    let d = df.class_ce("http://ex.org/D");
+    let i = df.named("http://ex.org/i");
+    let mut ontology = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.union_of(vec![b1.clone(), b2, b3])),
+        df.sub_class_of(b1.clone(), c.clone()),
+        df.sub_class_of(b1, d.clone()),
+        df.disjoint_classes(vec![c, d]),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ontology);
+
+    let probe = provenance_probe(&ontology).expect("engine run under the probe");
+    assert!(
+        matches!(probe.result, HyperResult::Satisfiable(_)),
+        "provenance must not move the verdict, got {:?}",
+        probe.result
+    );
+    assert!(
+        probe.dual_run_checks > 0,
+        "the fixture must perform a real chronological backtrack"
+    );
+    assert!(
+        probe.conflicts_collected > 0,
+        "the DisjointClasses clash must collect a conflict set"
+    );
+    assert_eq!(
+        probe.stale_provenance, 0,
+        "I-BJ3: every live fact's provenance must name an open decision"
+    );
+    assert_eq!(
+        probe.backjumps, 0,
+        "the culprit is the top point, so the jump must degrade to the \
+         byte-identical chronological backtrack"
+    );
+}
+
 ///
 /// `A ⊑ B ⊔ E`, `B ⊑ ≤1 R.⊤`, `R(a,x)`, `R(a,y)`, `C1(x)`, `C2(y)`,
 /// `DisjointClasses(C1, C2)`, `A(a)`:

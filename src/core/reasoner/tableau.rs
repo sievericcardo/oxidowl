@@ -364,7 +364,8 @@ impl TableauFactory {
     /// change with its own soak.
     pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
         if Self::hyper_env_enabled() {
-            match HyperTableauRunner::build(ontology) {
+            let started = std::time::Instant::now();
+            match HyperTableauRunner::build(ontology, self.config.reasoning.timeout) {
                 Ok(runner) => {
                     log::info!(
                         "Creating hypertableau (hyperresolution) runner for consistency checking \
@@ -373,6 +374,24 @@ impl TableauFactory {
                     return Ok(Box::new(runner));
                 }
                 Err(err) => {
+                    // A configured timeout is a contract, not a fragment
+                    // decline: once the budget is spent, falling back to a
+                    // second engine would restart the clock and could still
+                    // answer a boolean instead of surfacing `Err`. Fragment
+                    // declines (plenty of budget left) keep the soundness-first
+                    // fallback.
+                    if self
+                        .config
+                        .reasoning
+                        .timeout
+                        .is_some_and(|timeout| started.elapsed() >= timeout)
+                    {
+                        log::warn!(
+                            "hypertableau M1 engine ran out of its configured budget ({err}); \
+                             surfacing the timeout instead of falling back"
+                        );
+                        return Err(err);
+                    }
                     log::warn!(
                         "hypertableau M1 engine declined this ontology ({err}); falling back to \
                          the traditional tableau"
@@ -397,7 +416,10 @@ impl TableauFactory {
         ontology: &Ontology,
     ) -> Result<Box<dyn TableauRunner>> {
         log::info!("Creating hypertableau (hyperresolution) runner for consistency checking");
-        Ok(Box::new(HyperTableauRunner::build(ontology)?))
+        Ok(Box::new(HyperTableauRunner::build(
+            ontology,
+            self.config.reasoning.timeout,
+        )?))
     }
 
     /// Create a tableau runner for subsumption checking.
@@ -586,9 +608,21 @@ pub struct HyperTableauRunner {
 
 impl HyperTableauRunner {
     /// Run the hyper engine to a decision.
-    pub(crate) fn build(ontology: &Ontology) -> Result<Self> {
-        use crate::core::tableau::hyper::{HyperResult, HyperTableauEngine};
-        match HyperTableauEngine::check_consistency(ontology)? {
+    ///
+    /// `reasoning_timeout` is the caller's [`ReasoningConfig::timeout`]; when
+    /// `Some`, it overrides the engine's 60 s default so an interrupted run
+    /// surfaces as `Unknown` → `Err` instead of being silently answered
+    /// `Satisfiable`. `None` keeps [`HyperConfig::default`] unchanged.
+    pub(crate) fn build(
+        ontology: &Ontology,
+        reasoning_timeout: Option<std::time::Duration>,
+    ) -> Result<Self> {
+        use crate::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
+        let mut config = HyperConfig::default();
+        if let Some(timeout) = reasoning_timeout {
+            config.timeout = Some(timeout);
+        }
+        match HyperTableauEngine::check_consistency_with(ontology, config)? {
             HyperResult::Satisfiable(snapshot) => {
                 let node_count = snapshot.node_concepts.len();
                 Ok(Self {

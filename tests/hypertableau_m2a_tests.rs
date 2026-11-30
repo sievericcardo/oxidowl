@@ -84,8 +84,7 @@ fn three_way(unsat: [bool; 3], disjoint_with_a: bool) -> Result<()> {
         })
     };
     assert!(
-        !clauses.disjunctive_clauses.is_empty()
-            || union_label_head(&clauses.deterministic_clauses),
+        !clauses.disjunctive_clauses.is_empty() || union_label_head(&clauses.deterministic_clauses),
         "fixture must emit a branching construct (disjunctive clause or union pseudo-atom head)"
     );
 
