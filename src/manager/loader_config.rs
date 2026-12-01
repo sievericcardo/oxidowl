@@ -1,5 +1,6 @@
 //! `OntologyLoaderConfiguration` — consolidated loader settings.
 
+use crate::config::ImportConfig;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,14 @@ pub struct LoaderConfig {
     /// Whether `OntologyLoader` should recursively resolve and register the
     /// `owl:imports` closure of a loaded ontology (mirroring `ImportManager`).
     pub resolve_imports: bool,
+    /// Remote-fetch network policy for document-controlled `owl:imports`
+    /// resolution: **denied by default** (`allow_remote_imports = false`) and,
+    /// when opted in, guarded by the SSRF checks (scheme/host/IP per redirect
+    /// hop), timeout, response byte cap and redirect cap of
+    /// [`ImportConfig`].  The explicit `load_from_url` / `UrlDocumentSource`
+    /// APIs count as an opt-in by construction and use this policy for the
+    /// guards only.
+    pub import_policy: ImportConfig,
 }
 
 impl Default for LoaderConfig {
@@ -37,6 +46,7 @@ impl Default for LoaderConfig {
             missing_import_strategy: MissingImportStrategy::Silent,
             max_import_depth: 20,
             resolve_imports: false,
+            import_policy: ImportConfig::default(),
         }
     }
 }

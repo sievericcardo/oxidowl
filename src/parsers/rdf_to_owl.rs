@@ -30,11 +30,11 @@ use crate::ontology::{
     DifferentIndividualsAxiom, DisjointClassesAxiom, DisjointUnionAxiom, Entity,
     EquivalentClassesAxiom, FacetRestriction, FunctionalObjectPropertyAxiom, HasKeyAxiom, IRI,
     Individual, InverseFunctionalObjectPropertyAxiom, InverseObjectPropertiesAxiom,
-    IrreflexiveObjectPropertyAxiom, Literal, NamedIndividual, ObjectProperty,
-    ObjectPropertyAssertionAxiom, ObjectPropertyDomainAxiom, ObjectPropertyExpression,
-    ObjectPropertyRangeAxiom, Ontology, ReflexiveObjectPropertyAxiom, SameIndividualAxiom,
-    SubClassOfAxiom, SubDataPropertyOfAxiom, SubObjectPropertyOfAxiom,
-    SymmetricObjectPropertyAxiom, TransitiveObjectPropertyAxiom,
+    IrreflexiveObjectPropertyAxiom, Literal, NamedIndividual, NegativeDataPropertyAssertionAxiom,
+    NegativeObjectPropertyAssertionAxiom, ObjectProperty, ObjectPropertyAssertionAxiom,
+    ObjectPropertyDomainAxiom, ObjectPropertyExpression, ObjectPropertyRangeAxiom, Ontology,
+    ReflexiveObjectPropertyAxiom, SameIndividualAxiom, SubClassOfAxiom, SubDataPropertyOfAxiom,
+    SubObjectPropertyOfAxiom, SymmetricObjectPropertyAxiom, TransitiveObjectPropertyAxiom,
 };
 use crate::semantics::owl_rdf_mapping;
 use crate::semantics::{RdfTerm, Triple as RdfTriple};
@@ -108,6 +108,13 @@ pub const OWL_WITH_RESTRICTIONS: &str = "http://www.w3.org/2002/07/owl#withRestr
 pub const OWL_PROPERTY_CHAIN_AXIOM: &str = "http://www.w3.org/2002/07/owl#propertyChainAxiom";
 pub const OWL_HAS_KEY: &str = "http://www.w3.org/2002/07/owl#hasKey";
 pub const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
+// F-04: reified `owl:NegativePropertyAssertion` pattern (object + data variants).
+pub const OWL_NEGATIVE_PROPERTY_ASSERTION: &str =
+    "http://www.w3.org/2002/07/owl#NegativePropertyAssertion";
+pub const OWL_SOURCE_INDIVIDUAL: &str = "http://www.w3.org/2002/07/owl#sourceIndividual";
+pub const OWL_ASSERTION_PROPERTY: &str = "http://www.w3.org/2002/07/owl#assertionProperty";
+pub const OWL_TARGET_INDIVIDUAL: &str = "http://www.w3.org/2002/07/owl#targetIndividual";
+pub const OWL_TARGET_VALUE: &str = "http://www.w3.org/2002/07/owl#targetValue";
 pub const RDF_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#Literal";
 pub const RDFS_LITERAL: &str = "http://www.w3.org/2000/01/rdf-schema#Literal";
 pub const XSD_PREFIX: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -543,6 +550,12 @@ pub fn process_triple(
                     };
                     ontology.add_axiom(Axiom::InverseFunctionalObjectProperty(axiom));
                 }
+                OWL_NEGATIVE_PROPERTY_ASSERTION => {
+                    // F-04: the reification type marker is structural — the axiom is
+                    // rebuilt from the complete pattern by `map_rdf_triples` (and by
+                    // the Turtle / RDF/XML statement groupers). Never a ClassAssertion
+                    // on the (usually blank) reification node.
+                }
                 _ => {
                     // Class assertion
                     let individual = Individual::Named(NamedIndividual {
@@ -756,6 +769,14 @@ pub fn process_triple(
         | "http://www.w3.org/2002/07/owl#disjointUnionOf"
         | "http://www.w3.org/2002/07/owl#withRestrictions"
         | "http://www.w3.org/2002/07/owl#onDatatype"
+        // F-04: the four predicates of the reified `owl:NegativePropertyAssertion`
+        // pattern — structural, never a property assertion of their own. The axiom is
+        // rebuilt from the complete pattern in `map_rdf_triples` / the statement
+        // groupers.
+        | OWL_SOURCE_INDIVIDUAL
+        | OWL_ASSERTION_PROPERTY
+        | OWL_TARGET_INDIVIDUAL
+        | OWL_TARGET_VALUE
         | RDF_FIRST
         | RDF_REST
         | RDF_NIL => {
@@ -1486,6 +1507,140 @@ fn resolve_data_range(term: &RdfTerm, index: &BNodeIndex<'_>, depth: usize) -> O
 /// Blank-node subjects that are *not* consumed as expressions become
 /// anonymous-individual assertions (nested node support); structural
 /// restriction internals are skipped.
+/// Rebuild a `NegativeObjectPropertyAssertion` / `NegativeDataPropertyAssertion`
+/// from its RDF reification (F-04):
+///
+/// ```text
+/// _:n rdf:type  owl:NegativePropertyAssertion ;
+///     owl:sourceIndividual <a> ;
+///     owl:assertionProperty <p> ;
+///     owl:targetIndividual <b>   —or—   owl:targetValue "v"^^dt .
+/// ```
+///
+/// `subject` is the reification node (usually a blank node). The four structural
+/// triples of that node are marked `processed` so none of them can fall through to
+/// the default mapping — which would mint a spurious property assertion from
+/// `_:n owl:sourceIndividual <a>` (the exact bug family Fix 1.7 closed). An
+/// incomplete pattern is warned about and dropped loudly rather than guessed.
+fn process_negative_assertion_pattern(
+    triples: &[RdfTriple],
+    subject: &RdfTerm,
+    processed: &mut [bool],
+    ontology: &mut Ontology,
+) {
+    let mut source: Option<&RdfTerm> = None;
+    let mut property: Option<&RdfTerm> = None;
+    let mut target_individual: Option<&RdfTerm> = None;
+    let mut target_value: Option<&RdfTerm> = None;
+
+    for (j, t) in triples.iter().enumerate() {
+        if t.subject != *subject {
+            continue;
+        }
+        let RdfTerm::Iri(p) = &t.predicate else {
+            continue;
+        };
+        match p.as_str() {
+            OWL_SOURCE_INDIVIDUAL => {
+                source = Some(&t.object);
+                processed[j] = true;
+            }
+            OWL_ASSERTION_PROPERTY => {
+                property = Some(&t.object);
+                processed[j] = true;
+            }
+            OWL_TARGET_INDIVIDUAL => {
+                target_individual = Some(&t.object);
+                processed[j] = true;
+            }
+            OWL_TARGET_VALUE => {
+                target_value = Some(&t.object);
+                processed[j] = true;
+            }
+            _ => {}
+        }
+    }
+
+    let (Some(source), Some(property)) = (source, property) else {
+        log::warn!(
+            "rdf_to_owl: incomplete owl:NegativePropertyAssertion pattern (missing \
+             owl:sourceIndividual/owl:assertionProperty) — axiom dropped"
+        );
+        return;
+    };
+    let (RdfTerm::Iri(source_iri), RdfTerm::Iri(prop_iri)) = (source, property) else {
+        log::warn!(
+            "rdf_to_owl: owl:NegativePropertyAssertion with non-IRI source/property — \
+             axiom dropped"
+        );
+        return;
+    };
+    let source_individual = Individual::Named(NamedIndividual {
+        iri: IRI::new(source_iri.as_str()),
+    });
+
+    if let Some(value_term) = target_value {
+        let RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            ..
+        } = value_term
+        else {
+            log::warn!(
+                "rdf_to_owl: owl:targetValue is not a literal — \
+                 NegativeDataPropertyAssertion dropped"
+            );
+            return;
+        };
+        ontology.add_axiom(Axiom::NegativeDataPropertyAssertion(
+            NegativeDataPropertyAssertionAxiom {
+                id: generate_axiom_id(),
+                individual: source_individual,
+                property: DataPropertyExpression::DataProperty(DataProperty {
+                    iri: IRI::new(prop_iri.as_str()),
+                }),
+                value: Literal {
+                    value: value.clone(),
+                    datatype: datatype.clone(),
+                    language: language.clone(),
+                },
+                annotations: Vec::new(),
+            },
+        ));
+        return;
+    }
+
+    if let Some(target_term) = target_individual {
+        let RdfTerm::Iri(target_iri) = target_term else {
+            log::warn!(
+                "rdf_to_owl: owl:targetIndividual is not an IRI — \
+                 NegativeObjectPropertyAssertion dropped"
+            );
+            return;
+        };
+        ontology.add_axiom(Axiom::NegativeObjectPropertyAssertion(
+            NegativeObjectPropertyAssertionAxiom {
+                id: generate_axiom_id(),
+                source: source_individual,
+                property: ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                    iri: IRI::new(prop_iri.as_str()),
+                }),
+                target: Individual::Named(NamedIndividual {
+                    iri: IRI::new(target_iri.as_str()),
+                }),
+                annotations: Vec::new(),
+            },
+        ));
+        return;
+    }
+
+    log::warn!(
+        "rdf_to_owl: owl:NegativePropertyAssertion without owl:targetIndividual/\
+         owl:targetValue — axiom dropped"
+    );
+}
+
 pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result<()> {
     let index = BNodeIndex::build(triples);
     let mut processed = vec![false; triples.len()];
@@ -1610,6 +1765,19 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
         let predicate = pred_url.as_str();
         let subject = &t.subject;
         let object = &t.object;
+
+        // ── F-04: reified `owl:NegativePropertyAssertion` (object + data). ──────
+        // `_:n rdf:type owl:NegativePropertyAssertion` anchors the pattern; the
+        // remaining structural triples of `_:n` are consumed here so they can never
+        // fall through to a spurious property assertion.
+        if predicate == RDF_TYPE
+            && let RdfTerm::Iri(obj) = object
+            && obj.as_str() == OWL_NEGATIVE_PROPERTY_ASSERTION
+        {
+            process_negative_assertion_pattern(triples, subject, &mut processed, ontology);
+            processed[i] = true;
+            continue;
+        }
 
         match predicate {
             // rdf:type with a blank side — expression or anonymous typing.

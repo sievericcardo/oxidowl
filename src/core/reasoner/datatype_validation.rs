@@ -6,7 +6,7 @@
 //! are shared by both the classification service (`classification.rs`) and the
 //! tableau executor (`executor.rs`).
 
-use crate::ontology::datatypes::DatatypeManager;
+use crate::ontology::datatypes::{DatatypeManager, Numeric, NumericFamily, Temporal, TemporalKind};
 use crate::ontology::{
     DataRange, DatatypeCategory, FacetRestriction, IRI, Literal, OWL2Datatype, Ontology,
 };
@@ -21,6 +21,8 @@ const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema#";
 const OWL_NS: &str = "http://www.w3.org/2002/07/owl#";
 /// `rdfs:Literal` — the top datatype whose value space is the union of all value spaces.
 const RDFS_LITERAL: &str = "http://www.w3.org/2000/01/rdf-schema#Literal";
+/// `rdf:langString` — the datatype of every language-tagged literal (RDF 1.1).
+const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 /// `rdf:langRange` facet IRI
 const RDF_LANG_RANGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange";
 /// `owl:real`
@@ -53,6 +55,20 @@ pub struct DatatypeValidator {
     strict: bool,
     /// Datatype manager holding `DatatypeDefinition` axioms for user-defined datatypes.
     manager: DatatypeManager,
+}
+
+/// Which value space a literal participates in for *ordering* purposes.
+enum CmpSide {
+    /// Numeric value space; the inner datatype is the declared one
+    /// (`None` = untyped, inferred from the lexical form).
+    Numeric(Option<OWL2Datatype>),
+    /// Temporal value space of the given kind.
+    Temporal(TemporalKind),
+    /// String-like value space (compared by codepoint).
+    Str,
+    /// Not ordered by XSD at all (boolean, binary, …) or an unknown
+    /// datatype IRI: incomparable.
+    Incomparable,
 }
 
 impl DatatypeValidator {
@@ -94,7 +110,13 @@ impl DatatypeValidator {
             .map(|def| def.data_range.clone())
     }
 
-    /// Validate that a literal conforms to its declared datatype
+    /// Validate that a literal conforms to its declared datatype.
+    ///
+    /// Returns `Ok(true)` for a well-formed literal, `Ok(false)` for a
+    /// well-known datatype with an ill-formed lexical form, and `Err` for an
+    /// **unknown datatype IRI** — OWL 2 conformance §2.2.1 requires an error,
+    /// never silent acceptance (`strict` only relaxes the *lexical* check of
+    /// datatypes that are known to the implementation).
     ///
     /// # Panics
     ///
@@ -102,40 +124,58 @@ impl DatatypeValidator {
     /// existence check and its use.
     pub fn validate_literal(&self, literal: &Literal) -> Result<bool> {
         let Some(datatype_url) = &literal.datatype else {
-            // No datatype means xsd:string
+            // No datatype means a plain literal ≡ xsd:string (RDF 1.1). A
+            // language tag on such a literal makes it an `rdf:langString`
+            // value, which is valid on its own; range membership is decided
+            // by `literal_satisfies_data_range`.
             return Ok(true);
         };
 
         let datatype_iri_str = datatype_url.as_str();
         let value = &literal.value;
+        let datatype_iri = IRI::new(datatype_iri_str);
 
         // A user-defined datatype is validated against its definition's data range.
         if !datatype_iri_str.starts_with(XSD_NS)
             && !datatype_iri_str.starts_with(OWL_NS)
-            && self
-                .manager
-                .get_datatype_definition(&IRI::new(datatype_iri_str))
-                .is_some()
+            && let Some(definition) = self.manager.get_datatype_definition(&datatype_iri)
         {
-            return self.literal_satisfies_data_range(
-                literal,
-                &self
-                    .manager
-                    .get_datatype_definition(&IRI::new(datatype_iri_str))
-                    .expect("just checked")
-                    .data_range,
-            );
+            return self.literal_satisfies_data_range(literal, &definition.data_range);
         }
 
-        // owl:real / owl:rational accept any numeric lexical form.
+        // owl:real / owl:rational: exact numeric lexical forms only (integer,
+        // decimal, fraction) — `INF`, `NaN` and exponent notation are not in
+        // their lexical space.
         if datatype_iri_str == OWL_REAL || datatype_iri_str == OWL_RATIONAL {
-            return Ok(value.parse::<f64>().is_ok());
+            return Ok(Numeric::is_exact_numeric_lexical(value));
         }
 
-        // Check if it's an XSD datatype
+        // Built-in datatypes outside the XSD namespace: rdf:langString,
+        // rdfs:Literal, rdf:HTML, rdf:XMLLiteral, rdf:PlainLiteral, …
         if !datatype_iri_str.starts_with(XSD_NS) {
-            // Non-XSD datatypes are accepted in non-strict mode
-            return Ok(!self.strict);
+            let Some(datatype) = OWL2Datatype::from_iri(&datatype_iri) else {
+                return Err(Error::invalid_input(format!(
+                    "Unknown datatype IRI: {datatype_iri_str}"
+                )));
+            };
+            return match datatype {
+                // Every language-tagged string is an rdf:langString value;
+                // the reverse requires the tag to be present.
+                OWL2Datatype::LangString => Ok(literal.language.is_some()),
+                // rdfs:Literal is the top datatype: every literal belongs to it.
+                OWL2Datatype::Literal => Ok(true),
+                other => {
+                    if !self.strict {
+                        return Ok(true); // lexical leniency for *known* datatypes only
+                    }
+                    Ok(Self::lexical_valid_for_builtin(&other, value))
+                }
+            };
+        }
+
+        if !self.strict {
+            // Non-strict mode skips the lexical check of known XSD datatypes.
+            return Ok(true);
         }
 
         let datatype_local = &datatype_iri_str[XSD_NS.len()..];
@@ -192,16 +232,10 @@ impl DatatypeValidator {
             // URI type
             "anyURI" => Self::validate_any_uri(value),
 
-            _ => {
-                // Unknown datatype
-                if self.strict {
-                    Err(Error::invalid_input(format!(
-                        "Unknown XSD datatype: {datatype_local}"
-                    )))
-                } else {
-                    Ok(true)
-                }
-            }
+            // Unknown XSD datatype (e.g. `xsd:foo`): an error, never universal.
+            _ => Err(Error::invalid_input(format!(
+                "Unknown XSD datatype: {datatype_local}"
+            ))),
         }
     }
 
@@ -301,14 +335,19 @@ impl DatatypeValidator {
     /// handled by recursing into their definition before this point.
     fn lexical_matches_builtin_iri(&self, iri: &IRI, lexical: &str) -> Result<bool> {
         if iri.as_str() == OWL_REAL || iri.as_str() == OWL_RATIONAL {
-            // Both value spaces consist of the rational/real numbers; any numeric
-            // lexical form (integer or decimal) is a member.
-            return Ok(lexical.parse::<f64>().is_ok());
+            // Both value spaces consist of the rational/real numbers: only
+            // exact numeric lexical forms (integer, decimal, `n/d`) belong —
+            // `INF`, `NaN` and exponent notation are excluded.
+            return Ok(Numeric::is_exact_numeric_lexical(lexical));
         }
         match OWL2Datatype::from_iri(iri) {
             Some(dt) => Ok(Self::lexical_valid_for_builtin(&dt, lexical)),
-            // Unknown (non-built-in, non-defined) datatype: be lenient.
-            None => Ok(true),
+            // Unknown (non-built-in, non-defined) datatype: an error under
+            // OWL 2 conformance §2.2.1, never silent acceptance.
+            None => Err(Error::invalid_input(format!(
+                "Unknown datatype IRI in data range: {}",
+                iri.as_str()
+            ))),
         }
     }
 
@@ -326,10 +365,15 @@ impl DatatypeValidator {
             | OWL2Datatype::PlainLiteral
             | OWL2Datatype::RdfPlainLiteral
             | OWL2Datatype::LangString
-            | OWL2Datatype::Literal
-            | OWL2Datatype::RdfText
-            | OWL2Datatype::XMLLiteral
-            | OWL2Datatype::RdfXMLLiteral => true,
+            | OWL2Datatype::Literal => true,
+            // rdf:HTML has no lexical constraint: any string is a value of
+            // rdf:HTML (HTML5 well-formedness is *not* required by OWL 2;
+            // this is intentional, not a missing check).
+            OWL2Datatype::RdfText => true,
+            // rdf:XMLLiteral: the lexical form must be well-formed XML.
+            OWL2Datatype::XMLLiteral | OWL2Datatype::RdfXMLLiteral => {
+                Self::xml_is_well_formed(lexical)
+            }
             OWL2Datatype::Boolean => matches!(lexical, "true" | "false" | "1" | "0"),
             OWL2Datatype::Integer => lexical.parse::<i128>().is_ok(),
             OWL2Datatype::Long => lexical.parse::<i64>().is_ok(),
@@ -363,8 +407,21 @@ impl DatatypeValidator {
             OWL2Datatype::HexBinary => Self::validate_hex_binary(lexical).unwrap_or(false),
             OWL2Datatype::Base64Binary => Self::validate_base64_binary(lexical).unwrap_or(false),
             OWL2Datatype::AnyURI => Self::validate_any_uri(lexical).unwrap_or(false),
-            OWL2Datatype::Real | OWL2Datatype::Rational => lexical.parse::<f64>().is_ok(),
+            OWL2Datatype::Real | OWL2Datatype::Rational => {
+                Numeric::is_exact_numeric_lexical(lexical)
+            }
         }
+    }
+
+    /// XML well-formedness for `rdf:XMLLiteral`.
+    ///
+    /// The lexical form is an XML *fragment*, so it is parsed wrapped in a
+    /// synthetic root element (the wrapper itself is irrelevant to the
+    /// result). Malformed markup ⇒ `false` — the literal is not a member of
+    /// the datatype's value space — never an error.
+    fn xml_is_well_formed(lexical: &str) -> bool {
+        let wrapped = format!("<oxidowl-fragment>{lexical}</oxidowl-fragment>");
+        roxmltree::Document::parse(&wrapped).is_ok()
     }
 
     /// Check if type1 is derived from type2
@@ -381,6 +438,11 @@ impl DatatypeValidator {
 
         // Check derivation hierarchy
         match (local1, local2) {
+            // dateTimeStamp ⊑ dateTime (the timestamp restriction is the
+            // required-timezone facet of dateTime).
+            ("dateTimeStamp", "dateTime") => true,
+            // The duration subtypes are facet restrictions of duration.
+            ("dayTimeDuration" | "yearMonthDuration", "duration") => true,
             // Integer hierarchy
             (_, "decimal") if Self::is_integer_type(local1) => true,
             (_, "integer")
@@ -778,6 +840,10 @@ impl DatatypeValidator {
     /// - all constraining facets (`length`, `minLength`, `maxLength`, `pattern`,
     ///   `totalDigits`, `fractionDigits`, `langRange`, and the ordering facets)
     /// - `DataOneOf`, intersections, unions and complements.
+    ///
+    /// Returns `Err` when the range contains a datatype IRI or a constraining
+    /// facet the implementation does not know: OWL 2 conformance §2.2.1 makes
+    /// those *errors*, never silent membership.
     pub fn literal_satisfies_data_range(
         &self,
         literal: &Literal,
@@ -798,15 +864,38 @@ impl DatatypeValidator {
                     return self.literal_satisfies_data_range(literal, &definition.data_range);
                 }
 
-                // Built-in datatype: the literal's declared datatype must be compatible with
-                // the range datatype (resolving user-defined literal datatypes to their base),
-                // and its lexical form must be a well-formed literal of the range datatype.
-                let literal_datatype = match &literal.datatype {
-                    Some(url) => IRI::new(url.as_str()),
-                    // Untyped plain literal → xsd:string.
-                    None => IRI::new(&format!("{XSD_NS}string")),
+                // Unknown datatype IRI in the range: OWL 2 conformance §2.2.1
+                // requires an error — a range the implementation cannot interpret
+                // must never be treated as "everyone is a member".
+                if OWL2Datatype::from_iri(datatype_iri).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "Unknown datatype IRI in data range: {iri_str}"
+                    )));
+                }
+
+                // rdf:langString: exactly the language-tagged literals.
+                if iri_str == RDF_LANG_STRING {
+                    return Ok(literal.language.is_some()
+                        || literal
+                            .datatype
+                            .as_ref()
+                            .is_some_and(|d| d.as_str() == RDF_LANG_STRING));
+                }
+
+                // The literal's effective datatype: a language tag makes it an
+                // `rdf:langString` value (RDF 1.1), an absent datatype means
+                // `xsd:string`. A language-tagged literal therefore belongs to
+                // `rdf:langString` and to `rdfs:Literal`, but never to
+                // `xsd:string` (their value spaces are disjoint).
+                let effective = if literal.language.is_some() {
+                    IRI::new(RDF_LANG_STRING)
+                } else {
+                    match &literal.datatype {
+                        Some(url) => IRI::new(url.as_str()),
+                        None => IRI::new(&format!("{XSD_NS}string")),
+                    }
                 };
-                if !self.datatypes_compatible_with(&literal_datatype, datatype_iri) {
+                if !self.datatypes_compatible_with(&effective, datatype_iri) {
                     return Ok(false);
                 }
                 self.lexical_matches_builtin_iri(datatype_iri, &literal.value)
@@ -857,6 +946,17 @@ impl DatatypeValidator {
     /// (no literal value can belong to both).
     ///
     /// Used to detect empty intersections such as `xsd:int ⊓ xsd:string`.
+    /// Built-in pairs are decided by the *exact* value-space model:
+    ///
+    /// * numeric families are disjoint across primitives
+    ///   (`xsd:decimal ⊓ xsd:double`, `xsd:float ⊓ xsd:double`,
+    ///   `owl:rational ⊓ xsd:double` — HermiT agrees) while the exact family
+    ///   is analysed down to the integer subranges
+    ///   (`xsd:positiveInteger ⊓ xsd:negativeInteger` is empty);
+    /// * each temporal datatype kind is disjoint from every other kind
+    ///   (`xsd:date ⊓ xsd:dateTime` is empty, `xsd:duration` and its
+    ///   subtypes share one value space);
+    /// * everything else falls back to category identity.
     #[must_use]
     pub fn datatypes_are_disjoint(a: &IRI, b: &IRI) -> bool {
         if a == b {
@@ -868,28 +968,83 @@ impl DatatypeValidator {
         if Self::datatypes_compatible(a, b) {
             return false;
         }
-        let is_numeric_like = |dt: &OWL2Datatype| {
-            dt.is_numeric() || matches!(dt, OWL2Datatype::Real | OWL2Datatype::Rational)
-        };
         match (OWL2Datatype::from_iri(a), OWL2Datatype::from_iri(b)) {
-            (Some(x), Some(y)) => {
-                if x == y {
-                    return false;
-                }
-                if x.is_subtype_of(&y) || y.is_subtype_of(&x) {
-                    return false;
-                }
-                if is_numeric_like(&x) && is_numeric_like(&y) {
-                    return false; // Both live in the numeric/real family → they overlap.
-                }
-                if is_numeric_like(&x) != is_numeric_like(&y) {
-                    return true; // Exactly one is numeric → disjoint.
-                }
-                // Different non-numeric families are disjoint; the same family overlaps
-                // (e.g. the string subtypes all share the string value space).
-                x.category() != y.category()
-            }
+            (Some(x), Some(y)) => Self::builtin_datatypes_disjoint(&x, &y),
+            // A user-defined or unknown datatype cannot be proven disjoint
+            // from here (its defining range lives in the DatatypeManager).
             _ => false,
+        }
+    }
+
+    /// The numeric family of a built-in datatype, if it is numeric.
+    fn numeric_family(dt: &OWL2Datatype) -> Option<NumericFamily> {
+        if dt == &OWL2Datatype::Real {
+            // owl:real spans every numeric family — it overlaps all of them.
+            return Some(NumericFamily::Exact);
+        }
+        match dt {
+            OWL2Datatype::Float => Some(NumericFamily::Float),
+            OWL2Datatype::Double => Some(NumericFamily::Double),
+            other if other.is_numeric() => Some(NumericFamily::Exact),
+            _ => None,
+        }
+    }
+
+    /// The integer interval `[lo, hi]` of a bounded integer datatype, or
+    /// `None` when the datatype is not part of the integer subfamily
+    /// (`xsd:decimal`, `owl:rational`, `owl:real` are unbounded exact
+    /// datatypes; everything non-numeric has no interval at all).
+    fn integer_bounds(dt: &OWL2Datatype) -> Option<(i128, i128)> {
+        use OWL2Datatype as D;
+        Some(match dt {
+            D::Integer => (i128::MIN, i128::MAX),
+            D::Long => (i128::from(i64::MIN), i128::from(i64::MAX)),
+            D::Int => (i128::from(i32::MIN), i128::from(i32::MAX)),
+            D::Short => (i128::from(i16::MIN), i128::from(i16::MAX)),
+            D::Byte => (i128::from(i8::MIN), i128::from(i8::MAX)),
+            D::NonNegativeInteger => (0, i128::MAX),
+            D::PositiveInteger => (1, i128::MAX),
+            D::NonPositiveInteger => (i128::MIN, 0),
+            D::NegativeInteger => (i128::MIN, -1),
+            D::UnsignedLong => (0, i128::from(u64::MAX)),
+            D::UnsignedInt => (0, i128::from(u32::MAX)),
+            D::UnsignedShort => (0, i128::from(u16::MAX)),
+            D::UnsignedByte => (0, i128::from(u8::MAX)),
+            _ => return None,
+        })
+    }
+
+    /// Whether two built-in datatypes have provably disjoint value spaces.
+    fn builtin_datatypes_disjoint(x: &OWL2Datatype, y: &OWL2Datatype) -> bool {
+        let fx = Self::numeric_family(x);
+        let fy = Self::numeric_family(y);
+        match (fx, fy) {
+            (Some(_), Some(_)) => {
+                if x == &OWL2Datatype::Real || y == &OWL2Datatype::Real {
+                    return false; // owl:real contains every numeric value space
+                }
+                if fx != fy {
+                    return true; // different numeric primitives are disjoint
+                }
+                // Same numeric family: only the bounded integer subranges can
+                // be disjoint (`positiveInteger ⊓ negativeInteger = ⊥`).
+                match (Self::integer_bounds(x), Self::integer_bounds(y)) {
+                    (Some((lo_a, hi_a)), Some((lo_b, hi_b))) => hi_a < lo_b || hi_b < lo_a,
+                    _ => false, // decimal/rational are unbounded → overlap
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => true, // numeric vs non-numeric
+            (None, None) => {
+                if x.category() != y.category() {
+                    return true;
+                }
+                // Within the temporal category each datatype *kind* is its own
+                // value space (the duration subtypes share duration's).
+                if x.category() == DatatypeCategory::Time {
+                    return TemporalKind::of_datatype(x) != TemporalKind::of_datatype(y);
+                }
+                false
+            }
         }
     }
 
@@ -1060,16 +1215,24 @@ impl DatatypeValidator {
     /// Try to synthesise a literal satisfying a facet-restricted range when the
     /// canonical base value fails a facet. Also detects contradictory facet sets
     /// (e.g. `minInclusive 10` + `maxInclusive 5`) and reports an empty range.
+    ///
+    /// All ordering bounds go through the exact numeric model (B4a): the
+    /// contradiction tests compare exactly (never via `f64` rounding), the
+    /// integer-family bases decide emptiness of the *integer* interval, and
+    /// every minted candidate is verified against all facets **and** the base
+    /// datatype before it is returned — a dense range that only *looks* empty
+    /// (e.g. `(1.5, 2.0]`) yields a syntactic witness, not a false clash.
     fn synthesize_restriction_value(
         &self,
         datatype: &IRI,
         restrictions: &[FacetRestriction],
         seed: usize,
     ) -> RangeValue {
-        let mut min_inc: Option<f64> = None;
-        let mut max_inc: Option<f64> = None;
-        let mut min_exc: Option<f64> = None;
-        let mut max_exc: Option<f64> = None;
+        let base_dt = OWL2Datatype::from_iri(datatype);
+        let mut min_inc: Option<Numeric> = None;
+        let mut max_inc: Option<Numeric> = None;
+        let mut min_exc: Option<Numeric> = None;
+        let mut max_exc: Option<Numeric> = None;
         let mut pattern: Option<&str> = None;
         let mut length: Option<usize> = None;
         let mut min_len: Option<usize> = None;
@@ -1077,19 +1240,14 @@ impl DatatypeValidator {
 
         for r in restrictions {
             let v = r.value.value.as_str();
+            // A bound is parsed in the *base* datatype's value space (the
+            // lexical form of a facet value must belong to the base type).
+            let bound = Numeric::parse_for(v, base_dt.as_ref()).or_else(|| Numeric::parse_inferred(v));
             match r.facet.as_str() {
-                "http://www.w3.org/2001/XMLSchema#minInclusive" => {
-                    min_inc = v.parse::<f64>().ok();
-                }
-                "http://www.w3.org/2001/XMLSchema#maxInclusive" => {
-                    max_inc = v.parse::<f64>().ok();
-                }
-                "http://www.w3.org/2001/XMLSchema#minExclusive" => {
-                    min_exc = v.parse::<f64>().ok();
-                }
-                "http://www.w3.org/2001/XMLSchema#maxExclusive" => {
-                    max_exc = v.parse::<f64>().ok();
-                }
+                "http://www.w3.org/2001/XMLSchema#minInclusive" => min_inc = bound,
+                "http://www.w3.org/2001/XMLSchema#maxInclusive" => max_inc = bound,
+                "http://www.w3.org/2001/XMLSchema#minExclusive" => min_exc = bound,
+                "http://www.w3.org/2001/XMLSchema#maxExclusive" => max_exc = bound,
                 "http://www.w3.org/2001/XMLSchema#pattern" => pattern = Some(v),
                 "http://www.w3.org/2001/XMLSchema#length" => length = v.parse().ok(),
                 "http://www.w3.org/2001/XMLSchema#minLength" => min_len = v.parse().ok(),
@@ -1098,46 +1256,106 @@ impl DatatypeValidator {
             }
         }
 
-        // ── Numeric bounds ───────────────────────────────────────────────────────
-        // Lower bound as an inclusive number.
-        let lower = min_inc.or_else(|| min_exc.map(|m| m + 1.0));
-        // Upper bound as an inclusive number.
-        let upper = max_inc.or_else(|| max_exc.map(|m| m - 1.0));
-
-        // Contradictory facets → empty range.
-        if let (Some(lo), Some(hi)) = (lower, upper)
-            && lo > hi
+        // ── Numeric bounds (exact) ───────────────────────────────────────────────
+        // Contradictory facets → empty range. An indeterminate comparison
+        // (overflow/`NaN`) conservatively does *not* report emptiness.
+        let not_less = |o: Option<Ordering>| matches!(o, Some(Ordering::Greater | Ordering::Equal));
+        if let (Some(lo), Some(hi)) = (&min_inc, &max_inc)
+            && lo.cmp(hi) == Some(Ordering::Greater)
         {
             return RangeValue::Empty;
         }
-        if let (Some(lo), Some(hi)) = (min_exc, max_inc)
-            && lo >= hi
+        if let (Some(lo), Some(hi)) = (&min_exc, &max_inc)
+            && not_less(lo.cmp(hi))
         {
             return RangeValue::Empty;
         }
-        if let (Some(lo), Some(hi)) = (min_exc, max_exc)
-            && lo >= hi
+        if let (Some(lo), Some(hi)) = (&min_exc, &max_exc)
+            && not_less(lo.cmp(hi))
         {
             return RangeValue::Empty;
         }
-        if let (Some(lo), Some(hi)) = (min_inc, max_exc)
-            && lo >= hi
+        if let (Some(lo), Some(hi)) = (&min_inc, &max_exc)
+            && not_less(lo.cmp(hi))
         {
             return RangeValue::Empty;
         }
 
-        // Numeric base: candidate = lower + seed, must respect the upper bound.
-        if let Some(lo) = lower {
-            let candidate = lo + seed as f64;
-            if let Some(hi) = upper
-                && candidate > hi
-            {
-                return RangeValue::Empty;
+        let has_bounds =
+            min_inc.is_some() || max_inc.is_some() || min_exc.is_some() || max_exc.is_some();
+        if has_bounds {
+            let lower_is_present = min_inc.is_some() || min_exc.is_some();
+            // Integer-family bases are discrete: their value sets are counted
+            // in whole numbers, so the interval itself decides emptiness and
+            // the witness is a plain integer (never `1.5` for `xsd:integer`).
+            let discrete = base_dt.as_ref().is_some_and(|dt| Self::integer_bounds(dt).is_some());
+            if discrete {
+                let lower_int = {
+                    let a = min_inc.as_ref().and_then(|b| b.ceil_i128());
+                    let b = min_exc
+                        .as_ref()
+                        .and_then(|b| b.floor_i128().and_then(|f| f.checked_add(1)));
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    }
+                };
+                let upper_int = {
+                    let a = max_inc.as_ref().and_then(|b| b.floor_i128());
+                    let b = max_exc
+                        .as_ref()
+                        .and_then(|b| b.ceil_i128().and_then(|c| c.checked_sub(1)));
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    }
+                };
+                if let (Some(lo), Some(hi)) = (lower_int, upper_int)
+                    && lo > hi
+                {
+                    return RangeValue::Empty;
+                }
+                if let Some(lo) = lower_int {
+                    let offset = i128::try_from(seed).unwrap_or(0);
+                    for extra in 0..4 {
+                        let value = lo.saturating_add(offset).saturating_add(extra);
+                        let candidate =
+                            Literal::with_datatype(value.to_string(), datatype.clone());
+                        if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                            return RangeValue::Value(candidate);
+                        }
+                    }
+                    // Four consecutive integers above the lower bound all fail:
+                    // with no *other* facet constraining the range the interval
+                    // is empty (e.g. `[1000, …]` over `xsd:unsignedByte`).
+                    return if pattern.is_none()
+                        && length.is_none()
+                        && min_len.is_none()
+                        && max_len.is_none()
+                    {
+                        RangeValue::Empty
+                    } else {
+                        RangeValue::Witness
+                    };
+                }
+            } else if lower_is_present {
+                // Dense bases (decimal, rational, float, double): there is no
+                // "next" value, so candidates are minted from the lower bound
+                // and *verified* — an overshoot is a witness, never a clash.
+                let lo = min_inc.as_ref().or(min_exc.as_ref()).expect("present");
+                for extra in 0..4 {
+                    let candidate = Literal::with_datatype(
+                        lo.advanced(extra).to_lexical(),
+                        datatype.clone(),
+                    );
+                    if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                        return RangeValue::Value(candidate);
+                    }
+                }
+                return RangeValue::Witness;
             }
-            return RangeValue::Value(Literal::with_datatype(
-                candidate.to_string(),
-                datatype.clone(),
-            ));
         }
 
         // ── Pattern / length bases ───────────────────────────────────────────────
@@ -1160,25 +1378,59 @@ impl DatatypeValidator {
             {
                 return RangeValue::Empty;
             }
-            return RangeValue::Value(candidate);
+            if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                return RangeValue::Value(candidate);
+            }
+            return RangeValue::Witness;
         }
         if let Some(len) = length {
-            return RangeValue::Value(Literal::with_datatype("a".repeat(len), datatype.clone()));
+            let candidate = Literal::with_datatype("a".repeat(len), datatype.clone());
+            if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                return RangeValue::Value(candidate);
+            }
+            return RangeValue::Witness;
         }
         if let Some(ml) = min_len {
             let len = ml.max(max_len.unwrap_or(ml));
-            return RangeValue::Value(Literal::with_datatype("a".repeat(len), datatype.clone()));
+            let candidate = Literal::with_datatype("a".repeat(len), datatype.clone());
+            if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                return RangeValue::Value(candidate);
+            }
+            return RangeValue::Witness;
         }
 
         RangeValue::Witness
+    }
+
+    /// Whether a minted candidate really lies in the facet-restricted range:
+    /// every facet must hold **and** the candidate must belong to the base
+    /// datatype's value space (an unverifiable candidate is never returned as
+    /// a concrete value — callers fall back to a syntactic witness).
+    fn minted_witness_satisfies(
+        &self,
+        candidate: &Literal,
+        restrictions: &[FacetRestriction],
+        datatype: &IRI,
+    ) -> bool {
+        let base_ok = self
+            .literal_satisfies_data_range(candidate, &DataRange::Datatype(datatype.clone()))
+            .unwrap_or(false);
+        base_ok
+            && restrictions
+                .iter()
+                .all(|r| Self::evaluate_facet_restriction(candidate, r).unwrap_or(false))
     }
 
     /// Evaluate a single facet restriction against a literal.
     ///
     /// Covers every OWL 2 constraining facet: `length`, `minLength`, `maxLength`,
     /// `pattern`, `minInclusive`, `maxInclusive`, `minExclusive`, `maxExclusive`,
-    /// `totalDigits`, `fractionDigits`, and `rdf:langRange`. Unknown facets are
-    /// treated conservatively as satisfied.
+    /// `totalDigits`, `fractionDigits`, and `rdf:langRange`.
+    ///
+    /// Returns `Err` for a facet the implementation does not know (including
+    /// `enumeration`/`whiteSpace`, which OWL 2 §4.11 does not admit in a
+    /// `DatatypeRestriction`): OWL 2 conformance §2.2.1 requires an error, not
+    /// silent satisfaction.
     pub fn evaluate_facet_restriction(
         literal: &Literal,
         restriction: &FacetRestriction,
@@ -1237,13 +1489,24 @@ impl DatatypeValidator {
                 })
             }
             _ => {
-                // Unknown facet → conservatively satisfied.
-                Ok(true)
+                // Unknown / inadmissible facet (`enumeration`, `whiteSpace`,
+                // anything outside the OWL 2 facet set): an error, never
+                // universal satisfaction.
+                Err(Error::invalid_input(format!(
+                    "Unsupported constraining facet in data range: {facet_iri}"
+                )))
             }
         }
     }
 
     /// Compare a literal against a facet value using the datatype's ordering.
+    ///
+    /// `None` from [`Self::value_ordering`] means the comparison is
+    /// *indeterminate*: XSD leaves `dateTime`/`time` values with and without a
+    /// timezone incomparable, `NaN` orders against nothing, and an exact
+    /// comparison may overflow the 128-bit model. An indeterminate bound check
+    /// fails (`Ok(false)`) — a facet must never be *satisfied* by a value it
+    /// cannot be compared against.
     fn check_ordering_facet(
         literal: &Literal,
         restriction: &FacetRestriction,
@@ -1255,27 +1518,67 @@ impl DatatypeValidator {
         }
     }
 
+    /// Classify a literal's value space for ordering.
+    fn cmp_side(literal: &Literal) -> CmpSide {
+        if let Some(datatype) = &literal.datatype
+            && let Some(dt) = OWL2Datatype::from_iri(&IRI::new(datatype.as_str()))
+        {
+            return if dt.is_numeric() {
+                CmpSide::Numeric(Some(dt))
+            } else if let Some(kind) = TemporalKind::of_datatype(&dt) {
+                CmpSide::Temporal(kind)
+            } else if matches!(
+                dt.category(),
+                DatatypeCategory::String | DatatypeCategory::RdfSpecial
+            ) {
+                CmpSide::Str
+            } else {
+                CmpSide::Incomparable
+            };
+        }
+        // No declared datatype (or an unknown/user-defined datatype IRI — its
+        // value space is the defining range's business, decided by
+        // `literal_satisfies_data_range`, which *errors* on genuinely unknown
+        // IRIs): infer from the lexical form, exactly like an untyped literal.
+        if Numeric::parse_inferred(&literal.value).is_some() {
+            CmpSide::Numeric(None)
+        } else if let Some(kind) = TemporalKind::infer(&literal.value) {
+            CmpSide::Temporal(kind)
+        } else {
+            CmpSide::Str
+        }
+    }
+
     /// Order two literals in their shared value space, if comparable.
     ///
-    /// Numeric values are compared arithmetically; string-family values (including
-    /// untyped plain literals and language-tagged strings) are compared by codepoint.
+    /// * numerics compare **exactly** across the integer/decimal/rational
+    ///   family and mathematically against `xsd:float`/`xsd:double` (never
+    ///   through an `f64` rounding of an exact value);
+    /// * date/time values compare per XSD (UTC-normalised instants for
+    ///   `dateTime`, day numbers for `date`, seconds-of-day for `time`, …);
+    /// * string-family values (including untyped plain literals and
+    ///   language-tagged strings) compare by codepoint;
+    /// * `None` = indeterminate (different value spaces, `NaN`, mixed
+    ///   timezone presence, exact overflow) — the caller must not treat it as
+    ///   satisfaction.
     fn value_ordering(a: &Literal, b: &Literal) -> Option<Ordering> {
-        if let (Ok(x), Ok(y)) = (a.value.parse::<f64>(), b.value.parse::<f64>()) {
-            return x.partial_cmp(&y);
-        }
-        let is_string_like = |l: &Literal| -> bool {
-            if l.language.is_some() || l.datatype.is_none() {
-                return true;
+        match (Self::cmp_side(a), Self::cmp_side(b)) {
+            (CmpSide::Numeric(da), CmpSide::Numeric(db)) => {
+                let x = Numeric::parse_for(&a.value, da.as_ref())?;
+                let y = Numeric::parse_for(&b.value, db.as_ref())?;
+                x.cmp(&y)
             }
-            matches!(
-                OWL2Datatype::from_iri(&IRI::new(l.datatype.as_ref().map_or("", url::Url::as_str))),
-                Some(dt) if dt.category() == crate::ontology::datatypes::DatatypeCategory::String
-            )
-        };
-        if is_string_like(a) && is_string_like(b) {
-            return Some(a.value.cmp(&b.value));
+            (CmpSide::Temporal(ka), CmpSide::Temporal(kb)) => {
+                if ka != kb {
+                    return None; // different temporal datatypes are disjoint
+                }
+                let x = Temporal::parse(&a.value, ka)?;
+                let y = Temporal::parse(&b.value, kb)?;
+                x.cmp(&y)
+            }
+            (CmpSide::Str, CmpSide::Str) => Some(a.value.cmp(&b.value)),
+            _ => None,
         }
-        None
     }
 
     /// RFC 4647 basic language-range matching (e.g. range `en` matches `en`, `en-US`).
@@ -1291,20 +1594,36 @@ impl DatatypeValidator {
             .starts_with(&format!("{}-", range.to_ascii_lowercase()))
     }
 
-    /// Datatype value equality: two literals denote the same value iff their lexical
-    /// forms map to the same value-space element under their datatypes.
+    /// Datatype value equality: two literals denote the same value iff their
+    /// lexical forms map to the same value-space element under their datatypes.
     ///
-    /// `"5"^^xsd:int` equals `"5"^^xsd:integer` (numeric value equality) and
-    /// `"05"^^xsd:int` also equals `"5"^^xsd:int` — same-datatype numerics are
-    /// compared through their numeric value, same-datatype booleans through the
-    /// normalised value space (`true`/`1`, `false`/`0`). String literals
-    /// compare by lexical form (plus language tag); date/time literals also
-    /// compare lexically for now (timezone canonicalisation is deliberately
-    /// not yet implemented).
+    /// * language-tagged literals (`rdf:langString`) compare by lexical form
+    ///   plus language tag, the tag being case-insensitive (BCP 47 tags are);
+    /// * numerics compare **exactly**: `"1.0"^^xsd:decimal` equals
+    ///   `"1"^^xsd:integer`, `9007199254740993` never rounds to
+    ///   `9007199254740992`, and values from *disjoint* numeric primitives
+    ///   (`xsd:decimal` vs `xsd:double`, `xsd:float` vs `xsd:double`) are
+    ///   unequal even when they spell the same number;
+    /// * booleans compare through the normalised value space (`true`/`1`,
+    ///   `false`/`0`);
+    /// * date/time literals compare through the XSD value space —
+    ///   timezone-aware instants for `dateTime`/`dateTimeStamp`/`time`,
+    ///   calendar day numbers for `date`/`g*`, months-then-seconds for
+    ///   `duration`;
+    /// * strings compare by lexical form.
+    ///
+    /// A literal with a datatype and one without (`(Some, None)`) are never
+    /// equal — the untagged literal is a plain `xsd:string` value. An exact
+    /// comparison that overflows the 128-bit model falls back to lexical
+    /// comparison (same datatype) or to inequality (distinct datatypes); it
+    /// never degrades to an `f64` rounding.
     #[must_use]
     pub fn literal_values_equal(a: &Literal, b: &Literal) -> bool {
         if a.language.is_some() || b.language.is_some() {
-            return a.value == b.value && a.language == b.language;
+            return match (&a.language, &b.language) {
+                (Some(x), Some(y)) => a.value == b.value && x.eq_ignore_ascii_case(y),
+                _ => false,
+            };
         }
         match (&a.datatype, &b.datatype) {
             (Some(da), Some(db)) => {
@@ -1316,9 +1635,12 @@ impl DatatypeValidator {
                     };
                     return match dt.category() {
                         DatatypeCategory::Numeric => {
-                            match (a.value.parse::<f64>(), b.value.parse::<f64>()) {
-                                (Ok(x), Ok(y)) => x.partial_cmp(&y) == Some(Ordering::Equal),
-                                // Unparsable numeric spelling (fallback):
+                            match (
+                                Numeric::parse_for(&a.value, Some(&dt)),
+                                Numeric::parse_for(&b.value, Some(&dt)),
+                            ) {
+                                (Some(x), Some(y)) => x.cmp(&y) == Some(Ordering::Equal),
+                                // Overflow or an ill-formed numeric spelling:
                                 // compare lexically rather than diverge.
                                 _ => a.value == b.value,
                             }
@@ -1337,18 +1659,58 @@ impl DatatypeValidator {
                                 _ => a.value == b.value,
                             }
                         }
-                        // Date/time (lexical for now — see the doc above),
-                        // strings and everything else: lexical comparison.
+                        DatatypeCategory::Time => match TemporalKind::of_datatype(&dt) {
+                            Some(kind) => match (
+                                Temporal::parse(&a.value, kind),
+                                Temporal::parse(&b.value, kind),
+                            ) {
+                                (Some(x), Some(y)) => x.cmp(&y) == Some(Ordering::Equal),
+                                // Ill-formed temporal spelling: lexical.
+                                _ => a.value == b.value,
+                            },
+                            None => a.value == b.value,
+                        },
+                        // Strings and everything else: lexical comparison.
                         _ => a.value == b.value,
                     };
                 }
                 let ia = IRI::new(da.as_str());
                 let ib = IRI::new(db.as_str());
-                if Self::datatypes_compatible(&ia, &ib)
-                    && let (Ok(x), Ok(y)) = (a.value.parse::<f64>(), b.value.parse::<f64>())
-                {
-                    return x.partial_cmp(&y) == Some(Ordering::Equal);
+                if !Self::datatypes_compatible(&ia, &ib) {
+                    // Disjoint value spaces (`xsd:decimal` vs `xsd:double`,
+                    // `xsd:integer` vs `xsd:string`, …): never the same value.
+                    return false;
                 }
+                // Distinct but compatible datatypes: compare through the value
+                // space they share.
+                let ta = OWL2Datatype::from_iri(&ia);
+                let tb = OWL2Datatype::from_iri(&ib);
+                let numeric = (
+                    ta.as_ref().and_then(|dt| Numeric::parse_for(&a.value, Some(dt))),
+                    tb.as_ref().and_then(|dt| Numeric::parse_for(&b.value, Some(dt))),
+                );
+                if let (Some(x), Some(y)) = numeric {
+                    // Compatible numeric datatypes across *different*
+                    // primitives hold disjoint value spaces (`owl:real` with
+                    // an exact lexical form never equals `xsd:double`).
+                    return x.family() == y.family() && x.cmp(&y) == Some(Ordering::Equal);
+                }
+                // Temporal datatypes sharing one value space (dateTimeStamp ⊑
+                // dateTime; the duration subtypes ⊑ duration).
+                if let (Some(ka), Some(kb)) = (
+                    ta.as_ref().and_then(TemporalKind::of_datatype),
+                    tb.as_ref().and_then(TemporalKind::of_datatype),
+                ) {
+                    return ka == kb
+                        && matches!(
+                            (Temporal::parse(&a.value, ka), Temporal::parse(&b.value, kb)),
+                            (Some(x), Some(y)) if x.cmp(&y) == Some(Ordering::Equal)
+                        );
+                }
+                // Distinct, compatible, non-numeric datatypes (string
+                // subtypes): the value spaces are shared but the literals are
+                // only equal when both spell the same string — keep the
+                // conservative inequality of the pre-B4a behaviour.
                 false
             }
             (None, None) => a.value == b.value,
@@ -1411,9 +1773,12 @@ impl DatatypeValidator {
             | OWL2Datatype::NMTOKENS
             | OWL2Datatype::PlainLiteral
             | OWL2Datatype::RdfPlainLiteral
-            | OWL2Datatype::LangString
             | OWL2Datatype::Literal
             | OWL2Datatype::RdfText => Literal::with_datatype(format!("v{seed}"), iri),
+            // rdf:langString values are *language-tagged* strings: minting a
+            // typed-but-untagged literal would not even be a member of its own
+            // range (`literal_satisfies_data_range` requires the tag).
+            OWL2Datatype::LangString => Literal::with_language(format!("v{seed}"), "en".to_string()),
             OWL2Datatype::HexBinary => Literal::with_datatype(format!("{seed:02x}"), iri),
             OWL2Datatype::Base64Binary => Literal::with_datatype("AA".to_string(), iri),
             OWL2Datatype::AnyURI => {

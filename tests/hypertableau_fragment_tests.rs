@@ -24,12 +24,9 @@ use oxidowl::core::tableau::hyper::test_support::dual_run_checks_for_consistency
 use oxidowl::{
     Result,
     config::ReasonerConfig,
-    core::{
-        reasoner::Reasoner,
-        tableau::{
-            MAX_CARDINALITY_BOUND,
-            hyper::{HyperConfig, HyperResult, HyperTableauEngine},
-        },
+    core::tableau::{
+        MAX_CARDINALITY_BOUND, TableauState,
+        hyper::{HyperConfig, HyperResult, HyperTableauEngine},
     },
     ontology::{ClassExpression, Ontology},
 };
@@ -48,10 +45,18 @@ fn hyper_verdict(ont: &Ontology) -> Result<Option<bool>> {
     }
 }
 
+/// The traditional engine's verdict. The factory default is hyper since
+/// 2026-11-30, so build the traditional consistency tableau directly.
 fn traditional_verdict(ont: &Ontology) -> Result<bool> {
-    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
-    reasoner.load_ontology(ont.clone())?;
-    reasoner.is_consistent()
+    let factory = oxidowl::core::reasoner::TableauFactory::new(ReasonerConfig::default())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(ont)?;
+    match tableau.run()? {
+        TableauState::Satisfiable => Ok(true),
+        TableauState::Unsatisfiable => Ok(false),
+        TableauState::Unknown => Err(oxidowl::Error::reasoning(
+            "traditional tableau returned unknown",
+        )),
+    }
 }
 
 fn label(verdict: Option<bool>) -> &'static str {

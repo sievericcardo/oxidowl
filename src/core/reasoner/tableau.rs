@@ -263,9 +263,10 @@ pub trait TableauRunner: Send + Sync {
     }
 
     /// Which engine this runner actually executes — `"traditional"` for the
-    /// default path, `"hyper"` for the opt-in hypertableau M1 engine
-    /// (`OXIDOWL_HYPER=1`). Additive default method: existing implementors
-    /// keep compiling unchanged; used by the factory env-switch tests.
+    /// classic tableau, `"hyper"` for the clause-driven hypertableau engine
+    /// (the factory default; opt out with `OXIDOWL_HYPER=0`). Additive default
+    /// method: existing implementors keep compiling unchanged; used by the
+    /// factory env-switch tests.
     fn engine_name(&self) -> &'static str {
         "traditional"
     }
@@ -283,15 +284,17 @@ pub trait TableauRunner: Send + Sync {
 /// `TRADITIONAL_WRONG` on a shape the traditional engine cannot derive, and
 /// `0.046×` the traditional median. The gate is **green**.
 ///
-/// **Current status — honest:** green does **not** mean switched. By design
-/// M4 keeps the factory default **traditional**: no reasoning task selects the
-/// hyper engine unless `OXIDOWL_HYPER=1` is set or a caller uses
-/// [`TableauFactory::create_for_consistency_hyper`]. The differential suite is
-/// a corpus gate, not a full replacement proof — [`TableauAlgorithm::Hypertableau`]
-/// still resolves to the traditional engine with the one-time delegation
-/// warning, and the deprecated `src/core/hypergraph/` prototype remains
-/// compiled but unused for reasoning. Flipping the default is a separate,
-/// deliberate change.
+/// **Current status — default switched (2026-11-30).** The factory now selects
+/// the clause-driven hypertableau engine **by default** for the consistency
+/// runner and the subsumption/classification oracle. `OXIDOWL_HYPER=0` opts
+/// out and restores the traditional engine byte-for-byte; any other value
+/// (including unset) keeps hyper. A hyper fragment decline or budget failure
+/// still falls back to the traditional engine (soundness first), so a
+/// declined input is answered, never lost. The differential suite remains the
+/// gate that justified the flip; it is a corpus gate, not a full replacement
+/// proof. [`TableauAlgorithm::Hypertableau`] still resolves to the traditional
+/// engine with the one-time delegation warning, and the deprecated
+/// `src/core/hypergraph/` prototype remains compiled but unused for reasoning.
 #[derive(Debug)]
 pub struct TableauFactory {
     /// Builder for creating tableau instances
@@ -329,51 +332,61 @@ impl TableauFactory {
         self.config.reasoning.tableau_algorithm == TableauAlgorithm::Hypertableau
     }
 
-    /// Opt-in switch for the clause-driven hypertableau M1 engine
-    /// (`docs/HYPERTABLEAU.md`): the factory builds the hyper runner **only**
-    /// when `OXIDOWL_HYPER=1` is set. The default path (no env var) is byte
-    /// for byte the traditional behaviour, with no extra warnings.
+    /// The single engine predicate (`docs/HYPERTABLEAU.md` §14.7).
+    ///
+    /// **Default on:** the clause-driven hypertableau engine is selected when
+    /// `OXIDOWL_HYPER` is unset or any value other than `0`. `OXIDOWL_HYPER=0`
+    /// is the explicit opt-out and selects the traditional engine.
     #[inline]
-    pub(crate) fn hyper_env_enabled() -> bool {
-        std::env::var("OXIDOWL_HYPER").is_ok_and(|v| v == "1")
+    pub(crate) fn hyper_enabled() -> bool {
+        !std::env::var("OXIDOWL_HYPER").is_ok_and(|v| v == "0")
     }
 
     /// Create a tableau runner for consistency checking.
     ///
-    /// Default: always the traditional tableau, whatever [`TableauAlgorithm`]
-    /// says — the experimental hypertableau *adapter* passes only bare concept
-    /// names to its expansion engine, so it can neither expand AND/OR/SOME
-    /// rules nor detect ABox inconsistency (it is retained and still covered
-    /// by its own tests, but never selected for reasoning).
+    /// **Default: the clause-driven hypertableau engine.** Unless
+    /// `OXIDOWL_HYPER=0` opts out (or [`Self::create_for_consistency_hyper`]
+    /// is used explicitly), the hyper runner is built first. If it declines the
+    /// input (declared fragment) or exhausts its budget, the factory logs a
+    /// warning and falls back to the traditional runner — soundness first.
+    /// A configured timeout that is already spent is surfaced as `Err` rather
+    /// than restarting the clock on a second engine.
     ///
-    /// Opt-in: with `OXIDOWL_HYPER=1` (or via
-    /// [`Self::create_for_consistency_hyper`]) the new clause-driven
-    /// hypertableau engine is selected instead; if that engine declines the
-    /// input (declared fragment, budget) the factory falls back to the
-    /// traditional runner — soundness first.
+    /// **Opt-out: `OXIDOWL_HYPER=0`** restores the traditional engine
+    /// byte-for-byte (no extra warnings). Any other value keeps hyper; this is
+    /// read per call, so tests that need a different engine must use a child
+    /// process or set the variable before building the reasoner.
     ///
-    /// **M4 switch condition and status.** The switch is gated on
-    /// `tests/hypertableau_differential_tests.rs`: 0 `HYPER_WRONG`, declines
-    /// only for the declared fragment, and a median debug wall time ≤1.5× the
-    /// traditional median. That gate is **green** (2026-11-29; 47 cases,
-    /// 0 hyper-wrong, 0.046× median ratio), but the factory default is
-    /// intentionally **unchanged**: the hyper engine still requires the
-    /// `OXIDOWL_HYPER=1` opt-in or the explicit
-    /// [`Self::create_for_consistency_hyper`] constructor. A green corpus is
-    /// not a decision to flip the product default; that remains a separate
-    /// change with its own soak.
+    /// The switch is justified by `tests/hypertableau_differential_tests.rs`:
+    /// 0 `HYPER_WRONG`, declines only for the declared fragment, and a median
+    /// debug wall time ≤1.5× the traditional median (2026-11-29: 51 cases,
+    /// 0 hyper-wrong, 0.046× median ratio).
     pub fn create_for_consistency(&self, ontology: &Ontology) -> Result<Box<dyn TableauRunner>> {
-        if Self::hyper_env_enabled() {
+        if Self::hyper_enabled() {
             let started = std::time::Instant::now();
-            match HyperTableauRunner::build(ontology, self.config.reasoning.timeout) {
+            match HyperTableauRunner::build(
+                ontology,
+                self.config.reasoning.timeout,
+                self.config.reasoning.max_memory_mb,
+            ) {
                 Ok(runner) => {
                     log::info!(
                         "Creating hypertableau (hyperresolution) runner for consistency checking \
-                         (OXIDOWL_HYPER=1)"
+                         (default; opt out with OXIDOWL_HYPER=0)"
                     );
                     return Ok(Box::new(runner));
                 }
                 Err(err) => {
+                    // A configured memory cap is a contract, like the timeout:
+                    // surface it directly instead of falling back to a second
+                    // engine that would hit the same cap.
+                    if err.is_memory_limit() {
+                        log::warn!(
+                            "hypertableau engine hit the configured memory limit ({err}); \
+                             surfacing it instead of falling back"
+                        );
+                        return Err(err);
+                    }
                     // A configured timeout is a contract, not a fragment
                     // decline: once the budget is spent, falling back to a
                     // second engine would restart the clock and could still
@@ -419,12 +432,21 @@ impl TableauFactory {
         Ok(Box::new(HyperTableauRunner::build(
             ontology,
             self.config.reasoning.timeout,
+            self.config.reasoning.max_memory_mb,
         )?))
     }
 
     /// Create a tableau runner for subsumption checking.
     ///
-    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
+    /// **Explicitly the traditional engine, by design even after the
+    /// 2026-11-30 default flip.** This constructor builds the traditional
+    /// `Tableau` directly (`build_for_subsumption_typed`); it is the
+    /// fallback/reference path used by
+    /// [`crate::core::reasoner::subsumption_oracle::TraditionalSubsumptionOracle`].
+    /// Production subsumption/classification goes through the
+    /// [`Self::subsumption_oracle`] funnel, which selects hyper by default.
+    /// Do **not** route this constructor through the engine predicate: doing
+    /// so would make the traditional fallback recursively select hyper.
     pub fn create_for_subsumption(
         &self,
         ontology: &Ontology,
@@ -443,7 +465,10 @@ impl TableauFactory {
 
     /// Create a tableau runner for satisfiability checking.
     ///
-    /// Delegates to the traditional tableau (see [`Self::create_for_consistency`]).
+    /// **Explicitly the traditional engine, by design even after the
+    /// 2026-11-30 default flip** (same rationale as
+    /// [`Self::create_for_subsumption`]): this is the traditional
+    /// satisfiability reference path, not the production engine selector.
     pub fn create_for_satisfiability(
         &self,
         ontology: &Ontology,
@@ -590,10 +615,10 @@ impl TableauRunner for TraditionalTableauRunner {
     }
 }
 
-/// Consistency runner backed by the **opt-in** hypertableau M1 engine
-/// (`docs/HYPERTABLEAU.md`): clause-driven hyperresolution over a
+/// Consistency runner backed by the **default** clause-driven hypertableau
+/// engine (`docs/HYPERTABLEAU.md`): clause-driven hyperresolution over a
 /// `Tableau`-shaped state. Selected by [`TableauFactory::create_for_consistency`]
-/// only when `OXIDOWL_HYPER=1`, or explicitly through
+/// unless `OXIDOWL_HYPER=0` opts out, or explicitly through
 /// [`TableauFactory::create_for_consistency_hyper`].
 ///
 /// The engine decides during construction (seeding + saturation), so `run()`
@@ -613,16 +638,19 @@ impl HyperTableauRunner {
     /// `Some`, it overrides the engine's 60 s default so an interrupted run
     /// surfaces as `Unknown` → `Err` instead of being silently answered
     /// `Satisfiable`. `None` keeps [`HyperConfig::default`] unchanged.
+    /// `max_memory_mb` installs the same RSS guard the traditional executor
+    /// uses (`reasoning.max_memory_mb`); `None`/`Some(0)` = unlimited.
     pub(crate) fn build(
         ontology: &Ontology,
         reasoning_timeout: Option<std::time::Duration>,
+        max_memory_mb: Option<u64>,
     ) -> Result<Self> {
         use crate::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
         let mut config = HyperConfig::default();
         if let Some(timeout) = reasoning_timeout {
             config.timeout = Some(timeout);
         }
-        match HyperTableauEngine::check_consistency_with(ontology, config)? {
+        match HyperTableauEngine::check_consistency_with_memory(ontology, config, max_memory_mb)? {
             HyperResult::Satisfiable(snapshot) => {
                 let node_count = snapshot.node_concepts.len();
                 Ok(Self {

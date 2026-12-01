@@ -677,6 +677,34 @@ impl FunctionalParser {
                         ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
                     }
                     position += 1;
+                } else if position + 2 < tokens.len()
+                    && (tokens[position].ends_with(':'))
+                    && tokens[position + 1] == "="
+                    && tokens[position + 2].starts_with('<')
+                {
+                    // W3C-style spaced form: `Prefix( xsd: = <iri> )` /
+                    // `Prefix( : = <iri> )` — the name, `=` and IRI are three
+                    // separate tokens. Without this arm the prefix was
+                    // silently dropped and every `:local` use later failed
+                    // with "Relative IRI … no base ontology IRI" (W3C
+                    // corpus groups: 35 relative-IRI + 5 undefined-prefix
+                    // UNSUPPORTED cases).
+                    let prefix_name = tokens[position].trim_end_matches(':').to_string();
+                    let iri = tokens[position + 2].trim_matches(['<', '>']).to_string();
+                    prefixes.insert(prefix_name.clone(), iri.clone());
+                    ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
+                    position += 3;
+                } else if position + 3 < tokens.len()
+                    && tokens[position + 1] == ":"
+                    && tokens[position + 2] == "="
+                    && tokens[position + 3].starts_with('<')
+                {
+                    // Spaced-before-colon form: `Prefix( xsd : = <iri> )`
+                    let prefix_name = tokens[position].clone();
+                    let iri = tokens[position + 3].trim_matches(['<', '>']).to_string();
+                    prefixes.insert(prefix_name.clone(), iri.clone());
+                    ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
+                    position += 4;
                 } else {
                     position += 1;
                 }

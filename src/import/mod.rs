@@ -7,12 +7,15 @@
 //! - Import validation
 //! - Dependency management
 
+use crate::config::ImportConfig;
 use crate::error::OxidowlError;
 use crate::ontology::{Annotation, AnnotationValue, IRI, Ontology};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use url::{Host, Url};
 
 /// Import declaration for ontologies
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,8 +80,13 @@ pub struct ImportManagerConfig {
     pub validate_imports: bool,
     /// Whether to merge imported axioms
     pub merge_imports: bool,
-    /// HTTP timeout for remote ontology fetching
+    /// HTTP timeout for remote ontology fetching (`None` falls back to
+    /// `import_policy.import_timeout_secs`)
     pub timeout: Option<std::time::Duration>,
+    /// Remote-fetch network policy (SSRF guards, size/redirect caps).
+    /// **Remote imports are denied unless `import_policy.allow_remote_imports`
+    /// is `true`** (default-deny).  See [`crate::config::ImportConfig`].
+    pub import_policy: ImportConfig,
 }
 
 impl Default for ImportManagerConfig {
@@ -91,8 +99,194 @@ impl Default for ImportManagerConfig {
             validate_imports: true,
             merge_imports: true,
             timeout: Some(std::time::Duration::from_secs(30)),
+            import_policy: ImportConfig::default(),
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Remote-import (SSRF) policy helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Returns `true` when `ip` must never be reached by a remote import fetch:
+/// loopback (127.0.0.0/8, `::1`), RFC1918 private (10/8, 172.16/12,
+/// 192.168/16), link-local (169.254.0.0/16, `fe80::/10` — cloud metadata lives
+/// at `169.254.169.254`), unique-local (`fc00::/7`), unspecified (0.0.0.0,
+/// `::`), multicast, IPv4 broadcast, and any IPv4-mapped/compatible IPv6
+/// address whose embedded IPv4 address itself is blocked.
+#[must_use]
+pub fn is_ip_addr_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || a.is_broadcast()
+        }
+        IpAddr::V6(a) => {
+            let native_blocked = a.is_loopback()          // ::1
+                || a.is_unspecified()                      // ::
+                || a.is_multicast()                         // ff00::/8
+                || a.is_unicast_link_local()                // fe80::/10
+                || (a.segments()[0] & 0xfe00) == 0xfc00; // fc00::/7 (ULA)
+            if native_blocked {
+                return true;
+            }
+            // IPv4-mapped (`::ffff:a.b.c.d`) and deprecated IPv4-compatible
+            // (`::a.b.c.d`) embeddings: judge by the embedded IPv4 address.
+            // Checked only *after* the native tests because `to_ipv4()`
+            // converts `::1`/`::` as well (0.0.0.1 / 0.0.0.0), which would
+            // otherwise slip past the IPv4 loopback/unspecified checks.
+            if let Some(embedded) = a.to_ipv4_mapped().or_else(|| a.to_ipv4()) {
+                return is_ip_addr_blocked(IpAddr::V4(embedded));
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` when a hostname (or IP literal string, lowercased) names a
+/// local/loopback target that must never be resolved or fetched: `localhost`,
+/// `*.localhost`, `*.local` (mDNS) and `*.internal` (e.g. the cloud-metadata
+/// alias `metadata.google.internal`).  A trailing root dot (`localhost.`) is
+/// ignored.
+#[must_use]
+pub fn is_blocked_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
+/// Validate the scheme + host of a URL against the import policy **without
+/// touching the network** (no DNS).  Checks: scheme must be `http`/`https`
+/// *and* listed in `policy.import_allowed_schemes`; a host must be present;
+/// hostnames must not be `localhost`/`*.local`/`*.internal`; IP-literal hosts
+/// must not be in a blocked range.
+pub fn check_url_scheme_and_host(url: &Url, policy: &ImportConfig) -> Result<(), String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "URL scheme '{scheme}' is not an allowed network scheme for imports (only http/https)"
+        ));
+    }
+    if !policy
+        .import_allowed_schemes
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&scheme))
+    {
+        return Err(format!(
+            "URL scheme '{scheme}' is not listed in import_allowed_schemes {:?}",
+            policy.import_allowed_schemes
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?;
+    if is_blocked_hostname(host) {
+        return Err(format!(
+            "host '{host}' is blocked for imports (loopback/local-internal hostname)"
+        ));
+    }
+    match url.host() {
+        Some(Host::Ipv4(a)) => check_ip_address(IpAddr::V4(a))?,
+        Some(Host::Ipv6(a)) => check_ip_address(IpAddr::V6(a))?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate a single resolved IP address against the blocked-range policy.
+pub fn check_ip_address(ip: IpAddr) -> Result<(), String> {
+    if is_ip_addr_blocked(ip) {
+        Err(format!(
+            "address {ip} is in a blocked range (loopback/private/link-local/ULA/unspecified/multicast)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Full URL security check: [`check_url_scheme_and_host`] **plus** DNS
+/// resolution of domain hosts and validation of *every* resolved address
+/// (fail-closed: unresolvable hosts are rejected).  IP-literal hosts are fully
+/// checked by the scheme/host pass, so this adds no network traffic for them.
+pub fn check_url_security(url: &Url, policy: &ImportConfig) -> Result<(), String> {
+    check_url_scheme_and_host(url, policy)?;
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            use std::net::ToSocketAddrs;
+            let addrs = (domain, 443u16)
+                .to_socket_addrs()
+                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?;
+            let mut any = false;
+            for addr in addrs {
+                any = true;
+                check_ip_address(addr.ip())?;
+            }
+            if !any {
+                return Err(format!("host '{domain}' resolved to no addresses"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Async variant of [`check_url_security`] (Tokio DNS resolver) used by the
+/// async [`ImportResolver`].  Same semantics: every resolved address must be
+/// allowed, and failure to resolve is fail-closed.
+pub async fn check_url_security_async(url: &Url, policy: &ImportConfig) -> Result<(), String> {
+    check_url_scheme_and_host(url, policy)?;
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let addrs = tokio::net::lookup_host((domain, 443u16))
+                .await
+                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?;
+            let mut any = false;
+            for addr in addrs {
+                any = true;
+                check_ip_address(addr.ip())?;
+            }
+            if !any {
+                return Err(format!("host '{domain}' resolved to no addresses"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Resolve a `Location` redirect target against `current` (absolute or
+/// relative) and validate it against the import policy — scheme allowlist +
+/// host blocklist + IP-literal check (no DNS; the caller re-runs the full
+/// [`check_url_security`] on the next hop before connecting).
+pub fn resolve_redirect_target(
+    current: &Url,
+    location: &str,
+    policy: &ImportConfig,
+) -> Result<Url, String> {
+    let next = current
+        .join(location)
+        .map_err(|e| format!("invalid redirect location '{location}': {e}"))?;
+    check_url_scheme_and_host(&next, policy)?;
+    Ok(next)
+}
+
+/// Account for one more redirect hop, enforcing `policy.import_max_redirects`.
+/// Returns the new hop count, or `Err` when the budget is exhausted.
+pub fn increment_redirect_hops(hops: u32, policy: &ImportConfig) -> Result<u32, String> {
+    let next = hops.saturating_add(1);
+    if next > policy.import_max_redirects {
+        return Err(format!(
+            "redirect limit of {} exceeded",
+            policy.import_max_redirects
+        ));
+    }
+    Ok(next)
 }
 
 /// Import resolution result
@@ -690,6 +884,18 @@ impl ImportManager {
             result.ontology = Some(ontology);
             result.resolved_source = Some(format!("file: {mapped_iri}"));
         }
+        // Remote-fetch policy: a document-controlled http(s) import that the
+        // import policy denies (remote imports are **off by default**, blocked
+        // scheme/hostname/IP, redirect or size limits are enforced later in
+        // the fetch) is skipped **before any DNS query or socket is opened**,
+        // with the reason logged as a warning and recorded on the result.
+        else if let Some(reason) = self.remote_import_denial(mapped_iri) {
+            warn!("Skipping remote import {mapped_iri}: {reason}");
+            result.errors.push(ImportError::ResolutionFailed {
+                import_iri: import_decl.imported_ontology_iri.clone(),
+                reason,
+            });
+        }
         // Try to resolve as URL
         else if let Some(ontology) = self.try_resolve_as_url(mapped_iri)? {
             result.ontology = Some(ontology);
@@ -741,6 +947,150 @@ impl ImportManager {
         Ok(None)
     }
 
+    /// Returns `Some(reason)` when `iri` is a remote `http(s)` import that the
+    /// import policy denies, i.e. when **no connection must be opened** for it.
+    ///
+    /// The check runs before any DNS query or socket, so with the default
+    /// config (`allow_remote_imports = false`) a document-controlled
+    /// `owl:imports <http(s)://…>` never touches the network.  `None` means
+    /// "not a policy-denied remote import": local IRIs, `file://` URIs (already
+    /// handled by `try_resolve_as_file`) or an HTTP(S) fetch the policy allows.
+    #[cfg(feature = "http-imports")]
+    fn remote_import_denial(&self, iri: &str) -> Option<String> {
+        // Only absolute URLs can be remote fetches; everything else (relative
+        // paths, non-URL strings) falls through to the regular file/URL
+        // resolution and the generic failure reason.
+        let url = Url::parse(iri).ok()?;
+        let scheme = url.scheme();
+        // `file://` denotes a local document — handled separately by
+        // `try_resolve_as_file`; never a network fetch.
+        if scheme == "file" {
+            return None;
+        }
+        if scheme != "http" && scheme != "https" {
+            return Some(format!(
+                "URL scheme '{scheme}' is not allowed for imports (only http/https)"
+            ));
+        }
+        let policy = &self.config.import_policy;
+        // Default-deny comes first: remote imports must be opted into
+        // explicitly, and the denial must be reported as such.
+        if !policy.allow_remote_imports {
+            return Some(
+                "remote imports are disabled by default; set [import] allow_remote_imports = true to opt in"
+                    .to_string(),
+            );
+        }
+        // Opted in: scheme allowlist (`import_allowed_schemes`) + hostname
+        // blocklist (`localhost`/`*.local`/`*.internal`) + IP-literal ranges.
+        check_url_scheme_and_host(&url, policy).err()?;
+        // …and resolve the host, rejecting **every** blocked resolved address
+        // (fail-closed when the host cannot be resolved).
+        check_url_security(&url, policy).err()
+    }
+
+    /// When the `http-imports` feature is off there is no HTTP client at all,
+    /// so no remote fetch (and no denial reason) is produced here — the
+    /// well-known-IRI fallback in [`Self::try_resolve_as_url`] still applies.
+    #[cfg(not(feature = "http-imports"))]
+    fn remote_import_denial(&self, _iri: &str) -> Option<String> {
+        None
+    }
+
+    /// Fetch `url` with the import SSRF guards applied:
+    ///
+    /// - scheme allowlist + hostname blocklist + resolved-IP validation on
+    ///   **every hop**, including the initial URL and each redirect target;
+    /// - a **manual** redirect loop (client redirect following is disabled)
+    ///   capped at `policy.import_max_redirects`;
+    /// - connect + read timeout (`timeout`) and a streaming response byte cap
+    ///   (`policy.import_max_bytes`) that aborts the transfer when exceeded —
+    ///   the body is never buffered past the cap.
+    ///
+    /// Returns the response content type (if any) and body bytes.
+    #[cfg(feature = "http-imports")]
+    pub(crate) fn fetch_url_guarded(
+        url: &Url,
+        policy: &ImportConfig,
+        timeout: std::time::Duration,
+        accept: &str,
+    ) -> Result<(Option<String>, Vec<u8>), OxidowlError> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("oxidowl/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| OxidowlError::ImportError {
+                message: format!("Failed to create HTTP client: {e}"),
+            })?;
+
+        let mut current = url.clone();
+        let mut hops: u32 = 0;
+        loop {
+            // Re-validate the URL (scheme, host, every resolved IP) before
+            // each connection — a redirect from a public URL to 127.0.0.1 or
+            // 169.254.169.254 dies here.
+            check_url_security(&current, policy).map_err(|reason| OxidowlError::ImportError {
+                message: format!("Blocked remote import of {current}: {reason}"),
+            })?;
+
+            let mut response = client
+                .get(current.clone())
+                .header("Accept", accept)
+                .send()
+                .map_err(|e| OxidowlError::ImportError {
+                    message: format!("HTTP request failed: {e}"),
+                })?;
+
+            let status = response.status();
+            if status.is_redirection() {
+                hops = increment_redirect_hops(hops, policy).map_err(|reason| {
+                    OxidowlError::ImportError {
+                        message: format!("Redirect from {current} blocked: {reason}"),
+                    }
+                })?;
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| OxidowlError::ImportError {
+                        message: format!("Redirect from {current} without Location header"),
+                    })?
+                    .to_string();
+                current =
+                    resolve_redirect_target(&current, &location, policy).map_err(|reason| {
+                        OxidowlError::ImportError {
+                            message: format!("Redirect from {current} blocked: {reason}"),
+                        }
+                    })?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(OxidowlError::ImportError {
+                    message: format!("HTTP request failed with status: {status}"),
+                });
+            }
+
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(std::string::ToString::to_string);
+            // Streaming byte cap: abort as soon as the body exceeds
+            // `import_max_bytes` instead of buffering an unbounded response.
+            let bytes = crate::parsers::read_capped_bytes(
+                &mut response,
+                policy.import_max_bytes,
+                "HTTP response body",
+            )
+            .map_err(|e| OxidowlError::ImportError {
+                message: format!("Failed to read response: {e}"),
+            })?;
+            return Ok((content_type, bytes));
+        }
+    }
+
     /// Try to resolve import as a URL
     fn try_resolve_as_url(&self, url_str: &str) -> Result<Option<Ontology>, OxidowlError> {
         // Basic URL validation
@@ -750,52 +1100,29 @@ impl ImportManager {
 
         #[cfg(feature = "http-imports")]
         {
-            // Full HTTP import implementation with reqwest
-            use std::time::Duration;
+            // Full HTTP import implementation with reqwest — only reachable
+            // after `remote_import_denial` approved the URL (or directly for
+            // well-known namespace IRIs in the non-`http-imports` fallback
+            // below), and still guarded per hop inside `fetch_url_guarded`.
+            let url = Url::parse(url_str).map_err(|e| OxidowlError::ImportError {
+                message: format!("Invalid import URL {url_str}: {e}"),
+            })?;
+            let policy = self.config.import_policy.clone();
+            let timeout = self
+                .config
+                .timeout
+                .unwrap_or(std::time::Duration::from_secs(policy.import_timeout_secs));
 
             info!("Fetching ontology from URL: {url_str}");
 
-            // Create HTTP client with timeout
-            let timeout = self.config.timeout.unwrap_or(Duration::from_secs(30));
-            let client = reqwest::blocking::Client::builder()
-                .timeout(timeout)
-                .user_agent("OxidOWL/0.10.0")
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .build()
-                .map_err(|e| OxidowlError::ImportError {
-                    message: format!("Failed to create HTTP client: {e}"),
-                })?;
-
-            // Make request with content negotiation
-            let response = client
-                .get(url_str)
-                .header("Accept", "application/rdf+xml, text/turtle, application/owl+xml, application/x-turtle, */*")
-                .send()
-                .map_err(|e| OxidowlError::ImportError {
-                    message: format!("HTTP request failed: {e}")
-                })?;
-
-            // Check status
-            if !response.status().is_success() {
-                return Err(OxidowlError::ImportError {
-                    message: format!("HTTP request failed with status: {}", response.status()),
-                });
-            }
-
-            // Get content type to determine parser
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map_or_else(
-                    || "application/rdf+xml".to_string(),
-                    std::string::ToString::to_string,
-                );
-
-            // Download content
-            let content = response.text().map_err(|e| OxidowlError::ImportError {
-                message: format!("Failed to read response: {e}"),
-            })?;
+            let (content_type, bytes) = Self::fetch_url_guarded(
+                &url,
+                &policy,
+                timeout,
+                "application/rdf+xml, text/turtle, application/owl+xml, application/x-turtle, */*",
+            )?;
+            let content_type = content_type.unwrap_or_else(|| "application/rdf+xml".to_string());
+            let content = String::from_utf8_lossy(&bytes).into_owned();
 
             // Parse based on content type
             let ontology = match content_type.as_str() {

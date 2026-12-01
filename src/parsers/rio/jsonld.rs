@@ -51,7 +51,7 @@ const MAX_PREFIXES: usize = 24;
 
 /// Remote context documents larger than this are rejected.
 #[cfg(feature = "http-imports")]
-const MAX_REMOTE_CONTEXT_BYTES: usize = 5 * 1024 * 1024;
+const MAX_REMOTE_CONTEXT_BYTES: u64 = 5 * 1024 * 1024;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Parser
@@ -209,13 +209,19 @@ fn remote_context_loader()
         if !status.is_success() {
             return Err(format!("HTTP {status} fetching remote JSON-LD context {url}").into());
         }
-        let content = response.bytes()?.to_vec();
-        if content.len() > MAX_REMOTE_CONTEXT_BYTES {
-            return Err(format!(
-                "remote JSON-LD context {url} is larger than {MAX_REMOTE_CONTEXT_BYTES} bytes"
+        // Stream with a hard cap: the size limit is enforced **while
+        // reading**, so an oversized body is cut off and rejected instead of
+        // being buffered into memory first (CR-011 / F-10).
+        let content = crate::parsers::read_capped_bytes(
+            response,
+            MAX_REMOTE_CONTEXT_BYTES,
+            "remote JSON-LD context",
+        )
+        .map_err(|e| {
+            format!(
+                "remote JSON-LD context {url} is larger than {MAX_REMOTE_CONTEXT_BYTES} bytes ({e})"
             )
-            .into());
-        }
+        })?;
         Ok(LoadedDocument {
             url: url.to_string(),
             content,

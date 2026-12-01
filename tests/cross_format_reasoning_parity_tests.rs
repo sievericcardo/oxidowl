@@ -463,27 +463,38 @@ fn rbox_data_axiom_roundtrip_format_capability() {
         "Functional must preserve P ⊑ R, dp range and dp(a,\"x\")"
     );
 
-    // OWL/XML keeps the sub-property but drops data axioms.
+    // B3/F-13: the OWL/XML writer now serialises data axioms (previously it
+    // emitted `<!-- Unsupported axiom type -->` comments), so all three
+    // survive the round-trip.
     let owlxml = roundtrip(&ont, OntologyFormat::OwlXml);
     assert!(has_sub_prop(&owlxml), "OWL/XML must preserve P ⊑ R");
     assert!(
-        !has_data_assert(&owlxml) && !has_data_range(&owlxml),
-        "OWL/XML currently drops DataPropertyAssertion/Range (documented gap)"
+        has_data_assert(&owlxml),
+        "OWL/XML must preserve dp(a,\"x\") after B3/F-13"
+    );
+    assert!(
+        has_data_range(&owlxml),
+        "OWL/XML must preserve DataPropertyRange after B3/F-13"
     );
 
-    // Turtle keeps the (plain-literal) data assertion but drops sub-property + range.
+    // B3/F-14: the Turtle writer now serializes the shared triple set, so
+    // all three data axioms survive (previously only the data assertion did).
     let turtle = roundtrip(&ont, OntologyFormat::Turtle);
     assert!(has_data_assert(&turtle), "Turtle must preserve dp(a,\"x\")");
     assert!(
-        !has_sub_prop(&turtle) && !has_data_range(&turtle),
-        "Turtle currently drops SubObjectPropertyOf/DataPropertyRange (documented gap)"
+        has_sub_prop(&turtle),
+        "Turtle must preserve P ⊑ R after B3/F-14"
+    );
+    assert!(
+        has_data_range(&turtle),
+        "Turtle must preserve DataPropertyRange after B3/F-14"
     );
 
     // RDF/XML routes triples through the *shared* RDF→OWL mapping (the
     // JSON-LD slice unified the three RDF syntaxes), so sub-property and
-    // range axioms now survive; the plain data assertion is still dropped
-    // (documented gap).  This block previously pinned the pre-unification
-    // behaviour (sub/range misread into bogus object property assertions).
+    // range axioms survive; B3/F-14 routed the reader through oxrdfio and
+    // the writer through the shared triple set, so the data assertion now
+    // survives as well.
     let rdfxml = roundtrip(&ont, OntologyFormat::RdfXml);
     assert!(
         has_sub_prop(&rdfxml),
@@ -494,14 +505,14 @@ fn rbox_data_axiom_roundtrip_format_capability() {
         "RDF/XML must preserve DataPropertyRange through the shared mapping"
     );
     assert!(
-        !has_data_assert(&rdfxml),
-        "RDF/XML currently drops DataPropertyAssertion (documented gap)"
+        has_data_assert(&rdfxml),
+        "RDF/XML must preserve dp(a,\"x\") after B3/F-14"
     );
 }
 
-/// Pin the complex-class-expression round-trip capability. Only Functional
-/// preserves `Card ≡ ≥1 R.{b}`; RDF/XML, Turtle and OWL/XML emit only entity
-/// declarations, and Manchester cannot even express `{b}`.
+/// Pin the complex-class-expression round-trip capability. Functional,
+/// RDF/XML and Turtle (B3/F-14) and OWL/XML (B3/F-13) all preserve
+/// `Card ≡ ≥1 R.{b}`; Manchester cannot express `{b}`.
 #[test]
 fn nominal_axiom_roundtrip_format_capability() {
     let df = DF::new();
@@ -532,16 +543,20 @@ fn nominal_axiom_roundtrip_format_capability() {
         roundtrips(&ont, OntologyFormat::Functional),
         "Functional must round-trip Card ≡ ≥1 R.{{b}}"
     );
-    for (name, format) in [
-        ("rdfxml", OntologyFormat::RdfXml),
-        ("turtle", OntologyFormat::Turtle),
-        ("owlxml", OntologyFormat::OwlXml),
-    ] {
-        assert!(
-            !roundtrips(&ont, format),
-            "[{name}] currently drops EquivalentClasses with complex expressions; \
-             if this assertion fires the serialiser has been fixed — move this \
-             axiom back into the shared parity ontology"
-        );
-    }
+    // B3/F-13: the OWL/XML writer/reader pair now preserves complex
+    // `EquivalentClasses` (previously an XML comment = silent drop).
+    assert!(
+        roundtrips(&ont, OntologyFormat::OwlXml),
+        "OWL/XML must round-trip Card ≡ ≥1 R.{{b}} after B3/F-13"
+    );
+    // B3/F-14: RDF/XML now does too (shared triple set + oxrdfio).
+    assert!(
+        roundtrips(&ont, OntologyFormat::RdfXml),
+        "RDF/XML must round-trip Card ≡ ≥1 R.{{b}} after B3/F-14"
+    );
+    // B3/F-14: Turtle too (oxttl writer over the shared triple set).
+    assert!(
+        roundtrips(&ont, OntologyFormat::Turtle),
+        "Turtle must round-trip Card ≡ ≥1 R.{{b}} after B3/F-14"
+    );
 }

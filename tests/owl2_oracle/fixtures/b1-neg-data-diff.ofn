@@ -1,0 +1,8 @@
+Prefix(:=<http://ex.org/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://ex.org/b1-neg-data-diff>
+Declaration(DataProperty(:p))
+Declaration(NamedIndividual(:a))
+NegativeDataPropertyAssertion(:p :a "1"^^xsd:string)
+DataPropertyAssertion(:p :a "2"^^xsd:string)
+)

@@ -29,7 +29,10 @@ use helpers::df::DF;
 use oxidowl::{
     Result,
     config::{ReasonerConfig, ReasoningConfig, TableauAlgorithm},
-    core::reasoner::Reasoner,
+    core::{
+        reasoner::{Reasoner, TableauFactory},
+        tableau::TableauState,
+    },
     ontology::Ontology,
     parsers::parse_file_auto,
 };
@@ -49,7 +52,22 @@ fn config_for(algorithm: TableauAlgorithm) -> ReasonerConfig {
 }
 
 /// `is_consistent()` for `onto` under one algorithm setting (fresh reasoner).
+///
+/// Since the 2026-11-30 default flip `TableauAlgorithm::Traditional` no longer
+/// selects the traditional engine (the `OXIDOWL_HYPER` predicate does), so the
+/// traditional branch builds the traditional consistency tableau directly.
 fn consistent_under(onto: &Ontology, algorithm: TableauAlgorithm) -> Result<bool> {
+    if algorithm == TableauAlgorithm::Traditional {
+        let factory = TableauFactory::new(config_for(algorithm))?;
+        let mut tableau = factory.tableau_builder().build_for_consistency(onto)?;
+        return match tableau.run()? {
+            TableauState::Satisfiable => Ok(true),
+            TableauState::Unsatisfiable => Ok(false),
+            TableauState::Unknown => Err(oxidowl::Error::reasoning(
+                "traditional tableau returned unknown",
+            )),
+        };
+    }
     let mut reasoner = Reasoner::new(config_for(algorithm))?;
     reasoner.load_ontology(onto.clone())?;
     reasoner.is_consistent()

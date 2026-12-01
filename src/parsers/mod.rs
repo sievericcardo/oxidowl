@@ -911,15 +911,70 @@ pub fn save_file_xz<P: AsRef<Path>>(
     Ok(())
 }
 
+/// Hard cap on the **decompressed** output of any compressed ontology source
+/// (gzip, xz) and on any single streamed HTTP import response body.
+///
+/// A crafted archive that expands to gigabytes (decompression bomb) is
+/// aborted with a clear error once the cap is crossed instead of exhausting
+/// memory: the reader is consumed in bounded chunks and stops at
+/// `limit + one chunk`.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+
+/// Read `reader` to its end into memory, failing when the output would
+/// exceed `max_bytes`.  The cap is enforced **while reading** (streaming),
+/// so at most `max_bytes` + one chunk is ever buffered — unbounded
+/// decompression/response bodies are impossible.
+///
+/// `label` names the source in the error message (e.g. `"gzip decompression"`,
+/// `"HTTP response body"`).
+///
+/// # Errors
+///
+/// Returns `Err` with a clear `"… exceeds the {max_bytes}-byte limit"` message
+/// when more than `max_bytes` bytes would be produced, or the underlying read
+/// error of the source.
+pub fn read_capped_bytes<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: u64,
+    label: &str,
+) -> std::io::Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if u64::try_from(out.len()).unwrap_or(u64::MAX) + n as u64 > max_bytes {
+            return Err(std::io::Error::other(format!(
+                "{label}: output exceeds the {max_bytes}-byte limit; \
+                 aborted to prevent a decompression/response bomb"
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+/// Decompress `compressed` with `decoder`, enforcing the
+/// [`MAX_DECOMPRESSED_BYTES`] output cap.
+pub(crate) fn read_decompressed_capped<R: std::io::Read>(
+    decoder: R,
+    label: &str,
+) -> Result<Vec<u8>> {
+    read_capped_bytes(decoder, MAX_DECOMPRESSED_BYTES, label)
+        .map_err(|e| Error::io(format!("Failed to decompress: {e}")))
+}
+
 /// Load an ontology from an xz-compressed file, auto-detecting the format.
 pub fn load_xz<P: AsRef<Path>>(path: P) -> Result<Ontology> {
     let path = path.as_ref();
     let compressed =
         std::fs::read(path).map_err(|e| Error::io(format!("Failed to read xz file: {e}")))?;
     let mut decoder = xz2::read::XzDecoder::new(&compressed[..]);
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut decoder, &mut content)
-        .map_err(|e| Error::io(format!("Failed to decompress xz: {e}")))?;
+    let content = read_decompressed_capped(&mut decoder, "xz decompression")?;
+    let content = String::from_utf8(content)
+        .map_err(|e| Error::io(format!("xz output is not UTF-8: {e}")))?;
 
     let format =
         detect_format_from_content_public(path, &content).unwrap_or(OntologyFormat::Functional);
@@ -933,10 +988,8 @@ pub fn load_xz_to_string<P: AsRef<Path>>(path: P) -> Result<String> {
     let compressed =
         std::fs::read(path).map_err(|e| Error::io(format!("Failed to read xz file: {e}")))?;
     let mut decoder = xz2::read::XzDecoder::new(&compressed[..]);
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut decoder, &mut content)
-        .map_err(|e| Error::io(format!("Failed to decompress xz: {e}")))?;
-    Ok(content)
+    let content = read_decompressed_capped(&mut decoder, "xz decompression")?;
+    String::from_utf8(content).map_err(|e| Error::io(format!("xz output is not UTF-8: {e}")))
 }
 
 /// Factory for creating parsers based on format

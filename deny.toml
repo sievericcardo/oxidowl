@@ -1,0 +1,134 @@
+# cargo-deny configuration — OxidOWL supply-chain gate
+# (security audit 2026-11-30, finding F-05; backlog S2/F6).
+#
+# Validated against cargo-deny 0.20.2 — the exact version installed by the
+# `supply-chain` job in .github/workflows/ci.yml. Config schemas differ between
+# cargo-deny majors: re-run `cargo deny check` after any tool bump before
+# merging this file with the new schema.
+#
+# Schema notes for 0.20.x (important — do not "restore" removed keys):
+#  * `vulnerability`, `notice` and `severity-threshold` were REMOVED upstream
+#    (cargo-deny PR #611): every vulnerability advisory is now an unconditional
+#    error. The brief's `vulnerability = "deny"` is therefore the built-in
+#    behaviour and must NOT be spelled here — listing the key fails validation.
+#  * `unmaintained`/`unsound` are no longer lint levels but SCOPES
+#    (all | workspace | transitive | none). There is no "warn" level left.
+#    The strictest scope ("all") is used below and the brief's alternative
+#    path is taken: deny everything, with an explicit, justified, time-boxed
+#    `ignore` entry per advisory.
+#  * Ignore entries accept only `{ id, reason }` — there is NO machine-enforced
+#    `expiry` field in 0.20.2. Every ignore below therefore carries
+#    "EXPIRY: 2027-03-31" (agreed with the reviewer) and a "REMOVAL:" condition
+#    as a written convention, enforced at re-review, not by the tool.
+#    Re-review deadline: 2027-03-31. Any entry still present on that date must
+#    be re-justified or deleted together with its cause.
+
+[advisories]
+# Brief: yanked = "deny". Baseline fix: slab 0.4.10 was yanked (RUSTSEC-2025-0047)
+# — now resolved to 0.4.12, so this line costs nothing today but blocks regressions.
+yanked = "deny"
+
+# Scope (not a lint level): fail on unmaintained/unsound crates ANYWHERE in the
+# graph unless explicitly ignored below. Set to "all" rather than the "workspace"
+# default so that transitive rot (hdt/qwt/hyper chains) stays visible and must be
+# justified entry-by-entry instead of silently passing.
+unmaintained = "all"
+unsound = "all"
+
+# An ignore whose advisory disappeared from the dependency graph only warns
+# (default), so stale entries surface in CI output without breaking a green build.
+unused-ignored-advisory = "warn"
+
+ignore = [
+    # ------------------------------------------------------------------
+    # BLOCKED vulnerabilities — quick-xml < 0.41 has no semver-compatible fix.
+    # `cargo update -p quick-xml@0.31.0 --precise 0.41.0` (and @0.37.5) fails:
+    #   horned-pretty-rdf 2.0.1 requires quick-xml ^0.31.0
+    #   horned-owl 4.0.0        requires quick-xml ^0.37.5
+    #   (oxrdfxml 0.2.5 / sparesults 0.3.5 / horned-catalog 1.0.0 also pin ^0.37)
+    # Fixing requires horned-owl/oxigraph releases that raise these pins to
+    # >=0.41 — major-version moves of horned-owl/oxigraph are explicitly out of
+    # scope for this task. Reachability (grepped 2026-12-01): oxidowl's own XML
+    # paths use quick-xml 0.42.0 (not affected) and contain 0 NsReader calls;
+    # horned-pretty-rdf contains 0 NsReader calls; but horned-owl 4.0.0 (5 call
+    # sites) and oxrdfxml 0.2.5 do use NsReader, so untrusted RDF/XML reaching
+    # those parsers is affected — hence the time-box, not a permanent waiver.
+    # ------------------------------------------------------------------
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml: O(N^2) duplicate-attribute check. Blocked: fix needs quick-xml >=0.41.0, pinned to ^0.31.0 by horned-pretty-rdf 2.0.1 / ^0.37.5 by horned-owl 4.0.0 (oxigraph/horned-owl majors out of scope). oxidowl's own parsers use quick-xml 0.42.0. EXPIRY: 2027-03-31. REMOVAL: when horned-owl/oxigraph releases relax the pin to >=0.41, run `cargo update -p quick-xml` and delete this entry." },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml: unbounded NsReader namespace allocation (OOM). Same blocked constraint as RUSTSEC-2026-0194; affected NsReader call sites live in horned-owl 4.0.0 (5) and oxrdfxml 0.2.5, not in oxidowl src (0 hits). EXPIRY: 2027-03-31. REMOVAL: same as RUSTSEC-2026-0194." },
+
+    # ------------------------------------------------------------------
+    # UNSOUND — no fixed version exists at all (direct dependency).
+    # ------------------------------------------------------------------
+    { id = "RUSTSEC-2023-0126", reason = "im: aliased-borrow UB in OrdSet::insert (sized-chunks Chunk::force_copy). No safe upgrade exists — sized-chunks is archived — and `im` is a direct Cargo.toml dependency (Cargo.toml [dependencies]); replacing it with the maintained `imbl` fork is a source-level change outside this Cargo.toml/lockfile-only task. EXPIRY: 2027-03-31. REMOVAL: migrate the `im` usages to `imbl` (or drop the dependency) and delete this entry." },
+
+    # ------------------------------------------------------------------
+    # UNMAINTAINED — all 7 entries are "no safe upgrade available" situations.
+    # ------------------------------------------------------------------
+    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (team ceased development; 1.3.3 declared final). Transitive via hdt 0.7.3 -> qwt 0.4.0; nothing we can update without an hdt/qwt release. EXPIRY: 2027-03-31. REMOVAL: when hdt/qwt drops bincode (or oxidowl drops the HDT format) delete this entry." },
+    { id = "RUSTSEC-2026-0247", reason = "bitmaps unmaintained (repo archived 2026-05-03). Transitive via direct dep `im` and its sized-chunks; same migration as RUSTSEC-2023-0126. EXPIRY: 2027-03-31. REMOVAL: im -> imbl migration removes this subtree." },
+    { id = "RUSTSEC-2026-0248", reason = "im unmaintained (repo archived 2026-05-03; all versions affected). Direct dependency; replacement is imbl (source change, out of scope here). EXPIRY: 2027-03-31. REMOVAL: migrate im -> imbl or drop it, then delete this entry." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (all versions affected; upstream suggests jiff/time). Direct dependency (Cargo.toml); swapping the date/time layer is a source change outside this task. EXPIRY: 2027-03-31. REMOVAL: migrate to jiff (already present in the tree via other crates) or time, then delete this entry." },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (repo archived by dtolnay). Transitive proc-macro via hdt 0.7.3 -> qwt 0.4.0; no update available on our side. EXPIRY: 2027-03-31. REMOVAL: upstream hdt/qwt release dropping paste." },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (repo archived 2026-10-01). Transitive via hyper 1.7.0 (through reqwest); fix needs a hyper release moving to core::pin!/pin-project. EXPIRY: 2027-03-31. REMOVAL: `cargo update -p pin-utils` once hyper drops it, then delete this entry." },
+    { id = "RUSTSEC-2026-0251", reason = "sized-chunks unmaintained (repo archived 2026-05-03). Transitive via direct dep `im`; removed by the same im -> imbl migration as RUSTSEC-2023-0126. EXPIRY: 2027-03-31. REMOVAL: im migration, then delete this entry." },
+    { id = "RUSTSEC-2026-0255", reason = "sized-chunks: panic-safety UAF/double-free in Chunk/RingBuffer Drop. No safe upgrade (archived, no fix available); transitive via direct dep `im` only — the same im -> imbl migration as RUSTSEC-2023-0126 removes it. EXPIRY: 2027-03-31. REMOVAL: im migration, then delete this entry." },
+]
+
+[licenses]
+# Brief: allow the project's LGPL-3.0-or-later plus common permissive licences;
+# everything else (including unparseable/unknown expressions) is denied by
+# default — cargo-deny reports any licence not matched by `allow` or a scoped
+# `exceptions` entry as an `unlicensed` error.
+confidence-threshold = 0.8
+
+allow = [
+    # --- the project's own licence family -------------------------------
+    "LGPL-3.0-or-later", # oxidowl itself
+    "LGPL-3.0",          # horned-owl / horned-catalog / horned-pretty-rdf pin "LGPL-3.0"
+                         # (same licence text the project relicenses under; compatible)
+
+    # --- permissive core -----------------------------------------------
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "BSL-1.0",
+    "Zlib",
+    "Unlicense",
+    "MIT-0",
+    "CC0-1.0",
+    "Unicode-3.0",               # unicode-* ecosystem (18 crates)
+
+    # --- permissive data/documentation licences ------------------------
+    "CDLA-Permissive-2.0",       # webpki-roots / webpki-root-certs root-cert bundles
+]
+
+# Non-permissive or unusual licences, accepted per-crate only (tightest scope
+# that keeps the gate green) with written justification:
+exceptions = [
+    { crate = "im",       allow = ["MPL-2.0"] }, # im + bitmaps + sized-chunks declare
+    { crate = "bitmaps",  allow = ["MPL-2.0"] }, # "MPL-2.0+" (weak, file-level copyleft:
+    { crate = "sized-chunks", allow = ["MPL-2.0"] }, # only edits to those crates' own files
+                                                  # are covered; linking is fine for LGPL-3.0-or-later)
+    { crate = "mownstr",  allow = ["CECILL-B"] },   # BSD-style French licence, GPL-compatible;
+                                                    # transitive via horned-owl
+    { crate = "ntriple",  allow = ["AFL-3.0"] },    # permissive + patent grant/termination;
+                                                    # transitive via oxigraph/oxrdf stack
+]
+
+[bans]
+# Brief: deny wildcard version requirements, warn on duplicate crate versions.
+wildcards = "deny"
+multiple-versions = "warn"   # baseline has several (quick-xml x4, r-efi x2, ...) — informational
+highlight = "all"
+
+[sources]
+# Brief: crates.io only.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []               # no git dependencies are permitted
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -36,6 +36,7 @@ use crate::core::tableau::node::NodeId;
 use crate::core::tableau::{Tableau, TableauState};
 use crate::dl_clauses::{DLClause, DLClauseGenerator};
 use crate::ontology::{ClassExpression, DataRange, IRI, Individual, Literal, Ontology};
+use crate::performance::MemoryGuard;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -228,6 +229,10 @@ pub struct HyperTableauEngine {
     /// the I-BJ3 assertion and the conflict-dispatch open-set check.
     #[cfg(debug_assertions)]
     pub(crate) committed_decisions: HashSet<u32>,
+    /// RSS guard for `reasoning.max_memory_mb` (unlimited for the direct engine
+    /// API; the factory's runner installs the configured cap). Checked once per
+    /// saturation sweep, interval-gated inside [`MemoryGuard`].
+    memory_guard: MemoryGuard,
     started: Instant,
 }
 
@@ -418,6 +423,7 @@ impl HyperTableauEngine {
             debug_backjumps: 0,
             #[cfg(debug_assertions)]
             committed_decisions: HashSet::new(),
+            memory_guard: MemoryGuard::from_max_memory_mb(None),
             started: Instant::now(),
         };
 
@@ -500,6 +506,21 @@ impl HyperTableauEngine {
     /// [`Self::check_consistency`] with an explicit budget/fragment config.
     pub fn check_consistency_with(ontology: &Ontology, config: HyperConfig) -> Result<HyperResult> {
         Self::new(ontology, config)?.run()
+    }
+
+    /// [`Self::check_consistency_with`] with the reasoner's
+    /// `reasoning.max_memory_mb` RSS guard installed (the factory runner path).
+    ///
+    /// The direct engine API stays unlimited (no guard); only the product path
+    /// enforces the configured cap, matching the traditional executor.
+    pub(crate) fn check_consistency_with_memory(
+        ontology: &Ontology,
+        config: HyperConfig,
+        max_memory_mb: Option<u64>,
+    ) -> Result<HyperResult> {
+        let mut engine = Self::new(ontology, config)?;
+        engine.memory_guard = MemoryGuard::from_max_memory_mb(max_memory_mb);
+        engine.run()
     }
 
     /// Namespace for fresh query witnesses (`docs/HYPERTABLEAU.md` §14.1.3).
@@ -645,6 +666,7 @@ impl HyperTableauEngine {
         }
 
         'outer: loop {
+            self.memory_guard.check()?;
             if self.clash.is_some() {
                 if let Some(result) = self.resolve_clash()? {
                     return Ok(result);

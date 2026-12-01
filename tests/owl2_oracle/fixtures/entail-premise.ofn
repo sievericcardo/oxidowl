@@ -1,0 +1,14 @@
+Prefix(:=<http://example.org/oracle/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(<http://example.org/oracle/entail-premise>
+
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(ObjectProperty(:p))
+
+SubClassOf(:A :B)
+SubClassOf(:B :C)
+
+)

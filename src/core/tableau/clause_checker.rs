@@ -1276,11 +1276,19 @@ fn super_properties_of(ontology: &crate::ontology::Ontology) -> HashMap<String, 
 /// `individual_map` lookup is tried first and a local-name suffix match on nominal labels is
 /// used as a fallback. `None` means the constant is unknown to the tableau (a clause body
 /// mentioning it cannot be satisfied).
+///
+/// **F-01 fix:** the Root node is skipped in the label scan. Root labels are TBox-encoding
+/// artifacts (`EquivalentClasses` seeds every operand — including `ObjectOneOf(a…)` — on
+/// root), so a scan that matched them resolved *every* constant to node 0 and made
+/// constraints such as `:- [a == b]` (from `DifferentIndividuals`) fire spuriously.
 fn resolve_constant(tableau: &super::Tableau, name: &str) -> Option<NodeId> {
     if let Some(&id) = tableau.individual_map.get(name) {
         return Some(id);
     }
     for (i, n) in tableau.nodes.iter().enumerate() {
+        if n.node_type == crate::core::tableau::node::NodeType::Root {
+            continue;
+        }
         for c in &n.concepts {
             if let ConceptLabel::Nominal(nom) = c
                 && (nom == name
@@ -1418,8 +1426,13 @@ fn role_body_at_index(
         } else {
             resolve_constant(tableau, &right)
         };
+        // F-05b: honour the atom's polarity. A positive atom (`[a == b]`) holds when
+        // both operands resolve to the same node; a negative atom (`not([a == b])`,
+        // the guard a `DifferentIndividualsAtom` body compiles to) holds when they
+        // resolve to *different* nodes. Unresolved operands satisfy neither polarity —
+        // a guard must never fire on unknowns.
         if let (Some(l), Some(r)) = (left_node, right_node)
-            && l == r
+            && (l == r) == atom.is_positive
         {
             return role_body_at_index(tableau, edges, node_atomics, supers, body, idx + 1, subst);
         }

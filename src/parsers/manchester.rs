@@ -854,30 +854,92 @@ impl ManchesterParser {
         Ok(axioms)
     }
 
-    /// Parse a Manchester syntax class expression into `ClassExpression`
+    /// Maximum recursion depth of the recursive-descent class-expression
+    /// parser.  A document nested deeper than this (e.g. ~10⁵ nested
+    /// parentheses from an untrusted request body) is rejected with a clean
+    /// `Err` instead of exhausting the stack — the same discipline as the
+    /// RDFa `MAX_DEPTH` guard (`src/parsers/rio/rdfa.rs`).
+    const MAX_CLASS_EXPR_DEPTH: usize = 1024;
+
+    /// Number of structural tokens (nesting parentheses + operator keywords)
+    /// tolerated before [`Self::parse_class_expression`] switches to the
+    /// dedicated deep-parse thread.
+    ///
+    /// Every recursive step consumes at least one structural token, so this
+    /// count is an upper bound for the recursion depth: below this limit the
+    /// recursion cannot exceed ~32 frames even in debug builds (each debug
+    /// frame of the recursive descent is several KB, so a couple of dozen
+    /// frames are the only thing a 2 MB tokio/test worker stack can hold
+    /// before [`Self::MAX_CLASS_EXPR_DEPTH`] would ever fire).
+    const INLINE_STRUCTURAL_TOKEN_LIMIT: usize = 32;
+
+    /// Stack size of the dedicated thread used for deep Manchester parses:
+    /// `MAX_CLASS_EXPR_DEPTH` worst-case frames must fit with margin, so a
+    /// crafted input can never abort the process (release builds run with
+    /// `panic = "abort"`, and a stack overflow is an abort either way).
+    const DEEP_PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Parse a Manchester syntax class expression into `ClassExpression`.
+    ///
+    /// Deeply nested input (more than [`Self::INLINE_STRUCTURAL_TOKEN_LIMIT`]
+    /// structural tokens) is parsed on a dedicated thread with a stack sized
+    /// for [`Self::MAX_CLASS_EXPR_DEPTH`] frames, so untrusted input can
+    /// neither overflow the caller's stack (tokio workers and test threads
+    /// only have 2 MB) nor abort the process — the depth guard still rejects
+    /// the input with a clear `Err`.
     pub fn parse_class_expression(
         &self,
         expr: &str,
     ) -> Result<crate::ontology::ClassExpression, OxidowlError> {
         let expr = expr.trim();
-        self.parse_class_expr_internal(expr)
+        if structural_token_count(expr) <= Self::INLINE_STRUCTURAL_TOKEN_LIMIT {
+            return self.parse_class_expr_internal(expr, 0);
+        }
+        std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(Self::DEEP_PARSE_STACK_BYTES)
+                .spawn_scoped(scope, move || self.parse_class_expr_internal(expr, 0))
+            {
+                Ok(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(OxidowlError::ParseError(
+                        "Manchester parser panicked on deeply nested input".to_string(),
+                    ))
+                }),
+                Err(e) => Err(OxidowlError::ParseError(format!(
+                    "Failed to start deep Manchester parse: {e}"
+                ))),
+            }
+        })
     }
 
-    /// Internal recursive parser for class expressions
+    /// Internal recursive parser for class expressions.
+    ///
+    /// `depth` counts nesting levels and is bounded by
+    /// [`Self::MAX_CLASS_EXPR_DEPTH`]: beyond the cap the parse fails with a
+    /// clear error instead of recursing until the stack overflows (which would
+    /// abort the process where `panic = "abort"` is set).
     fn parse_class_expr_internal(
         &self,
         expr: &str,
+        depth: usize,
     ) -> Result<crate::ontology::ClassExpression, OxidowlError> {
+        if depth > Self::MAX_CLASS_EXPR_DEPTH {
+            return Err(OxidowlError::ParseError(format!(
+                "Manchester class expression nests deeper than {} levels; \
+                 refusing to parse (possible stack-exhaustion input)",
+                Self::MAX_CLASS_EXPR_DEPTH
+            )));
+        }
         let expr = expr.trim();
 
         // Handle parentheses
         if expr.starts_with('(') && expr.ends_with(')') {
-            return self.parse_class_expr_internal(&expr[1..expr.len() - 1]);
+            return self.parse_class_expr_internal(&expr[1..expr.len() - 1], depth + 1);
         }
 
         // Handle "not" (ObjectComplementOf)
         if let Some(stripped) = expr.strip_prefix("not ") {
-            let inner = self.parse_class_expr_internal(stripped)?;
+            let inner = self.parse_class_expr_internal(stripped, depth + 1)?;
             return Ok(crate::ontology::ClassExpression::ObjectComplementOf(
                 Box::new(inner),
             ));
@@ -885,8 +947,8 @@ impl ManchesterParser {
 
         // Handle "and" (ObjectIntersectionOf)
         if let Some(and_pos) = self.find_top_level_operator(expr, " and ") {
-            let left = self.parse_class_expr_internal(&expr[..and_pos])?;
-            let right = self.parse_class_expr_internal(&expr[and_pos + 5..])?;
+            let left = self.parse_class_expr_internal(&expr[..and_pos], depth + 1)?;
+            let right = self.parse_class_expr_internal(&expr[and_pos + 5..], depth + 1)?;
             return Ok(crate::ontology::ClassExpression::ObjectIntersectionOf(
                 vec![left, right],
             ));
@@ -894,8 +956,8 @@ impl ManchesterParser {
 
         // Handle "or" (ObjectUnionOf)
         if let Some(or_pos) = self.find_top_level_operator(expr, " or ") {
-            let left = self.parse_class_expr_internal(&expr[..or_pos])?;
-            let right = self.parse_class_expr_internal(&expr[or_pos + 4..])?;
+            let left = self.parse_class_expr_internal(&expr[..or_pos], depth + 1)?;
+            let right = self.parse_class_expr_internal(&expr[or_pos + 4..], depth + 1)?;
             return Ok(crate::ontology::ClassExpression::ObjectUnionOf(vec![
                 left, right,
             ]));
@@ -906,7 +968,7 @@ impl ManchesterParser {
             let property_str = &expr[..some_pos];
             let filler_str = &expr[some_pos + 6..];
             let property = self.parse_property_expression(property_str)?;
-            let filler = self.parse_class_expr_internal(filler_str)?;
+            let filler = self.parse_class_expr_internal(filler_str, depth + 1)?;
             return Ok(crate::ontology::ClassExpression::ObjectSomeValuesFrom {
                 property,
                 filler: Box::new(filler),
@@ -917,7 +979,7 @@ impl ManchesterParser {
             let property_str = &expr[..only_pos];
             let filler_str = &expr[only_pos + 6..];
             let property = self.parse_property_expression(property_str)?;
-            let filler = self.parse_class_expr_internal(filler_str)?;
+            let filler = self.parse_class_expr_internal(filler_str, depth + 1)?;
             return Ok(crate::ontology::ClassExpression::ObjectAllValuesFrom {
                 property,
                 filler: Box::new(filler),
@@ -933,7 +995,7 @@ impl ManchesterParser {
                 let filler_str = &rest[space_pos + 1..];
                 if let Ok(cardinality) = card_str.parse::<u32>() {
                     let property = self.parse_property_expression(property_str)?;
-                    let filler = self.parse_class_expr_internal(filler_str)?;
+                    let filler = self.parse_class_expr_internal(filler_str, depth + 1)?;
                     return Ok(crate::ontology::ClassExpression::ObjectExactCardinality {
                         property,
                         cardinality,
@@ -952,7 +1014,7 @@ impl ManchesterParser {
                 let filler_str = &rest[space_pos + 1..];
                 if let Ok(cardinality) = card_str.parse::<u32>() {
                     let property = self.parse_property_expression(property_str)?;
-                    let filler = self.parse_class_expr_internal(filler_str)?;
+                    let filler = self.parse_class_expr_internal(filler_str, depth + 1)?;
                     return Ok(crate::ontology::ClassExpression::ObjectMinCardinality {
                         property,
                         cardinality,
@@ -971,7 +1033,7 @@ impl ManchesterParser {
                 let filler_str = &rest[space_pos + 1..];
                 if let Ok(cardinality) = card_str.parse::<u32>() {
                     let property = self.parse_property_expression(property_str)?;
-                    let filler = self.parse_class_expr_internal(filler_str)?;
+                    let filler = self.parse_class_expr_internal(filler_str, depth + 1)?;
                     return Ok(crate::ontology::ClassExpression::ObjectMaxCardinality {
                         property,
                         cardinality,
@@ -990,7 +1052,7 @@ impl ManchesterParser {
 
     /// Find the position of an operator at the top level (not inside parentheses)
     fn find_top_level_operator(&self, expr: &str, operator: &str) -> Option<usize> {
-        let mut depth = 0;
+        let mut depth = 0usize;
         let chars: Vec<char> = expr.chars().collect();
         let op_chars: Vec<char> = operator.chars().collect();
 
@@ -998,7 +1060,9 @@ impl ManchesterParser {
             if chars[i] == '(' {
                 depth += 1;
             } else if chars[i] == ')' {
-                depth -= 1;
+                // Saturating: an unbalanced `)` at depth 0 (untrusted input)
+                // must not underflow-panic the process.
+                depth = depth.saturating_sub(1);
             } else if depth == 0 {
                 // Check if operator matches at this position
                 if i + op_chars.len() <= chars.len() {
@@ -1314,6 +1378,33 @@ impl ManchesterParser {
         // Default to treating as local name with no namespace
         Ok(crate::ontology::IRI::new(name))
     }
+}
+
+/// Count the structural tokens of a class expression: nesting parentheses
+/// plus every operator keyword the recursive descent splits on (`not`, `and`,
+/// `or`, `some`, `only`, `exactly`, `min`, `max`).
+///
+/// Each recursive step of `parse_class_expr_internal` consumes at least one
+/// such token, so the returned count is an **upper bound for the recursion
+/// depth**.  Used by [`ManchesterParser::parse_class_expression`] to decide
+/// whether the recursion fits an inline parse or needs the dedicated
+/// big-stack thread.  Counting may over-count (e.g. a keyword inside an
+/// identifier) — that only costs an unnecessary thread switch, never stack
+/// safety.
+fn structural_token_count(expr: &str) -> usize {
+    const KEYWORDS: [&str; 8] = [
+        "not ",
+        " and ",
+        " or ",
+        " some ",
+        " only ",
+        " exactly ",
+        " min ",
+        " max ",
+    ];
+    let parens = expr.bytes().filter(|b| *b == b'(').count();
+    let keywords: usize = KEYWORDS.iter().map(|kw| expr.matches(kw).count()).sum();
+    parens + keywords
 }
 
 impl Default for ManchesterParser {

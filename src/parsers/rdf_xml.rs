@@ -153,30 +153,83 @@ impl RdfXmlParser {
             self.validate_xml_structure(content)?;
         }
 
-        let mut ontology = Ontology::new();
-
-        // Basic RDF/XML structure detection and parsing
-        if content.contains("<rdf:RDF") || content.contains("<RDF") {
-            // This is a full RDF/XML document
-            self.parse_rdf_xml_content(content, &mut ontology)?;
+        // Normalize the input into a full RDF/XML document: either the
+        // document itself or a fragment wrapped in `rdf:RDF`. A fragment must
+        // carry RDF/OWL markers — otherwise this is not an RDF/XML document
+        // and must fail loudly instead of degrading to an empty, consistent
+        // ontology (W3C baseline: garbage-fixture defect).
+        let doc: String = if content.contains("<rdf:RDF") || content.contains("<RDF") {
+            content.to_string()
         } else if content.trim().starts_with('<') {
-            // This might be an RDF/XML fragment (standalone Description, property, etc.)
+            if !(content.contains("rdf:")
+                || content.contains("owl:")
+                || content.contains("rdfs:"))
+            {
+                return Err(Error::ParseError(
+                    "This does not appear to be an RDF/XML document (no RDF/OWL content found)"
+                        .to_string(),
+                ));
+            }
             // Wrap it in an RDF document and parse
-            let wrapped = format!(
+            format!(
                 r#"<?xml version="1.0"?>
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
          xmlns:owl="http://www.w3.org/2002/07/owl#"
          xmlns:ex="http://example.org/">
 {content}
 </rdf:RDF>"#
-            );
-            self.parse_rdf_xml_content(&wrapped, &mut ontology)?;
+            )
         } else {
             return Err(Error::ParseError(
                 "Invalid RDF/XML document: missing RDF root element".to_string(),
             ));
+        };
+
+        // ── Primary path (F-14): oxrdfio front-end → shared RDF→OWL mapper.
+        //    oxrdfxml handles DTD `<!ENTITY>` expansion, `xml:base`/
+        //    relative-IRI resolution, `rdf:parseType="Collection"` lists and
+        //    language literals — none of which the legacy extractor
+        //    reconstructs. Exactly one path emits axioms.
+        match self.parse_via_oxrdf(&doc) {
+            Ok(mut ontology) => {
+                // Reification extras (rdf:reifies / rdf:Statement) still come
+                // from the legacy content scanner, as in the fallback path.
+                self.extract_reifications(&doc, &mut ontology)?;
+                return Ok(ontology);
+            }
+            Err(ox_err) => {
+                // Fallback: the legacy quick-xml extractor, kept for lenient
+                // inputs the strict ox parser rejects (e.g. relative IRIs
+                // without any base).
+                log::debug!("RDF/XML: ox parser failed ({ox_err}); using legacy extractor");
+            }
         }
 
+        let mut ontology = Ontology::new();
+        self.parse_rdf_xml_content(&doc, &mut ontology)?;
+        Ok(ontology)
+    }
+
+    /// Parse a full RDF/XML document with `oxrdfio` and map the resulting
+    /// triples through the shared RDF→OWL mapper (F-14).
+    fn parse_via_oxrdf(&self, doc: &str) -> Result<Ontology> {
+        use oxrdfio::{RdfFormat, RdfParser};
+
+        let parser = RdfParser::from_format(RdfFormat::RdfXml);
+        let reader = parser.for_reader(doc.as_bytes());
+        let mut triples: Vec<crate::semantics::Triple> = Vec::new();
+        for quad in reader {
+            let quad = quad.map_err(|e| Error::ParseError(format!("RDF/XML: {e}")))?;
+            // Named graphs (none from RDF/XML today) are unioned into the
+            // single ontology triple set, as the JSON-LD parser does.
+            triples.push(crate::semantics::Triple {
+                subject: ox_subject_to_term(&quad.subject)?,
+                predicate: ox_node_to_term(&quad.predicate)?,
+                object: ox_term_to_term(&quad.object)?,
+            });
+        }
+        let mut ontology = Ontology::new();
+        crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
         Ok(ontology)
     }
 
@@ -460,6 +513,14 @@ impl RdfXmlParser {
 
     /// Extract RDF triples from RDF/XML by walking XML elements.
     /// Child elements within a subject element are interpreted as predicate-object pairs.
+    ///
+    /// **F-04:** every extracted triple is additionally buffered (in document order)
+    /// so that, after the walk, reified `owl:NegativePropertyAssertion` groups can be
+    /// rebuilt from *all* their structural triples — the shared `process_triple` maps
+    /// them one by one (and guards them against becoming spurious property
+    /// assertions), but only a group view can reconstruct the axiom. Literal-valued
+    /// children (`owl:targetValue`) are captured here as well; they are not part of
+    /// the historical inline path, which only follows `rdf:resource`.
     fn extract_rdf_triples(
         &self,
         content: &str,
@@ -474,6 +535,12 @@ impl RdfXmlParser {
         let mut subject: Option<String> = None;
         let mut depth: usize = 0;
         let mut subj_depth: usize = 0;
+
+        // F-04: (subject, predicate, object) buffer + the literal-valued child that is
+        // currently open inside the current subject element.
+        let mut buffer: Vec<(String, String, BufferedObject)> = Vec::new();
+        let mut open_child: Option<(String, Option<String>)> = None;
+        let mut child_text = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -495,6 +562,9 @@ impl RdfXmlParser {
                             subj_depth = depth;
                         }
                     } else if subject.is_some() && depth == subj_depth + 1 {
+                        // A new direct child supersedes any still-open literal child.
+                        open_child = None;
+                        child_text.clear();
                         let pred = self.resolve_element_iri(&name);
                         let obj = attrs.get("rdf:resource").or_else(|| {
                             attrs
@@ -504,6 +574,20 @@ impl RdfXmlParser {
                         });
                         if let (Some(s), Some(o)) = (subject.clone(), obj) {
                             process_owl_triple_inline(ontology, &s, &pred, o)?;
+                            buffer.push((s, pred, BufferedObject::Iri(o.clone())));
+                        } else if subject.is_some() {
+                            // Literal-valued child (e.g. `<owl:targetValue rdf:datatype=…>`).
+                            let datatype = attrs
+                                .get("rdf:datatype")
+                                .or_else(|| {
+                                    attrs
+                                        .iter()
+                                        .find(|(k, _)| k.ends_with(":datatype"))
+                                        .map(|(_, v)| v)
+                                })
+                                .cloned();
+                            open_child = Some((pred, datatype));
+                            child_text.clear();
                         }
                     }
                 }
@@ -533,21 +617,52 @@ impl RdfXmlParser {
                             });
                         if let (Some(s), Some(o)) = (subject.clone(), obj) {
                             process_owl_triple_inline(ontology, &s, &pred, o)?;
+                            buffer.push((s, pred, BufferedObject::Iri(o.clone())));
                         }
                     }
                 }
+                Ok(Event::Text(ref e)) => {
+                    if open_child.is_some() {
+                        child_text.push_str(e.as_ref());
+                    }
+                }
                 Ok(Event::End(_)) => {
+                    if depth == subj_depth + 1
+                        && let Some((pred, datatype)) = open_child.take()
+                        && let Some(s) = subject.clone()
+                    {
+                        buffer.push((
+                            s,
+                            pred,
+                            BufferedObject::Literal {
+                                value: std::mem::take(&mut child_text),
+                                datatype,
+                                language: None,
+                            },
+                        ));
+                    }
                     if depth == subj_depth {
                         subject = None;
                     }
                     depth = depth.saturating_sub(1);
                 }
                 Ok(Event::Eof) => break,
-                Err(_) => break,
+                Err(e) => {
+                    // A mid-document parse failure must be a loud error —
+                    // breaking silently returned a partial/empty ontology
+                    // that looked consistent (W3C baseline defect).
+                    return Err(Error::xml_parsing(format!(
+                        "RDF/XML parsing failed: {e}"
+                    )));
+                }
                 _ => {}
             }
             buf.clear();
         }
+
+        // F-04: rebuild the reified negative property assertions from the groups.
+        rebuild_negative_assertion_groups(buffer, ontology)?;
+
         Ok(())
     }
 
@@ -996,153 +1111,151 @@ impl Default for RdfXmlSerializer {
 }
 
 impl OntologySerializer for RdfXmlSerializer {
+    /// Serialize an ontology to RDF/XML using the shared OWL→RDF mapping and
+    /// the oxrdfxml writer (F-14).
+    ///
+    /// The previous bespoke emitter dropped blank-node *objects*
+    /// (restrictions, RDF lists), wrote blank-node subjects as
+    /// `rdf:about="#…"` and rendered custom predicates as unqualified
+    /// element names — none of which re-parse correctly. Serializing the
+    /// shared triple set with oxrdfxml gives `rdf:nodeID`, proper namespace
+    /// declarations, escaping and correct literals for every construct the
+    /// mapper can express.
     fn serialize(&self, ontology: &Ontology) -> std::result::Result<String, Error> {
-        use crate::semantics::RdfTerm;
-        use crate::semantics::owl_rdf_mapping::{BlankNodeCounter, axiom_to_triples};
+        use crate::semantics::owl_rdf_mapping::ontology_to_triples;
+        use oxrdf::TripleRef;
 
-        let mut result = String::new();
-
-        // XML header and RDF root
-        result.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        result.push_str("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n");
-        result.push_str("         xmlns:rdfs=\"http://www.w3.org/2000/01/rdf-schema#\"\n");
-        result.push_str("         xmlns:owl=\"http://www.w3.org/2002/07/owl#\">\n");
-
-        // Ontology declaration
-        let iri_str = ontology
-            .get_iri()
-            .map_or("http://example.org/ontology", |iri| iri.as_str());
-        result.push_str(&format!("  <owl:Ontology rdf:about=\"{iri_str}\" />\n\n"));
-
-        // Serialize classes
-        if !ontology.classes().is_empty() {
-            for (_, class) in ontology.classes() {
-                result.push_str(&format!(
-                    "  <owl:Class rdf:about=\"{}\" />\n",
-                    class.iri.as_str()
-                ));
-            }
-            result.push('\n');
+        let triples = ontology_to_triples(ontology)?;
+        let serializer =
+            oxrdfio::RdfSerializer::from_format(oxrdfio::RdfFormat::RdfXml).for_writer(Vec::new());
+        let mut writer = serializer;
+        for triple in &triples {
+            let ox_triple = shared_triple_to_oxrdf(triple)?;
+            writer
+                .serialize_triple(TripleRef::from(&ox_triple))
+                .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))?;
         }
+        let bytes = writer
+            .finish()
+            .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))?;
+        String::from_utf8(bytes)
+            .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))
+    }
+}
 
-        // Serialize object properties
-        let object_properties = ontology.object_properties();
-        if !object_properties.is_empty() {
-            for prop in object_properties {
-                result.push_str(&format!(
-                    "  <owl:ObjectProperty rdf:about=\"{}\" />\n",
-                    prop.iri.as_str()
-                ));
-            }
-            result.push('\n');
+/// Convert a shared RDF term triple into its oxrdf representation.
+pub(crate) fn shared_triple_to_oxrdf(t: &crate::semantics::Triple) -> Result<oxrdf::Triple> {
+    use crate::semantics::RdfTerm;
+    use oxrdf::{BlankNode, Literal as OxLiteral, NamedNode};
+
+    let subject = match &t.subject {
+        RdfTerm::Iri(url) => oxrdf::NamedOrBlankNode::NamedNode(
+            NamedNode::new(url.as_str())
+                .map_err(|e| Error::xml_parsing(format!("subject IRI: {e}")))?,
+        ),
+        RdfTerm::BlankNode(id) => oxrdf::NamedOrBlankNode::BlankNode(
+            BlankNode::new(id.as_str())
+                .map_err(|e| Error::xml_parsing(format!("subject blank node: {e}")))?,
+        ),
+        other => {
+            return Err(Error::xml_parsing(format!(
+                "unsupported subject term: {other}"
+            )));
         }
-
-        // Serialize data properties from axioms
-        let mut data_properties = std::collections::HashSet::new();
-        for axiom in ontology.axioms() {
-            match axiom {
-                crate::ontology::Axiom::DataPropertyAssertion(assertion) => {
-                    let crate::ontology::DataPropertyExpression::DataProperty(prop) =
-                        &assertion.property;
-                    data_properties.insert(prop.clone());
-                }
-                crate::ontology::Axiom::SubDataPropertyOf(sub_prop) => {
-                    let crate::ontology::DataPropertyExpression::DataProperty(sub) =
-                        &sub_prop.sub_property;
-                    data_properties.insert(sub.clone());
-                    let crate::ontology::DataPropertyExpression::DataProperty(super_prop) =
-                        &sub_prop.super_property;
-                    data_properties.insert(super_prop.clone());
-                }
-                _ => {}
-            }
+    };
+    let predicate = match &t.predicate {
+        RdfTerm::Iri(url) => NamedNode::new(url.as_str())
+            .map_err(|e| Error::xml_parsing(format!("predicate IRI: {e}")))?,
+        other => {
+            return Err(Error::xml_parsing(format!(
+                "unsupported predicate term: {other}"
+            )));
         }
-
-        if !data_properties.is_empty() {
-            for prop in data_properties {
-                result.push_str(&format!(
-                    "  <owl:DatatypeProperty rdf:about=\"{}\" />\n",
-                    prop.iri.as_str()
-                ));
-            }
-            result.push('\n');
+    };
+    let object = match &t.object {
+        RdfTerm::Iri(url) => oxrdf::Term::NamedNode(
+            NamedNode::new(url.as_str())
+                .map_err(|e| Error::xml_parsing(format!("object IRI: {e}")))?,
+        ),
+        RdfTerm::BlankNode(id) => oxrdf::Term::BlankNode(
+            BlankNode::new(id.as_str())
+                .map_err(|e| Error::xml_parsing(format!("object blank node: {e}")))?,
+        ),
+        RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            ..
+        } => {
+            let lit = if let Some(lang) = language {
+                OxLiteral::new_language_tagged_literal(value.as_str(), lang.as_str())
+                    .map_err(|e| Error::xml_parsing(format!("language tag: {e}")))?
+            } else if let Some(dt) = datatype {
+                let node = NamedNode::new(dt.as_str())
+                    .map_err(|e| Error::xml_parsing(format!("literal datatype: {e}")))?;
+                OxLiteral::new_typed_literal(value.as_str(), node)
+            } else {
+                OxLiteral::new_simple_literal(value.as_str())
+            };
+            oxrdf::Term::Literal(lit)
         }
-
-        // Serialize individuals
-        if !ontology.individuals().is_empty() {
-            for (_, individual) in ontology.individuals() {
-                if let crate::ontology::Individual::Named(named) = individual {
-                    result.push_str(&format!(
-                        "  <owl:NamedIndividual rdf:about=\"{}\" />\n",
-                        named.iri.as_str()
-                    ));
-                }
-            }
-            result.push('\n');
+        other => {
+            return Err(Error::xml_parsing(format!(
+                "unsupported object term: {other}"
+            )));
         }
+    };
+    Ok(oxrdf::Triple {
+        subject,
+        predicate,
+        object,
+    })
+}
 
-        // ── Axiom serialization via shared OWL-to-RDF mapping ──────────
-        let mut counter = BlankNodeCounter::new();
-        for axiom in ontology.axioms() {
-            let triples = axiom_to_triples(axiom, &mut counter);
-            for triple in triples {
-                let subj_str = match &triple.subject {
-                    RdfTerm::Iri(url) => url.as_str().to_string(),
-                    RdfTerm::BlankNode(id) => format!("#{id}"),
-                    _ => continue,
-                };
-                let pred_str = match &triple.predicate {
-                    RdfTerm::Iri(url) => url.as_str().to_string(),
-                    _ => continue,
-                };
-                result.push_str(&format!("  <rdf:Description rdf:about=\"{subj_str}\">\n"));
-                match &triple.object {
-                    RdfTerm::Iri(url) => {
-                        result.push_str(&format!(
-                            "    <{} rdf:resource=\"{}\"/>\n",
-                            pred_to_element_name(&pred_str),
-                            url
-                        ));
-                    }
-                    RdfTerm::Literal {
-                        value,
-                        datatype,
-                        language,
-                        ..
-                    } => {
-                        if let Some(dt) = datatype {
-                            result.push_str(&format!(
-                                "    <{} rdf:datatype=\"{}\">{}</{}>\n",
-                                pred_to_element_name(&pred_str),
-                                dt,
-                                value,
-                                pred_to_element_name(&pred_str)
-                            ));
-                        } else if let Some(lang) = language {
-                            result.push_str(&format!(
-                                "    <{} xml:lang=\"{}\">{}</{}>\n",
-                                pred_to_element_name(&pred_str),
-                                lang,
-                                value,
-                                pred_to_element_name(&pred_str)
-                            ));
-                        } else {
-                            result.push_str(&format!(
-                                "    <{}>{}</{}>\n",
-                                pred_to_element_name(&pred_str),
-                                value,
-                                pred_to_element_name(&pred_str)
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-                result.push_str("  </rdf:Description>\n");
-            }
+/// Convert an oxrdf subject (IRI or blank node) into the shared RDF term.
+pub(crate) fn ox_subject_to_term(subject: &oxrdf::NamedOrBlankNode) -> Result<crate::semantics::RdfTerm> {
+    match subject {
+        oxrdf::NamedOrBlankNode::NamedNode(node) => ox_node_to_term(node),
+        oxrdf::NamedOrBlankNode::BlankNode(bnode) => {
+            Ok(crate::semantics::RdfTerm::BlankNode(bnode.as_str().to_string()))
         }
+    }
+}
 
-        result.push_str("</rdf:RDF>\n");
-        Ok(result)
+/// Convert an oxrdf named node into the shared RDF term.
+pub(crate) fn ox_node_to_term(node: &oxrdf::NamedNode) -> Result<crate::semantics::RdfTerm> {
+    url::Url::parse(node.as_str())
+        .map(crate::semantics::RdfTerm::Iri)
+        .map_err(|e| Error::ParseError(format!("RDF/XML: invalid IRI '{}': {e}", node.as_str())))
+}
+
+/// Convert an oxrdf term into the shared RDF term (literals keep their
+/// language tag; the model stores `language` without `rdf:langString`).
+pub(crate) fn ox_term_to_term(term: &oxrdf::Term) -> Result<crate::semantics::RdfTerm> {
+    use oxrdf::Literal as OxLiteral;
+    match term {
+        oxrdf::Term::NamedNode(node) => ox_node_to_term(node),
+        oxrdf::Term::BlankNode(bnode) => {
+            Ok(crate::semantics::RdfTerm::BlankNode(bnode.as_str().to_string()))
+        }
+        oxrdf::Term::Literal(lit) => {
+            let language = OxLiteral::language(lit).map(str::to_owned);
+            let datatype = if language.is_some() {
+                None
+            } else {
+                Some(
+                    url::Url::parse(lit.datatype().as_str()).map_err(|e| {
+                        Error::ParseError(format!("RDF/XML: invalid literal datatype: {e}"))
+                    })?,
+                )
+            };
+            Ok(crate::semantics::RdfTerm::Literal {
+                value: lit.value().to_owned(),
+                datatype,
+                language,
+                direction: None,
+            })
+        }
     }
 }
 
@@ -1256,53 +1369,85 @@ fn process_owl_triple_inline(
     super::rdf_to_owl::process_triple(ontology, subject, predicate, object)
 }
 
-/// Convert an OWL/RDF predicate IRI to a safe XML element name.
-fn pred_to_element_name(pred_iri: &str) -> String {
-    if pred_iri.contains("#subClassOf") {
-        return "rdfs:subClassOf".into();
+/// Object of a buffered extracted triple (F-04): IRIs stay plain strings, literals
+/// keep their parts so no lexical re-parsing is needed.
+#[derive(Debug, Clone)]
+enum BufferedObject {
+    Iri(String),
+    Literal {
+        value: String,
+        datatype: Option<String>,
+        language: Option<String>,
+    },
+}
+
+/// Rebuild reified `owl:NegativePropertyAssertion` groups from the buffered triples
+/// (F-04).
+///
+/// Each group that carries the `rdf:type owl:NegativePropertyAssertion` anchor is
+/// converted to real RDF terms and handed to the shared
+/// [`super::rdf_to_owl::map_rdf_triples`] mapper, which owns the pattern
+/// reconstruction (one implementation for every RDF syntax). Groups without the
+/// anchor are ignored — their triples were already processed inline by
+/// `extract_rdf_triples`.
+fn rebuild_negative_assertion_groups(
+    buffer: Vec<(String, String, BufferedObject)>,
+    ontology: &mut crate::ontology::Ontology,
+) -> Result<()> {
+    use crate::parsers::rdf_to_owl::{OWL_NEGATIVE_PROPERTY_ASSERTION, RDF_TYPE, map_rdf_triples};
+    use crate::semantics::{RdfTerm, Triple as RdfTriple};
+    use std::collections::HashMap;
+
+    let mut groups: HashMap<String, Vec<(String, BufferedObject)>> = HashMap::new();
+    for (subject, predicate, object) in buffer {
+        groups.entry(subject).or_default().push((predicate, object));
     }
-    if pred_iri.contains("#subPropertyOf") {
-        return "rdfs:subPropertyOf".into();
-    }
-    if pred_iri.contains("#domain") {
-        return "rdfs:domain".into();
-    }
-    if pred_iri.contains("#range") {
-        return "rdfs:range".into();
-    }
-    if pred_iri.contains("#type") {
-        return "rdf:type".into();
-    }
-    if pred_iri.contains("#equivalentClass") {
-        return "owl:equivalentClass".into();
-    }
-    if pred_iri.contains("#disjointWith") {
-        return "owl:disjointWith".into();
-    }
-    if pred_iri.contains("#sameAs") {
-        return "owl:sameAs".into();
-    }
-    if pred_iri.contains("#differentFrom") {
-        return "owl:differentFrom".into();
-    }
-    if pred_iri.contains("#inverseOf") {
-        return "owl:inverseOf".into();
-    }
-    if let Some(hash) = pred_iri.rfind('#') {
-        let local = &pred_iri[hash + 1..];
-        if pred_iri.contains("/rdf-schema") {
-            return format!("rdfs:{local}");
+
+    for (subject, parts) in groups {
+        let has_anchor = parts.iter().any(|(p, o)| {
+            p == RDF_TYPE
+                && matches!(
+                    o,
+                    BufferedObject::Iri(i) if i == OWL_NEGATIVE_PROPERTY_ASSERTION
+                )
+        });
+        if !has_anchor {
+            continue;
         }
-        if pred_iri.contains("/owl") {
-            return format!("owl:{local}");
+
+        let parse_url = |iri: &str| {
+            url::Url::parse(iri)
+                .map_err(|e| Error::ParseError(format!("invalid IRI in reification `{iri}`: {e}")))
+        };
+        let to_term = |object: &BufferedObject| match object {
+            BufferedObject::Iri(i) => parse_url(i).map(RdfTerm::Iri),
+            BufferedObject::Literal {
+                value,
+                datatype,
+                language,
+            } => Ok(RdfTerm::Literal {
+                value: value.clone(),
+                datatype: match datatype {
+                    Some(dt) => Some(parse_url(dt)?),
+                    None => None,
+                },
+                language: language.clone(),
+                direction: None,
+            }),
+        };
+
+        let mut triples = Vec::with_capacity(parts.len());
+        for (predicate, object) in &parts {
+            triples.push(RdfTriple {
+                subject: RdfTerm::BlankNode(subject.clone()),
+                predicate: RdfTerm::Iri(parse_url(predicate)?),
+                object: to_term(object)?,
+            });
         }
-        if pred_iri.contains("/rdf-syntax") {
-            return format!("rdf:{local}");
-        }
-        local.into()
-    } else {
-        pred_iri.into()
+        map_rdf_triples(&triples, ontology)?;
     }
+
+    Ok(())
 }
 
 #[cfg(test)]

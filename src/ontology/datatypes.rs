@@ -314,6 +314,941 @@ pub enum DatatypeCategory {
     OwlSpecial,
 }
 
+// ── Exact numeric & temporal value model (B4a) ───────────────────────────────
+//
+// The value-space model shared by `DatatypeManager` and
+// `crate::core::reasoner::datatype_validation`:
+//
+// * exact arithmetic for the `xsd:decimal` / `xsd:integer` / `owl:rational`
+//   family (`i128` integer, `(coefficient, scale)` decimal, reduced fraction) —
+//   never `f64`, so `9007199254740993` and `9007199254740992` stay distinct;
+// * IEEE-754 `f32`/`f64` **only** for `xsd:float`/`xsd:double`;
+// * a parsed seven-property model for the date/time datatypes.
+//
+// Every comparison is *checked*: when an exact comparison would overflow
+// `i128`, or the values are incomparable (`NaN`, a `dateTime` with a timezone
+// versus one without), the result is `None` — an explicit "indeterminate" that
+// callers treat as *not equal / not satisfied*. An overflow never silently
+// degrades to an `f64` rounding.
+
+/// Numeric family of a value space.
+///
+/// XML Schema declares the value spaces of *primitive* datatypes pairwise
+/// disjoint (XSD 1.1 §2.2.3: "the value spaces of primitive datatypes are
+/// disjoint, even in cases where the abstractions they represent might be
+/// thought of as having values in common"), so `"2"^^xsd:decimal` and
+/// `"2"^^xsd:double` denote different values and `xsd:decimal ⊓ xsd:double` is
+/// the empty value space. HermiT 1.4.6.519 agrees: `decimal ⊓ double`,
+/// `float ⊓ double` and `owl:rational ⊓ double` are unsatisfiable while
+/// `decimal ⊓ integer` and `decimal ⊓ owl:rational` are satisfiable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumericFamily {
+    /// The exact rational numbers: `xsd:decimal`, the whole `xsd:integer`
+    /// family, `owl:rational` and exact-lexical `owl:real`.
+    Exact,
+    /// `xsd:float` (IEEE-754 binary32).
+    Float,
+    /// `xsd:double` (IEEE-754 binary64).
+    Double,
+}
+
+/// A numeric value in one of the three families of [`NumericFamily`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Numeric {
+    /// Integer value (all `xsd:integer` subtypes, and fraction-free
+    /// `owl:rational`/`owl:real` lexicals).
+    Int(i128),
+    /// Exact decimal `coeff × 10^{-scale}` (`xsd:decimal`).
+    Dec {
+        /// Signed unscaled coefficient.
+        coeff: i128,
+        /// Number of digits after the decimal point (already trimmed).
+        scale: u32,
+    },
+    /// Reduced fraction `num / den` with `den > 0` (`owl:rational`/`owl:real`).
+    Rat {
+        /// Signed numerator.
+        num: i128,
+        /// Positive denominator.
+        den: i128,
+    },
+    /// `xsd:float`.
+    Float(f32),
+    /// `xsd:double`.
+    Double(f64),
+}
+
+impl Numeric {
+    /// The value family this value belongs to.
+    #[must_use]
+    pub(crate) fn family(&self) -> NumericFamily {
+        match self {
+            Numeric::Int(_) | Numeric::Dec { .. } | Numeric::Rat { .. } => NumericFamily::Exact,
+            Numeric::Float(_) => NumericFamily::Float,
+            Numeric::Double(_) => NumericFamily::Double,
+        }
+    }
+
+    /// Parse an *exact* numeric lexical form: integer (`-17`), decimal
+    /// (`1.5`, `.5`, `5.`) or fraction (`1/3`).
+    ///
+    /// Returns `None` for exponent notation, `INF`/`NaN` (not exact numerics),
+    /// malformed input and coefficients that overflow `i128`.
+    #[must_use]
+    pub(crate) fn parse_exact(lexical: &str) -> Option<Numeric> {
+        let s = lexical.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some((n, d)) = s.split_once('/') {
+            let num = i128::from_str(n.trim()).ok()?;
+            let den = i128::from_str(d.trim()).ok()?;
+            if den == 0 {
+                return None;
+            }
+            return Numeric::reduce(num, den);
+        }
+        let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+        if body.is_empty() {
+            return None;
+        }
+        let dots = body.bytes().filter(|b| *b == b'.').count();
+        if dots > 1 {
+            return None;
+        }
+        let digits: String = body.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+        if digits.is_empty() || digits.len() + dots != body.len() {
+            return None;
+        }
+        let mut coeff = i128::from_str(&digits).ok()?;
+        if s.starts_with('-') && coeff != 0 {
+            coeff = -coeff;
+        }
+        let mut scale = if dots == 0 {
+            0
+        } else {
+            (body.len() - body.find('.').unwrap_or(0) - 1) as u32
+        };
+        // Trim trailing zeros so `1.10` and `1.1` share one representation.
+        while scale > 0 && coeff != 0 && coeff % 10 == 0 {
+            coeff /= 10;
+            scale -= 1;
+        }
+        if scale == 0 {
+            Some(Numeric::Int(coeff))
+        } else {
+            Some(Numeric::Dec { coeff, scale })
+        }
+    }
+
+    /// Reduce a fraction (normalising the sign onto the numerator) and collapse
+    /// `den == 1` into an integer. `None` only on `i128::MIN` negation.
+    fn reduce(num: i128, den: i128) -> Option<Numeric> {
+        let (mut n, mut d) = if den < 0 {
+            (num.checked_neg()?, den.checked_neg()?)
+        } else {
+            (num, den)
+        };
+        let mut a = n.unsigned_abs();
+        let mut b = d.unsigned_abs();
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        if a > 1 {
+            let g = i128::try_from(a).ok()?;
+            n /= g;
+            d /= g;
+        }
+        if d == 1 {
+            Some(Numeric::Int(n))
+        } else {
+            Some(Numeric::Rat { num: n, den: d })
+        }
+    }
+
+    /// Whether `lexical` is a well-formed *integer* lexical form
+    /// (optional sign + digits only).
+    #[must_use]
+    pub(crate) fn is_integer_lexical(lexical: &str) -> bool {
+        let s = lexical.trim();
+        let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+        !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// Whether `lexical` is a well-formed `xsd:decimal` lexical form
+    /// (integer or decimal, no exponent, no fraction).
+    #[must_use]
+    pub(crate) fn is_decimal_lexical(lexical: &str) -> bool {
+        matches!(Numeric::parse_exact(lexical), Some(Numeric::Int(_) | Numeric::Dec { .. }))
+    }
+
+    /// Whether `lexical` is a numeric lexical form that maps into the exact
+    /// value space of `owl:real` / `owl:rational` (integer, decimal or
+    /// fraction — never `INF`, `NaN` or exponent notation).
+    #[must_use]
+    pub(crate) fn is_exact_numeric_lexical(lexical: &str) -> bool {
+        Numeric::parse_exact(lexical).is_some()
+    }
+
+    /// Parse a numeric lexical form according to a (possibly absent)
+    /// declared datatype.
+    ///
+    /// * `xsd:float` / `xsd:double` parse as IEEE-754;
+    /// * `xsd:decimal`, the integer family, `owl:rational` and `owl:real`
+    ///   parse exactly;
+    /// * a non-numeric declared datatype yields `None` (not numerically
+    ///   comparable);
+    /// * no declared datatype → the lexical form is inferred (exact first,
+    ///   exponent/`INF`/`NaN` spellings as `xsd:double`).
+    #[must_use]
+    pub(crate) fn parse_for(lexical: &str, datatype: Option<&OWL2Datatype>) -> Option<Numeric> {
+        use OWL2Datatype as D;
+        match datatype {
+            Some(D::Float) => Some(Numeric::Float(lexical.trim().parse::<f32>().ok()?)),
+            Some(D::Double) => Some(Numeric::Double(lexical.trim().parse::<f64>().ok()?)),
+            Some(D::Integer)
+            | Some(D::NonNegativeInteger)
+            | Some(D::NonPositiveInteger)
+            | Some(D::PositiveInteger)
+            | Some(D::NegativeInteger)
+            | Some(D::Long)
+            | Some(D::Int)
+            | Some(D::Short)
+            | Some(D::Byte)
+            | Some(D::UnsignedLong)
+            | Some(D::UnsignedInt)
+            | Some(D::UnsignedShort)
+            | Some(D::UnsignedByte)
+            | Some(D::Decimal)
+            | Some(D::Rational)
+            | Some(D::Real) => Numeric::parse_exact(lexical),
+            Some(_) => None,
+            None => Numeric::parse_inferred(lexical),
+        }
+    }
+
+    /// Infer the numeric value of a lexical form with no declared datatype.
+    #[must_use]
+    pub(crate) fn parse_inferred(lexical: &str) -> Option<Numeric> {
+        if let Some(n) = Numeric::parse_exact(lexical) {
+            return Some(n);
+        }
+        let s = lexical.trim();
+        let looks_ieee = s.contains('e')
+            || s.contains('E')
+            || s.eq_ignore_ascii_case("inf")
+            || s.eq_ignore_ascii_case("+inf")
+            || s.eq_ignore_ascii_case("-inf")
+            || s.eq_ignore_ascii_case("nan")
+            || s.eq_ignore_ascii_case("+nan")
+            || s.eq_ignore_ascii_case("-nan");
+        if !looks_ieee {
+            return None;
+        }
+        Some(Numeric::Double(s.parse::<f64>().ok()?))
+    }
+
+    /// Exact ordering of two numeric values across families.
+    ///
+    /// Returns `None` when the comparison is indeterminate (`NaN`) or would
+    /// overflow the `i128` model.
+    #[must_use]
+    pub(crate) fn cmp(&self, other: &Numeric) -> Option<std::cmp::Ordering> {
+        use NumericFamily::*;
+        let exact_ieee = |ex: &Numeric, ie: &Numeric| -> Option<std::cmp::Ordering> {
+            let f = match ie {
+                Numeric::Float(v) => f64::from(*v),
+                Numeric::Double(v) => *v,
+                _ => return None,
+            };
+            if f.is_nan() {
+                return None;
+            }
+            if f == f64::INFINITY {
+                return Some(std::cmp::Ordering::Less);
+            }
+            if f == f64::NEG_INFINITY {
+                return Some(std::cmp::Ordering::Greater);
+            }
+            // Decompose the IEEE value into ± mantissa × 2^exp (exact).
+            let bits = f.to_bits();
+            let neg = bits & (1u64 << 63) != 0;
+            let biased = ((bits >> 52) & 0x7FF) as u32;
+            let frac = i128::from(bits & 0x000F_FFFF_FFFF_FFFF);
+            let (mant, exp2) = if biased == 0 {
+                (frac, -1074i32)
+            } else {
+                (frac | (1i128 << 52), biased as i32 - 1075)
+            };
+            let mant = if neg { -mant } else { mant };
+            let (rn, rd) = if exp2 >= 0 {
+                (mant.checked_mul(1i128.checked_shl(exp2 as u32)?)?, 1)
+            } else {
+                (mant, 1i128.checked_shl((-exp2) as u32)?)
+            };
+            let (en, ed) = ex.exact_rational()?;
+            Some(en.checked_mul(rd)?.cmp(&rn.checked_mul(ed)?))
+        };
+        match (self.family(), other.family()) {
+            (Exact, Exact) => {
+                let (an, ad) = self.exact_rational()?;
+                let (bn, bd) = other.exact_rational()?;
+                Some(an.checked_mul(bd)?.cmp(&bn.checked_mul(ad)?))
+            }
+            (Float, Float) | (Float, Double) | (Double, Float) | (Double, Double) => {
+                self.as_f64()?.partial_cmp(&other.as_f64()?)
+            }
+            (Exact, Float) | (Exact, Double) => exact_ieee(self, other),
+            (Float, Exact) | (Double, Exact) => exact_ieee(other, self).map(|o| o.reverse()),
+        }
+    }
+
+    /// The value as an exact rational `(num, den)` with `den > 0`,
+    /// or `None` when the exact representation does not fit `i128`.
+    fn exact_rational(&self) -> Option<(i128, i128)> {
+        match *self {
+            Numeric::Int(v) => Some((v, 1)),
+            Numeric::Dec { coeff, scale } => {
+                let den = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                Some((coeff, den))
+            }
+            Numeric::Rat { num, den } => Some((num, den)),
+            Numeric::Float(_) | Numeric::Double(_) => None,
+        }
+    }
+
+    /// The value as `f64` — exact only for the IEEE families (an `f32`
+    /// widens to `f64` without loss).
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Numeric::Float(v) => Some(f64::from(v)),
+            Numeric::Double(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Smallest integer `≥ self`, or `None` for `NaN`/non-finite values.
+    pub(crate) fn ceil_i128(&self) -> Option<i128> {
+        match *self {
+            Numeric::Int(v) => Some(v),
+            Numeric::Dec { coeff, scale } => {
+                let p = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                let q = coeff.div_euclid(p);
+                Some(if coeff.rem_euclid(p) == 0 { q } else { q + 1 })
+            }
+            Numeric::Rat { num, den } => Some(if num % den == 0 {
+                num / den
+            } else {
+                num.div_euclid(den) + 1
+            }),
+            Numeric::Float(v) => {
+                v.is_finite().then(|| v.ceil() as i128)
+            }
+            Numeric::Double(v) => v.is_finite().then(|| v.ceil() as i128),
+        }
+    }
+
+    /// Largest integer `≤ self`, or `None` for `NaN`/non-finite values.
+    pub(crate) fn floor_i128(&self) -> Option<i128> {
+        match *self {
+            Numeric::Int(v) => Some(v),
+            Numeric::Dec { coeff, scale } => {
+                let p = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                Some(coeff.div_euclid(p))
+            }
+            Numeric::Rat { num, den } => Some(num.div_euclid(den)),
+            Numeric::Float(v) => v.is_finite().then(|| v.floor() as i128),
+            Numeric::Double(v) => v.is_finite().then(|| v.floor() as i128),
+        }
+    }
+
+    /// Render back to a lexical form that is valid for the datatype the value
+    /// was parsed for (exact decimal rendering keeps its scale).
+    #[must_use]
+    pub(crate) fn to_lexical(&self) -> String {
+        match *self {
+            Numeric::Int(v) => v.to_string(),
+            Numeric::Dec { coeff, scale } => {
+                let sign = if coeff < 0 { "-" } else { "" };
+                let digits = coeff.unsigned_abs().to_string();
+                if scale == 0 {
+                    return format!("{sign}{digits}");
+                }
+                let padded = format!("{digits:0>width$}", width = scale as usize + 1);
+                let split = padded.len() - scale as usize;
+                format!("{sign}{}.{}", &padded[..split], &padded[split..])
+            }
+            Numeric::Rat { num, den } => format!("{num}/{den}"),
+            Numeric::Float(v) => v.to_string(),
+            Numeric::Double(v) => v.to_string(),
+        }
+    }
+
+    /// Advance the value by `n` (integer step for integer values, one
+    /// coefficient unit at the current scale for decimals, a plain addition
+    /// otherwise) — used when minting seed-distinct witnesses.
+    pub(crate) fn advanced(&self, n: i128) -> Numeric {
+        match *self {
+            Numeric::Int(v) => Numeric::Int(v.saturating_add(n)),
+            Numeric::Dec { coeff, scale } => Numeric::Dec {
+                coeff: coeff.saturating_add(n),
+                scale,
+            },
+            Numeric::Rat { num, den } => Numeric::Rat {
+                num: num.saturating_add(n.saturating_mul(den)),
+                den,
+            },
+            Numeric::Float(v) => Numeric::Float(v + n as f32),
+            Numeric::Double(v) => Numeric::Double(v + n as f64),
+        }
+    }
+}
+
+// ── Temporal model ──────────────────────────────────────────────────────────
+
+/// The temporal "shape" of a date/time datatype. Datatypes with the same kind
+/// share one value space; datatypes with different kinds are disjoint
+/// (`xsd:date ⊓ xsd:dateTime` is the empty value space, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemporalKind {
+    /// `xsd:dateTime` and `xsd:dateTimeStamp`.
+    DateTime,
+    /// `xsd:date`.
+    Date,
+    /// `xsd:time`.
+    Time,
+    /// `xsd:gYear`.
+    GYear,
+    /// `xsd:gYearMonth`.
+    GYearMonth,
+    /// `xsd:gMonth`.
+    GMonth,
+    /// `xsd:gMonthDay`.
+    GMonthDay,
+    /// `xsd:gDay`.
+    GDay,
+    /// `xsd:duration` and its `dayTimeDuration`/`yearMonthDuration` subtypes.
+    Duration,
+}
+
+impl TemporalKind {
+    /// The kind of a built-in datatype, if it is one of the twelve temporal
+    /// datatypes.
+    #[must_use]
+    pub(crate) fn of_datatype(dt: &OWL2Datatype) -> Option<TemporalKind> {
+        use OWL2Datatype as D;
+        Some(match dt {
+            D::DateTime | D::DateTimeStamp => TemporalKind::DateTime,
+            D::Date => TemporalKind::Date,
+            D::Time => TemporalKind::Time,
+            D::GYear => TemporalKind::GYear,
+            D::GYearMonth => TemporalKind::GYearMonth,
+            D::GMonth => TemporalKind::GMonth,
+            D::GMonthDay => TemporalKind::GMonthDay,
+            D::GDay => TemporalKind::GDay,
+            D::Duration | D::DayTimeDuration | D::YearMonthDuration => TemporalKind::Duration,
+            _ => return None,
+        })
+    }
+
+    /// Infer the kind of an untyped lexical form (only used for literals and
+    /// facet values without an explicit datatype).
+    #[must_use]
+    pub(crate) fn infer(lexical: &str) -> Option<TemporalKind> {
+        let s = lexical.trim();
+        let body = s.strip_prefix('-').unwrap_or(s);
+        if s.starts_with("P") || s.starts_with("-P") {
+            return Some(TemporalKind::Duration);
+        }
+        if s.contains('T') && s.contains('-') {
+            return Some(TemporalKind::DateTime);
+        }
+        if s.starts_with("---") {
+            return Some(TemporalKind::GDay);
+        }
+        if s.starts_with("--") {
+            return Some(if body.get(2..).is_some_and(|rest| rest.contains('-')) {
+                TemporalKind::GMonthDay
+            } else {
+                TemporalKind::GMonth
+            });
+        }
+        if s.contains(':') {
+            return Some(TemporalKind::Time);
+        }
+        // Strip the sign, then count `YYYY[-MM[-DD]]` components.
+        let parts: Vec<&str> = body.split('-').collect();
+        match parts.len() {
+            3 => Some(TemporalKind::Date),
+            2 => Some(TemporalKind::GYearMonth),
+            1 if parts[0].bytes().all(|b| b.is_ascii_digit()) && !parts[0].is_empty() => {
+                Some(TemporalKind::GYear)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A parsed temporal value in the XSD seven-property model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Temporal {
+    /// Which datatype family this value belongs to.
+    pub(crate) kind: TemporalKind,
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    sec: u32,
+    nanos: u32,
+    /// Remembered timezone offset in seconds east of UTC (`None` = absent).
+    tz: Option<i32>,
+    /// `duration` months component (sign already applied).
+    dur_months: i128,
+    /// `duration` seconds component (sign already applied, sub-second included
+    /// in `dur_nanos`).
+    dur_secs: i128,
+    /// `duration` sub-second component (sign already applied).
+    dur_nanos: i32,
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Proleptic Gregorian days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) as i64 + 2) / 5
+        + i64::from(day)
+        - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Split a trailing timezone designator (`Z`, `+hh:mm`, `-hh:mm`) off a
+/// lexical form. Returns `None` for a present-but-malformed offset.
+fn split_tz(s: &str) -> Option<(&str, Option<i32>)> {
+    if let Some(rest) = s.strip_suffix('Z') {
+        return Some((rest, Some(0)));
+    }
+    if s.len() >= 6 {
+        let (head, tz) = s.split_at(s.len() - 6);
+        let b = tz.as_bytes();
+        if (b[0] == b'+' || b[0] == b'-') && b[3] == b':' {
+            let hours: i32 = tz[1..3].parse().ok()?;
+            let minutes: i32 = tz[4..6].parse().ok()?;
+            if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+                return None; // XSD restricts offsets to ±14:00
+            }
+            let offset = hours * 3600 + minutes * 60;
+            return Some((head, Some(if b[0] == b'-' { -offset } else { offset })));
+        }
+    }
+    Some((s, None))
+}
+
+/// Parse `YYYY-MM-DD` (an optional leading `-` denotes a BCE year).
+fn parse_ymd(s: &str) -> Option<(i64, u32, u32)> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let parts: Vec<&str> = body.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: i64 = parts[0].parse().ok()?;
+    let month: u32 = parts[1].parse().ok()?;
+    let day: u32 = parts[2].parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some((if neg { -year } else { year }, month, day))
+}
+
+/// Parse `HH:MM:SS[(.fraction)]` (up to any number of fraction digits,
+/// truncated to nanosecond precision).
+fn parse_hms(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let (main, frac) = match s.split_once('.') {
+        Some((m, f)) => (m, Some(f)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = main.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = parts[0].parse().ok()?;
+    let minute: u32 = parts[1].parse().ok()?;
+    let sec: u32 = parts[2].parse().ok()?;
+    if hour > 23 || minute > 59 || sec > 59 {
+        return None; // XSD 1.1 does not admit leap seconds
+    }
+    let nanos = match frac {
+        None => 0,
+        Some(f) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut padded = f[..f.len().min(9)].to_string();
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            padded.parse::<u32>().ok()?
+        }
+    };
+    Some((hour, minute, sec, nanos))
+}
+
+impl Temporal {
+    /// Parse a lexical form as the given temporal kind. Returns `None` when
+    /// the form does not belong to that kind's lexical space (callers then
+    /// fall back to lexical comparison, or to an indeterminate ordering).
+    #[must_use]
+    pub(crate) fn parse(lexical: &str, kind: TemporalKind) -> Option<Temporal> {
+        let empty = Temporal {
+            kind,
+            year: 0,
+            month: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            sec: 0,
+            nanos: 0,
+            tz: None,
+            dur_months: 0,
+            dur_secs: 0,
+            dur_nanos: 0,
+        };
+        match kind {
+            TemporalKind::Duration => Self::parse_duration(lexical, empty),
+            TemporalKind::DateTime => {
+                let t = lexical.find('T')?;
+                let (date_part, time_part) = lexical.split_at(t);
+                let time_part = &time_part[1..];
+                let (time_body, tz) = split_tz(time_part)?;
+                let (year, month, day) = parse_ymd(date_part)?;
+                let (hour, minute, sec, nanos) = parse_hms(time_body)?;
+                Some(Temporal {
+                    tz,
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    sec,
+                    nanos,
+                    ..empty
+                })
+            }
+            TemporalKind::Date => {
+                let (body, tz) = split_tz(lexical)?;
+                let (year, month, day) = parse_ymd(body)?;
+                Some(Temporal {
+                    tz,
+                    year,
+                    month,
+                    day,
+                    ..empty
+                })
+            }
+            TemporalKind::Time => {
+                let (body, tz) = split_tz(lexical)?;
+                let (hour, minute, sec, nanos) = parse_hms(body)?;
+                Some(Temporal {
+                    tz,
+                    hour,
+                    minute,
+                    sec,
+                    nanos,
+                    ..empty
+                })
+            }
+            TemporalKind::GYear | TemporalKind::GYearMonth => {
+                let (body, tz) = split_tz(lexical)?;
+                let (neg, unsigned) = match body.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, body),
+                };
+                let parts: Vec<&str> = unsigned.split('-').collect();
+                let expected = if kind == TemporalKind::GYear { 1 } else { 2 };
+                if parts.len() != expected
+                    || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return None;
+                }
+                let year: i64 = parts[0].parse().ok()?;
+                let month = if expected == 2 {
+                    let m: u32 = parts[1].parse().ok()?;
+                    if !(1..=12).contains(&m) {
+                        return None;
+                    }
+                    m
+                } else {
+                    0
+                };
+                Some(Temporal {
+                    tz,
+                    year: if neg { -year } else { year },
+                    month,
+                    ..empty
+                })
+            }
+            TemporalKind::GMonth | TemporalKind::GMonthDay | TemporalKind::GDay => {
+                let (body, tz) = split_tz(lexical)?;
+                let (month, day_opt): (u32, Option<u32>) = if kind == TemporalKind::GDay {
+                    let rest = body.strip_prefix("---")?;
+                    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    (0, Some(rest.parse::<u32>().ok()?))
+                } else {
+                    let rest = body.strip_prefix("--")?;
+                    let mut it = rest.split('-');
+                    let m = it.next().unwrap_or("");
+                    if m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let month = m.parse::<u32>().ok()?;
+                    let d = match it.next() {
+                        Some(d) => {
+                            if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+                                return None;
+                            }
+                            Some(d.parse::<u32>().ok()?)
+                        }
+                        None => None,
+                    };
+                    if it.next().is_some() {
+                        return None;
+                    }
+                    (month, d)
+                };
+                let day = match kind {
+                    TemporalKind::GDay => {
+                        let Some(d) = day_opt else { return None; };
+                        if d == 0 || d > 31 {
+                            return None;
+                        }
+                        d
+                    }
+                    TemporalKind::GMonth => {
+                        if day_opt.is_some() || month == 0 || month > 12 {
+                            return None;
+                        }
+                        0
+                    }
+                    TemporalKind::GMonthDay => {
+                        // 2000 is a leap year, so `--02-29` is admitted.
+                        let Some(d) = day_opt else { return None; };
+                        if month == 0 || month > 12 || d == 0 || d > days_in_month(2000, month) {
+                            return None;
+                        }
+                        d
+                    }
+                    _ => return None,
+                };
+                Some(Temporal {
+                    tz,
+                    month,
+                    day,
+                    ..empty
+                })
+            }
+        }
+    }
+
+    /// Parse `[-]P[nY][nM][nD][T[nH][nM][n[.f]S]]?`, applying the sign to
+    /// every component (XSD's negation rule) and requiring at least one
+    /// component (`P` alone is not a value).
+    fn parse_duration(lexical: &str, mut out: Temporal) -> Option<Temporal> {
+        fn scan_segment(
+            segment: &str,
+            date_side: bool,
+            months: &mut i128,
+            secs: &mut i128,
+            nanos: &mut i128,
+            any: &mut bool,
+        ) -> Option<()> {
+            let mut digits = String::new();
+            let mut chars = segment.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    continue;
+                }
+                if c == '.' {
+                    // Fractional seconds: digits `.` digits `S`, nowhere else.
+                    if digits.is_empty() || date_side {
+                        return None;
+                    }
+                    let mut frac = String::new();
+                    while let Some(&d) = chars.peek() {
+                        if d.is_ascii_digit() {
+                            frac.push(d);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if chars.next() != Some('S') || frac.is_empty() {
+                        return None;
+                    }
+                    let n: i128 = digits.parse().ok()?;
+                    *secs = secs.checked_add(n)?;
+                    let mut padded = frac[..frac.len().min(9)].to_string();
+                    while padded.len() < 9 {
+                        padded.push('0');
+                    }
+                    *nanos = padded.parse::<u32>().ok()? as i128;
+                    *any = true;
+                    digits.clear();
+                    continue;
+                }
+                if digits.is_empty() {
+                    return None;
+                }
+                let n: i128 = digits.parse().ok()?;
+                digits.clear();
+                let valid = if date_side {
+                    matches!(c, 'Y' | 'M' | 'D')
+                } else {
+                    matches!(c, 'H' | 'M' | 'S')
+                };
+                if !valid {
+                    return None;
+                }
+                match (c, date_side) {
+                    ('Y', _) => *months = months.checked_add(n.checked_mul(12)?)?,
+                    ('M', true) => *months = months.checked_add(n)?,
+                    ('D', _) => *secs = secs.checked_add(n.checked_mul(86_400)?)?,
+                    ('H', _) => *secs = secs.checked_add(n.checked_mul(3600)?)?,
+                    ('M', _) => *secs = secs.checked_add(n.checked_mul(60)?)?,
+                    ('S', _) => *secs = secs.checked_add(n)?,
+                    _ => return None,
+                }
+                *any = true;
+            }
+            if !digits.is_empty() {
+                return None; // trailing digits without a unit
+            }
+            Some(())
+        }
+
+        let (sign, body) = match lexical.strip_prefix('-') {
+            Some(rest) => (-1i128, rest),
+            None => (1i128, lexical),
+        };
+        let body = body.strip_prefix('P')?;
+        let (date_part, time_part) = match body.split_once('T') {
+            Some((d, t)) => (d, Some(t)),
+            None => (body, None),
+        };
+        let mut months: i128 = 0;
+        let mut secs: i128 = 0;
+        let mut nanos: i128 = 0;
+        let mut any = false;
+        scan_segment(date_part, true, &mut months, &mut secs, &mut nanos, &mut any)?;
+        if let Some(t) = time_part {
+            scan_segment(t, false, &mut months, &mut secs, &mut nanos, &mut any)?;
+        }
+        if !any {
+            return None;
+        }
+        out.dur_months = months.checked_mul(sign)?;
+        out.dur_secs = secs.checked_mul(sign)?;
+        out.dur_nanos = i32::try_from(nanos.checked_mul(sign)?).ok()?;
+        Some(out)
+    }
+
+    /// Total nanoseconds since the epoch, normalising a timezone offset to UTC.
+    fn instant_nanos(&self, tz: i32) -> i128 {
+        let days = days_from_civil(self.year, self.month, self.day) as i128;
+        let local = days * 86_400
+            + i128::from(self.hour) * 3600
+            + i128::from(self.minute) * 60
+            + i128::from(self.sec);
+        (local - i128::from(tz)) * 1_000_000_000 + i128::from(self.nanos)
+    }
+
+    /// Seconds-of-day normalised to UTC (time values live on one day).
+    fn time_nanos(&self, tz: i32) -> i128 {
+        (i128::from(self.hour) * 3600 + i128::from(self.minute) * 60 + i128::from(self.sec)
+            - i128::from(tz))
+            * 1_000_000_000
+            + i128::from(self.nanos)
+    }
+
+    /// Calendar key `(year, month, day)` for the `g*` families (unused
+    /// components are `0`, which never collides with real months/days).
+    fn calendar_key(&self) -> (i64, u32, u32) {
+        (self.year, self.month, self.day)
+    }
+
+    /// XSD ordering of two temporal values of the same kind.
+    ///
+    /// Returns `None` when the values are indeterminate under XSD 1.1 §3.2.x —
+    /// concretely, a `dateTime`/`time` with a timezone versus one without
+    /// (a facet check against an indeterminate value must fail, not pass).
+    #[must_use]
+    pub(crate) fn cmp(&self, other: &Temporal) -> Option<std::cmp::Ordering> {
+        if self.kind != other.kind {
+            return None;
+        }
+        Some(match self.kind {
+            TemporalKind::Duration => {
+                // XSD's own duration order is partial (P1M vs P30D are
+                // incomparable); facet evaluation needs a total order, so
+                // months are compared first and seconds second.
+                (self.dur_months, self.dur_secs, self.dur_nanos)
+                    .cmp(&(other.dur_months, other.dur_secs, other.dur_nanos))
+            }
+            TemporalKind::DateTime => match (self.tz, other.tz) {
+                (Some(a), Some(b)) => self.instant_nanos(a).cmp(&other.instant_nanos(b)),
+                (None, None) => self.instant_nanos(0).cmp(&other.instant_nanos(0)),
+                _ => return None,
+            },
+            TemporalKind::Time => match (self.tz, other.tz) {
+                (Some(a), Some(b)) => self.time_nanos(a).cmp(&other.time_nanos(b)),
+                (None, None) => (
+                    self.hour,
+                    self.minute,
+                    self.sec,
+                    self.nanos,
+                )
+                    .cmp(&(other.hour, other.minute, other.sec, other.nanos)),
+                _ => return None,
+            },
+            // `date` and the `g*` families compare as calendar/day numbers:
+            // the remembered timezone does not shift the comparison.
+            TemporalKind::Date => {
+                days_from_civil(self.year, self.month, self.day)
+                    .cmp(&days_from_civil(other.year, other.month, other.day))
+            }
+            TemporalKind::GYear
+            | TemporalKind::GYearMonth
+            | TemporalKind::GMonth
+            | TemporalKind::GMonthDay
+            | TemporalKind::GDay => self.calendar_key().cmp(&other.calendar_key()),
+        })
+    }
+}
+
 // ── OWLFacet ─────────────────────────────────────────────────────────────────
 
 /// Constraining facets as defined in OWL 2.
@@ -527,30 +1462,55 @@ impl OWL2Datatype {
         false
     }
 
-    /// Validate a lexical form for this datatype.
+    /// Validate a lexical form for this datatype (exact — an `xsd:integer`
+    /// lexical form is an integer, not merely something `f64` can parse).
     pub fn validate_lexical_form(&self, form: &str) -> crate::Result<()> {
-        match self.category() {
-            DatatypeCategory::Numeric => {
-                form.parse::<f64>().map_err(|_| {
-                    crate::Error::InvalidLiteral(format!("Not a valid number: {form}"))
-                })?;
+        use OWL2Datatype as D;
+        let ok = match self {
+            D::Boolean => matches!(form, "true" | "false" | "1" | "0"),
+            D::Integer
+            | D::NonNegativeInteger
+            | D::PositiveInteger
+            | D::NonPositiveInteger
+            | D::NegativeInteger
+            | D::Long
+            | D::Int
+            | D::Short
+            | D::Byte
+            | D::UnsignedLong
+            | D::UnsignedInt
+            | D::UnsignedShort
+            | D::UnsignedByte => Numeric::is_integer_lexical(form),
+            D::Decimal => Numeric::is_decimal_lexical(form),
+            D::Float => form.trim().parse::<f32>().is_ok(),
+            D::Double => form.trim().parse::<f64>().is_ok(),
+            D::Real | D::Rational => Numeric::is_exact_numeric_lexical(form),
+            D::HexBinary => {
+                form.chars().all(|c| c.is_ascii_hexdigit()) && form.len().is_multiple_of(2)
             }
-            DatatypeCategory::Boolean
-                if form != "true" && form != "false" && form != "1" && form != "0" =>
-            {
-                return Err(crate::Error::InvalidLiteral(format!(
-                    "Not a boolean: {form}"
-                )));
-            }
-            DatatypeCategory::Binary
-                if self == &OWL2Datatype::HexBinary
-                    && !form.chars().all(|c| c.is_ascii_hexdigit()) =>
-            {
-                return Err(crate::Error::InvalidLiteral(format!("Not hex: {form}")));
-            }
-            _ => {}
+            D::DateTime
+            | D::DateTimeStamp
+            | D::Date
+            | D::Time
+            | D::GYear
+            | D::GYearMonth
+            | D::GMonth
+            | D::GMonthDay
+            | D::GDay
+            | D::Duration
+            | D::DayTimeDuration
+            | D::YearMonthDuration => TemporalKind::of_datatype(self)
+                .is_some_and(|kind| Temporal::parse(form, kind).is_some()),
+            _ => true,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::Error::InvalidLiteral(format!(
+                "Not a valid {} lexical form: {form}",
+                self.short_name()
+            )))
         }
-        Ok(())
     }
 
     /// Parse a lexical form into a literal.
@@ -859,14 +1819,14 @@ impl DatatypeManager {
                 }
             }
             OWL2Datatype::Integer => {
-                if value.parse::<i64>().is_err() {
+                if !Numeric::is_integer_lexical(value) {
                     return Err(OxidowlError::InvalidLiteral(format!(
                         "Invalid integer value: {value}"
                     )));
                 }
             }
             OWL2Datatype::Decimal => {
-                if value.parse::<f64>().is_err() {
+                if !Numeric::is_decimal_lexical(value) {
                     return Err(OxidowlError::InvalidLiteral(format!(
                         "Invalid decimal value: {value}"
                     )));

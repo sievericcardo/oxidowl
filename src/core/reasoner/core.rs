@@ -2358,17 +2358,20 @@ impl Reasoner {
     ///   `max_import_depth` — with the default best-effort configuration:
     ///   base directories are the current working directory plus the importing
     ///   file's directory (when loaded via [`Self::load_ontology_from_file`]),
-    ///   a 10 s HTTP timeout, no import validation, and deduplicated merging of
+    ///   the `[import]` network policy (timeout from `import.import_timeout_secs`;
+    ///   **remote `http(s)` imports denied unless `import.allow_remote_imports`
+    ///   is set to `true`**), no import validation, and deduplicated merging of
     ///   the imported axioms.
-    /// - A missing / unresolvable import logs a `warn` and the ontology is
-    ///   loaded without it: the load itself never fails because of imports.
+    /// - A missing / unresolvable / policy-denied import logs a `warn` and the
+    ///   ontology is loaded without it: the load itself never fails because of
+    ///   imports (best-effort).
     /// - Ontologies declaring no imports (neither a structured `imports` entry
     ///   nor an `owl:imports` annotation) take exactly the previous code path.
     ///
     /// Use [`Reasoner::load_ontology_with_imports`] to supply a custom
     /// [`ImportManagerConfig`] (strict strategy, explicit base directories…).
     pub fn load_ontology(&mut self, ontology: crate::ontology::Ontology) -> Result<()> {
-        let config = Self::default_import_config();
+        let config = self.default_import_config();
         self.load_ontology_with_import_config(ontology, config, None)
     }
 
@@ -2388,10 +2391,17 @@ impl Reasoner {
     }
 
     /// Default import configuration used by [`Reasoner::load_ontology`]:
-    /// best-effort, merging, no validation, depth 10, 10 s timeout, and the
-    /// current working directory as base directory (the importing file's own
-    /// directory is appended by [`Self::load_ontology_with_import_config`]).
-    fn default_import_config() -> ImportManagerConfig {
+    /// best-effort, merging, no validation, depth 10, the reasoner's
+    /// `[import]` network policy (the current working directory as base
+    /// directory is used as well — the importing file's own directory is
+    /// appended by [`Self::load_ontology_with_import_config`]).
+    ///
+    /// The HTTP timeout follows the policy's `import_timeout_secs` (`timeout`
+    /// is `None` here so the configured value applies); with the default
+    /// policy `allow_remote_imports = false`, i.e. **remote `owl:imports` are
+    /// never fetched** — a remote import IRI is skipped with a warning and the
+    /// reason recorded, while `file://`/local imports keep resolving.
+    fn default_import_config(&self) -> ImportManagerConfig {
         let mut base_directories = Vec::with_capacity(2);
         if let Ok(cwd) = std::env::current_dir() {
             base_directories.push(cwd);
@@ -2404,7 +2414,8 @@ impl Reasoner {
             url_mappings: std::collections::HashMap::new(),
             validate_imports: false,
             merge_imports: true,
-            timeout: Some(std::time::Duration::from_secs(10)),
+            timeout: None,
+            import_policy: self.config.import.clone(),
         }
     }
 
@@ -2533,7 +2544,7 @@ impl Reasoner {
         if matches!(format, crate::ontology::OntologyFormat::Auto) {
             let ontology = crate::parsers::parse_file_auto(file_path)?;
             let source_dir = file_path.parent().map(std::path::Path::to_path_buf);
-            let config = Self::default_import_config();
+            let config = self.default_import_config();
             return self.load_ontology_with_import_config(ontology, config, source_dir);
         }
 
@@ -2624,7 +2635,7 @@ impl Reasoner {
         // Resolve the ontology's `owl:imports` closure with the file's own
         // directory as an import base (HermiT `Imports.INCLUDED` parity).
         let source_dir = file_path.parent().map(std::path::Path::to_path_buf);
-        let config = Self::default_import_config();
+        let config = self.default_import_config();
         self.load_ontology_with_import_config(ontology, config, source_dir)
     }
 

@@ -1980,7 +1980,17 @@ fn execute_owllink_file(
 ) -> Result<()> {
     info!("Processing OWLlink file: {}", input.display());
 
+    // Payload guards (size + XML nesting depth) before any deserialisation:
+    // the file mode is an unauthenticated input path, so it gets the same
+    // limits as the HTTP server (see oxidowl::server_guards).
+    let max_request_size = config.server.max_request_size;
+    oxidowl::server_guards::ensure_payload_within_limit(
+        fs::metadata(input)?.len(),
+        max_request_size,
+        "OWLlink request file",
+    )?;
     let owllink_content = fs::read_to_string(input)?;
+    oxidowl::server_guards::check_owllink_payload(&owllink_content, max_request_size)?;
     let mut reasoner = Reasoner::new(config)?;
 
     // Process OWLlink request

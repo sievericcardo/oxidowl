@@ -9,7 +9,8 @@ use crate::{
     ontology::{
         Annotation, AnnotationProperty, AnnotationSubject, AnnotationValue, Class, ClassExpression,
         DataProperty, DataPropertyExpression, DataRange, FacetRestriction, IRI, Individual,
-        Literal, NamedIndividual, ObjectProperty, ObjectPropertyExpression, Ontology,
+        Literal, NamedIndividual, NegativeDataPropertyAssertionAxiom,
+        NegativeObjectPropertyAssertionAxiom, ObjectProperty, ObjectPropertyExpression, Ontology,
         axioms::{
             AnnotationAssertionAxiom, Axiom, DataPropertyAssertionAxiom, DeclarationAxiom,
             DisjointUnionAxiom, Entity, EquivalentClassesAxiom, SubClassOfAxiom,
@@ -245,6 +246,30 @@ impl TurtleParser {
         let validator = super::validation::SyntaxValidator::new();
         validator.validate_turtle(content)?;
 
+        // ── F-14: primary path — oxttl front-end → shared RDF→OWL mapper.
+        //    The whole-graph mapper reconstructs blank-node class
+        //    expressions (`owl:equivalentClass [ owl:onProperty … ]`,
+        //    `rdfs:subClassOf [ … ]`), RDF lists and every restriction
+        //    variant the legacy statement parser dropped. Exactly one path
+        //    emits axioms: when oxttl rejects a document (lenient legacy
+        //    inputs, RDF-star quoted triples, `@version` directives), the
+        //    statement parser below runs as fallback.
+        match Self::parse_via_oxttl(content) {
+            Ok(mut ontology) => {
+                if ontology.get_iri().is_none()
+                    && let Some(iri) = Self::extract_ontology_iri_from_content(content)
+                {
+                    ontology.set_ontology_iri(Some(iri));
+                }
+                return Ok(ontology);
+            }
+            Err(ox_err) => {
+                log::debug!(
+                    "Turtle: oxttl parse failed ({ox_err}); falling back to the legacy statement parser"
+                );
+            }
+        }
+
         let mut ontology = Ontology::new();
         let mut state = ParseState {
             prefixes: HashMap::new(),
@@ -287,6 +312,30 @@ impl TurtleParser {
             ontology.set_ontology_iri(Some(iri));
         }
 
+        Ok(ontology)
+    }
+
+    /// Parse a Turtle document with **oxttl** and map the resulting triples
+    /// through the shared RDF→OWL mapper (F-14). Blank-node reconstruction,
+    /// RDF lists and restriction semantics all live in
+    /// `rdf_to_owl::map_rdf_triples` — this is the single mapping, not a
+    /// second one.
+    fn parse_via_oxttl(content: &str) -> Result<Ontology> {
+        use oxttl::turtle::TurtleParser as OxTurtleParser;
+
+        let parser = OxTurtleParser::new();
+        let reader = parser.for_slice(content.as_bytes());
+        let mut triples: Vec<crate::semantics::Triple> = Vec::new();
+        for triple in reader {
+            let triple = triple.map_err(|e| Error::ParseError(format!("Turtle: {e}")))?;
+            triples.push(crate::semantics::Triple {
+                subject: super::rdf_xml::ox_subject_to_term(&triple.subject)?,
+                predicate: super::rdf_xml::ox_node_to_term(&triple.predicate)?,
+                object: super::rdf_xml::ox_term_to_term(&triple.object)?,
+            });
+        }
+        let mut ontology = Ontology::new();
+        crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
         Ok(ontology)
     }
 
@@ -551,6 +600,18 @@ impl TurtleParser {
         let tokens = self.tokenize_statement(statement)?;
         let tokens = self.process_quoted_triples(tokens, state)?;
 
+        // F-04: the reified `owl:NegativePropertyAssertion` pattern is parsed as one
+        // group — the four structural triples must be consumed together to rebuild the
+        // axiom (`process_triple` guards them individually so they can never fall
+        // through to a spurious property assertion). A statement that merely *mentions*
+        // the marker without carrying the `rdf:type` anchor falls back to the normal
+        // path below.
+        if statement.contains("owl:NegativePropertyAssertion")
+            && self.has_negative_assertion_anchor(&tokens, state)
+        {
+            return self.parse_negative_property_assertion(&tokens, ontology, state);
+        }
+
         // Handle semicolon-separated predicates, blank nodes, or collections
         // Also route to parse_semicolon_statement if object is a collection or blank node
         if tokens.iter().any(|t| matches!(t, Token::Semicolon))
@@ -574,6 +635,231 @@ impl TurtleParser {
             self.process_enhanced_triple(ontology, subject, predicate, object)?;
         }
 
+        Ok(())
+    }
+
+    /// Whether a tokenized statement carries the `rdf:type owl:NegativePropertyAssertion`
+    /// anchor of the reification pattern (F-04).
+    fn has_negative_assertion_anchor(&self, tokens: &[Token], state: &ParseState) -> bool {
+        let mut idx = 1;
+        while idx < tokens.len() {
+            match &tokens[idx] {
+                Token::Semicolon | Token::Period => {
+                    idx += 1;
+                    continue;
+                }
+                // `^^datatype` / `@lang` suffixes follow a literal object, never a predicate.
+                Token::Keyword(kw) if kw.starts_with("^^") || kw.starts_with('@') => {
+                    idx += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if idx + 1 >= tokens.len() {
+                break;
+            }
+            let Ok(predicate) = self.resolve_predicate(&tokens[idx], state) else {
+                idx += 1;
+                continue;
+            };
+            let Ok(object) = self.resolve_token(&tokens[idx + 1], state) else {
+                idx += 2;
+                continue;
+            };
+            if predicate == RDF_TYPE_IRI
+                && object == "http://www.w3.org/2002/07/owl#NegativePropertyAssertion"
+            {
+                return true;
+            }
+            idx += 2;
+        }
+        false
+    }
+
+    /// Parse a reified `owl:NegativePropertyAssertion` statement as a single group (F-04):
+    ///
+    /// ```text
+    /// _:n rdf:type  owl:NegativePropertyAssertion ;
+    ///     owl:sourceIndividual <a> ;
+    ///     owl:assertionProperty <p> ;
+    ///     owl:targetIndividual <b>   —or—   owl:targetValue "v"^^dt .
+    /// ```
+    ///
+    /// The four structural triples are consumed together — `process_triple` guards
+    /// them individually (they must never become spurious property assertions), but
+    /// only this group view can rebuild the axiom. Other predicates on the same node
+    /// are forwarded to the shared mapper unchanged.
+    fn parse_negative_property_assertion(
+        &self,
+        tokens: &[Token],
+        ontology: &mut Ontology,
+        state: &mut ParseState,
+    ) -> Result<()> {
+        const NEG: &str = "http://www.w3.org/2002/07/owl#NegativePropertyAssertion";
+        const SRC: &str = "http://www.w3.org/2002/07/owl#sourceIndividual";
+        const PROP: &str = "http://www.w3.org/2002/07/owl#assertionProperty";
+        const TGT_INDIVIDUAL: &str = "http://www.w3.org/2002/07/owl#targetIndividual";
+        const TGT_VALUE: &str = "http://www.w3.org/2002/07/owl#targetValue";
+
+        if tokens.len() < 3 {
+            return Ok(());
+        }
+        let subject = self.resolve_token(&tokens[0], state)?;
+
+        let mut source: Option<String> = None;
+        let mut property: Option<String> = None;
+        let mut target: Option<String> = None;
+        let mut value: Option<Literal> = None;
+        let mut anchor = false;
+
+        let mut idx = 1;
+        while idx < tokens.len() {
+            match &tokens[idx] {
+                Token::Semicolon | Token::Period => {
+                    idx += 1;
+                    continue;
+                }
+                Token::Keyword(kw) if kw.starts_with("^^") || kw.starts_with('@') => {
+                    idx += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if idx + 1 >= tokens.len() {
+                break;
+            }
+            let predicate = self.resolve_predicate(&tokens[idx], state)?;
+            idx += 1;
+            if idx >= tokens.len() {
+                break;
+            }
+
+            match &tokens[idx] {
+                Token::Semicolon | Token::Period => continue,
+                Token::Literal(literal_token) => {
+                    let literal_value = literal_token.clone();
+                    idx += 1;
+                    let (language, datatype) = if idx < tokens.len() {
+                        match &tokens[idx] {
+                            Token::Keyword(kw) if kw.starts_with("^^") => {
+                                let dt_str = kw[2..].to_string();
+                                idx += 1;
+                                let resolved_dt = if dt_str.contains(':')
+                                    && !dt_str.starts_with("http")
+                                {
+                                    if let Some(colon_pos) = dt_str.find(':') {
+                                        let prefix = &dt_str[..colon_pos];
+                                        let local = &dt_str[colon_pos + 1..];
+                                        state
+                                            .prefixes
+                                            .get(prefix)
+                                            .map_or(dt_str.clone(), |base| format!("{base}{local}"))
+                                    } else {
+                                        dt_str.clone()
+                                    }
+                                } else {
+                                    dt_str.clone()
+                                };
+                                (None, IRI::new(&resolved_dt).to_url().ok())
+                            }
+                            Token::Keyword(kw) if kw.starts_with('@') && kw.len() > 1 => {
+                                let lang = kw[1..].to_string();
+                                idx += 1;
+                                (Some(lang), None)
+                            }
+                            _ => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let literal = Literal {
+                        value: self.decode_escape_sequences(literal_value.trim_matches('"')),
+                        language,
+                        datatype,
+                    };
+                    match predicate.as_str() {
+                        TGT_VALUE => value = Some(literal),
+                        RDF_TYPE_IRI => {}
+                        other => self.process_enhanced_triple(
+                            ontology,
+                            subject.clone(),
+                            other.to_string(),
+                            format!("\"{}\"", literal.value),
+                        )?,
+                    }
+                }
+                obj_token => {
+                    let object = self.resolve_token(obj_token, state)?;
+                    idx += 1;
+                    match predicate.as_str() {
+                        RDF_TYPE_IRI if object == NEG => anchor = true,
+                        SRC => source = Some(object),
+                        PROP => property = Some(object),
+                        TGT_INDIVIDUAL => target = Some(object),
+                        other => self.process_enhanced_triple(
+                            ontology,
+                            subject.clone(),
+                            other.to_string(),
+                            object,
+                        )?,
+                    }
+                }
+            }
+        }
+
+        if !anchor {
+            // Defensive: routed here but no `rdf:type owl:NegativePropertyAssertion`
+            // anchor — replay through the normal semicolon path so nothing is lost.
+            return self.parse_semicolon_statement(tokens, ontology, state);
+        }
+
+        let (Some(source), Some(property)) = (source, property) else {
+            log::warn!(
+                "turtle: incomplete owl:NegativePropertyAssertion pattern (missing \
+                 sourceIndividual/assertionProperty) — axiom dropped"
+            );
+            return Ok(());
+        };
+        let source_individual = Individual::Named(NamedIndividual {
+            iri: IRI::new(&source),
+        });
+
+        if let Some(value) = value {
+            ontology.add_axiom(Axiom::NegativeDataPropertyAssertion(
+                NegativeDataPropertyAssertionAxiom {
+                    id: generate_axiom_id(),
+                    individual: source_individual,
+                    property: DataPropertyExpression::DataProperty(DataProperty {
+                        iri: IRI::new(&property),
+                    }),
+                    value,
+                    annotations: Vec::new(),
+                },
+            ));
+            return Ok(());
+        }
+
+        if let Some(target) = target {
+            ontology.add_axiom(Axiom::NegativeObjectPropertyAssertion(
+                NegativeObjectPropertyAssertionAxiom {
+                    id: generate_axiom_id(),
+                    source: source_individual,
+                    property: ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                        iri: IRI::new(&property),
+                    }),
+                    target: Individual::Named(NamedIndividual {
+                        iri: IRI::new(&target),
+                    }),
+                    annotations: Vec::new(),
+                },
+            ));
+            return Ok(());
+        }
+
+        log::warn!(
+            "turtle: owl:NegativePropertyAssertion without owl:targetIndividual/\
+             owl:targetValue — axiom dropped"
+        );
         Ok(())
     }
 
@@ -2970,232 +3256,72 @@ impl TurtleSerializer {
 }
 
 impl OntologySerializer for TurtleSerializer {
+    /// Serialize an ontology to Turtle using the shared OWL→RDF mapping and
+    /// oxttl's Turtle serializer (F-14).
+    ///
+    /// The previous bespoke writer had named-class-only arms: a complex
+    /// `SubClassOf` emitted nothing and the fallback arm knew only
+    /// `Declaration`, so most axioms were silently dropped on a Turtle
+    /// round-trip. Serializing the shared triple set — which also carries
+    /// the CR-011 preservation triples for SWRL rules and IRI-less ontology
+    /// data — gives exactly one mapping in both directions.
     fn serialize(&self, ontology: &Ontology) -> std::result::Result<String, Error> {
+        use crate::semantics::owl_rdf_mapping::ontology_to_triples;
+        use oxrdf::TripleRef;
+        use std::collections::HashSet;
+
+        // Prefix header: standard namespaces plus whatever the ontology
+        // carries (valid names/IRIs only).
         let mut content = String::new();
-
-        // Add standard prefixes
-        content.push_str("@prefix : <http://example.org/> .\n");
-        content.push_str("@prefix owl: <http://www.w3.org/2002/07/owl#> .\n");
-        content.push_str("@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n");
-        content.push_str("@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n");
-        content.push('\n');
-
-        // Write ontology declaration
-        if let Some(iri) = ontology.get_iri() {
-            content.push_str(&format!("<{iri}> rdf:type owl:Ontology .\n\n"));
-        }
-
-        // Write class declarations
-        for (iri, _class) in ontology.classes() {
-            content.push_str(&format!("<{iri}> rdf:type owl:Class .\n"));
-        }
-        content.push('\n');
-
-        // Write object property declarations
-        for prop in ontology.object_properties() {
-            content.push_str(&format!("<{}> rdf:type owl:ObjectProperty .\n", prop.iri));
-        }
-        content.push('\n');
-
-        // Write axioms (basic serialization)
-        for axiom in ontology.axioms() {
-            match axiom {
-                crate::ontology::Axiom::SubClassOf(sub) => {
-                    if let (ClassExpression::Class(subclass), ClassExpression::Class(superclass)) =
-                        (&sub.subclass, &sub.superclass)
-                    {
-                        content.push_str(&format!(
-                            "<{}> rdfs:subClassOf <{}> .\n",
-                            subclass.iri, superclass.iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::ClassAssertion(assertion) => {
-                    if let ClassExpression::Class(class) = &assertion.class
-                        && let Some(individual_iri) = assertion.individual.iri()
-                    {
-                        content.push_str(&format!(
-                            "<{}> rdf:type <{}> .\n",
-                            individual_iri, class.iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::ObjectPropertyAssertion(assertion) => {
-                    if let crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =
-                        &assertion.property
-                        && let (Some(source_iri), Some(target_iri)) =
-                            (assertion.source.iri(), assertion.target.iri())
-                    {
-                        content.push_str(&format!(
-                            "<{}> <{}> <{}> .\n",
-                            source_iri, prop.iri, target_iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::DataPropertyAssertion(dpa) => {
-                    if let (
-                        crate::ontology::DataPropertyExpression::DataProperty(dp),
-                        crate::ontology::Individual::Named(ind),
-                    ) = (&dpa.property, &dpa.individual)
-                    {
-                        let lit_str = if let Some(dt) = &dpa.value.datatype {
-                            format!("\"{}\"^^{}", dpa.value.value, dt)
-                        } else if let Some(lang) = &dpa.value.language {
-                            format!("\"{}\"@{}", dpa.value.value, lang)
-                        } else {
-                            format!("\"{}\"", dpa.value.value)
-                        };
-                        content.push_str(&format!("<{}> <{}> {lit_str} .\n", ind.iri, dp.iri));
-                    }
-                }
-                crate::ontology::Axiom::FunctionalObjectProperty(fp) => {
-                    if let crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =
-                        &fp.property
-                    {
-                        content.push_str(&format!(
-                            "<{}> rdf:type owl:FunctionalProperty .\n",
-                            prop.iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::TransitiveObjectProperty(tp) => {
-                    if let crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =
-                        &tp.property
-                    {
-                        content.push_str(&format!(
-                            "<{}> rdf:type owl:TransitiveProperty .\n",
-                            prop.iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::EquivalentClasses(eq) => {
-                    if eq.classes.len() >= 2
-                        && let (
-                            crate::ontology::ClassExpression::Class(c1),
-                            crate::ontology::ClassExpression::Class(c2),
-                        ) = (&eq.classes[0], &eq.classes[1])
-                    {
-                        content.push_str(&format!(
-                            "<{}> owl:equivalentClass <{}> .\n",
-                            c1.iri, c2.iri
-                        ));
-                    }
-                }
-                crate::ontology::Axiom::DisjointClasses(dj) => {
-                    if dj.classes.len() >= 2
-                        && let (
-                            crate::ontology::ClassExpression::Class(c1),
-                            crate::ontology::ClassExpression::Class(c2),
-                        ) = (&dj.classes[0], &dj.classes[1])
-                    {
-                        content
-                            .push_str(&format!("<{}> owl:disjointWith <{}> .\n", c1.iri, c2.iri));
-                    }
-                }
-                _ => {
-                    let _name = match axiom {
-                        crate::ontology::Axiom::Declaration(decl) => match &decl.entity {
-                            crate::ontology::Entity::Class(iri) => {
-                                content.push_str(&format!(
-                                    "<{}> rdf:type owl:Class .\n",
-                                    iri.as_str()
-                                ));
-                                "Declaration"
-                            }
-                            crate::ontology::Entity::ObjectProperty(iri) => {
-                                content.push_str(&format!(
-                                    "<{}> rdf:type owl:ObjectProperty .\n",
-                                    iri.as_str()
-                                ));
-                                "Declaration"
-                            }
-                            crate::ontology::Entity::DataProperty(iri) => {
-                                content.push_str(&format!(
-                                    "<{}> rdf:type owl:DatatypeProperty .\n",
-                                    iri.as_str()
-                                ));
-                                "Declaration"
-                            }
-                            crate::ontology::Entity::NamedIndividual(iri) => {
-                                content.push_str(&format!(
-                                    "<{}> rdf:type owl:NamedIndividual .\n",
-                                    iri.as_str()
-                                ));
-                                "Declaration"
-                            }
-                            crate::ontology::Entity::AnnotationProperty(iri) => {
-                                content.push_str(&format!(
-                                    "<{}> rdf:type owl:AnnotationProperty .\n",
-                                    iri.as_str()
-                                ));
-                                "Declaration"
-                            }
-                            crate::ontology::Entity::Datatype(_) => "Declaration",
-                        },
-                        _ => "Other",
-                    };
-                }
+        let standard = [
+            ("owl", "http://www.w3.org/2002/07/owl#"),
+            ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+            ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
+            ("xsd", "http://www.w3.org/2001/XMLSchema#"),
+        ];
+        let mut seen: HashSet<String> = HashSet::new();
+        for (name, iri) in standard {
+            if seen.insert(name.to_string()) {
+                content.push_str(&format!("@prefix {name}: <{iri}> .\n"));
             }
         }
-
-        // ── CR-011 M2: ontology-level annotations and SWRL rules ────────
-        //    (shared preservation form; the hand-rolled axiom loop above
-        //    has no arm for either, so they would otherwise be dropped
-        //    silently on a Turtle round-trip.)
-        for triple in crate::semantics::owl_rdf_mapping::ontology_preservation_triples(ontology)? {
-            content.push_str(&render_preservation_triple(&triple)?);
-            content.push('\n');
+        let mut extra: Vec<(String, String)> = ontology
+            .prefixes
+            .iter()
+            .map(|(n, i)| (n.clone(), i.as_str().to_owned()))
+            .collect();
+        extra.sort();
+        for (name, iri) in extra {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if url::Url::parse(&iri).is_err()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                continue;
+            }
+            content.push_str(&format!("@prefix {name}: <{iri}> .\n"));
         }
+        content.push('\n');
 
-        Ok(content)
+        let triples = ontology_to_triples(ontology)?;
+        let serializer = oxttl::turtle::TurtleSerializer::new().for_writer(Vec::new());
+        let mut writer = serializer;
+        for triple in &triples {
+            let ox_triple = super::rdf_xml::shared_triple_to_oxrdf(triple)?;
+            writer
+                .serialize_triple(TripleRef::from(&ox_triple))
+                .map_err(|e| Error::ontology_parsing(format!("Turtle: {e}")))?;
+        }
+        let bytes = writer
+            .finish()
+            .map_err(|e| Error::ontology_parsing(format!("Turtle: {e}")))?;
+        let body = String::from_utf8(bytes)
+            .map_err(|e| Error::ontology_parsing(format!("Turtle: invalid serializer output: {e}")))?;
+        Ok(format!("{content}{body}"))
     }
-}
-
-/// Render one preservation triple as a Turtle statement, escaping the
-/// literal payload so rule text (which contains quotes) round-trips.
-fn render_preservation_triple(triple: &RdfTriple) -> Result<String> {
-    let subject = match &triple.subject {
-        RdfTerm::Iri(url) => format!("<{url}>"),
-        RdfTerm::BlankNode(id) => format!("_:{id}"),
-        other => {
-            return Err(Error::ontology_parsing(format!(
-                "Turtle: unsupported preservation subject {other:?}"
-            )));
-        }
-    };
-    let predicate = match &triple.predicate {
-        RdfTerm::Iri(url) => format!("<{url}>"),
-        other => {
-            return Err(Error::ontology_parsing(format!(
-                "Turtle: unsupported preservation predicate {other:?}"
-            )));
-        }
-    };
-    let object = match &triple.object {
-        RdfTerm::Iri(url) => format!("<{url}>"),
-        RdfTerm::BlankNode(id) => format!("_:{id}"),
-        RdfTerm::Literal {
-            value,
-            datatype,
-            language,
-            ..
-        } => {
-            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-            let mut out = format!("\"{escaped}\"");
-            if let Some(lang) = language {
-                out.push_str(&format!("@{lang}"));
-            } else if let Some(dt) = datatype {
-                out.push_str(&format!("^^<{dt}>"));
-            }
-            out
-        }
-        other => {
-            return Err(Error::ontology_parsing(format!(
-                "Turtle: unsupported preservation object {other:?}"
-            )));
-        }
-    };
-    Ok(format!("{subject} {predicate} {object} ."))
 }
 
 /// Save ontology to Turtle file

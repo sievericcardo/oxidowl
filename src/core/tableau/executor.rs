@@ -88,6 +88,15 @@ pub struct RBoxCache {
     pub data_ranges: Vec<(String, crate::ontology::DataRange)>,
     /// `(p, q)` pairs from `DisjointObjectProperties`.
     pub disjoint_pairs: Vec<(String, String)>,
+    /// `(p, q)` pairs from `DisjointDataProperties` — **effective** pairs: closed
+    /// over `data_inclusions` (sub/equivalent data properties) and stored in both
+    /// orders, so the `RBox` sweep's membership test is a plain pair lookup.
+    /// Enforced in `TableauExecutor::apply_role_rules` (§8c, F-02): a node whose
+    /// two data successors carry equal literals under a disjoint pair is a clash.
+    /// (The compiled clause can never fire — `ClauseChecker` binds a data atom's
+    /// second argument to a *node id*, while data successors are one node per
+    /// value.)
+    pub disjoint_data_pairs: Vec<(String, String)>,
     /// `HasKey(C, object-props, data-props)` axioms.
     pub has_keys: Vec<(
         ClassExpression,
@@ -222,6 +231,20 @@ impl RBoxCache {
                         }
                     }
                 }
+                Axiom::DisjointDataProperties(a) => {
+                    let names: Vec<String> = a
+                        .properties
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect();
+                    for i in 0..names.len() {
+                        for j in (i + 1)..names.len() {
+                            cache
+                                .disjoint_data_pairs
+                                .push((names[i].clone(), names[j].clone()));
+                        }
+                    }
+                }
                 Axiom::HasKey(a) => cache.has_keys.push((
                     a.class.clone(),
                     a.object_properties.clone(),
@@ -230,7 +253,82 @@ impl RBoxCache {
                 _ => {}
             }
         }
+        // F-02: close the disjoint data pairs over the sub/equivalent data-property
+        // inclusions (see `disjoint_data_pairs`).
+        cache.close_disjoint_data_pairs();
         cache
+    }
+
+    /// Close [`Self::disjoint_data_pairs`] over [`Self::data_inclusions`] (F-02).
+    ///
+    /// `DisjointDataProperties(p, q)` also forbids the *same literal value* on
+    /// `(r₁, r₂)` whenever `r₁ ⊑ p` and `r₂ ⊑ q` — the sub-property direction of
+    /// OWL 2 semantics (`r₁(x,v) → p(x,v)`), with `EquivalentDataProperties`
+    /// covered by the bidirectional inclusion entries. The result stores **both**
+    /// orders of every effective pair so the sweep can test membership directly.
+    fn close_disjoint_data_pairs(&mut self) {
+        if self.disjoint_data_pairs.is_empty() {
+            return;
+        }
+
+        // role → transitive super-roles over the data-property inclusions.
+        let mut supers: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for (sub, sup) in &self.data_inclusions {
+            supers.entry(sub.clone()).or_default().insert(sup.clone());
+        }
+        loop {
+            let mut changed = false;
+            let keys: Vec<String> = supers.keys().cloned().collect();
+            for k in keys {
+                let direct = supers.get(&k).cloned().unwrap_or_default();
+                let mut extra: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for m in &direct {
+                    if let Some(ms) = supers.get(m) {
+                        extra.extend(ms.iter().cloned());
+                    }
+                }
+                if !extra.is_empty() {
+                    let t = supers.entry(k).or_default();
+                    for v in extra {
+                        if t.insert(v) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Every data-property role mentioned anywhere in the inclusions or the raw
+        // disjoint pairs — the candidate r₁ / r₂ of an effective pair.
+        let mut all_roles: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (sub, sup) in &self.data_inclusions {
+            all_roles.insert(sub.clone());
+            all_roles.insert(sup.clone());
+        }
+        for (p, q) in &self.disjoint_data_pairs {
+            all_roles.insert(p.clone());
+            all_roles.insert(q.clone());
+        }
+
+        let raw = std::mem::take(&mut self.disjoint_data_pairs);
+        for (p, q) in raw {
+            for r1 in &all_roles {
+                if r1 != &p && !supers.get(r1).is_some_and(|s| s.contains(&p)) {
+                    continue;
+                }
+                for r2 in &all_roles {
+                    if r2 != &q && !supers.get(r2).is_some_and(|s| s.contains(&q)) {
+                        continue;
+                    }
+                    self.disjoint_data_pairs.push((r1.clone(), r2.clone()));
+                    self.disjoint_data_pairs.push((r2.clone(), r1.clone()));
+                }
+            }
+        }
     }
 }
 
@@ -1850,6 +1948,33 @@ impl TableauExecutor {
                         false
                     }
                 }
+                // F-01: the alternative of a multi-member `ObjectOneOf` membership is a
+                // *different member*, not a different survivor of the same equality:
+                // the state was restored above, so merge `x` into the next still-possible
+                // member. Exhausted ⇒ every member clashes ⇒ the branch is unsatisfiable.
+                super::Choice::NominalMerge { candidates, tried } => {
+                    let next = tried + 1;
+                    if next < candidates.len() {
+                        let mut updated = backtrack_point.clone();
+                        if let super::Choice::NominalMerge {
+                            tried: tried_field, ..
+                        } = &mut updated.choice
+                        {
+                            *tried_field = next;
+                        }
+                        tableau.backtrack_stack.push(updated);
+                        let (survivor, away) = candidates[next];
+                        debug!(
+                            "Backtracked: nominal alternative — merging node {away} into member {survivor} ({next}/{})",
+                            candidates.len()
+                        );
+                        Self::merge_nodes(tableau, survivor, away)?;
+                        true
+                    } else {
+                        // Every member alternative is exhausted — pop the next choice point.
+                        false
+                    }
+                }
                 super::Choice::Blocking { .. } => false,
             };
 
@@ -2294,6 +2419,23 @@ impl TableauExecutor {
 
     /// Apply the NOMINAL rule
     /// Handles nominal concepts {a} by ensuring the node represents the specific individual
+    ///
+    /// **F-01 — multi-member `ObjectOneOf` is a disjunction.** `x ∈ {a₁..aₙ}` means
+    /// `x = a₁ ∨ … ∨ x = aₙ`, *not* `x = a₁ ∧ … ∧ x = aₙ`. The rule therefore has two
+    /// regimes:
+    ///
+    /// * **one member** — the classical ν-rule: `x ∈ {a}` forces `x = a` (unchanged
+    ///   behaviour, including the `nominal_merge_inequality` clash);
+    /// * **several members** — a *choice*: `x` is merged into the first still-possible
+    ///   member (deterministically ordered by member `Display` order) and the remaining
+    ///   members are journaled as a [`super::Choice::NominalMerge`] backtrack point, so a
+    ///   clash under one member retries the next (exactly like the OR-rule's choice
+    ///   points). If every member is known distinct from `x`, the nominal cannot be
+    ///   satisfied and the branch clashes.
+    ///
+    /// This is the classical ν-rule for nominals (HermiT's nominal expansion behaves the
+    /// same way): a *choice point over the members* rather than a forced merge into each.
+    /// Forcing every merge made `a₁ = … = aₙ` a theorem — unsound.
     fn apply_nominal_rule(tableau: &mut super::Tableau, rule_app: RuleApplication) -> Result<()> {
         let node_id: NodeId = rule_app
             .node
@@ -2303,62 +2445,174 @@ impl TableauExecutor {
         if let RuleContext::Concept { concept, .. } = &rule_app.context {
             match concept {
                 ClassExpression::ObjectOneOf(individuals) => {
-                    // Add nominal labels for each individual. Use the canonical individual
-                    // string (IRI for named, `_:id` for anonymous) so labels agree with
-                    // `individual_map` keys and the ObjectHasValue rule.
-                    for individual in individuals {
-                        let name = individual.to_string();
-                        let nominal_label = ConceptLabel::Nominal(name);
-                        tableau.add_concept_to_node(node_id, nominal_label)?;
+                    if individuals.is_empty() {
+                        return Ok(());
+                    }
 
-                        // Nominal rule (classical): if x ∈ {a} then x = a. Merge x into the
-                        // canonical nominal node for `a` unless x IS that node (or the root,
-                        // whose label is a TBox-encoding artifact).
-                        if node_id != 0 {
-                            let nominal_node = tableau.get_or_create_nominal_node(individual)?;
-                            if node_id != nominal_node {
-                                // E33: `x ∈ {a}` entails `x = a`. If the two
-                                // nodes are already known distinct
-                                // (DifferentIndividuals, a negative assertion,
-                                // or AtLeast witness distinctness), the merge
-                                // is forced equality over a known inequality —
-                                // a real contradiction. `merge_nodes` itself
-                                // does not re-check inequalities (its AtMost
-                                // caller screens candidates first), so raise
-                                // the clash here instead of merging distinct
-                                // individuals into one.
-                                if tableau.are_inequal(node_id, nominal_node) {
-                                    let clash = Clash {
-                                        clash_type: ClashType::ClauseViolation {
-                                            clause_id: "nominal_merge_inequality".to_string(),
-                                            node: nominal_node,
-                                            description: format!(
-                                                "ObjectOneOf membership forces node {node_id} = {nominal_node}, but they are known distinct"
-                                            ),
-                                        },
-                                        nodes: vec![node_id, nominal_node],
-                                        dependencies: Arc::new(DependencySet::new()),
-                                        explanation: "ObjectOneOf membership contradicts a DifferentIndividuals/negative-assertion/witness inequality".to_string(),
-                                    };
-                                    tableau.clash_detector.add_clash(clash);
-                                    tableau.statistics.increment_clashes();
-                                    log::debug!(
-                                        "NOMINAL rule at node {node_id}: merge into {nominal_node} contradicts a known inequality"
-                                    );
-                                    return Ok(());
-                                }
-                                // Redirect edges/concepts from `node_id` into `nominal_node`.
-                                Self::merge_nodes(tableau, nominal_node, node_id)?;
+                    // A merged-away node is cleared: when the oneOf label no longer lives
+                    // here it moved to the merge survivor (where the rule is re-queued),
+                    // so there is nothing left to enforce at this node. Re-applying to a
+                    // cleared node would mint stale labels on a dead node.
+                    let label_present = tableau.nodes.get(node_id).is_some_and(|node| {
+                        node.concepts
+                            .iter()
+                            .any(|c| matches!(c, ConceptLabel::Complex(e) if e.as_ref() == concept))
+                    });
+                    if !label_present {
+                        return Ok(());
+                    }
+
+                    // The node already denotes one of the members (it *is* that member's
+                    // nominal node or carries the member's label): the disjunction is
+                    // satisfied. The other members' labels are deliberately NOT copied
+                    // here — a `Nominal(m)` on a node whose `individual_map[m]` resolves
+                    // elsewhere is a stale identity that would poison `resolve_constant`,
+                    // nominal-successor grouping and the inequality guard.
+                    if let Some(node) = tableau.nodes.get(node_id)
+                        && super::Tableau::node_carries_nominal(node, individuals)
+                    {
+                        debug!(
+                            "NOMINAL rule at node {node_id}: node already denotes a member of the oneOf"
+                        );
+                        return Ok(());
+                    }
+
+                    // The Root node's label is a TBox-encoding artifact: record the member
+                    // labels but never merge the root (unchanged behaviour).
+                    if node_id == 0 {
+                        for individual in individuals {
+                            let name = individual.to_string();
+                            tableau.add_concept_to_node(node_id, ConceptLabel::Nominal(name))?;
+                        }
+                        debug!(
+                            "Applied NOMINAL rule at node 0: added {} individuals (labels only)",
+                            individuals.len()
+                        );
+                        return Ok(());
+                    }
+
+                    if individuals.len() == 1 {
+                        // ── Single member: classical ν — `x ∈ {a}` forces `x = a`. ─────
+                        let individual = &individuals[0];
+                        let name = individual.to_string();
+                        tableau.add_concept_to_node(node_id, ConceptLabel::Nominal(name))?;
+                        let nominal_node = tableau.get_or_create_nominal_node(individual)?;
+                        if node_id != nominal_node {
+                            // `x ∈ {a}` entails `x = a`. If the two nodes are already
+                            // known distinct (DifferentIndividuals, a negative assertion,
+                            // or AtLeast witness distinctness), the merge is forced
+                            // equality over a known inequality — a real contradiction.
+                            // `merge_nodes` itself does not re-check inequalities, so
+                            // raise the clash here instead of merging distinct
+                            // individuals into one.
+                            if tableau.are_inequal(node_id, nominal_node) {
+                                let clash = Clash {
+                                    clash_type: ClashType::ClauseViolation {
+                                        clause_id: "nominal_merge_inequality".to_string(),
+                                        node: nominal_node,
+                                        description: format!(
+                                            "ObjectOneOf membership forces node {node_id} = {nominal_node}, but they are known distinct"
+                                        ),
+                                    },
+                                    nodes: vec![node_id, nominal_node],
+                                    dependencies: Arc::new(DependencySet::new()),
+                                    explanation: "ObjectOneOf membership contradicts a DifferentIndividuals/negative-assertion/witness inequality".to_string(),
+                                };
+                                tableau.clash_detector.add_clash(clash);
+                                tableau.statistics.increment_clashes();
                                 log::debug!(
-                                    "NOMINAL rule at node {node_id}: merged into nominal node {nominal_node}"
+                                    "NOMINAL rule at node {node_id}: merge into {nominal_node} contradicts a known inequality"
                                 );
+                                return Ok(());
                             }
+                            // Redirect edges/concepts from `node_id` into `nominal_node`.
+                            Self::merge_nodes(tableau, nominal_node, node_id)?;
+                            log::debug!(
+                                "NOMINAL rule at node {node_id}: merged into nominal node {nominal_node}"
+                            );
+                        }
+                        debug!("Applied NOMINAL rule at node {node_id}: added 1 individual");
+                        return Ok(());
+                    }
+
+                    // ── Multi-member: disjunctive ν-rule (F-01). ─────────────────────
+                    // Resolve every member's canonical node *before* the snapshot, so a
+                    // later backtrack can never truncate a nominal node this rule
+                    // created. Deterministic order: lowest member `Display` first.
+                    let mut ordered: Vec<&crate::ontology::Individual> =
+                        individuals.iter().collect();
+                    ordered.sort_by_key(|ind| ind.to_string());
+
+                    let mut candidates: Vec<NodeId> = Vec::with_capacity(ordered.len());
+                    for individual in ordered {
+                        let nominal_node = tableau.get_or_create_nominal_node(individual)?;
+                        if nominal_node == node_id {
+                            // Defensive: `x` *is* this member (normally caught by the
+                            // member-nominal check above) — the disjunction holds.
+                            return Ok(());
+                        }
+                        if tableau.are_inequal(node_id, nominal_node) {
+                            // This disjunct is impossible on the current branch.
+                            continue;
+                        }
+                        if !candidates.contains(&nominal_node) {
+                            candidates.push(nominal_node);
                         }
                     }
+
+                    if candidates.is_empty() {
+                        // Every member is known distinct from `x`: `x ∈ {a₁..aₙ}` is
+                        // unsatisfiable on this branch — no choice point can save it.
+                        let clash = Clash {
+                            clash_type: ClashType::ClauseViolation {
+                                clause_id: "nominal_all_members_excluded".to_string(),
+                                node: node_id,
+                                description: format!(
+                                    "ObjectOneOf membership requires node {node_id} to equal one of its members, but all members are known distinct from it"
+                                ),
+                            },
+                            nodes: vec![node_id],
+                            dependencies: Arc::new(DependencySet::new()),
+                            explanation: "Every member of the oneOf is pairwise distinct from the node (DifferentIndividuals/negative-assertion/witness inequalities)".to_string(),
+                        };
+                        tableau.clash_detector.add_clash(clash);
+                        tableau.statistics.increment_clashes();
+                        log::debug!(
+                            "NOMINAL rule at node {node_id}: all {} member(s) excluded — clash",
+                            individuals.len()
+                        );
+                        return Ok(());
+                    }
+
+                    // Journal the alternatives *before* the first merge (snapshot
+                    // semantics identical to the OR-rule and `Choice::FunctionalMerge`),
+                    // then apply the first choice. On a clash, `attempt_backtrack`
+                    // restores this exact state and retries the next member.
+                    if candidates.len() > 1 {
+                        let pairs: Vec<(NodeId, NodeId)> =
+                            candidates.iter().map(|&c| (c, node_id)).collect();
+                        let saved_state = Self::snapshot_state(tableau);
+                        let backtrack_point = super::BacktrackPoint {
+                            id: tableau.backtrack_stack.len(),
+                            node_id,
+                            choice: super::Choice::NominalMerge {
+                                candidates: pairs,
+                                tried: 0,
+                            },
+                            saved_state,
+                            dependencies: Arc::clone(&rule_app.dependencies),
+                        };
+                        tableau.backtrack_stack.push(backtrack_point);
+                        debug!(
+                            "NOMINAL rule at node {node_id}: journaled {} alternative member(s)",
+                            candidates.len() - 1
+                        );
+                    }
+
+                    let survivor = candidates[0];
+                    Self::merge_nodes(tableau, survivor, node_id)?;
                     debug!(
-                        "Applied NOMINAL rule at node {}: added {} individuals",
-                        node_id,
-                        individuals.len()
+                        "NOMINAL rule at node {node_id}: merged into member node {survivor} (disjunctive choice)"
                     );
                 }
                 _ => {
@@ -3591,6 +3845,7 @@ impl TableauExecutor {
             data_domains,
             data_ranges,
             disjoint_pairs,
+            disjoint_data_pairs,
             has_keys,
         } = &*rbox;
 
@@ -3845,6 +4100,114 @@ impl TableauExecutor {
             }
             if Self::check_functional_data_property(tableau, p)? {
                 changed = true;
+            }
+        }
+
+        // ── 8c. Disjoint data properties (F-02) + negative data assertions (F-03). ──
+        //
+        // F-02: `DisjointDataProperties(p,q)` forbids the *same literal value* of two
+        // disjoint properties on the same individual (sub/equivalent properties
+        // included via `RBoxCache::disjoint_data_pairs`, the closure over
+        // `data_inclusions`). The compiled DL clause can never fire — `ClauseChecker`
+        // binds a data atom's second argument to a *node id*, while data successors
+        // are one node per value — so the traditional engine enforces the axiom here
+        // directly, mirroring §8b's functional-data sweep.
+        if !disjoint_data_pairs.is_empty() {
+            use crate::core::reasoner::datatype_validation::DatatypeValidator;
+            for n in 0..node_count {
+                if tableau.nodes[n].status.clashed {
+                    continue;
+                }
+                // (role, successor, literal) of every *concrete* data value of `n`.
+                // Sorted for a deterministic clash report.
+                let mut values: Vec<(String, NodeId, crate::ontology::Literal)> = Vec::new();
+                for (role, succs) in &tableau.nodes[n].role_successors {
+                    for &s in succs {
+                        if let Some(lit) = tableau.nodes.get(s).and_then(Self::data_value_of) {
+                            values.push((role.to_string(), s, lit.clone()));
+                        }
+                    }
+                }
+                if values.len() < 2 {
+                    continue;
+                }
+                values.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                let mut node_clashed = false;
+                for i in 0..values.len() {
+                    for j in (i + 1)..values.len() {
+                        if !disjoint_data_pairs
+                            .iter()
+                            .any(|(a, b)| a == &values[i].0 && b == &values[j].0)
+                        {
+                            continue;
+                        }
+                        if !DatatypeValidator::literal_values_equal(&values[i].2, &values[j].2) {
+                            continue;
+                        }
+                        Self::add_datatype_clash(
+                            tableau,
+                            n,
+                            format!(
+                                "DisjointDataProperties violated at node {n}: properties {} \
+                                 and {} both assert the value {}",
+                                values[i].0, values[j].0, values[i].2
+                            ),
+                        );
+                        changed = true;
+                        node_clashed = true;
+                        break;
+                    }
+                    if node_clashed {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // F-03: `¬P(a, v)` — clash when a data successor of `a` carries an equal
+        // literal (`DatatypeValidator::literal_values_equal`) under a property that
+        // *implies* `P` (sub/equivalent data properties included). The compiled DL
+        // clause can never fire: its literal argument does not resolve through
+        // `resolve_constant` (individuals / nominal labels only). The records are
+        // append-only after load (like the object twin), so no snapshot is needed.
+        let neg_data: Vec<(String, String, crate::ontology::Literal)> =
+            tableau.negative_data_assertions.clone();
+        if !neg_data.is_empty() {
+            use crate::core::reasoner::datatype_validation::DatatypeValidator;
+            for (prop, ind_name, literal) in &neg_data {
+                let Some(node) = tableau.individual_map.get(ind_name).copied() else {
+                    // The individual has no node in this tableau — no assertion can
+                    // exist for it either.
+                    continue;
+                };
+                if tableau.nodes.get(node).is_none_or(|n| n.status.clashed) {
+                    continue;
+                }
+                // Collect first: the clash registration below needs `&mut tableau`.
+                let mut violations: Vec<(String, NodeId)> = Vec::new();
+                for (role, succs) in &tableau.nodes[node].role_successors {
+                    if !Self::data_role_implies(data_inclusions, role, prop) {
+                        continue;
+                    }
+                    for &s in succs {
+                        if let Some(sl) = tableau.nodes.get(s).and_then(Self::data_value_of)
+                            && DatatypeValidator::literal_values_equal(sl, literal)
+                        {
+                            violations.push((role.to_string(), s));
+                        }
+                    }
+                }
+                for (role, s) in violations {
+                    Self::add_datatype_clash(
+                        tableau,
+                        node,
+                        format!(
+                            "NegativeDataPropertyAssertion(¬{prop}({ind_name}, {literal})) \
+                             violated: {role} asserts the same value on data node {s}"
+                        ),
+                    );
+                    changed = true;
+                }
             }
         }
 
@@ -4540,6 +4903,34 @@ impl TableauExecutor {
             }
         }
         Ok(changed)
+    }
+
+    /// Whether a data-property edge `role` *implies* the data property `sup`
+    /// (`role == sup`, or `role ⊑ … ⊑ sup` over `RBoxCache::data_inclusions`,
+    /// which holds both directions for `EquivalentDataProperties`).
+    ///
+    /// Used by the F-03 negative-data-assertion sweep: `¬P(a, v)` is violated by
+    /// `r(a, v)` exactly when `r` implies `P`. The inclusion lists are tiny (one
+    /// entry per `SubDataPropertyOf` / `EquivalentDataProperties` pair) and the
+    /// helper is only reached when a negative data assertion exists, so the
+    /// breadth-first walk costs nothing in the common case.
+    fn data_role_implies(inclusions: &[(String, String)], role: &str, sup: &str) -> bool {
+        if role == sup {
+            return true;
+        }
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut frontier: Vec<&str> = vec![role];
+        while let Some(current) = frontier.pop() {
+            for (sub, s) in inclusions {
+                if sub == current && seen.insert(s.as_str()) {
+                    if s == sup {
+                        return true;
+                    }
+                    frontier.push(s);
+                }
+            }
+        }
+        false
     }
 
     /// Check whether the current tableau violates any DL clause that (a) has an empty head

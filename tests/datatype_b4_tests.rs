@@ -1,0 +1,940 @@
+//! # B4a — datatype soundness (OWL 2 DL fix plan §B4)
+//!
+//! Locks in the five defects fixed by B4a:
+//!
+//! 1. **Exact numeric equality/ordering** — integers as `i128`,
+//!    `xsd:decimal` as `(coefficient, scale)`, `owl:rational` as a reduced
+//!    fraction; `f64` is used only for `xsd:float`/`xsd:double`.
+//! 2. **Date/time ordering** — parsed seven-property values with XSD
+//!    comparison rules (UTC-normalised instants, day numbers, seconds of day,
+//!    months-then-seconds for durations).
+//! 3. **`rdf:langString` membership** — language-tagged literals are
+//!    `rdf:langString` values, tags compare case-insensitively, `langRange`
+//!    works.
+//! 4. **Unknown datatype / facet is an error** — never silent satisfaction;
+//!    `rdf:XMLLiteral` gets a well-formedness check, `rdf:HTML` is documented
+//!    as unconstrained.
+//! 5. **Datatype disjointness** — numeric subranges (`positiveInteger ⊓
+//!    negativeInteger`), numeric primitives (`decimal ⊓ double`) and temporal
+//!    kinds (`date ⊓ dateTime`), with negative twins.
+
+use oxidowl::{
+    Reasoner, ReasonerConfig,
+    core::reasoner::datatype_validation::DatatypeValidator,
+    ontology::{DataRange, FacetRestriction, IRI, Literal},
+    parsers::parse_functional,
+};
+
+#[path = "helpers/mod.rs"]
+mod helpers;
+
+use helpers::df::DF;
+
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const MIN_INCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#minInclusive";
+const MAX_INCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#maxInclusive";
+const MIN_EXCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#minExclusive";
+const LANG_RANGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange";
+
+fn iri(ns: &str, local: &str) -> IRI {
+    IRI::new(&format!("{ns}{local}"))
+}
+
+fn xsd(local: &str) -> IRI {
+    iri(XSD, local)
+}
+
+fn typed(value: &str, datatype: IRI) -> Literal {
+    Literal::with_datatype(value.to_string(), datatype)
+}
+
+fn tagged(value: &str, language: &str) -> Literal {
+    Literal::with_language(value.to_string(), language.to_string())
+}
+
+/// Membership of `literal` in `range` (`Err` propagates).
+fn member(literal: &Literal, range: &DataRange) -> oxidowl::Result<bool> {
+    DatatypeValidator::new().literal_satisfies_data_range(literal, range)
+}
+
+fn datatype_range(local: &str) -> DataRange {
+    DataRange::Datatype(xsd(local))
+}
+
+/// `DatatypeRestriction(base, facet bound)`.
+fn bound_range(base: &str, facet: &str, bound: &Literal) -> DataRange {
+    DataRange::DatatypeRestriction {
+        datatype: xsd(base),
+        restrictions: vec![FacetRestriction {
+            facet: IRI::new(facet),
+            value: bound.clone(),
+        }],
+    }
+}
+
+/// Is `value`^^`base` inside `[facet bound]`? (the facet value carries the
+/// same datatype the OWL 2 structural spec requires of a bound).
+fn in_bound(value: &str, base: &str, facet: &str, bound: &str) -> oxidowl::Result<bool> {
+    let literal = typed(value, xsd(base));
+    let bound_literal = typed(bound, xsd(base));
+    member(&literal, &bound_range(base, facet, &bound_literal))
+}
+
+fn equal(a: &Literal, b: &Literal) -> bool {
+    DatatypeValidator::literal_values_equal(a, b)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 1. Exact numeric equality / ordering
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Two integers above 2^53 must stay distinct: `f64` would round both to
+/// 9007199254740992 and report them equal.
+#[test]
+fn big_integers_above_2_pow_53_stay_distinct() {
+    let a = typed("9007199254740993", xsd("integer"));
+    let b = typed("9007199254740992", xsd("integer"));
+    assert!(
+        !equal(&a, &b),
+        "9007199254740993 must not equal 9007199254740992"
+    );
+    assert!(equal(&a, &a), "a value must equal itself");
+
+    // …and the *ordering* facet must see the difference too (minInclusive
+    // 9007199254740993 admits …993 but not …992).
+    assert!(
+        in_bound(
+            "9007199254740993",
+            "integer",
+            MIN_INCLUSIVE,
+            "9007199254740993"
+        )
+        .expect("membership must not error"),
+        "…993 satisfies minInclusive …993"
+    );
+    assert!(
+        !in_bound(
+            "9007199254740992",
+            "integer",
+            MIN_INCLUSIVE,
+            "9007199254740993"
+        )
+        .expect("membership must not error"),
+        "…992 (which rounds to …993 in f64) must NOT satisfy minInclusive …993"
+    );
+}
+
+/// `"1.0"^^xsd:decimal` and `"1"^^xsd:integer` denote one value (integer ⊑
+/// decimal), at any scale.
+#[test]
+fn decimal_and_integer_of_equal_value_are_equal() {
+    let one_decimal = typed("1.0", xsd("decimal"));
+    let one_integer = typed("1", xsd("integer"));
+    assert!(equal(&one_decimal, &one_integer), "1.0 decimal == 1 integer");
+    assert!(equal(&one_integer, &one_decimal), "1 integer == 1.0 decimal");
+
+    let scaled = typed("1.10", xsd("decimal"));
+    let unscaled = typed("1.1", xsd("decimal"));
+    assert!(
+        equal(&scaled, &unscaled),
+        "scale is not part of the decimal value"
+    );
+    assert!(
+        !equal(&typed("1.2", xsd("decimal")), &unscaled),
+        "1.2 != 1.1"
+    );
+}
+
+/// `owl:rational` is exact: `1/3` never equals a rounded decimal, and a
+/// reduced fraction equals its unreduced spelling.
+#[test]
+fn rational_values_are_exact() {
+    let third = typed("1/3", iri(OWL, "rational"));
+    let rounded = typed("0.333333333333333333", xsd("decimal"));
+    assert!(!equal(&third, &rounded), "1/3 != 0.333…3 (18 digits)");
+
+    let half = typed("1/2", iri(OWL, "rational"));
+    let half_decimal = typed("0.5", xsd("decimal"));
+    assert!(equal(&half, &half_decimal), "1/2 == 0.5 across datatypes");
+
+    let unreduced = typed("2/4", iri(OWL, "rational"));
+    assert!(equal(&half, &unreduced), "2/4 reduces to 1/2");
+
+    // Ordering facets over rationals: 0.33 < 1/3 < 0.34.
+    let rational_range = |bound: &str, facet: &str| -> DataRange {
+        DataRange::DatatypeRestriction {
+            datatype: iri(OWL, "rational"),
+            restrictions: vec![FacetRestriction {
+                facet: IRI::new(facet),
+                value: typed(bound, xsd("decimal")),
+            }],
+        }
+    };
+    assert!(
+        member(&third, &rational_range("0.34", MAX_INCLUSIVE)).expect("membership must not error"),
+        "1/3 ≤ 0.34"
+    );
+    assert!(
+        !member(&third, &rational_range("0.33", MAX_INCLUSIVE))
+            .expect("membership must not error"),
+        "1/3 > 0.33"
+    );
+    assert!(
+        member(&third, &rational_range("0.33", MIN_INCLUSIVE)).expect("membership must not error"),
+        "1/3 ≥ 0.33"
+    );
+}
+
+/// `INF`, `-INF` and `NaN` are **not** `owl:real`/`owl:rational` values, and
+/// neither is exponent notation (the `owl:rational` grammar is
+/// `numerator '/' denominator`; `owl:real` provides no lexical forms of its
+/// own — OWL 2 §4.1).
+#[test]
+fn real_and_rational_reject_non_exact_lexical_forms() {
+    let validator = DatatypeValidator::new();
+    let real = iri(OWL, "real");
+    let rational = iri(OWL, "rational");
+
+    assert!(
+        validator
+            .validate_literal(&typed("1.5", real.clone()))
+            .expect("known datatype must not error"),
+        "1.5 is a real"
+    );
+    assert!(
+        validator
+            .validate_literal(&typed("1/3", rational.clone()))
+            .expect("known datatype must not error"),
+        "1/3 is a rational"
+    );
+    for bad in ["NaN", "INF", "-INF", "1E5"] {
+        assert!(
+            !validator
+                .validate_literal(&typed(bad, real.clone()))
+                .expect("known datatype must not error"),
+            "{bad} must NOT be an owl:real lexical form"
+        );
+        assert!(
+            !validator
+                .validate_literal(&typed(bad, rational.clone()))
+                .expect("known datatype must not error"),
+            "{bad} must NOT be an owl:rational lexical form"
+        );
+    }
+
+    // …while `xsd:double` keeps its IEEE values, including INF/NaN.
+    assert!(
+        validator
+            .validate_literal(&typed("NaN", xsd("double")))
+            .expect("known datatype must not error"),
+        "NaN is a xsd:double"
+    );
+    assert!(
+        validator
+            .validate_literal(&typed("INF", xsd("double")))
+            .expect("known datatype must not error"),
+        "INF is a xsd:double"
+    );
+}
+
+/// A decimal literal is in the `owl:real` value space, a `NaN` double is not
+/// (its value is not a real number), and a string never is.
+#[test]
+fn owl_real_value_space_membership_is_value_based() {
+    let real = DataRange::Datatype(iri(OWL, "real"));
+    assert!(
+        member(&typed("1.5", xsd("decimal")), &real).expect("membership must not error"),
+        "1.5^^decimal ∈ owl:real"
+    );
+    assert!(
+        member(&typed("1/3", iri(OWL, "rational")), &real).expect("membership must not error"),
+        "1/3^^owl:rational ∈ owl:real"
+    );
+    assert!(
+        !member(&typed("NaN", xsd("double")), &real).expect("membership must not error"),
+        "NaN^^xsd:double ∉ owl:real"
+    );
+    assert!(
+        !member(&typed("hello", xsd("string")), &real).expect("membership must not error"),
+        "a string ∉ owl:real"
+    );
+}
+
+/// Cross-primitive numeric equality: `xsd:decimal` and `xsd:double` hold
+/// disjoint value spaces (XSD 1.1 §2.2.3; HermiT agrees), so equal spellings
+/// are *not* the same value.
+#[test]
+fn decimal_and_double_are_distinct_values() {
+    let decimal_one = typed("1.0", xsd("decimal"));
+    let double_one = typed("1.0", xsd("double"));
+    assert!(
+        !equal(&decimal_one, &double_one),
+        "decimal and double value spaces are disjoint"
+    );
+    assert!(
+        !equal(&typed("1", xsd("integer")), &typed("1", xsd("double"))),
+        "integer and double value spaces are disjoint"
+    );
+    // Exact families, on the other hand, do share one value space.
+    assert!(
+        equal(&typed("1", xsd("integer")), &typed("1.0", xsd("decimal"))),
+        "integer and decimal share one value space"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 2. Date/time/dateTime/duration/g* ordering
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// W3C-style `maxInclusive` consistency: two `dateTime` values denoting the
+/// *same instant* with different offsets — the bound holds; the contradicting
+/// instant does not.
+#[test]
+fn datetime_ordering_facet_is_timezone_aware() {
+    // Same instant as the bound (2020-01-01T00:00:00Z == 2019-12-31T23:00:00-01:00).
+    assert!(
+        in_bound(
+            "2019-12-31T23:00:00-01:00",
+            "dateTime",
+            MAX_INCLUSIVE,
+            "2020-01-01T00:00:00Z"
+        )
+        .expect("membership must not error"),
+        "the same instant must satisfy maxInclusive"
+    );
+    // Contradicting case: 2019-12-31T23:00:00-02:00 is 2020-01-01T01:00:00Z,
+    // one hour *after* the bound.
+    assert!(
+        !in_bound(
+            "2019-12-31T23:00:00-02:00",
+            "dateTime",
+            MAX_INCLUSIVE,
+            "2020-01-01T00:00:00Z"
+        )
+        .expect("membership must not error"),
+        "an instant after the bound must not satisfy maxInclusive"
+    );
+    // minInclusive symmetric case.
+    assert!(
+        in_bound(
+            "2020-01-01T01:00:00+01:00",
+            "dateTime",
+            MIN_INCLUSIVE,
+            "2020-01-01T00:00:00Z"
+        )
+        .expect("membership must not error"),
+        "2020-01-01T01:00:00+01:00 == 2020-01-01T00:00:00Z"
+    );
+}
+
+/// A `dateTime` with a timezone versus one without is *indeterminate* under
+/// XSD: the bound check must fail (conservatively), never pass.
+#[test]
+fn datetime_facet_with_mixed_timezone_presence_fails_closed() {
+    assert!(
+        !in_bound(
+            "2019-12-31T23:00:00Z",
+            "dateTime",
+            MAX_INCLUSIVE,
+            "2020-01-01T00:00:00" // no timezone
+        )
+        .expect("membership must not error"),
+        "mixed timezone presence is indeterminate → the bound does not hold"
+    );
+    // Both timezone-less values compare on their local timeline and do work.
+    assert!(
+        in_bound(
+            "2019-12-31T23:00:00",
+            "dateTime",
+            MAX_INCLUSIVE,
+            "2020-01-01T00:00:00"
+        )
+        .expect("membership must not error"),
+        "timezone-less dateTime values compare directly"
+    );
+}
+
+/// Equality of `dateTime` literals normalises offsets to one instant.
+#[test]
+fn datetime_equality_is_timezone_aware() {
+    let a = typed("2019-12-31T23:00:00-01:00", xsd("dateTime"));
+    let b = typed("2020-01-01T00:00:00Z", xsd("dateTime"));
+    let c = typed("2020-01-01T00:00:00+01:00", xsd("dateTime"));
+    assert!(equal(&a, &b), "same instant, different offset → equal");
+    assert!(!equal(&a, &c), "a different instant must not be equal");
+
+    // Indeterminate: with vs. without a timezone is never equality.
+    let naive = typed("2020-01-01T00:00:00", xsd("dateTime"));
+    assert!(
+        !equal(&b, &naive),
+        "a zoned and a zone-less dateTime are not comparable → not equal"
+    );
+
+    // A dateTimeStamp shares dateTime's value space.
+    let stamp = typed("2020-01-01T00:00:00Z", xsd("dateTimeStamp"));
+    assert!(
+        equal(&b, &stamp),
+        "dateTimeStamp ⊑ dateTime: one value space"
+    );
+}
+
+/// `date` orders by day number, `time` by seconds of day (normalised when
+/// both sides carry a timezone), `duration` by months then seconds, and the
+/// `g*` families by their calendar fields.
+#[test]
+fn date_time_and_duration_ordering_facets() {
+    // date: day numbers.
+    assert!(
+        in_bound("2019-12-31", "date", MAX_INCLUSIVE, "2020-01-01")
+            .expect("membership must not error"),
+        "2019-12-31 ≤ 2020-01-01"
+    );
+    assert!(
+        !in_bound("2020-01-02", "date", MAX_INCLUSIVE, "2020-01-01")
+            .expect("membership must not error"),
+        "2020-01-02 > 2020-01-01"
+    );
+
+    // time: seconds of day, offset-normalised on both sides.
+    assert!(
+        in_bound("13:00:00+01:00", "time", MAX_INCLUSIVE, "12:00:00Z")
+            .expect("membership must not error"),
+        "13:00:00+01:00 == 12:00:00Z"
+    );
+    assert!(
+        !in_bound("13:00:00Z", "time", MAX_INCLUSIVE, "12:00:00Z")
+            .expect("membership must not error"),
+        "13:00:00Z > 12:00:00Z"
+    );
+
+    // duration: months first, then seconds.
+    assert!(
+        in_bound("P1M", "duration", MAX_INCLUSIVE, "P1M")
+            .expect("membership must not error"),
+        "P1M ≤ P1M"
+    );
+    assert!(
+        !in_bound("P2M", "duration", MAX_INCLUSIVE, "P1M")
+            .expect("membership must not error"),
+        "P2M > P1M"
+    );
+
+    // gYear: calendar order.
+    assert!(
+        in_bound("2021", "gYear", MIN_INCLUSIVE, "2020")
+            .expect("membership must not error"),
+        "2021 ≥ 2020"
+    );
+    assert!(
+        !in_bound("2019", "gYear", MIN_INCLUSIVE, "2020")
+            .expect("membership must not error"),
+        "2019 < 2020"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3. rdf:langString membership
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A language-tagged literal is an `rdf:langString` value (and an
+/// `rdfs:Literal` value) but never an `xsd:string` value.
+#[test]
+fn language_tagged_literals_belong_to_lang_string() {
+    let chat_fr = tagged("chat", "fr");
+    let lang_string = DataRange::Datatype(iri(RDF, "langString"));
+    let rdfs_literal = DataRange::Datatype(iri(RDFS, "Literal"));
+    let string = datatype_range("string");
+
+    assert!(
+        member(&chat_fr, &lang_string).expect("membership must not error"),
+        "\"chat\"@fr ∈ rdf:langString"
+    );
+    assert!(
+        member(&chat_fr, &rdfs_literal).expect("membership must not error"),
+        "\"chat\"@fr ∈ rdfs:Literal (the top datatype)"
+    );
+    assert!(
+        !member(&chat_fr, &string).expect("membership must not error"),
+        "\"chat\"@fr ∉ xsd:string — the value spaces are disjoint"
+    );
+
+    // The polarity: an untagged string is an xsd:string value, not a langString.
+    let plain = typed("chat", xsd("string"));
+    assert!(
+        member(&plain, &string).expect("membership must not error"),
+        "\"chat\"^^xsd:string ∈ xsd:string"
+    );
+    assert!(
+        !member(&plain, &lang_string).expect("membership must not error"),
+        "an untagged literal ∉ rdf:langString"
+    );
+}
+
+/// Language tags compare case-insensitively (BCP 47), everything else does not.
+#[test]
+fn language_tags_compare_case_insensitively() {
+    assert!(
+        equal(&tagged("chat", "FR"), &tagged("chat", "fr")),
+        "language tags are case-insensitive"
+    );
+    assert!(
+        equal(&tagged("chat", "en-GB"), &tagged("chat", "EN-gb")),
+        "including subtags"
+    );
+    assert!(
+        !equal(&tagged("chat", "fr"), &tagged("chat", "en")),
+        "different tags are different values"
+    );
+    assert!(
+        !equal(&tagged("chat", "fr"), &tagged("chat", "fr-FR")),
+        "a language range is not a full tag"
+    );
+    assert!(
+        !equal(&tagged("chat", "fr"), &tagged("chien", "fr")),
+        "different lexical forms are different values"
+    );
+}
+
+/// `rdf:langRange` over `rdf:langString` (RFC 4647 basic matching).
+#[test]
+fn lang_range_facet_applies_to_lang_string() {
+    let range = |lang: &str| -> DataRange {
+        DataRange::DatatypeRestriction {
+            datatype: iri(RDF, "langString"),
+            restrictions: vec![FacetRestriction {
+                facet: IRI::new(LANG_RANGE),
+                value: Literal::new(lang.to_string()),
+            }],
+        }
+    };
+    assert!(
+        member(&tagged("chat", "fr"), &range("fr")).expect("membership must not error"),
+        "\"chat\"@fr satisfies langRange \"fr\""
+    );
+    assert!(
+        !member(&tagged("chat", "en"), &range("fr")).expect("membership must not error"),
+        "\"chat\"@en does not satisfy langRange \"fr\""
+    );
+    assert!(
+        member(&tagged("colour", "en-GB"), &range("en")).expect("membership must not error"),
+        "RFC 4647: range \"en\" matches tag \"en-GB\""
+    );
+    assert!(
+        !member(&typed("chat", xsd("string")), &range("fr"))
+            .expect("membership must not error"),
+        "an untagged literal has no language to match"
+    );
+}
+
+/// End-to-end: a `DataHasValue` restriction with an `@fr` literal matches the
+/// ABox assertion (and does not match a different language). Written in
+/// Turtle because the functional-syntax parser does not (yet) accept the
+/// `"v"@tag` form.
+#[test]
+fn data_has_value_with_language_tag_end_to_end() {
+    let ttl = r#"
+@prefix : <http://example.org/ls#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+
+:A rdf:type owl:Class ;
+   owl:equivalentClass [ rdf:type owl:Restriction ;
+                          owl:onProperty :p ;
+                          owl:hasValue "bonjour"@fr ] .
+
+:a :p "bonjour"@fr .
+:b :p "bonjour"@en .
+"#;
+    let ontology = oxidowl::parsers::parse_turtle(ttl).expect("turtle must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+
+    let df = DF::new();
+    let class = df.class_ce("http://example.org/ls#A");
+    let a = df.named("http://example.org/ls#a");
+    let b = df.named("http://example.org/ls#b");
+    assert!(
+        reasoner
+            .is_instance_of(&a, &class)
+            .expect("instance check must not error"),
+        "a with \"bonjour\"@fr ∈ DataHasValue(:p \"bonjour\"@fr)"
+    );
+    assert!(
+        !reasoner
+            .is_instance_of(&b, &class)
+            .expect("instance check must not error"),
+        "b with \"bonjour\"@en ∉ DataHasValue(:p \"bonjour\"@fr)"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 4. Unknown datatype / facet must be an error
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// An unknown datatype IRI *as a range* is an error (OWL 2 conformance
+/// §2.2.1), not "every literal is a member".
+#[test]
+fn unknown_datatype_range_is_an_error() {
+    let unknown = DataRange::Datatype(IRI::new("http://example.org/unknown#T"));
+    let result = member(&typed("x", xsd("string")), &unknown);
+    assert!(
+        result.is_err(),
+        "an unknown datatype range must be an error, got {result:?}"
+    );
+    let message = format!("{}", result.expect_err("must be an error"));
+    assert!(
+        message.contains("Unknown datatype IRI"),
+        "the error must name the unknown datatype: {message}"
+    );
+}
+
+/// An unknown datatype IRI *on a literal* is an error too.
+#[test]
+fn unknown_datatype_literal_is_an_error() {
+    let validator = DatatypeValidator::new();
+    let literal = typed("x", IRI::new("http://example.org/unknown#T"));
+    let result = validator.validate_literal(&literal);
+    assert!(
+        result.is_err(),
+        "an unknown datatype IRI must be an error, got {result:?}"
+    );
+    // …and an unknown *XSD* local name as well.
+    let bogus_xsd = typed("x", xsd("notADatatype"));
+    assert!(
+        validator.validate_literal(&bogus_xsd).is_err(),
+        "xsd:notADatatype must be an error"
+    );
+    // Known datatypes keep working.
+    assert!(
+        validator
+            .validate_literal(&typed("42", xsd("integer")))
+            .expect("known datatype must not error"),
+        "42^^xsd:integer stays valid"
+    );
+}
+
+/// An unknown constraining facet is an error — including `enumeration` and
+/// `whiteSpace`, which OWL 2 §4.11 does not admit in a `DatatypeRestriction`.
+#[test]
+fn unknown_and_illegal_facets_are_errors() {
+    let literal = typed("42", xsd("integer"));
+    for facet in [
+        "http://example.org/unknownFacet",
+        "http://www.w3.org/2001/XMLSchema#enumeration",
+        "http://www.w3.org/2001/XMLSchema#whiteSpace",
+    ] {
+        let restriction = FacetRestriction {
+            facet: IRI::new(facet),
+            value: Literal::new("1".to_string()),
+        };
+        let result = DatatypeValidator::evaluate_facet_restriction(&literal, &restriction);
+        assert!(
+            result.is_err(),
+            "facet {facet} must be an error, got {result:?}"
+        );
+    }
+
+    // The 11 OWL 2 facets keep evaluating normally.
+    let min = FacetRestriction {
+        facet: IRI::new(MIN_INCLUSIVE),
+        value: typed("10", xsd("integer")),
+    };
+    assert!(
+        DatatypeValidator::evaluate_facet_restriction(&literal, &min)
+            .expect("known facet must not error"),
+        "42 ≥ minInclusive 10"
+    );
+    let min_ex = FacetRestriction {
+        facet: IRI::new(MIN_EXCLUSIVE),
+        value: typed("42", xsd("integer")),
+    };
+    assert!(
+        !DatatypeValidator::evaluate_facet_restriction(&literal, &min_ex)
+            .expect("known facet must not error"),
+        "42 is not > minExclusive 42"
+    );
+}
+
+/// `rdf:XMLLiteral` requires well-formed XML; malformed markup is *not* a
+/// member (never an error).
+#[test]
+fn xml_literal_rejects_malformed_markup() {
+    let validator = DatatypeValidator::new();
+    let xml_range = DataRange::Datatype(iri(RDF, "XMLLiteral"));
+
+    let malformed = typed("<a><b></a>", iri(RDF, "XMLLiteral"));
+    assert!(
+        !validator
+            .validate_literal(&malformed)
+            .expect("well-known datatype must not error"),
+        "\"<a><b></a>\" is not well-formed XML"
+    );
+    assert!(
+        !member(&malformed, &xml_range).expect("membership must not error"),
+        "malformed XML is not an rdf:XMLLiteral value"
+    );
+
+    for well_formed in ["<a/>", "<p>hello</p>", "hello", "<a><!-- c --><b/></a>"] {
+        let literal = typed(well_formed, iri(RDF, "XMLLiteral"));
+        assert!(
+            validator
+                .validate_literal(&literal)
+                .expect("well-known datatype must not error"),
+            "{well_formed:?} is a well-formed XML fragment"
+        );
+        assert!(
+            member(&literal, &xml_range).expect("membership must not error"),
+            "{well_formed:?} is an rdf:XMLLiteral value"
+        );
+    }
+}
+
+/// `rdf:HTML` has **no** lexical constraint in OWL 2 (HTML5 well-formedness
+/// is not part of the datatype): any string is a value. This is intentional
+/// documentation of the behaviour, not a missing check.
+#[test]
+fn rdf_html_has_no_lexical_constraint() {
+    let validator = DatatypeValidator::new();
+    let unclosed = typed("<p>not closed", iri(RDF, "HTML"));
+    assert!(
+        validator
+            .validate_literal(&unclosed)
+            .expect("well-known datatype must not error"),
+        "rdf:HTML accepts arbitrary strings by design"
+    );
+    assert!(
+        member(&unclosed, &DataRange::Datatype(iri(RDF, "HTML")))
+            .expect("membership must not error"),
+        "arbitrary strings are rdf:HTML values"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. Datatype disjointness
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Exact value-space disjointness with both polarities.
+#[test]
+fn datatype_disjointness_covers_subranges_primitives_and_kinds() {
+    let disjoint = |a: &str, b: &str| DatatypeValidator::datatypes_are_disjoint(&xsd(a), &xsd(b));
+
+    // Numeric subranges: the integer intervals do not overlap.
+    assert!(
+        disjoint("positiveInteger", "negativeInteger"),
+        "positiveInteger ⊓ negativeInteger = ⊥"
+    );
+    assert!(
+        disjoint("nonNegativeInteger", "negativeInteger"),
+        "nonNegativeInteger ⊓ negativeInteger = ⊥"
+    );
+    assert!(
+        disjoint("nonPositiveInteger", "positiveInteger"),
+        "nonPositiveInteger ⊓ positiveInteger = ⊥"
+    );
+
+    // Numeric primitives: exact versus IEEE (HermiT agrees).
+    assert!(disjoint("decimal", "double"), "decimal ⊓ double = ⊥");
+    assert!(disjoint("decimal", "float"), "decimal ⊓ float = ⊥");
+    assert!(disjoint("integer", "double"), "integer ⊓ double = ⊥");
+    assert!(disjoint("float", "double"), "float ⊓ double = ⊥");
+
+    // Temporal kinds.
+    assert!(disjoint("date", "dateTime"), "date ⊓ dateTime = ⊥");
+    assert!(disjoint("time", "date"), "time ⊓ date = ⊥");
+    assert!(disjoint("gYear", "date"), "gYear ⊓ date = ⊥");
+    assert!(disjoint("duration", "dateTime"), "duration ⊓ dateTime = ⊥");
+
+    // String versus everything else.
+    assert!(disjoint("int", "string"), "int ⊓ string = ⊥");
+    assert!(
+        disjoint("boolean", "integer"),
+        "boolean ⊓ integer = ⊥"
+    );
+
+    // ── Negative twins: these must NOT be reported as disjoint ──
+    assert!(
+        !disjoint("int", "integer"),
+        "int ⊑ integer → they overlap"
+    );
+    assert!(
+        !disjoint("int", "decimal"),
+        "int ⊑ decimal → they overlap"
+    );
+    assert!(
+        !disjoint("decimal", "positiveInteger"),
+        "decimal contains the positive integers"
+    );
+    assert!(
+        !disjoint("dateTime", "dateTimeStamp"),
+        "dateTimeStamp ⊑ dateTime → they overlap"
+    );
+    assert!(
+        !disjoint("duration", "dayTimeDuration"),
+        "dayTimeDuration ⊑ duration → they overlap"
+    );
+    assert!(
+        !disjoint("string", "token"),
+        "token ⊑ string → they overlap"
+    );
+    assert!(
+        !disjoint("string", "string"),
+        "a datatype is never disjoint from itself"
+    );
+
+    // owl:real contains every numeric value space, and only the numeric ones.
+    let real = iri(OWL, "real");
+    for other in ["decimal", "double", "float", "integer"] {
+        assert!(
+            !DatatypeValidator::datatypes_are_disjoint(&real, &xsd(other)),
+            "owl:real ⊓ xsd:{other} ≠ ⊥"
+        );
+    }
+    assert!(
+        DatatypeValidator::datatypes_are_disjoint(&real, &xsd("string")),
+        "owl:real ⊓ xsd:string = ⊥"
+    );
+}
+
+/// End-to-end both polarities: an intersection of disjoint datatypes makes
+/// the ontology inconsistent; an overlapping intersection stays consistent.
+#[test]
+fn disjoint_intersection_is_unsatisfiable_and_overlapping_is_not() {
+    // Positive: positiveInteger ⊓ negativeInteger = ⊥ → the class has no
+    // instance, so asserting one is inconsistent.
+    let fs_disjoint = r#"
+Prefix(:=<http://example.org/x#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/x>
+  Declaration(Class(:C))
+  Declaration(DataProperty(:p))
+  EquivalentClasses(:C DataSomeValuesFrom(:p DataIntersectionOf(xsd:positiveInteger xsd:negativeInteger)))
+  ClassAssertion(:C :a)
+)
+"#;
+    let ontology = parse_functional(fs_disjoint).expect("functional syntax must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        !reasoner.is_consistent().expect("consistency check must run"),
+        "positiveInteger ⊓ negativeInteger is empty → the ontology is inconsistent"
+    );
+
+    // Negative twin: int ⊓ integer overlaps, so a value in both keeps the
+    // ontology consistent.
+    let fs_overlap = r#"
+Prefix(:=<http://example.org/x#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/x>
+  Declaration(Class(:C))
+  Declaration(DataProperty(:p))
+  Declaration(NamedIndividual(:a))
+  EquivalentClasses(:C DataSomeValuesFrom(:p DataIntersectionOf(xsd:int xsd:integer)))
+  ClassAssertion(:C :a)
+  DataPropertyAssertion(:p :a "5"^^xsd:int)
+)
+"#;
+    let ontology = parse_functional(fs_overlap).expect("functional syntax must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        reasoner.is_consistent().expect("consistency check must run"),
+        "int ⊓ integer contains 5 → the ontology stays consistent"
+    );
+}
+
+/// A literal in a disjoint intersection is not a member of that range
+/// (the value-space check the tableau relies on).
+#[test]
+fn literal_in_disjoint_intersection_is_not_a_member() {
+    let intersection = DataRange::DataIntersectionOf(vec![
+        datatype_range("positiveInteger"),
+        datatype_range("negativeInteger"),
+    ]);
+    let seven = typed("7", xsd("positiveInteger"));
+    assert!(
+        !member(&seven, &intersection).expect("membership must not error"),
+        "7 ∉ positiveInteger ⊓ negativeInteger"
+    );
+
+    let overlap = DataRange::DataIntersectionOf(vec![
+        datatype_range("int"),
+        datatype_range("integer"),
+    ]);
+    let five = typed("5", xsd("int"));
+    assert!(
+        member(&five, &overlap).expect("membership must not error"),
+        "5 ∈ int ⊓ integer"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Guardrails: no existing behaviour may weaken
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Untyped (`datatype: None`) literals keep their plain-literal semantics and
+/// a typed literal never equals an untyped one (`(Some, None)` arm).
+#[test]
+fn untyped_and_typed_literals_keep_their_semantics() {
+    let plain = Literal::new("x".to_string());
+    let plain2 = Literal::new("x".to_string());
+    assert!(equal(&plain, &plain2), "two plain literals match lexically");
+
+    let typed_string = typed("x", xsd("string"));
+    assert!(
+        !equal(&plain, &typed_string),
+        "(Some, None) stays unequal: an untagged literal is not a declared datatype's value"
+    );
+    assert!(
+        !equal(&typed_string, &plain),
+        "and symmetrically"
+    );
+}
+
+/// `xsd:boolean` still normalises `true`/`1` and `false`/`0`.
+#[test]
+fn boolean_value_space_is_normalised() {
+    let one = typed("1", xsd("boolean"));
+    let true_lit = typed("true", xsd("boolean"));
+    let zero = typed("0", xsd("boolean"));
+    let false_lit = typed("false", xsd("boolean"));
+    assert!(equal(&one, &true_lit), "1 == true");
+    assert!(equal(&zero, &false_lit), "0 == false");
+    assert!(!equal(&one, &false_lit), "1 != false");
+    assert!(
+        !equal(&typed("maybe", xsd("boolean")), &true_lit),
+        "an ill-formed boolean falls back to lexical comparison"
+    );
+}
+
+/// A contradictory facet set still reports an empty range (now decided by
+/// exact comparison).
+#[test]
+fn contradictory_facets_still_report_an_empty_range() {
+    let range = DataRange::DatatypeRestriction {
+        datatype: xsd("int"),
+        restrictions: vec![
+            FacetRestriction {
+                facet: IRI::new(MIN_INCLUSIVE),
+                value: typed("10", xsd("int")),
+            },
+            FacetRestriction {
+                facet: IRI::new(MAX_INCLUSIVE),
+                value: typed("5", xsd("int")),
+            },
+        ],
+    };
+    assert!(
+        DatatypeValidator::new().data_range_is_empty(&range),
+        "[minInclusive 10, maxInclusive 5] is empty"
+    );
+}
+

@@ -1645,6 +1645,40 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
     ) -> Result<Vec<DLClause>> {
         // SWRL Rule compilation: Body → Head
         // Each SWRL rule is essentially a DL clause where body atoms are conditions and head atoms are conclusions
+
+        // F-05a: DL-safety gate — identical to `SwrlMaterializer`'s (which skips the
+        // same rules with a warning), so the two consumers of `Axiom::Rule` agree.
+        // A rule whose head variable is never bound by the body cannot be grounded;
+        // compiling it produced a clause with a free head variable that the per-node
+        // checker reported as a violation (a false inconsistency) instead of deriving
+        // nothing.
+        if !axiom.rule.is_safe() {
+            log::warn!(
+                "unsafe SWRL rule (head variable not bound by the body) not compiled \
+                 into DL clauses: {:?}",
+                axiom.rule
+            );
+            return Ok(Vec::new());
+        }
+
+        // F-05 (plan step 3): built-in atoms become opaque `builtin:…(…)` atoms that no
+        // checker can satisfy or refute — they would silently disable (or worse,
+        // falsely satisfy) the clause. Built-ins are the materializer's job
+        // (`SwrlMaterializer` evaluates them), so drop the clause entirely.
+        if axiom
+            .rule
+            .body
+            .iter()
+            .chain(axiom.rule.head.iter())
+            .any(|atom| matches!(atom, crate::ontology::SWRLAtom::BuiltInAtom { .. }))
+        {
+            debug!(
+                "SWRL rule uses built-in atoms; built-ins are evaluated by the SWRL \
+                 materializer — no DL clauses emitted"
+            );
+            return Ok(Vec::new());
+        }
+
         let mut body_atoms = Vec::new();
         let mut head_atoms = Vec::new();
 
@@ -1705,11 +1739,14 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 } => {
                     let arg1_string = self.swrl_argument_to_string(first_argument);
                     let arg2_string = self.swrl_argument_to_string(second_argument);
-                    // Different individuals as negated equality in body means this is a constraint
-                    body_atoms.push(DLAtom::new(
-                        format!("[{arg1_string} == {arg2_string}]"),
-                        vec![],
-                    ));
+                    // F-05b: `differentFrom(a, b)` in a rule *body* is an inequality
+                    // guard — the body holds when `a ≠ b`. Compiled as a positive
+                    // equality the polarity was inverted: the guard fired exactly when
+                    // the two individuals were the same.
+                    body_atoms.push(
+                        DLAtom::new(format!("[{arg1_string} == {arg2_string}]"), vec![])
+                            .with_negation(true),
+                    );
                 }
                 crate::ontology::SWRLAtom::BuiltInAtom {
                     predicate,

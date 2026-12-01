@@ -180,3 +180,24 @@ jobs:
       # intrinsic (`stdarch_neon_f16`) and is known-incompatible with 1.88.
       - name: cargo check (server + sparql) on MSRV
         run: cargo +1.88 check --workspace --features server,sparql
+
+  supply-chain:
+    # Supply-chain gate (security finding F-05): fail CI on vulnerability/yanked
+    # advisories, wildcard deps, non-allow-listed licences and non-crates.io
+    # sources. Independent of the build jobs: only metadata is resolved, no
+    # compilation, so no native toolchain is needed here.
+    name: supply-chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      # Exact version pin (no mutable action tag, no `latest`): deny.toml
+      # validates against the 0.20.x config schema — bump deliberately and
+      # re-run `cargo deny check` locally before changing this line.
+      - name: Install cargo-deny 0.20.2 (pinned)
+        run: cargo install cargo-deny --locked --version 0.20.2
+      - name: cargo deny check (advisories, bans, licenses, sources)
+        # Deliberately NOT --offline: hosted runners have no advisory-DB cache,
+        # and fetching the RustSec DB fresh on every run is the point of the gate.
+        run: cargo deny check advisories bans licenses sources

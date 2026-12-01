@@ -101,14 +101,19 @@ impl OntologyLoader {
     }
 
     /// Load from a gzip-compressed file.
+    ///
+    /// The decompressed output is capped at
+    /// [`parsers::MAX_DECOMPRESSED_BYTES`] — a crafted archive that expands
+    /// far beyond that (decompression bomb) fails with a clear error instead
+    /// of exhausting memory.
     pub fn load_gzip<P: AsRef<Path>>(&self, path: P) -> Result<OntologyRef> {
         let path = path.as_ref().to_path_buf();
         let compressed = std::fs::read(&path)
             .map_err(|e| crate::Error::io(format!("Failed to read gzip: {e}")))?;
         let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut decoder, &mut content)
-            .map_err(|e| crate::Error::io(format!("Failed to decompress: {e}")))?;
+        let content_bytes = parsers::read_decompressed_capped(&mut decoder, "gzip decompression")?;
+        let content = String::from_utf8(content_bytes)
+            .map_err(|e| crate::Error::io(format!("gzip output is not UTF-8: {e}")))?;
 
         let format = parsers::detect_format_from_content_public(&path, &content)
             .unwrap_or(OntologyFormat::Functional);
@@ -116,11 +121,14 @@ impl OntologyLoader {
     }
 
     /// Load from an in-memory gzip-compressed buffer.
+    ///
+    /// The decompressed output is capped at
+    /// [`parsers::MAX_DECOMPRESSED_BYTES`] (decompression-bomb guard).
     pub fn load_gzip_buffer(&self, compressed: &[u8], label: &str) -> Result<OntologyRef> {
         let mut decoder = flate2::read::GzDecoder::new(compressed);
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut decoder, &mut content)
-            .map_err(|e| crate::Error::io(format!("Failed to decompress: {e}")))?;
+        let content_bytes = parsers::read_decompressed_capped(&mut decoder, "gzip decompression")?;
+        let content = String::from_utf8(content_bytes)
+            .map_err(|e| crate::Error::io(format!("gzip output is not UTF-8: {e}")))?;
 
         let path = PathBuf::from(label);
         let format = parsers::detect_format_from_content_public(&path, &content)
@@ -140,7 +148,17 @@ impl OntologyLoader {
 
     #[cfg(feature = "http-imports")]
     /// Load an ontology from an HTTP(S) URL.
+    ///
+    /// The URL is supplied explicitly by the caller, so calling this method
+    /// counts as the opt-in past the default-deny `allow_remote_imports`
+    /// gate; every other import-policy guard still applies (scheme allowlist,
+    /// hostname/IP validation on **every** redirect hop, redirect cap,
+    /// connect + read timeout, streaming response byte cap — see
+    /// [`crate::config::ImportConfig`]).
     pub fn load_from_url(&self, url: &url::Url) -> Result<OntologyRef> {
+        let mut policy = self.config.import_policy.clone();
+        policy.allow_remote_imports = true; // explicit API call = opt-in
+        let timeout = self.config.read_timeout;
         let mut last_error = None;
 
         for attempt in 0..=self.config.retry_count {
@@ -153,38 +171,16 @@ impl OntologyLoader {
                 std::thread::sleep(delay);
             }
 
-            let client = reqwest::blocking::Client::builder()
-                .timeout(self.config.read_timeout)
-                .connect_timeout(self.config.connection_timeout)
-                .build()
-                .map_err(|e| crate::Error::network(format!("Failed to build HTTP client: {e}")))?;
-
-            match client.get(url.clone()).send() {
-                Ok(response) => {
-                    if !response.status().is_success() {
-                        last_error = Some(crate::Error::network(format!(
-                            "HTTP {}: {url}",
-                            response.status().as_u16()
-                        )));
-                        continue;
-                    }
-                    match response.text() {
-                        Ok(content) => {
-                            let path = PathBuf::from(url.path());
-                            let format =
-                                parsers::detect_format_from_content_public(&path, &content)
-                                    .unwrap_or(OntologyFormat::Functional);
-                            return self.load_from_string(&content, format, url.path());
-                        }
-                        Err(e) => {
-                            last_error = Some(crate::Error::network(format!(
-                                "Failed to read response body: {e}"
-                            )));
-                        }
-                    }
+            match crate::import::ImportManager::fetch_url_guarded(url, &policy, timeout, "*/*") {
+                Ok((_content_type, bytes)) => {
+                    let content = String::from_utf8_lossy(&bytes).into_owned();
+                    let path = PathBuf::from(url.path());
+                    let format = parsers::detect_format_from_content_public(&path, &content)
+                        .unwrap_or(OntologyFormat::Functional);
+                    return self.load_from_string(&content, format, url.path());
                 }
                 Err(e) => {
-                    last_error = Some(crate::Error::network(format!("HTTP request failed: {e}")));
+                    last_error = Some(crate::Error::network(format!("{e}")));
                 }
             }
         }
@@ -371,26 +367,35 @@ impl OntologyLoader {
     }
 
     /// Fetch a document over HTTP(S) (feature-gated).
+    ///
+    /// This path serves **document-controlled** `owl:imports` IRIs (from
+    /// `resolve_import_document`), so the import policy applies in full:
+    /// remote fetches are **denied by default** and, when opted in, guarded
+    /// by the per-hop scheme/host/IP checks, redirect cap, timeout and
+    /// streaming response byte cap.
     #[cfg(feature = "http-imports")]
     fn load_from_url_internal(
         &self,
         url: &url::Url,
     ) -> Result<Option<(String, OntologyFormat, String)>> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(self.config.read_timeout)
-            .connect_timeout(self.config.connection_timeout)
-            .build()
-            .map_err(|e| crate::Error::network(format!("Failed to build HTTP client: {e}")))?;
-        let response = client
-            .get(url.clone())
-            .send()
-            .map_err(|e| crate::Error::network(format!("HTTP request failed: {e}")))?;
-        if !response.status().is_success() {
-            return Ok(None);
+        let policy = &self.config.import_policy;
+        if !policy.allow_remote_imports {
+            log::warn!(
+                "Skipping remote import {url}: remote imports are disabled by default \
+                 (set [import] allow_remote_imports = true to opt in)"
+            );
+            return Err(crate::Error::import_error(format!(
+                "Remote import of {url} is disabled by policy \
+                 (set [import] allow_remote_imports = true to opt in)"
+            )));
         }
-        let content = response
-            .text()
-            .map_err(|e| crate::Error::network(format!("Failed to read response body: {e}")))?;
+        let (_content_type, bytes) = crate::import::ImportManager::fetch_url_guarded(
+            url,
+            policy,
+            self.config.read_timeout,
+            "*/*",
+        )?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
         let path = PathBuf::from(url.path());
         let format = parsers::detect_format_from_content_public(&path, &content)
             .unwrap_or(OntologyFormat::Functional);

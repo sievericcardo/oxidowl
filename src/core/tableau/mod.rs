@@ -368,6 +368,19 @@ pub struct Tableau {
     ///    negative assertion's `a ≠ b` consequence), e.g. under `SameIndividual`.
     pub negative_object_assertions: Vec<(String, String, String)>,
 
+    /// Negative data property assertions (F-03): `¬P(a, v)` records.
+    ///
+    /// Stored as `(canonical data-property name, source individual name, literal)` — the
+    /// individual's Display string (the `individual_map` key) and the asserted literal,
+    /// so the records survive node merges exactly like
+    /// [`Self::negative_object_assertions`]. The executor's `RBox` sweep resolves the
+    /// name to the current representative node on every iteration and raises a
+    /// `Clash::Datatype` when a data successor of that node carries an equal literal
+    /// (`DatatypeValidator::literal_values_equal`) for a property that *implies* the
+    /// negated one (sub/equivalent data properties included). Like the object twin the
+    /// list is append-only after load, so it needs no backtracking snapshot.
+    pub negative_data_assertions: Vec<(String, String, crate::ontology::Literal)>,
+
     /// Concrete-domain (datatype) validator (workstream A4).
     ///
     /// Holds the `DatatypeDefinition` axioms of the loaded ontology and provides the
@@ -486,6 +499,21 @@ pub enum Choice {
         tried: usize,
     },
 
+    /// Multi-member nominal membership choice (F-01, `ObjectOneOf` with n ≥ 2).
+    ///
+    /// `x ∈ {a₁..aₙ}` is the *disjunction* `x = a₁ ∨ … ∨ x = aₙ`, not a conjunction of
+    /// equalities: the NOMINAL rule merges `x` into one member and journals the remaining
+    /// `(survivor, source)` pairs, so a clash under `x = aₖ` retries the next member. Each
+    /// alternative is a genuinely different model — unlike [`Choice::FunctionalMerge`],
+    /// whose two entries are orderings of the *same* equality.
+    NominalMerge {
+        /// Candidate `(member node, merged-away node)` pairs, tried in deterministic
+        /// (member `Display`) order
+        candidates: Vec<(NodeId, NodeId)>,
+        /// Index into `candidates` that has been tried
+        tried: usize,
+    },
+
     /// Blocking choice
     Blocking {
         /// Node being blocked
@@ -596,6 +624,7 @@ impl Tableau {
             inequalities: HashSet::new(),
             merge_log: Vec::new(),
             negative_object_assertions: Vec::new(),
+            negative_data_assertions: Vec::new(),
             datatype_validator: crate::core::reasoner::datatype_validation::DatatypeValidator::new(
             ),
             label_revision: 0,
@@ -1836,6 +1865,32 @@ impl Tableau {
                 }
             }
 
+            // Negative data property assertion: `¬P(a, v)` (F-03).
+            // Recorded here exactly like the object twin. The executor's `RBox`
+            // sweep resolves the individual through `individual_map` on every
+            // iteration and raises `Clash::Datatype` when a data successor of `a`
+            // carries an equal literal for a property implying `P` (sub-properties
+            // included). The compiled DL clause can never fire for this axiom: its
+            // literal argument does not resolve through `resolve_constant`
+            // (individuals / nominal labels only).
+            Axiom::NegativeDataPropertyAssertion(neg) => {
+                let individual_name = neg.individual.to_string();
+                let property_name = neg.property.to_string();
+                if !self.negative_data_assertions.iter().any(|(p, i, v)| {
+                    *p == property_name && *i == individual_name && *v == neg.value
+                }) {
+                    self.negative_data_assertions.push((
+                        property_name.clone(),
+                        individual_name.clone(),
+                        neg.value.clone(),
+                    ));
+                    log::debug!(
+                        "NegativeDataPropertyAssertion: recorded ¬{property_name}({individual_name}, {})",
+                        neg.value
+                    );
+                }
+            }
+
             // SameIndividual(a, b, …): the individuals denote the same node.
             // Pairwise merges are deterministic forced equalities — `merge_nodes` journals
             // them so they are undone correctly when backtracking over a merge choice.
@@ -2262,6 +2317,7 @@ impl Tableau {
         self.inequalities.clear();
         self.merge_log.clear();
         self.negative_object_assertions.clear();
+        self.negative_data_assertions.clear();
         // Phase E: node set dropped — clause-check and multi-successor
         // bookkeeping must not survive a reset.
         self.clause_check_versions.clear();

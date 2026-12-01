@@ -277,14 +277,13 @@ fn test_rdf_turtle_class_assertion_entailment() {
 /// `A ≡ DataSomeValuesFrom(P xsd:int)` with a data assertion for `a`.
 /// The reasoner's classification service must derive `a ∈ A`.
 ///
-/// IGNORED: the Turtle parser does not yet translate `owl:equivalentClass`
-/// blank-node restrictions (`[owl:onProperty …; owl:someValuesFrom …]`) into
-/// `DataSomeValuesFrom` class expressions — it either errors ("Cannot resolve
-/// token `LeftBracket`") or emits `EquivalentClasses(A, owl:Class)`.  This is an
-/// RDF→OWL mapping gap in the Turtle parser (not a reasoner gap); the test can
-/// be enabled once that mapping lands (part of the C1/format surface work, not
-/// the reasoner datatype workstream A4).
-#[ignore = "Turtle parser does not map owl:equivalentClass blank-node restrictions (owl:onProperty/owl:someValuesFrom) to DataSomeValuesFrom; emits EquivalentClasses(A, owl:Class) or errors"]
+/// Historically ignored: the Turtle parser did not translate
+/// `owl:equivalentClass` blank-node restrictions
+/// (`[owl:onProperty …; owl:someValuesFrom …]`) into `DataSomeValuesFrom`
+/// class expressions (it either errored on `LeftBracket` or emitted
+/// `EquivalentClasses(A, owl:Class)`). Fixed by B3/F-14: the Turtle reader
+/// now routes through oxttl + the shared RDF→OWL mapper, which reconstructs
+/// the restriction (see `tests/turtle_route_b3_tests.rs`).
 #[test]
 fn test_rdf_turtle_datatype_instance_entailment() {
     let ttl = r#"

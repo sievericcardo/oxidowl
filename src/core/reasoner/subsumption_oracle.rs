@@ -265,16 +265,18 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
 impl TableauFactory {
     /// Build the oracle selected by the single engine predicate.
     ///
-    /// Default: the traditional engine. With `OXIDOWL_HYPER=1` (the same
-    /// predicate that already selects the hyper consistency runner) the
-    /// clause-driven hypertableau oracle answers. The caller supplies the
-    /// per-probe [`ProbeBudget`] (§14.6): a classification probe deadline
-    /// caps the hyper run, while public-API probes stay unbounded.
+    /// **Default: the hyper engine.** Unless `OXIDOWL_HYPER=0` opts out (the
+    /// same predicate [`Self::create_for_consistency`] uses) the clause-driven
+    /// hypertableau oracle answers; a probe it declines is re-asked on the
+    /// traditional engine by [`DeclinePolicy::FallbackToTraditional`]. The
+    /// caller supplies the per-probe [`ProbeBudget`] (§14.6): a classification
+    /// probe deadline caps the hyper run, while public-API probes stay
+    /// unbounded.
     pub(crate) fn subsumption_oracle(
         &self,
         budget: ProbeBudget,
     ) -> Result<Arc<dyn SubsumptionOracle>> {
-        if Self::hyper_env_enabled() {
+        if Self::hyper_enabled() {
             return Ok(Arc::new(
                 crate::core::tableau::hyper::HyperSubsumptionOracle::new(budget),
             ));
@@ -475,16 +477,16 @@ mod tests {
     const ORACLE_ENV_CHILD: &str = "OXIDOWL_M3_ORACLE_ENV_CHILD";
 
     #[test]
-    fn factory_oracle_env_switch_default_traditional_hyper_opt_in() {
+    fn factory_oracle_default_hyper_opt_out_traditional() {
         let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
         if std::env::var(ORACLE_ENV_CHILD).is_ok() {
             let oracle = factory
                 .subsumption_oracle(ProbeBudget::default())
-                .expect("hyper-gated oracle");
+                .expect("traditional-gated oracle");
             assert_eq!(
                 oracle.engine_name(),
-                "hyper",
-                "OXIDOWL_HYPER=1 must select the hyper oracle"
+                "traditional",
+                "OXIDOWL_HYPER=0 must select the traditional oracle"
             );
             return;
         }
@@ -494,14 +496,14 @@ mod tests {
             .expect("default oracle");
         assert_eq!(
             oracle.engine_name(),
-            "traditional",
-            "the factory default must stay the traditional oracle"
+            "hyper",
+            "the factory default must select the hyper oracle"
         );
 
         let test_name = "core::reasoner::subsumption_oracle::tests::\
-                         factory_oracle_env_switch_default_traditional_hyper_opt_in";
+                         factory_oracle_default_hyper_opt_out_traditional";
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env("OXIDOWL_HYPER", "1")
+            .env("OXIDOWL_HYPER", "0")
             .env(ORACLE_ENV_CHILD, "1")
             .arg(test_name)
             .arg("--exact")
@@ -510,7 +512,7 @@ mod tests {
             .expect("spawn child test");
         assert!(
             status.success(),
-            "child process with OXIDOWL_HYPER=1 failed: {status}"
+            "child process with OXIDOWL_HYPER=0 failed: {status}"
         );
     }
 

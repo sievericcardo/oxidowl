@@ -106,6 +106,12 @@ pub mod walk;
 #[cfg(feature = "server")]
 pub mod server;
 
+// Pure security guards shared by the HTTP servers and the CLI OWLlink file
+// mode (which must be protected even when the `server` feature is disabled).
+// The file lives under src/server/ but is compiled as this top-level module.
+#[path = "server/guards.rs"]
+pub mod server_guards;
+
 #[cfg(feature = "server")]
 pub use server::ServerManager;
 

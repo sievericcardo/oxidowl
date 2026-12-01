@@ -1,0 +1,14 @@
+Prefix(:=<http://example.org/oracle/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(<http://example.org/oracle/inconsistent>
+
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(ObjectProperty(:p))
+
+DisjointClasses(:A :B)
+ClassAssertion(:A :i)
+ClassAssertion(:B :i)
+
+)

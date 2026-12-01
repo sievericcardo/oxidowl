@@ -62,6 +62,67 @@ pub enum PerformanceFeature {
     PersistentCollections,
 }
 
+/// Import / remote-fetch network policy — the `[import]` config section.
+///
+/// This is the SSRF defence-in-depth policy for `owl:imports` resolution and
+/// every other document-controlled HTTP(S) fetch:
+///
+/// - **Remote imports are denied by default** (`allow_remote_imports = false`).
+///   With the default config an `http(s)` `owl:imports` IRI is *never* fetched
+///   (no DNS query, no socket): it is skipped with a warning and the reason is
+///   recorded, while `file://`/local imports keep working.  Opt in with
+///   `allow_remote_imports = true` (config) or by calling an explicit
+///   fetch API directly.
+/// - When remote imports are enabled, every request **and every redirect hop**
+///   is validated: the URL scheme must be `http`/`https` **and** listed in
+///   `import_allowed_schemes`; the host must not be `localhost` / `*.local` /
+///   `*.internal`; and **every** resolved IP address must not be loopback,
+///   RFC1918 private, link-local (`169.254.0.0/16`, `fe80::/10`),
+///   unique-local (`fc00::/7`), unspecified, multicast or an IPv4-mapped
+///   private address (cloud-metadata endpoints such as `169.254.169.254` are
+///   rejected).
+/// - `import_timeout_secs` bounds connect + read time, `import_max_bytes`
+///   aborts a streaming response that exceeds the cap, and
+///   `import_max_redirects` caps (manual, re-validated) redirect hops.
+///
+/// `#[serde(default)]` (container level): a config file without an `[import]`
+/// section, or missing individual keys, falls back to `ImportConfig::default()`
+/// — legacy configs keep parsing unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportConfig {
+    /// Whether `owl:imports` may open network connections at all.
+    /// Default `false` (default-deny remote imports).
+    pub allow_remote_imports: bool,
+    /// Connect + read timeout for remote import fetches, in seconds.
+    /// Default 30.
+    pub import_timeout_secs: u64,
+    /// Maximum number of response bytes read for a remote import before the
+    /// fetch is aborted (streaming cap — the body is never buffered past this
+    /// limit). Default 16 MiB.
+    pub import_max_bytes: u64,
+    /// Maximum number of redirect hops; each hop is re-validated against this
+    /// policy (scheme + host + resolved IPs) before being followed.
+    /// Default 3.
+    pub import_max_redirects: u32,
+    /// URL schemes permitted for remote imports (case-insensitive).
+    /// Default `["https", "http"]`; `file` is handled separately as a local
+    /// path and must not be listed here.
+    pub import_allowed_schemes: Vec<String>,
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            allow_remote_imports: false,
+            import_timeout_secs: 30,
+            import_max_bytes: 16 * 1024 * 1024, // 16 MiB
+            import_max_redirects: 3,
+            import_allowed_schemes: vec!["https".to_string(), "http".to_string()],
+        }
+    }
+}
+
 /// Main configuration structure for Oxidowl
 ///
 /// `#[serde(default)]` (container level): any missing section/field is filled
@@ -82,6 +143,9 @@ pub struct ReasonerConfig {
     pub logging: LoggingConfig,
     /// Performance tuning parameters
     pub performance: PerformanceConfig,
+    /// Import / remote-fetch network policy (`[import]` section).
+    /// Remote `owl:imports` are **denied by default**; see [`ImportConfig`].
+    pub import: ImportConfig,
 }
 
 /// Configuration for core reasoning tasks
@@ -717,6 +781,7 @@ impl Default for ReasonerConfig {
                 max_log_files: 5,
             },
             performance: PerformanceConfig::default(),
+            import: ImportConfig::default(),
         }
     }
 }
@@ -790,6 +855,21 @@ impl ReasonerConfig {
 
         if self.server.request_timeout.as_secs() == 0 {
             return Err(Error::config("Request timeout cannot be zero".to_string()));
+        }
+
+        // Validate the import / remote-fetch network policy
+        if self.import.import_timeout_secs == 0 {
+            return Err(Error::config("Import timeout cannot be zero".to_string()));
+        }
+        if self.import.import_max_bytes == 0 {
+            return Err(Error::config(
+                "Import maximum response size cannot be zero".to_string(),
+            ));
+        }
+        if self.import.import_allowed_schemes.is_empty() {
+            return Err(Error::config(
+                "import.import_allowed_schemes cannot be empty".to_string(),
+            ));
         }
 
         Ok(())

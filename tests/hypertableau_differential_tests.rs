@@ -40,9 +40,9 @@
 //! M2a/E25 choice-point probes (reported only).
 
 use oxidowl::Result;
-use oxidowl::config::{ReasonerConfig, ReasoningConfig, TableauAlgorithm};
-use oxidowl::core::reasoner::Reasoner;
+use oxidowl::config::ReasonerConfig;
 use oxidowl::core::reasoner::tableau::TableauFactory;
+use oxidowl::core::tableau::TableauState;
 use oxidowl::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
 use oxidowl::ontology::{Ontology, OntologyFormat};
 use oxidowl::parsers::parse_str;
@@ -776,18 +776,20 @@ fn hyper_verdict(onto: &Ontology) -> Result<Option<bool>> {
     })
 }
 
+/// The traditional engine's verdict. The factory default is hyper since
+/// 2026-11-30, so build the traditional consistency tableau directly.
 fn traditional_verdict(onto: &Ontology) -> Result<bool> {
-    let config = ReasonerConfig {
-        reasoning: ReasoningConfig {
-            tableau_algorithm: TableauAlgorithm::Traditional,
-            timeout: Some(Duration::from_secs(30)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut reasoner = Reasoner::new(config)?;
-    reasoner.load_ontology(onto.clone())?;
-    reasoner.is_consistent()
+    let mut config = ReasonerConfig::default();
+    config.reasoning.timeout = Some(Duration::from_secs(30));
+    let factory = TableauFactory::new(config)?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(onto)?;
+    match tableau.run()? {
+        TableauState::Satisfiable => Ok(true),
+        TableauState::Unsatisfiable => Ok(false),
+        TableauState::Unknown => Err(oxidowl::Error::reasoning(
+            "traditional tableau returned unknown",
+        )),
+    }
 }
 
 fn classify(hyper: Option<bool>, traditional: bool, expect: Expect) -> Classification {

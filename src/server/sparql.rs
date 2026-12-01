@@ -115,6 +115,8 @@
 //! ```
 
 use crate::semantics::{RdfTerm, Triple as OxidowlTriple};
+use crate::server::security::{self, api_error, within};
+use crate::server_guards::SecurityConfig;
 use crate::{Error, Result, ontology::Axiom, reasoning::ReasoningService};
 use oxigraph::{
     io::RdfFormat,
@@ -136,6 +138,8 @@ pub struct SparqlServer {
     reasoning_service: Arc<ReasoningService>,
     /// RDF store
     store: Arc<Store>,
+    /// Security posture (auth token, CORS origins, limits, timeouts)
+    security: SecurityConfig,
 }
 
 impl std::fmt::Debug for SparqlServer {
@@ -148,77 +152,113 @@ impl std::fmt::Debug for SparqlServer {
 }
 
 impl SparqlServer {
-    /// Create a new SPARQL server
+    /// Create a new SPARQL server (default security posture: loopback-only,
+    /// no authentication token — see [`SecurityConfig`]).
     pub fn new(port: u16, bind_address: String, reasoning_service: Arc<ReasoningService>) -> Self {
         Self {
             port,
             bind_address,
             reasoning_service,
             store: Arc::new(Store::new().expect("Failed to create new SPARQL store")),
+            security: SecurityConfig::default(),
         }
+    }
+
+    /// Override the security configuration (auth token, CORS origins, limits,
+    /// timeouts, SPARQL query timeout and row cap).
+    #[must_use]
+    pub fn with_security(mut self, security: SecurityConfig) -> Self {
+        self.security = security;
+        self
     }
 
     /// Start the SPARQL server
     pub async fn start(self) -> Result<SparqlServerHandle> {
-        // Initialize RDF store with ontology data
+        // Fail closed: a non-loopback bind without a token refuses to start.
+        self.security.ensure_bind_address(&self.bind_address)?;
+
+        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
+            .parse()
+            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
+        let log_message = format!(
+            "SPARQL server started on {}:{}",
+            self.bind_address, self.port
+        );
+
+        // Initialize RDF store with ontology data (skipped by `into_routes`,
+        // which is used directly by filter-level tests).
         self.initialize_store().await?;
 
+        let routes = self.into_routes();
+
+        let server = warp::serve(routes).run(addr);
+        let server_task = tokio::spawn(server);
+
+        tracing::info!("{}", log_message);
+
+        Ok(SparqlServerHandle { task: server_task })
+    }
+
+    /// Build the complete route stack: authentication → routes (with body
+    /// size limit and request timeout) → CORS → rejection handling.
+    ///
+    /// Consumes the server; used by [`Self::start`] and by filter-level tests.
+    pub fn into_routes(
+        self,
+    ) -> impl warp::Filter<Extract = (impl Reply + Send,), Error = std::convert::Infallible>
+    + Send
+    + Clone
+    + 'static {
+        let security = self.security;
+        let body_limit = security.max_request_size;
+        let request_timeout = security.request_timeout;
+        let auth = security.auth_filter();
+        let cors = security.cors();
+
         let store = self.store.clone();
-        let reasoning_service = self.reasoning_service.clone();
+        let query_security = security.clone();
         let update_store = self.store.clone();
+        let update_security = security.clone();
         let graph_store = self.store.clone();
 
         // SPARQL query endpoint
         let sparql_query = warp::path("sparql")
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::form())
             .and(warp::any().map(move || store.clone()))
-            .and(warp::any().map(move || reasoning_service.clone()))
-            .and_then(handle_sparql_query);
+            .and(warp::any().map(move || query_security.clone()))
+            .and_then(move |form, store, sec| {
+                within(request_timeout, handle_sparql_query(form, store, sec))
+            });
 
-        // SPARQL update endpoint
+        // SPARQL update endpoint (state-changing: always behind auth)
         let sparql_update = warp::path("sparql-update")
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::form())
             .and(warp::any().map(move || update_store.clone()))
-            .and_then(handle_sparql_update);
+            .and(warp::any().map(move || update_security.clone()))
+            .and_then(move |form, store, sec| {
+                within(request_timeout, handle_sparql_update(form, store, sec))
+            });
 
         // Health check endpoint
-        let health = warp::path("health")
-            .and(warp::get())
-            .map(|| warp::reply::json(&serde_json::json!({"status": "ok"})));
+        let health = warp::path("health").and(warp::get()).and_then(move || {
+            within(request_timeout, async move {
+                Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"status": "ok"})))
+            })
+        });
 
         // Graph export endpoint — returns the default graph as N-Triples (RDF 1.2)
         let graph_export = warp::path("graph")
             .and(warp::get())
             .and(warp::any().map(move || graph_store.clone()))
-            .and_then(handle_graph_export);
+            .and_then(move |store| within(request_timeout, handle_graph_export(store)));
 
-        let routes = sparql_query
-            .or(sparql_update)
-            .or(health)
-            .or(graph_export)
-            .with(
-                warp::cors()
-                    .allow_any_origin()
-                    .allow_headers(vec!["content-type"])
-                    .allow_methods(vec!["GET", "POST"]),
-            );
-
-        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
-            .parse()
-            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
-
-        let server = warp::serve(routes).run(addr);
-        let server_task = tokio::spawn(server);
-
-        tracing::info!(
-            "SPARQL server started on {}:{}",
-            self.bind_address,
-            self.port
-        );
-
-        Ok(SparqlServerHandle { task: server_task })
+        auth.and(sparql_query.or(sparql_update).or(health).or(graph_export))
+            .with(cors)
+            .recover(handle_sparql_rejection)
     }
 
     /// Initialize the RDF store with ontology data
@@ -468,6 +508,9 @@ pub struct SparqlQueryResponse {
     pub results: SparqlResults,
     /// Execution time in milliseconds
     pub execution_time_ms: u64,
+    /// True when SELECT results were cut at the configured row cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// SPARQL results structure
@@ -515,93 +558,142 @@ pub struct SparqlTriple {
 }
 
 /// Handle SPARQL query requests
+///
+/// Executes the query on a blocking thread under `sparql_query_timeout`,
+/// caps solutions at `sparql_max_rows` (flagging truncation) and rejects
+/// graph results that would exceed the cap (bounded CONSTRUCT/DESCRIBE
+/// materialisation).
 async fn handle_sparql_query(
     form: HashMap<String, String>,
     store: Arc<Store>,
-    reasoning_service: Arc<ReasoningService>,
+    security: SecurityConfig,
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let start_time = std::time::Instant::now();
 
-    let query_string = form
-        .get("query")
-        .ok_or_else(|| warp::reject::custom(SparqlError("Missing query parameter".to_string())))?;
+    let query_string = form.get("query").cloned().ok_or_else(|| {
+        api_error(
+            warp::http::StatusCode::BAD_REQUEST,
+            "MISSING_PARAMETER",
+            "A required request parameter is missing.",
+            "missing query parameter",
+        )
+    })?;
 
-    tracing::debug!("Executing SPARQL query: {}", query_string);
+    tracing::debug!("Executing SPARQL query");
 
-    // Execute query using SparqlEvaluator API
-    let results = SparqlEvaluator::new()
-        .parse_query(query_string)
-        .map_err(|e| warp::reject::custom(SparqlError(format!("Query parse error: {}", e))))?
-        .on_store(&store)
-        .execute()
-        .map_err(|e| warp::reject::custom(SparqlError(format!("Query execution error: {}", e))))?;
+    let query_timeout = security.sparql_query_timeout;
+    let max_rows = security.sparql_max_rows;
+    let blocking_store = store.clone();
+
+    let collected = match tokio::time::timeout(
+        query_timeout,
+        tokio::task::spawn_blocking(move || {
+            collect_query_results(blocking_store, query_string, max_rows)
+        }),
+    )
+    .await
+    {
+        Err(_elapsed) => {
+            tracing::warn!("SPARQL query exceeded the configured time limit");
+            return Err(api_error(
+                warp::http::StatusCode::GATEWAY_TIMEOUT,
+                "QUERY_TIMEOUT",
+                "The query exceeded the configured time limit.",
+                "sparql query timeout",
+            ));
+        }
+        Ok(Err(join_error)) => {
+            return Err(api_error(
+                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "An internal error occurred.",
+                join_error,
+            ));
+        }
+        Ok(Ok(Err(query_error))) => {
+            let (status, code, message) = query_error.status_code_and_message();
+            tracing::warn!(code, detail = %query_error.detail(), "SPARQL query failed");
+            return Err(api_error(status, code, message, query_error.detail()));
+        }
+        Ok(Ok(Ok(collected))) => collected,
+    };
 
     let execution_time = start_time.elapsed().as_millis() as u64;
 
-    // Format results
-    let sparql_results = match results {
-        QueryResults::Solutions(solutions) => {
-            let bindings: std::result::Result<Vec<_>, _> = solutions
-                .map(|solution| {
-                    solution.map(|sol| {
-                        sol.iter()
-                            .map(|(var, term)| {
-                                (var.as_str().to_string(), term_to_sparql_value(term))
-                            })
-                            .collect::<HashMap<_, _>>()
-                    })
-                })
-                .collect();
-
-            let bindings =
-                bindings.map_err(|e| warp::reject::custom(SparqlError(e.to_string())))?;
-            SparqlResults::Bindings { bindings }
-        }
-        QueryResults::Boolean(result) => SparqlResults::Boolean(result),
-        QueryResults::Graph(graph) => {
-            let triples: Vec<_> = graph
-                .map(|triple| {
-                    triple.map(|t| SparqlTriple {
-                        subject: term_to_sparql_value(&t.subject.into()),
-                        predicate: term_to_sparql_value(&t.predicate.into()),
-                        object: term_to_sparql_value(&t.object),
-                    })
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| warp::reject::custom(SparqlError(e.to_string())))?;
-
-            SparqlResults::Graph { triples }
-        }
+    let (results, truncated) = match collected {
+        Collected::Solutions {
+            bindings,
+            truncated,
+        } => (SparqlResults::Bindings { bindings }, truncated),
+        Collected::Boolean(result) => (SparqlResults::Boolean(result), false),
+        Collected::Graph(triples) => (SparqlResults::Graph { triples }, false),
     };
 
     let response = SparqlQueryResponse {
-        results: sparql_results,
+        results,
         execution_time_ms: execution_time,
+        truncated,
     };
 
     Ok(warp::reply::json(&response))
 }
 
 /// Handle SPARQL update requests
+///
+/// State-changing: only reachable through the authenticated route stack.
+/// Executes on a blocking thread under `sparql_query_timeout`.
 async fn handle_sparql_update(
     form: HashMap<String, String>,
     store: Arc<Store>,
+    security: SecurityConfig,
 ) -> std::result::Result<impl Reply, warp::Rejection> {
-    let update_string = form
-        .get("update")
-        .ok_or_else(|| warp::reject::custom(SparqlError("Missing update parameter".to_string())))?;
+    let update_string = form.get("update").cloned().ok_or_else(|| {
+        api_error(
+            warp::http::StatusCode::BAD_REQUEST,
+            "MISSING_PARAMETER",
+            "A required request parameter is missing.",
+            "missing update parameter",
+        )
+    })?;
 
-    tracing::debug!("Executing SPARQL update: {}", update_string);
+    tracing::debug!("Executing SPARQL update");
 
-    // Parse and execute update
-    store
-        .update(update_string)
-        .map_err(|e| warp::reject::custom(SparqlError(format!("Update execution error: {}", e))))?;
-
-    Ok(warp::reply::json(&serde_json::json!({
-        "status": "success",
-        "message": "Update executed successfully"
-    })))
+    let update_timeout = security.sparql_query_timeout;
+    match tokio::time::timeout(
+        update_timeout,
+        tokio::task::spawn_blocking(move || store.update(&update_string)),
+    )
+    .await
+    {
+        Err(_elapsed) => {
+            tracing::warn!("SPARQL update exceeded the configured time limit");
+            Err(api_error(
+                warp::http::StatusCode::GATEWAY_TIMEOUT,
+                "QUERY_TIMEOUT",
+                "The update exceeded the configured time limit.",
+                "sparql update timeout",
+            ))
+        }
+        Ok(Err(join_error)) => Err(api_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "An internal error occurred.",
+            join_error,
+        )),
+        Ok(Ok(Err(update_error))) => {
+            tracing::warn!(detail = %update_error, "SPARQL update failed");
+            Err(api_error(
+                warp::http::StatusCode::BAD_REQUEST,
+                "SPARQL_UPDATE_FAILED",
+                "The update could not be executed.",
+                update_error,
+            ))
+        }
+        Ok(Ok(Ok(()))) => Ok(warp::reply::json(&serde_json::json!({
+            "status": "success",
+            "message": "Update executed successfully"
+        }))),
+    }
 }
 
 /// Handle RDF graph export requests.
@@ -615,16 +707,162 @@ async fn handle_graph_export(
     let mut buffer: Vec<u8> = Vec::new();
     store
         .dump_graph_to_writer(GraphNameRef::DefaultGraph, RdfFormat::NTriples, &mut buffer)
-        .map_err(|e| warp::reject::custom(SparqlError(format!("Serialization error: {e}"))))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "graph export failed");
+            api_error(
+                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "An internal error occurred.",
+                e,
+            )
+        })?;
 
-    let body = String::from_utf8(buffer)
-        .map_err(|e| warp::reject::custom(SparqlError(format!("UTF-8 error: {e}"))))?;
+    let body = String::from_utf8(buffer).map_err(|e| {
+        tracing::warn!(error = %e, "graph export produced invalid UTF-8");
+        api_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "An internal error occurred.",
+            e,
+        )
+    })?;
 
     Ok(warp::reply::with_header(
         body,
         "Content-Type",
         "application/n-triples; version=1.2",
     ))
+}
+
+/// Handle SPARQL server rejections with a stable coded JSON body.
+async fn handle_sparql_rejection(
+    err: warp::Rejection,
+) -> std::result::Result<impl Reply, std::convert::Infallible> {
+    let info = security::classify(&err);
+    security::log_rejection(&err, &info);
+
+    let body = serde_json::json!({
+        "code": info.code,
+        "error": info.message,
+    });
+
+    Ok(warp::reply::with_status(
+        warp::reply::json(&body),
+        info.status,
+    ))
+}
+
+// ── Query execution with limits ─────────────────────────────────────────────
+
+/// Materialised query results (owned, `Send`) produced on a blocking thread.
+enum Collected {
+    Solutions {
+        bindings: Vec<HashMap<String, SparqlValue>>,
+        truncated: bool,
+    },
+    Boolean(bool),
+    Graph(Vec<SparqlTriple>),
+}
+
+/// Query execution failure with a stable client-facing classification.
+enum QueryExecError {
+    /// Query could not be parsed (SPARQL syntax).
+    Syntax(String),
+    /// Query/update could not be evaluated.
+    Evaluation(String),
+    /// Graph result would exceed the configured row cap.
+    TooLarge,
+}
+
+impl QueryExecError {
+    fn detail(&self) -> String {
+        match self {
+            QueryExecError::Syntax(detail) | QueryExecError::Evaluation(detail) => detail.clone(),
+            QueryExecError::TooLarge => "result exceeds configured row limit".to_string(),
+        }
+    }
+
+    fn status_code_and_message(&self) -> (warp::http::StatusCode, &'static str, &'static str) {
+        match self {
+            QueryExecError::Syntax(_) => (
+                warp::http::StatusCode::BAD_REQUEST,
+                "SPARQL_QUERY_INVALID",
+                "The query could not be parsed.",
+            ),
+            QueryExecError::Evaluation(_) => (
+                warp::http::StatusCode::BAD_REQUEST,
+                "SPARQL_QUERY_FAILED",
+                "The query could not be executed.",
+            ),
+            QueryExecError::TooLarge => (
+                warp::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "SPARQL_RESULT_TOO_LARGE",
+                "The query result exceeds the configured row limit.",
+            ),
+        }
+    }
+}
+
+/// Parse and evaluate one SPARQL query, materialising results under
+/// `max_rows`:
+///
+/// * `SELECT` — collects at most `max_rows` solutions and flags truncation;
+/// * `ASK` — a single boolean (unaffected);
+/// * `CONSTRUCT`/`DESCRIBE` — materialises at most `max_rows` triples and
+///   **rejects** anything larger (no unbounded graph materialisation).
+///
+/// Runs inside `spawn_blocking`; never touches the async runtime directly.
+fn collect_query_results(
+    store: Arc<Store>,
+    query_string: String,
+    max_rows: usize,
+) -> std::result::Result<Collected, QueryExecError> {
+    let results = SparqlEvaluator::new()
+        .parse_query(&query_string)
+        .map_err(|e| QueryExecError::Syntax(e.to_string()))?
+        .on_store(&store)
+        .execute()
+        .map_err(|e| QueryExecError::Evaluation(e.to_string()))?;
+
+    match results {
+        QueryResults::Solutions(solutions) => {
+            let mut bindings: Vec<HashMap<String, SparqlValue>> = Vec::new();
+            let mut truncated = false;
+            for solution in solutions {
+                if bindings.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let solution = solution.map_err(|e| QueryExecError::Evaluation(e.to_string()))?;
+                bindings.push(
+                    solution
+                        .iter()
+                        .map(|(var, term)| (var.as_str().to_string(), term_to_sparql_value(term)))
+                        .collect::<HashMap<_, _>>(),
+                );
+            }
+            Ok(Collected::Solutions {
+                bindings,
+                truncated,
+            })
+        }
+        QueryResults::Boolean(result) => Ok(Collected::Boolean(result)),
+        QueryResults::Graph(graph) => {
+            let mut triples: Vec<SparqlTriple> = Vec::new();
+            for triple in graph {
+                if triples.len() >= max_rows {
+                    return Err(QueryExecError::TooLarge);
+                }
+                let triple = triple.map_err(|e| QueryExecError::Evaluation(e.to_string()))?;
+                triples.push(SparqlTriple {
+                    subject: term_to_sparql_value(&triple.subject.into()),
+                    predicate: term_to_sparql_value(&triple.predicate.into()),
+                    object: term_to_sparql_value(&triple.object),
+                });
+            }
+            Ok(Collected::Graph(triples))
+        }
+    }
 }
 
 /// Convert Oxigraph term to SPARQL value
@@ -699,12 +937,6 @@ fn term_to_ntriples_string(term: &Term) -> String {
         _ => term.to_string(),
     }
 }
-
-/// SPARQL error for warp rejection
-#[derive(Debug)]
-struct SparqlError(String);
-
-impl warp::reject::Reject for SparqlError {}
 
 // XSD namespace constants
 mod xsd {

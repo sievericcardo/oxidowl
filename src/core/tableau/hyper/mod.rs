@@ -9,9 +9,10 @@
 //!
 //! Non-Horn input (disjunctive clauses), unsupported head shapes and budget
 //! overruns yield [`HyperResult::Unknown`], which the factory falls back from
-//! to the traditional engine (soundness first). The engine is **opt-in**
-//! (`OXIDOWL_HYPER=1` or [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]);
-//! the factory default is unchanged.
+//! to the traditional engine (soundness first). The engine is the **factory
+//! default** since 2026-11-30 (`OXIDOWL_HYPER=0` opts out to the traditional
+//! engine; [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]
+//! selects it explicitly).
 //!
 //! M2a ships disjunctive branching with undo (E24 Phase C uses trail marks;
 //! a `debug_assertions`-only `BranchSnapshot` dual-run verifies every
