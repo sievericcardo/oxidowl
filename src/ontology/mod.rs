@@ -1763,31 +1763,77 @@ impl Ontology {
     }
 
     /// Load an ontology from a file using horned-owl for robust parsing
+    ///
+    /// Dispatches on the file extension: OWL Functional Syntax (`.ofn`,
+    /// `.func`, `.functional`) goes through horned-owl's OFN reader, every
+    /// other extension through its RDF reader. An RDF parse that horned-owl
+    /// reports as *incomplete* (content it could not map to OWL) is an error:
+    /// silently returning a partial ontology would be data loss. The
+    /// horned-owl → oxidowl conversion itself is verified statement-by-
+    /// statement by [`crate::adapter::HornedOwlAdapter::convert_basic_ontology`].
     pub fn from_file_with_horned_owl<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         use horned_owl::io::{ParserConfiguration, RDFParserConfiguration};
         use horned_owl::model::{Build, RcAnnotatedComponent, RcStr};
         use std::fs::File;
         use std::io::{BufReader, Read};
 
-        let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
-        let mut reader = BufReader::new(file);
-        // horned-owl 4.0: the config now carries the interning `Build`, and
-        // `read` is generic over the annotation-component type, so both must
-        // be specified explicitly (mirroring the previous concrete return
-        // type `ConcreteRcRDFOntology`).
-        let config = RDFParserConfiguration::from(ParserConfiguration::new(Build::new_rc()));
-
-        // Use horned-owl's RDF parser for all file types (most compatible)
-        let result = horned_owl::io::rdf::reader::read::<RcStr, RcAnnotatedComponent, _, _>(
-            &mut reader,
-            config,
-        )
-        .map_err(|e| Error::ontology_parsing(format!("Horned-owl parsing error: {e}")))?;
-
-        // Convert the horned-owl ontology to oxidowl ontology using enhanced adapter
+        let extension = path
+            .as_ref()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_lowercase);
         let mut adapter = crate::adapter::HornedOwlAdapter::new();
-        let mut ontology =
-            adapter.convert_basic_ontology::<RcStr, RcAnnotatedComponent, _>(&result.0)?;
+
+        let mut ontology = match extension.as_deref() {
+            Some("ofn") | Some("func") | Some("functional") => {
+                let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
+                let mut reader = BufReader::new(file);
+                let config = ParserConfiguration::new(Build::new_rc());
+                let (set, _prefixes) = horned_owl::io::ofn::reader::read::<
+                    RcStr,
+                    _,
+                    horned_owl::ontology::set::SetOntology<RcStr>,
+                    _,
+                >(&mut reader, config)
+                .map_err(|e| {
+                    Error::ontology_parsing(format!("Horned-owl OFN parsing error: {e}"))
+                })?;
+                adapter.convert_basic_ontology::<RcStr, RcStr, _>(&set)?
+            }
+            _ => {
+                let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
+                let mut reader = BufReader::new(file);
+                // horned-owl 4.0: the config now carries the interning `Build`, and
+                // `read` is generic over the annotation-component type, so both must
+                // be specified explicitly (mirroring the previous concrete return
+                // type `ConcreteRcRDFOntology`).
+                let config =
+                    RDFParserConfiguration::from(ParserConfiguration::new(Build::new_rc()));
+
+                // Use horned-owl's RDF parser for all file types (most compatible)
+                let result =
+                    horned_owl::io::rdf::reader::read::<RcStr, RcAnnotatedComponent, _, _>(
+                        &mut reader,
+                        config,
+                    )
+                    .map_err(|e| {
+                        Error::ontology_parsing(format!("Horned-owl parsing error: {e}"))
+                    })?;
+
+                // Horned-owl reports the triples/expressions it could not map
+                // to OWL; consuming them silently would return a partial
+                // ontology, so the incomplete parse fails loudly instead.
+                if !result.1.is_complete() {
+                    return Err(Error::ontology_parsing(format!(
+                        "horned-owl could not fully parse {}: the file contains content \
+                         that does not map to OWL",
+                        path.as_ref().display()
+                    )));
+                }
+
+                adapter.convert_basic_ontology::<RcStr, RcAnnotatedComponent, _>(&result.0)?
+            }
+        };
 
         // Try to extract ontology IRI from the file by re-reading it
         // This is a workaround since horned-owl's API is complex

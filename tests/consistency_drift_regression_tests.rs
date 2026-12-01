@@ -53,9 +53,10 @@ fn config_for(algorithm: TableauAlgorithm) -> ReasonerConfig {
 
 /// `is_consistent()` for `onto` under one algorithm setting (fresh reasoner).
 ///
-/// Since the 2026-11-30 default flip `TableauAlgorithm::Traditional` no longer
-/// selects the traditional engine (the `OXIDOWL_HYPER` predicate does), so the
-/// traditional branch builds the traditional consistency tableau directly.
+/// `TableauAlgorithm` is inert for engine selection (the `OXIDOWL_HYPER`
+/// predicate is the only switch), so the `Traditional` branch builds the
+/// traditional consistency tableau directly and stays env-independent; the
+/// `Hypertableau` branch runs through the default engine path.
 fn consistent_under(onto: &Ontology, algorithm: TableauAlgorithm) -> Result<bool> {
     if algorithm == TableauAlgorithm::Traditional {
         let factory = TableauFactory::new(config_for(algorithm))?;

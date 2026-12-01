@@ -110,21 +110,24 @@ fn turtle_restriction_gap_matrix() {
     let ont = parse_ttl(&ttl);
     let supers = subclass_supers(&ont);
     assert!(
-        supers
-            .iter()
-            .any(|s| matches!(s, ClassExpression::ObjectMinCardinality { cardinality: 1, .. })),
+        supers.iter().any(|s| matches!(
+            s,
+            ClassExpression::ObjectMinCardinality { cardinality: 1, .. }
+        )),
         "owl:minCardinality missing: {supers:?}"
     );
     assert!(
-        supers
-            .iter()
-            .any(|s| matches!(s, ClassExpression::ObjectMaxCardinality { cardinality: 2, .. })),
+        supers.iter().any(|s| matches!(
+            s,
+            ClassExpression::ObjectMaxCardinality { cardinality: 2, .. }
+        )),
         "owl:maxCardinality missing: {supers:?}"
     );
     assert!(
-        supers
-            .iter()
-            .any(|s| matches!(s, ClassExpression::ObjectExactCardinality { cardinality: 3, .. })),
+        supers.iter().any(|s| matches!(
+            s,
+            ClassExpression::ObjectExactCardinality { cardinality: 3, .. }
+        )),
         "owl:cardinality missing: {supers:?}"
     );
 
@@ -209,7 +212,10 @@ fn turtle_writer_emits_complex_subclassof() {
     let mut ont = df.build_ontology(vec![
         df.sub_class_of(
             df.class_ce("http://ex.org/A"),
-            df.some_values_from(df.obj_prop("http://ex.org/p"), df.class_ce("http://ex.org/B")),
+            df.some_values_from(
+                df.obj_prop("http://ex.org/p"),
+                df.class_ce("http://ex.org/B"),
+            ),
         ),
         df.equivalent_classes(vec![
             df.class_ce("http://ex.org/C"),

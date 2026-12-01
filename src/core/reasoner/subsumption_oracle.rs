@@ -265,13 +265,15 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
 impl TableauFactory {
     /// Build the oracle selected by the single engine predicate.
     ///
-    /// **Default: the hyper engine.** Unless `OXIDOWL_HYPER=0` opts out (the
-    /// same predicate [`Self::create_for_consistency`] uses) the clause-driven
-    /// hypertableau oracle answers; a probe it declines is re-asked on the
-    /// traditional engine by [`DeclinePolicy::FallbackToTraditional`]. The
-    /// caller supplies the per-probe [`ProbeBudget`] (§14.6): a classification
-    /// probe deadline caps the hyper run, while public-API probes stay
-    /// unbounded.
+    /// **Default: the traditional engine (owner ruling 2026-12-01,
+    /// correctness-first).** The clause-driven hypertableau oracle answers
+    /// only when `OXIDOWL_HYPER=1` (or `true`) opts in — the same predicate
+    /// [`Self::create_for_consistency`] uses; unset, `0`, `false` or any
+    /// other value keeps [`Self::traditional_subsumption_oracle`]. A probe
+    /// the hyper oracle declines is re-asked on the traditional engine by
+    /// [`DeclinePolicy::FallbackToTraditional`]. The caller supplies the
+    /// per-probe [`ProbeBudget`] (§14.6): a classification probe deadline
+    /// caps the hyper run, while public-API probes stay unbounded.
     pub(crate) fn subsumption_oracle(
         &self,
         budget: ProbeBudget,
@@ -473,47 +475,64 @@ mod tests {
 
     /// Child-process marker: only set (by the parent below) in the spawned
     /// process, so the main test run never mutates its process-wide
-    /// environment (the suite is multi-threaded).
+    /// environment (the suite is multi-threaded). The marker value carries
+    /// the expected engine (`hyper` / `traditional`).
     const ORACLE_ENV_CHILD: &str = "OXIDOWL_M3_ORACLE_ENV_CHILD";
 
+    /// Owner ruling 2026-12-01: unset → traditional (default); `1`/`true` →
+    /// hyper; `0`/`false` → traditional. The pinned values are verified in
+    /// child processes because the env is process-global.
     #[test]
-    fn factory_oracle_default_hyper_opt_out_traditional() {
+    fn factory_oracle_default_traditional_hyper_opt_in() {
         let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
-        if std::env::var(ORACLE_ENV_CHILD).is_ok() {
+        if let Ok(expected) = std::env::var(ORACLE_ENV_CHILD) {
+            // Child process: the parent pinned OXIDOWL_HYPER and the marker
+            // value carries the expected engine.
             let oracle = factory
                 .subsumption_oracle(ProbeBudget::default())
-                .expect("traditional-gated oracle");
+                .expect("env-gated oracle");
             assert_eq!(
                 oracle.engine_name(),
-                "traditional",
-                "OXIDOWL_HYPER=0 must select the traditional oracle"
+                expected.as_str(),
+                "the pinned OXIDOWL_HYPER value must select the matching oracle"
             );
             return;
         }
 
+        assert!(
+            std::env::var("OXIDOWL_HYPER").is_err(),
+            "the default measurement must run without OXIDOWL_HYPER"
+        );
         let oracle = factory
             .subsumption_oracle(ProbeBudget::default())
             .expect("default oracle");
         assert_eq!(
             oracle.engine_name(),
-            "hyper",
-            "the factory default must select the hyper oracle"
+            "traditional",
+            "unset OXIDOWL_HYPER must select the traditional oracle (default)"
         );
 
         let test_name = "core::reasoner::subsumption_oracle::tests::\
-                         factory_oracle_default_hyper_opt_out_traditional";
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env("OXIDOWL_HYPER", "0")
-            .env(ORACLE_ENV_CHILD, "1")
-            .arg(test_name)
-            .arg("--exact")
-            .arg("--nocapture")
-            .status()
-            .expect("spawn child test");
-        assert!(
-            status.success(),
-            "child process with OXIDOWL_HYPER=0 failed: {status}"
-        );
+                         factory_oracle_default_traditional_hyper_opt_in";
+        for (value, expected) in [
+            ("1", "hyper"),
+            ("true", "hyper"),
+            ("0", "traditional"),
+            ("false", "traditional"),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .env("OXIDOWL_HYPER", value)
+                .env(ORACLE_ENV_CHILD, expected)
+                .arg(test_name)
+                .arg("--exact")
+                .arg("--nocapture")
+                .status()
+                .expect("spawn child test");
+            assert!(
+                status.success(),
+                "child process with OXIDOWL_HYPER={value} failed: {status}"
+            );
+        }
     }
 
     /// A test-only oracle that declines every question.

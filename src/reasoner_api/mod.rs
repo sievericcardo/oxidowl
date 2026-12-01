@@ -180,21 +180,37 @@ impl<T: Clone + Eq + Hash> Node<T> {
         self.entities.len() == 1
     }
 
-    /// Get a representative element (first in iteration order).
+    /// Get a representative element of this node.
+    ///
+    /// Deterministic: the lexicographically smallest entity by its `Display`
+    /// form (IRI for OWL entities), so the same node always yields the same
+    /// representative across runs — `HashSet` iteration order used to leak
+    /// into the answer.
     ///
     /// # Panics
     ///
-    /// Panics if the equivalence node has no entities.
+    /// Panics if the equivalence node has no entities; use
+    /// [`Node::try_get_representative_element`] when emptiness is possible.
     #[must_use]
     pub fn get_representative_element(&self) -> T
     where
-        T: Clone,
+        T: Clone + std::fmt::Display,
+    {
+        self.try_get_representative_element()
+            .expect("Node must have at least one entity")
+    }
+
+    /// [`Node::get_representative_element`] without the panic: `None` for an
+    /// empty node.
+    #[must_use]
+    pub fn try_get_representative_element(&self) -> Option<T>
+    where
+        T: Clone + std::fmt::Display,
     {
         self.entities
             .iter()
-            .next()
+            .min_by_key(|entity| entity.to_string())
             .cloned()
-            .expect("Node must have at least one entity")
     }
 
     /// Get all entities in this node minus the built-in TOP marker
@@ -241,16 +257,23 @@ impl<T: Clone + Eq + Hash> Node<T> {
     /// Get a representative element, preferring an entity that is not a built-in
     /// TOP or BOTTOM marker. For a bottom node such as `{owl:Nothing, K}` this
     /// returns `K`; for a plain node it behaves like [`get_representative_element`].
+    ///
+    /// Deterministic (F-30): both the non-marker selection and the all-marker
+    /// fallback pick the lexicographically smallest entity by `Display`, so a
+    /// `HashSet`-ordered node can never return different representatives across
+    /// runs.
     #[must_use]
     pub fn get_flattened_representative(&self) -> T
     where
-        T: Clone + IsTopBottomEntity,
+        T: Clone + IsTopBottomEntity + std::fmt::Display,
     {
         self.entities
             .iter()
-            .find(|e| !e.is_top_bottom_entity())
+            .filter(|e| !e.is_top_bottom_entity())
+            .min_by_key(|entity| entity.to_string())
             .cloned()
-            .unwrap_or_else(|| self.get_representative_element())
+            .or_else(|| self.try_get_representative_element())
+            .expect("Node must have at least one entity")
     }
 
     /// Whether this is the TOP node (owl:Thing equivalence class).
@@ -833,6 +856,11 @@ pub trait OWLReasoner: Send + Sync {
     fn get_same_individuals(&self, individual: &Individual) -> Result<Node<Individual>>;
 
     /// Get individuals that are different from the given individual.
+    ///
+    /// Never reports a difference the ontology does not entail. Explicit
+    /// `DifferentIndividuals` answers are complete; the *derived* disjoint-type
+    /// scan may be budgeted on large ABoxes, in which case the result is a
+    /// **lower bound** (see `TableauOWLReasoner::different_individuals_truncated`).
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>>;
 
     // ── Object Properties ────────────────────────────────────────────────
@@ -1268,6 +1296,13 @@ pub struct TableauOWLReasoner {
     /// lazy caches are additionally consulted so an inference computed lazily
     /// still reports as computed.
     precomputed: Mutex<HashSet<InferenceType>>,
+    /// Times [`OWLReasoner::get_different_individuals`] hit its disjoint-type
+    /// decision budget and therefore returned a **lower bound** (F-29).
+    ///
+    /// The explicit `DifferentIndividuals` answer is never truncated; only the
+    /// *derived* disjoint-type scan is budgeted, so this counter is the
+    /// observable signal that derived differences may be missing.
+    different_individuals_truncated: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1498,7 +1533,20 @@ impl TableauOWLReasoner {
             cached_property_hierarchy: Mutex::new(None),
             cached_individual_equality: Mutex::new(None),
             precomputed: Mutex::new(HashSet::new()),
+            different_individuals_truncated: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Times [`OWLReasoner::get_different_individuals`] returned a **lower
+    /// bound** because its disjoint-type decision budget ran out (F-29).
+    ///
+    /// The explicit `DifferentIndividuals` answer is always complete; only the
+    /// derived disjoint-type scan is budgeted. A non-zero count means derived
+    /// differences may be missing for large ABoxes.
+    #[must_use]
+    pub fn different_individuals_truncated(&self) -> u64 {
+        self.different_individuals_truncated
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Group a set of instances into result [`Node`]s honouring the
@@ -2343,7 +2391,32 @@ impl OWLReasoner for TableauOWLReasoner {
         Ok(Node::new(members))
     }
 
+    /// Get individuals that are different from the given individual.
+    ///
+    /// Two sources, both **sound** (this API never reports a difference the
+    /// ontology does not entail):
+    ///
+    /// 1. the explicit `DifferentIndividuals` / `DifferentAs` components —
+    ///    always complete, never budgeted;
+    /// 2. a **disjoint-type** scan over the realised types of *every* other
+    ///    individual of the signature (`A ⊑ ¬B`, `A(a)`, `B(b)` ⇒ `a` ≠ `b`).
+    ///
+    /// The disjoint-type scan is budgeted (F-29): at most
+    /// `MAX_DISJOINT_PAIR_CHECKS` **fresh** — not yet memoised — type-pair
+    /// decisions per call. Memoised decisions are free, so the budget only
+    /// bites on ontologies with many distinct type pairs. There is deliberately
+    /// **no candidate cap**: every individual is considered (the previous
+    /// 64-candidate truncation silently dropped differences on any ABox larger
+    /// than 64 individuals). When the budget runs out the answer is a
+    /// **lower bound** for source 2 — the truncation is counted by
+    /// [`TableauOWLReasoner::different_individuals_truncated`] and logged once
+    /// per call.
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>> {
+        /// Fresh (memo-miss) disjointness decisions allowed per call. Keeps an
+        /// unbounded type-pair scan off the latency-critical path; hitting it
+        /// only limits recall, never soundness.
+        const MAX_DISJOINT_PAIR_CHECKS: usize = 512;
+
         let equality = self.ensure_individual_equality()?;
         let mut nodes: HashSet<Node<Individual>> =
             equality.different(individual).get_nodes().clone();
@@ -2354,18 +2427,6 @@ impl OWLReasoner for TableauOWLReasoner {
         // `DifferentIndividuals` axiom: `A ⊑ ¬B`, `A(a)`, `B(b)` ⇒ `a` ≠ `b`,
         // because `A ⊓ B` is unsatisfiable.
         //
-        // Bounded on purpose — every candidate is a fresh pair of type queries
-        // and every unseen type pair costs up to three decisions (two
-        // classification-backed subsumption tests and, only when both miss,
-        // one tableau satisfiability run): at most
-        // `MAX_DISJOINT_CANDIDATES` candidates and
-        // `MAX_DISJOINT_PAIR_CHECKS` type pairs per call, with a per-call memo
-        // on the type pairs. Reaching a cap only *limits recall* (the explicit
-        // `DifferentIndividuals` answer is always returned unchanged); it never
-        // invents a difference, so there are no false positives.
-        const MAX_DISJOINT_CANDIDATES: usize = 64;
-        const MAX_DISJOINT_PAIR_CHECKS: usize = 512;
-
         // An individual is never different from itself or from its same-as
         // component.
         let same = equality.same_as(individual).get_entities().clone();
@@ -2376,10 +2437,10 @@ impl OWLReasoner for TableauOWLReasoner {
             })?;
             // Named **and** anonymous individuals are candidates: the
             // disjoint-type entailment is equally sound for `_:x` (its realised
-            // types come from the same realisation snapshot).
+            // types come from the same realisation snapshot). Sorted for a
+            // deterministic scan; **not truncated** — every candidate counts.
             let mut individuals: Vec<Individual> = guard.signature()?.individuals.clone();
             individuals.sort_by_key(std::string::ToString::to_string);
-            individuals.truncate(MAX_DISJOINT_CANDIDATES);
             individuals
         };
         candidates.retain(|other| !same.contains(other));
@@ -2419,9 +2480,10 @@ impl OWLReasoner for TableauOWLReasoner {
         };
         let my_types = viable(my_types);
 
+        let mut truncated = false;
         if !my_types.is_empty() {
             let mut memo: HashMap<(ClassExpression, ClassExpression), bool> = HashMap::new();
-            let mut checks = 0usize;
+            let mut fresh_checks = 0usize;
             'candidates: for other in &candidates {
                 let its_types = viable(self.get_types_unchecked(other, true)?.get_flattened());
                 for mine in &my_types {
@@ -2429,50 +2491,54 @@ impl OWLReasoner for TableauOWLReasoner {
                         if mine == theirs {
                             continue;
                         }
-                        if checks >= MAX_DISJOINT_PAIR_CHECKS {
+                        // Both orders are memoised, so the lookup needs no
+                        // canonicalisation (the previous order-insensitive key
+                        // allocated two `format!("{:?}")` strings per pair).
+                        if let Some(answer) = memo.get(&(mine.clone(), theirs.clone())) {
+                            if *answer {
+                                // Group the whole same-as component, matching the
+                                // explicit `DifferentIndividuals` node shape.
+                                nodes.insert(equality.same_as(other));
+                                continue 'candidates;
+                            }
+                            continue;
+                        }
+                        // Only *fresh* decisions cost anything (and count
+                        // against the budget); memo hits are free.
+                        if fresh_checks >= MAX_DISJOINT_PAIR_CHECKS {
+                            truncated = true;
                             break 'candidates;
                         }
-                        checks += 1;
-                        // Memo key is order-insensitive: `A ⊓ B` and `B ⊓ A`
-                        // are the same satisfiability question.
-                        let key = if format!("{mine:?}") <= format!("{theirs:?}") {
-                            (mine.clone(), theirs.clone())
-                        } else {
-                            (theirs.clone(), mine.clone())
+                        fresh_checks += 1;
+                        let reasoner =
+                            self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                                message: format!("Lock poisoned: {e}"),
+                            })?;
+                        let complement = |c: &ClassExpression| {
+                            ClassExpression::ObjectComplementOf(Box::new(c.clone()))
                         };
-                        let disjoint = if let Some(answer) = memo.get(&key) {
-                            *answer
-                        } else {
-                            let reasoner =
-                                self.reasoner.lock().map_err(|e| crate::Error::Internal {
-                                    message: format!("Lock poisoned: {e}"),
-                                })?;
-                            let complement = |c: &ClassExpression| {
-                                ClassExpression::ObjectComplementOf(Box::new(c.clone()))
-                            };
-                            // Two complementary decision procedures, ordered
-                            // cheapest-first, because neither covers every
-                            // shape on its own:
-                            //  * the classification/index closure
-                            //    (`is_subclass_of(A, ¬B)`) answers GCIs such
-                            //    as `A ⊑ ¬B`, which the consistency tableau
-                            //    does not unfold into a clash;
-                            //  * the tableau (`is_class_satisfiable(A ⊓ B)`)
-                            //    answers `DisjointClasses`, equivalent-class
-                            //    and complex-shape clashes the subsumption
-                            //    closure cannot see.
-                            let intersection = ClassExpression::ObjectIntersectionOf(vec![
-                                mine.clone(),
-                                theirs.clone(),
-                            ]);
-                            let answer = reasoner.is_subclass_of(mine, &complement(theirs))?
-                                || reasoner.is_subclass_of(theirs, &complement(mine))?
-                                || !reasoner.is_class_satisfiable(&intersection)?;
-                            drop(reasoner);
-                            memo.insert(key, answer);
-                            answer
-                        };
-                        if disjoint {
+                        // Two complementary decision procedures, ordered
+                        // cheapest-first, because neither covers every
+                        // shape on its own:
+                        //  * the classification/index closure
+                        //    (`is_subclass_of(A, ¬B)`) answers GCIs such
+                        //    as `A ⊑ ¬B`, which the consistency tableau
+                        //    does not unfold into a clash;
+                        //  * the tableau (`is_class_satisfiable(A ⊓ B)`)
+                        //    answers `DisjointClasses`, equivalent-class
+                        //    and complex-shape clashes the subsumption
+                        //    closure cannot see.
+                        let intersection = ClassExpression::ObjectIntersectionOf(vec![
+                            mine.clone(),
+                            theirs.clone(),
+                        ]);
+                        let answer = reasoner.is_subclass_of(mine, &complement(theirs))?
+                            || reasoner.is_subclass_of(theirs, &complement(mine))?
+                            || !reasoner.is_class_satisfiable(&intersection)?;
+                        drop(reasoner);
+                        memo.insert((mine.clone(), theirs.clone()), answer);
+                        memo.insert((theirs.clone(), mine.clone()), answer);
+                        if answer {
                             // Group the whole same-as component, matching the
                             // explicit `DifferentIndividuals` node shape.
                             nodes.insert(equality.same_as(other));
@@ -2481,6 +2547,17 @@ impl OWLReasoner for TableauOWLReasoner {
                     }
                 }
             }
+        }
+
+        if truncated {
+            self.different_individuals_truncated
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            log::warn!(
+                "get_different_individuals: disjoint-type decision budget \
+                 ({MAX_DISJOINT_PAIR_CHECKS} fresh checks) exhausted — the derived \
+                 differences are a lower bound (explicit DifferentIndividuals answers \
+                 are unaffected)"
+            );
         }
 
         Ok(NodeSet::new(nodes))

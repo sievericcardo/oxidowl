@@ -3318,8 +3318,9 @@ impl OntologySerializer for TurtleSerializer {
         let bytes = writer
             .finish()
             .map_err(|e| Error::ontology_parsing(format!("Turtle: {e}")))?;
-        let body = String::from_utf8(bytes)
-            .map_err(|e| Error::ontology_parsing(format!("Turtle: invalid serializer output: {e}")))?;
+        let body = String::from_utf8(bytes).map_err(|e| {
+            Error::ontology_parsing(format!("Turtle: invalid serializer output: {e}"))
+        })?;
         Ok(format!("{content}{body}"))
     }
 }

@@ -1876,14 +1876,33 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
         &mut self,
         axiom: &crate::ontology::datatypes::DatatypeDefinitionAxiom,
     ) -> Result<Vec<DLClause>> {
-        // DatatypeDefinition(D, DR) generates: D(x) → DR(x).
-        // Every literal of datatype D must lie in the value space of the defining range DR.
+        // F-11(b): DatatypeDefinition(D, DR) generates `D(x) → base(x)` only
+        // when the defining range is *reducible* to a plain datatype atom —
+        // `Datatype(base)` directly, or `DatatypeRestriction(base, …)` via its
+        // base (the facets themselves are enforced by the `DatatypeValidator`
+        // path in `Tableau::load_ontology`, which is the single source of
+        // truth for literal membership). A complex defining range
+        // (`DataIntersectionOf`/`DataUnionOf`/`DataComplementOf`/`DataOneOf`)
+        // already goes through the recursive `literal_satisfies_data_range`
+        // there and produced an unevaluable data-range head atom here that no
+        // checker could apply — emit nothing for it.
+        let base: Option<crate::ontology::IRI> = match &axiom.data_range {
+            crate::ontology::DataRange::Datatype(dt) => Some(dt.clone()),
+            crate::ontology::DataRange::DatatypeRestriction { datatype, .. } => {
+                Some(datatype.clone())
+            }
+            _ => None,
+        };
+        let Some(base) = base else {
+            return Ok(vec![]);
+        };
+
         let var_x = self.fresh_variable();
         let datatype_pred = format!("{}", axiom.datatype);
         let datatype_atom = DLAtom::concept_assertion(&datatype_pred, &var_x);
-        let range_atom = self.compile_data_range_to_constraint(&axiom.data_range, &var_x)?;
+        let base_atom = DLAtom::concept_assertion(&format!("{base}"), &var_x);
 
-        let clause = DLClause::new(vec![range_atom], vec![datatype_atom], self.next_clause_id());
+        let clause = DLClause::new(vec![base_atom], vec![datatype_atom], self.next_clause_id());
 
         Ok(vec![clause])
     }

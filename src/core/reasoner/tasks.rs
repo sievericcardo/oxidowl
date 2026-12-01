@@ -403,6 +403,29 @@ impl ReasoningTaskService {
         if ontology_guard.axioms.contains(axiom) {
             return Ok(true);
         }
+        // F-08: presence axioms (Declaration / Annotation* / Rule) are answered
+        // by axiom *content*, not identity. Every parser mints fresh ids from a
+        // process-wide counter, so a conclusion re-parsed from its own file
+        // never compares equal via `PartialEq`; for a presence axiom content
+        // equality **is** the semantics (`O ⊨ α` iff `α` occurs in `O`).
+        if matches!(
+            axiom,
+            Axiom::Declaration(_)
+                | Axiom::AnnotationAssertion(_)
+                | Axiom::SubAnnotationPropertyOf(_)
+                | Axiom::AnnotationPropertyDomain(_)
+                | Axiom::AnnotationPropertyRange(_)
+                | Axiom::Rule(_)
+        ) {
+            let want = axiom.content_key();
+            if ontology_guard
+                .axioms
+                .iter()
+                .any(|a| a.content_key() == want)
+            {
+                return Ok(true);
+            }
+        }
         drop(ontology_guard);
 
         let result = self.check_entailment_semantic(axiom, ontology, statistics, cache)?;
@@ -494,6 +517,77 @@ impl ReasoningTaskService {
                     }
                 }
                 Ok(true)
+            }
+            // F-07: O ⊨ DisjointClasses([C1..Cn]) iff every pair Cᵢ ⊓ Cⱼ is
+            // unsatisfiable — reduced to the existing witness-consistency
+            // oracle (`O ∪ {w : Cᵢ ⊓ Cⱼ}` inconsistent), one run per pair.
+            // An inconsistent premise makes every pair clash, i.e. entails the
+            // axiom vacuously — correct.
+            Axiom::DisjointClasses(disjoint) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DisjointClasses entailment",
+                )?;
+                for i in 0..disjoint.classes.len() {
+                    for j in (i + 1)..disjoint.classes.len() {
+                        let intersection = ClassExpression::ObjectIntersectionOf(vec![
+                            disjoint.classes[i].clone(),
+                            disjoint.classes[j].clone(),
+                        ]);
+                        let witness = self.class_assertion(self.fresh_individual(), intersection);
+                        if !self.is_inconsistent_with(&guard, &[witness])? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            // F-07: O ⊨ DisjointUnion(C, [C1..Cn]) iff (1) every pair of
+            // members is disjoint (same reduction as above), (2) each member
+            // is a subclass of C, and (3) the coverage half C ⊑ C1 ⊔ … ⊔ Cn —
+            // probed as `C ⊓ ¬C1 ⊓ … ⊓ ¬Cn` being unsatisfiable, which needs
+            // the F-06 disjunctive coverage to clash on every branch.
+            Axiom::DisjointUnion(union) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DisjointUnion entailment",
+                )?;
+                let members = &union.disjoint_classes;
+                for i in 0..members.len() {
+                    for j in (i + 1)..members.len() {
+                        let intersection = ClassExpression::ObjectIntersectionOf(vec![
+                            members[i].clone(),
+                            members[j].clone(),
+                        ]);
+                        let witness = self.class_assertion(self.fresh_individual(), intersection);
+                        if !self.is_inconsistent_with(&guard, &[witness])? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                // Membership half: every Ci ⊑ C.
+                for member in members {
+                    if !self.check_subsumption_expressions(
+                        member,
+                        &union.class,
+                        ontology,
+                        statistics,
+                        cache,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                // Coverage half: C ⊓ ¬C1 ⊓ … ⊓ ¬Cn must be unsatisfiable.
+                let mut operands = Vec::with_capacity(members.len() + 1);
+                operands.push(union.class.clone());
+                for member in members {
+                    operands.push(ClassExpression::ObjectComplementOf(Box::new(
+                        member.clone(),
+                    )));
+                }
+                let coverage_probe = ClassExpression::ObjectIntersectionOf(operands);
+                let witness = self.class_assertion(self.fresh_individual(), coverage_probe);
+                Ok(self.is_inconsistent_with(&guard, &[witness])?)
             }
             _ => self.check_property_axiom_entailment(axiom, ontology),
         }
@@ -602,9 +696,46 @@ impl ReasoningTaskService {
             Axiom::NegativeDataPropertyAssertion(a) => {
                 self.entails_negative_data_property_assertion(a, ontology)
             }
-            // HasKey / annotations / declarations / SWRL / DatatypeDefinition:
-            // no clean semantic closure test (HasKey's key-derived equalities are
-            // already materialised by A5 and surfaced through SameIndividual).
+            // F-08 / F-11: presence axioms — content equality is the
+            // semantics. `O ⊨ α` for a Declaration / Annotation axiom / SWRL
+            // rule / DatatypeDefinition holds exactly when an axiom with the
+            // same content occurs in `O` (ids are parser-minted and differ
+            // across files, so identity would miss every re-parse).
+            Axiom::Declaration(_)
+            | Axiom::AnnotationAssertion(_)
+            | Axiom::SubAnnotationPropertyOf(_)
+            | Axiom::AnnotationPropertyDomain(_)
+            | Axiom::AnnotationPropertyRange(_)
+            | Axiom::Rule(_) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for presence-axiom entailment",
+                )?;
+                let want = axiom.content_key();
+                Ok(guard.axioms.iter().any(|a| a.content_key() == want))
+            }
+            // F-11: a DatatypeDefinition is entailed iff the identical
+            // defining range is already present; a *stronger* definition
+            // (one whose range implies this one) is future work — start with
+            // content presence and say so in the debug log.
+            Axiom::DatatypeDefinition(_) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DatatypeDefinition entailment",
+                )?;
+                let want = axiom.content_key();
+                let present = guard.axioms.iter().any(|a| a.content_key() == want);
+                if !present {
+                    debug!(
+                        "DatatypeDefinition not entailed: only identical defining ranges \
+                         are recognised (no range-implyment check yet): {axiom:?}"
+                    );
+                }
+                Ok(present)
+            }
+            // HasKey / other non-logical axioms: no clean semantic closure test
+            // (HasKey's key-derived equalities are already materialised by A5
+            // and surfaced through SameIndividual).
             _ => Ok(false),
         }
     }

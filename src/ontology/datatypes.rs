@@ -416,7 +416,11 @@ impl Numeric {
         if dots > 1 {
             return None;
         }
-        let digits: String = body.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+        let digits: String = body
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(char::from)
+            .collect();
         if digits.is_empty() || digits.len() + dots != body.len() {
             return None;
         }
@@ -481,7 +485,10 @@ impl Numeric {
     /// (integer or decimal, no exponent, no fraction).
     #[must_use]
     pub(crate) fn is_decimal_lexical(lexical: &str) -> bool {
-        matches!(Numeric::parse_exact(lexical), Some(Numeric::Int(_) | Numeric::Dec { .. }))
+        matches!(
+            Numeric::parse_exact(lexical),
+            Some(Numeric::Int(_) | Numeric::Dec { .. })
+        )
     }
 
     /// Whether `lexical` is a numeric lexical form that maps into the exact
@@ -611,7 +618,9 @@ impl Numeric {
         match *self {
             Numeric::Int(v) => Some((v, 1)),
             Numeric::Dec { coeff, scale } => {
-                let den = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                let den = 10u128
+                    .checked_pow(scale)
+                    .and_then(|v| i128::try_from(v).ok())?;
                 Some((coeff, den))
             }
             Numeric::Rat { num, den } => Some((num, den)),
@@ -634,7 +643,9 @@ impl Numeric {
         match *self {
             Numeric::Int(v) => Some(v),
             Numeric::Dec { coeff, scale } => {
-                let p = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                let p = 10u128
+                    .checked_pow(scale)
+                    .and_then(|v| i128::try_from(v).ok())?;
                 let q = coeff.div_euclid(p);
                 Some(if coeff.rem_euclid(p) == 0 { q } else { q + 1 })
             }
@@ -643,9 +654,7 @@ impl Numeric {
             } else {
                 num.div_euclid(den) + 1
             }),
-            Numeric::Float(v) => {
-                v.is_finite().then(|| v.ceil() as i128)
-            }
+            Numeric::Float(v) => v.is_finite().then(|| v.ceil() as i128),
             Numeric::Double(v) => v.is_finite().then(|| v.ceil() as i128),
         }
     }
@@ -655,7 +664,9 @@ impl Numeric {
         match *self {
             Numeric::Int(v) => Some(v),
             Numeric::Dec { coeff, scale } => {
-                let p = 10u128.checked_pow(scale).and_then(|v| i128::try_from(v).ok())?;
+                let p = 10u128
+                    .checked_pow(scale)
+                    .and_then(|v| i128::try_from(v).ok())?;
                 Some(coeff.div_euclid(p))
             }
             Numeric::Rat { num, den } => Some(num.div_euclid(den)),
@@ -834,9 +845,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) as i64 + 2) / 5
-        + i64::from(day)
-        - 1;
+    let doy =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) as i64 + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
@@ -988,7 +998,9 @@ impl Temporal {
                 let parts: Vec<&str> = unsigned.split('-').collect();
                 let expected = if kind == TemporalKind::GYear { 1 } else { 2 };
                 if parts.len() != expected
-                    || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                    || parts
+                        .iter()
+                        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
                 {
                     return None;
                 }
@@ -1041,7 +1053,9 @@ impl Temporal {
                 };
                 let day = match kind {
                     TemporalKind::GDay => {
-                        let Some(d) = day_opt else { return None; };
+                        let Some(d) = day_opt else {
+                            return None;
+                        };
                         if d == 0 || d > 31 {
                             return None;
                         }
@@ -1055,7 +1069,9 @@ impl Temporal {
                     }
                     TemporalKind::GMonthDay => {
                         // 2000 is a leap year, so `--02-29` is admitted.
-                        let Some(d) = day_opt else { return None; };
+                        let Some(d) = day_opt else {
+                            return None;
+                        };
                         if month == 0 || month > 12 || d == 0 || d > days_in_month(2000, month) {
                             return None;
                         }
@@ -1163,7 +1179,14 @@ impl Temporal {
         let mut secs: i128 = 0;
         let mut nanos: i128 = 0;
         let mut any = false;
-        scan_segment(date_part, true, &mut months, &mut secs, &mut nanos, &mut any)?;
+        scan_segment(
+            date_part,
+            true,
+            &mut months,
+            &mut secs,
+            &mut nanos,
+            &mut any,
+        )?;
         if let Some(t) = time_part {
             scan_segment(t, false, &mut months, &mut secs, &mut nanos, &mut any)?;
         }
@@ -1215,8 +1238,11 @@ impl Temporal {
                 // XSD's own duration order is partial (P1M vs P30D are
                 // incomparable); facet evaluation needs a total order, so
                 // months are compared first and seconds second.
-                (self.dur_months, self.dur_secs, self.dur_nanos)
-                    .cmp(&(other.dur_months, other.dur_secs, other.dur_nanos))
+                (self.dur_months, self.dur_secs, self.dur_nanos).cmp(&(
+                    other.dur_months,
+                    other.dur_secs,
+                    other.dur_nanos,
+                ))
             }
             TemporalKind::DateTime => match (self.tz, other.tz) {
                 (Some(a), Some(b)) => self.instant_nanos(a).cmp(&other.instant_nanos(b)),
@@ -1225,21 +1251,18 @@ impl Temporal {
             },
             TemporalKind::Time => match (self.tz, other.tz) {
                 (Some(a), Some(b)) => self.time_nanos(a).cmp(&other.time_nanos(b)),
-                (None, None) => (
-                    self.hour,
-                    self.minute,
-                    self.sec,
-                    self.nanos,
-                )
-                    .cmp(&(other.hour, other.minute, other.sec, other.nanos)),
+                (None, None) => (self.hour, self.minute, self.sec, self.nanos).cmp(&(
+                    other.hour,
+                    other.minute,
+                    other.sec,
+                    other.nanos,
+                )),
                 _ => return None,
             },
             // `date` and the `g*` families compare as calendar/day numbers:
             // the remembered timezone does not shift the comparison.
-            TemporalKind::Date => {
-                days_from_civil(self.year, self.month, self.day)
-                    .cmp(&days_from_civil(other.year, other.month, other.day))
-            }
+            TemporalKind::Date => days_from_civil(self.year, self.month, self.day)
+                .cmp(&days_from_civil(other.year, other.month, other.day)),
             TemporalKind::GYear
             | TemporalKind::GYearMonth
             | TemporalKind::GMonth

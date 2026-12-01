@@ -83,6 +83,33 @@ pub struct ClassificationCounters {
     /// the 512-check/250 ms caps silently skipping them. Must be `0` in every
     /// differential run (`docs/HYPERTABLEAU.md` §14.5.4).
     pub real_tableau_budget_exhausted: usize,
+    /// Satisfiability probes run by the bottom-edge sweep (F-32) that publishes
+    /// `C ⊑ owl:Nothing` for proven-unsatisfiable classes.
+    pub bottom_satisfiability_checks: usize,
+    /// Whether that sweep hit its count/time budget before covering every
+    /// named class — classes beyond the budget keep an unflagged row (an
+    /// *incomplete* answer, never a wrong one).
+    pub bottom_sweep_truncated: bool,
+}
+
+/// Stable, identifier-only rendering of a class expression for every
+/// user-visible taxonomy serialization (F-33).
+///
+/// Named classes render as their IRI — the only form the `classification -o`
+/// wire contract allows.  Any other expression renders as its canonical
+/// `Display` form (built exclusively from the IRIs / literals it contains,
+/// e.g. `¬http://example.org/Bad`) wrapped in `<…>` so a reader can never
+/// mistake it for an IRI and `normalize.py` keeps dropping it exactly like
+/// before.
+///
+/// Rust `Debug` struct renderings (the `iri:`-of-a-`Class`-of-an-`IRI` shape)
+/// must never reach a file: the contract of these files is *identifiers only*,
+/// never internal structure (User-Facing Message Hygiene).
+fn stable_class_ref(class: &ClassExpression) -> String {
+    match class {
+        ClassExpression::Class(c) => c.iri.to_string(),
+        other => format!("<{other}>"),
+    }
 }
 
 impl ClassificationResult {
@@ -142,22 +169,37 @@ impl ClassificationResult {
     pub fn save_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
         let mut file = File::create(path)?;
 
-        // Convert to a more serializable format
-        let mut hierarchy_map = std::collections::HashMap::new();
+        // Convert to a more serializable format.  `BTreeMap`/sorted vectors:
+        // the file must be byte-stable across runs (same ontology ⇒ same bytes),
+        // which a `HashMap` iteration order cannot guarantee.
+        let mut hierarchy_map = std::collections::BTreeMap::new();
 
         for (class, superclasses) in &self.hierarchy {
-            let class_name = match class {
-                ClassExpression::Class(c) => c.iri.to_string(),
-                _ => format!("{class:?}"),
-            };
+            // Identifier-only keys: a non-named key can never satisfy the
+            // IRI-keyed contract, so it is rendered as its stable `<…>` form
+            // (never `Debug`).
+            let class_name = stable_class_ref(class);
 
-            let superclass_names: Vec<String> = superclasses
-                .iter()
-                .map(|sc| match sc {
-                    ClassExpression::Class(c) => c.iri.to_string(),
-                    _ => format!("{sc:?}"),
-                })
-                .collect();
+            // Canonical taxonomy of a **bottom** class (HermiT / Konclude
+            // parity): a class equivalent to `owl:Nothing` is published with
+            // exactly that marker (plus the universal `owl:Thing`) instead of
+            // the infinitely many super-classes it inherits *through* bottom
+            // (`Good ⊑ Nothing ⊑ Bad`).  The in-memory closure stays complete —
+            // `is_subsumed` / `get_subclasses` keep answering from the full
+            // relation; only the published file is canonicalised, which is what
+            // the reference reasoners' `-c -P` / `classification -o` output
+            // does too.
+            let mut superclass_names: Vec<String> = if self.unsat.contains(class) {
+                superclasses
+                    .iter()
+                    .filter(|sc| matches!(sc, ClassExpression::Class(c) if c.is_thing() || c.is_nothing()))
+                    .map(stable_class_ref)
+                    .collect()
+            } else {
+                superclasses.iter().map(stable_class_ref).collect()
+            };
+            superclass_names.sort();
+            superclass_names.dedup();
 
             hierarchy_map.insert(class_name, superclass_names);
         }
@@ -484,14 +526,18 @@ impl ClassificationResult {
     }
 
     /// Extract IRI string from class expression
+    ///
+    /// Identifier-only: a non-named expression renders as its stable `<…>`
+    /// `Display` form (IRIs only), never as Rust `Debug` output.
     fn extract_class_iri(&self, class: &ClassExpression) -> String {
-        match class {
-            ClassExpression::Class(c) => c.iri.to_string(),
-            _ => format!("{class:?}"),
-        }
+        stable_class_ref(class)
     }
 
     /// Extract readable class name from class expression
+    ///
+    /// Named classes yield their local name; every other expression yields
+    /// the same stable `<…>` form as [`Self::extract_class_iri`] (never
+    /// `Debug`).
     fn extract_class_name(&self, class: &ClassExpression) -> String {
         match class {
             ClassExpression::Class(c) => {
@@ -504,7 +550,7 @@ impl ClassificationResult {
                     iri_str
                 }
             }
-            _ => format!("{class:?}"),
+            other => format!("<{other}>"),
         }
     }
 }
@@ -553,21 +599,39 @@ impl PropertyClassificationResult {
 
         if let Some(ref obj_hierarchy) = self.object_property_hierarchy {
             writeln!(file, "Object Property Hierarchy:")?;
-            for (property, superproperties) in obj_hierarchy {
-                writeln!(file, "{property:?}:")?;
-                for superprop in superproperties {
-                    writeln!(file, "  ⊑ {superprop:?}")?;
-                }
+            let mut rows: Vec<String> = obj_hierarchy
+                .iter()
+                .map(|(property, superproperties)| {
+                    let mut sups: Vec<String> = superproperties
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect();
+                    sups.sort();
+                    format!("{property}:\n  ⊑ {}", sups.join("\n  ⊑ "))
+                })
+                .collect();
+            rows.sort();
+            for row in rows {
+                writeln!(file, "{row}")?;
             }
         }
 
         if let Some(ref data_hierarchy) = self.data_property_hierarchy {
             writeln!(file, "Data Property Hierarchy:")?;
-            for (property, superproperties) in data_hierarchy {
-                writeln!(file, "{property:?}:")?;
-                for superprop in superproperties {
-                    writeln!(file, "  ⊑ {superprop:?}")?;
-                }
+            let mut rows: Vec<String> = data_hierarchy
+                .iter()
+                .map(|(property, superproperties)| {
+                    let mut sups: Vec<String> = superproperties
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect();
+                    sups.sort();
+                    format!("{property}:\n  ⊑ {}", sups.join("\n  ⊑ "))
+                })
+                .collect();
+            rows.sort();
+            for row in rows {
+                writeln!(file, "{row}")?;
             }
         }
 
@@ -597,11 +661,27 @@ impl RealisationResult {
 
         writeln!(file, "# Individual Types")?;
 
-        for (individual, types) in &self.types {
-            writeln!(file, "{individual:?}:")?;
-            for class in types {
-                writeln!(file, "  - {class:?}")?;
-            }
+        // Identifier-only, byte-stable output: sorted by the individual's
+        // Display form, and class expressions through `stable_class_ref`
+        // (IRIs only — never Rust `Debug` struct renderings).
+        let mut rows: Vec<String> = self
+            .types
+            .iter()
+            .map(|(individual, types)| {
+                let mut rendered: Vec<String> = types.iter().map(stable_class_ref).collect();
+                rendered.sort();
+                rendered.dedup();
+                let mut block = format!("{individual}:");
+                for class in rendered {
+                    block.push_str("\n  - ");
+                    block.push_str(&class);
+                }
+                block
+            })
+            .collect();
+        rows.sort();
+        for row in rows {
+            writeln!(file, "{row}")?;
         }
 
         Ok(())

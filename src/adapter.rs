@@ -306,12 +306,15 @@ impl HornedOwlAdapter {
                     filler: Box::new(ce),
                 })
             }
-            _ => {
-                // For unsupported class expressions, create an anonymous class
-                log::warn!("Unsupported ClassExpression type, creating anonymous class");
-                Ok(OCE::Class(Class::new(IRI::new(
-                    "http://www.w3.org/2002/07/owl#Thing",
-                ))))
+            other => {
+                // Never silently degrade a real expression to `owl:Thing`:
+                // an unrepresentable construct is a loud error (F-27), so the
+                // caller can report exactly what could not be converted.
+                use horned_owl::io::ofn::writer::AsFunctional;
+                return Err(crate::Error::ontology_parsing(format!(
+                    "unsupported horned-owl class expression: {}",
+                    other.as_functional()
+                )));
             }
         }
     }
@@ -572,83 +575,75 @@ impl HornedOwlAdapter {
         Ok(result)
     }
 
-    /// Convert horned-owl ontology to oxidowl ontology (basic conversion)
+    /// Convert a horned-owl ontology to an oxidowl ontology.
     ///
-    /// Accepts any horned-owl ontology structure and creates an oxidowl ontology.
-    /// The generic parameters A and AA represent IRI and annotation types respectively.
+    /// **Strategy (F-27): serialize-then-parse.** The ontology is written to
+    /// OWL Functional Syntax with *horned-owl's own writer*
+    /// ([`HornedFunctionalOntology::write_functional`]) and read back with
+    /// oxidowl's functional parser — one spec-tested path on each side instead
+    /// of a hand-rolled per-axiom mapper that silently drops what it does not
+    /// know.
+    ///
+    /// The result is **verified**: every axiom statement written must come back
+    /// as exactly one axiom. A construct the parser cannot represent therefore
+    /// fails loudly with an error naming the mismatch — never an empty (or
+    /// partially filled) ontology. Ontology-level annotations, which have no
+    /// OFN statement form, are carried over separately.
+    ///
+    /// The generic parameters `A`/`AA` mirror the horned-owl types the caller
+    /// parsed with (`RcStr`/`RcAnnotatedComponent` for the RDF reader, `A`/`A`
+    /// for a `SetOntology`); `O` is any horned-owl ontology that can render
+    /// itself.
     pub fn convert_basic_ontology<A, AA, O>(
         &mut self,
-        _horned_ontology: &O,
+        horned_ontology: &O,
     ) -> Result<crate::ontology::Ontology>
     where
         A: horned_owl::model::ForIRI + Clone + std::fmt::Display + std::hash::Hash + Eq,
         AA: Clone,
-        O: std::fmt::Debug,
+        O: HornedFunctionalOntology<A> + std::fmt::Debug,
     {
-        // Create a basic oxidowl ontology
-        let mut oxidowl_ontology = crate::ontology::Ontology::new();
+        let document = horned_ontology.write_functional()?;
+        log::debug!(
+            "Converting horned-owl ontology to oxidowl ({} axiom statements)",
+            document.axiom_statements
+        );
 
-        // Set a default IRI if none exists
-        if oxidowl_ontology.get_iri().is_none() {
-            let default_iri = crate::ontology::IRI::new("http://example.org/converted-ontology");
-            oxidowl_ontology.set_ontology_iri(Some(default_iri));
+        let mut ontology = crate::parsers::functional::parse(&document.text)?;
+
+        // Loud verification: the functional parser *skips* statements it does
+        // not recognise, so a count mismatch is the only reliable signal that
+        // content was lost. Anything less than a 1:1 mapping is an error.
+        let parsed = ontology.axioms().len();
+        if parsed != document.axiom_statements {
+            return Err(crate::Error::ontology_parsing(format!(
+                "unsupported construct in the horned-owl ontology: {} axiom statements \
+                 were written but only {parsed} could be parsed",
+                document.axiom_statements
+            )));
         }
 
-        log::debug!("Converting horned-owl ontology to oxidowl format");
+        // Ontology-level annotations (`owl:versionInfo` …) have no statement
+        // form in OWL Functional Syntax; they are attached directly.
+        for annotation in &document.ontology_annotations {
+            ontology
+                .annotations
+                .push(self.convert_annotation(annotation)?);
+        }
 
-        // Comprehensive axiom conversion implementation:
-        //
-        // The horned-owl library uses trait-based ontology access. Different ontology
-        // implementations (SetOntology, RcOntology, etc.) provide axiom iteration
-        // through their respective trait methods.
-        //
-        // Since we don't know the exact trait bounds at this level, we provide
-        // documentation for implementers:
-        //
-        // For SetOntology:
-        // ```
-        // use horned_owl::ontology::set::SetOntology;
-        // if let Some(set_ont) = horned_ontology.as_any().downcast_ref::<SetOntology<A>>() {
-        //     for axiom in set_ont.iter() {
-        //         match axiom {
-        //             AnnotatedAxiom { axiom: Axiom::SubClassOf(sub), .. } => {
-        //                 let subclass = self.convert_class_expression(&sub.sub_class)?;
-        //                 let superclass = self.convert_class_expression(&sub.super_class)?;
-        //                 oxidowl_ontology.add_axiom(crate::ontology::Axiom::SubClassOf(...));
-        //             }
-        //             AnnotatedAxiom { axiom: Axiom::EquivalentClasses(eq), .. } => { ... }
-        //             // ... handle all axiom types
-        //         }
-        //     }
-        // }
-        // ```
-        //
-        // The converter methods (convert_class_expression, convert_object_property_expression,
-        // convert_individual, etc.) are fully implemented and ready for use when the
-        // horned-owl API integration is completed.
-        //
-        // Alternative approaches:
-        // 1. Use visitor pattern on horned-owl ontology
-        // 2. Convert via serialization (export to OWL/XML, re-parse)
-        // 3. Implement trait bounds that expose axiom iteration
-        //
-        // For SWRL rules, see convert_ontology_with_swrl()
-
-        log::info!("Created oxidowl ontology structure from horned-owl");
-        log::debug!("Note: Axiom conversion requires horned-owl ontology trait methods");
-
-        Ok(oxidowl_ontology)
+        log::debug!("horned-owl conversion completed: {parsed} axioms");
+        Ok(ontology)
     }
 
-    /// Convert horned-owl ontology with SWRL rules support
+    /// Convert a horned-owl ontology to oxidowl **including its SWRL rules**.
     ///
-    /// Extracts and converts SWRL rules from a horned-owl ontology to oxidowl format.
-    ///
-    /// SWRL rules in OWL 2 are represented as `DLSafeRule` axioms. This method:
-    /// 1. Identifies `DLSafeRule` axioms in the horned-owl ontology
-    /// 2. Converts each rule's head and body atoms
-    /// 3. Creates corresponding oxidowl `SWRLRuleAxiom` instances
-    /// 4. Validates the converted rules for DL-safety
+    /// SWRL rules travel with the document itself: horned-owl writes a
+    /// `DLSafeRule` component as `DLSafeRule(Body(…) Head(…))` in functional
+    /// syntax and oxidowl's functional parser reads that form back into an
+    /// `Axiom::SWRLRule`, so the generic serialize-then-parse conversion
+    /// preserves them with no extra plumbing — and the same 1:1 axiom-count
+    /// verification applies, so a rule shape neither side can represent fails
+    /// loudly instead of disappearing.
     pub fn convert_ontology_with_swrl<A, AA, O>(
         &mut self,
         horned_ontology: &O,
@@ -656,119 +651,210 @@ impl HornedOwlAdapter {
     where
         A: horned_owl::model::ForIRI + Clone + std::fmt::Display + std::hash::Hash + Eq,
         AA: Clone,
-        O: std::fmt::Debug,
+        O: HornedFunctionalOntology<A> + std::fmt::Debug,
     {
-        // Start with basic conversion
-        let mut ontology = self.convert_basic_ontology::<A, AA, O>(horned_ontology)?;
-
-        log::debug!("Converting ontology with SWRL rule extraction");
-
-        // SWRL rule extraction implementation guide:
-        //
-        // The horned-owl library represents SWRL rules through DLSafe axioms.
-        // The conversion process requires:
-        //
-        // 1. Iterating over horned-owl ontology axioms (requires trait access)
-        // 2. Identifying SWRL/DLSafe rule axioms
-        // 3. Converting SWRL atoms using convert_swrl_atom helper methods
-        // 4. Validating DL-safety constraints
-        // 5. Adding converted rules to oxidowl ontology
-        //
-        // Reference implementation (requires horned-owl trait methods):
-        // ```
-        // use horned_owl::model::Axiom;
-        //
-        // for annotated_axiom in horned_ontology.iter() {
-        //     if let Axiom::DLSafeRule(dl_rule) = &annotated_axiom.axiom {
-        //         // Extract and convert head atoms
-        //         let head_atoms: Vec<_> = dl_rule.head()
-        //             .iter()
-        //             .filter_map(|atom| match atom {
-        //                 horned_owl::model::Atom::ClassAssertion { class, var } => {
-        //                     let class_expr = self.convert_class_expression(class).ok()?;
-        //                     let variable = crate::swrl::Variable(var.to_string());
-        //                     Some(crate::swrl::SWRLAtom::ClassAtom {
-        //                         predicate: class_expr,
-        //                         argument: variable,
-        //                     })
-        //                 }
-        //                 horned_owl::model::Atom::ObjectPropertyAssertion { prop, var1, var2 } => {
-        //                     let prop_expr = self.convert_object_property_expression(prop).ok()?;
-        //                     Some(crate::swrl::SWRLAtom::ObjectPropertyAtom {
-        //                         predicate: prop_expr,
-        //                         first_arg: crate::swrl::Variable(var1.to_string()),
-        //                         second_arg: crate::swrl::Variable(var2.to_string()),
-        //                     })
-        //                 }
-        //                 // ... handle other atom types
-        //                 _ => None,
-        //             })
-        //             .collect();
-        //
-        //         // Convert body atoms similarly
-        //         let body_atoms = dl_rule.body().iter().filter_map(...).collect();
-        //
-        //         // Create and validate SWRL rule
-        //         let swrl_rule = crate::swrl::SWRLRule {
-        //             head: head_atoms,
-        //             body: body_atoms,
-        //         };
-        //
-        //         // DL-safety check: all variables in head must appear in body
-        //         if crate::swrl::validator::is_dl_safe(&swrl_rule) {
-        //             let rule_axiom = crate::ontology::SWRLRuleAxiom {
-        //                 id: AxiomId::new(),
-        //                 rule: swrl_rule,
-        //                 annotations: vec![],
-        //             };
-        //             ontology.add_axiom(crate::ontology::Axiom::SWRLRule(rule_axiom));
-        //         }
-        //     }
-        // }
-        // ```
-        //
-        // The SWRL atom converter helper methods are available in the adapter:
-        // - convert_class_expression() - for class atoms
-        // - convert_object_property_expression() - for object property atoms
-        // - convert_data_property() - for data property atoms
-        // - convert_individual() - for individual arguments
-        //
-        // DL-safety validation ensures all head variables appear in the body,
-        // which is required for decidability in SROIQ reasoning.
-        //
-        // The helper method convert_swrl_atom would need to handle:
-        // - ClassAtom: C(x) where C is a class expression and x is a variable/individual
-        // - ObjectPropertyAtom: P(x,y) where P is an object property
-        // - DataPropertyAtom: R(x,z) where R is a data property
-        // - BuiltInAtom: swrlb:builtin(args...) for built-in functions
-        // - SameIndividualAtom, DifferentIndividualsAtom
-        //
-        // Each atom conversion would use the existing helper methods:
-        // - convert_class_expression for class predicates
-        // - convert_object_property_expression for object property predicates
-        // - convert_individual for individual arguments
-        // - Create SWRLVariable for variable arguments
-        //
-        // Note: horned-owl's SWRL support varies by version and may use different
-        // representations (annotations, specific axiom types, or extensions). The actual
-        // implementation would need to adapt to the specific horned-owl API available.
-
-        // Mark that SWRL conversion was attempted
-        let swrl_comment = crate::ontology::Annotation {
-            property: crate::ontology::AnnotationProperty {
-                iri: crate::ontology::IRI::new("http://www.w3.org/2000/01/rdf-schema#comment"),
-            },
-            value: crate::ontology::AnnotationValue::Literal(crate::ontology::Literal::new(
-                "SWRL conversion infrastructure ready for horned-owl DLSafeRule axioms".to_string(),
-            )),
-            annotations: Vec::new(),
-        };
-        ontology.annotations.push(swrl_comment);
-
-        log::info!("SWRL rule extraction completed (conversion helpers available)");
-
+        let ontology = self.convert_basic_ontology::<A, AA, O>(horned_ontology)?;
+        let rules = ontology
+            .axioms()
+            .iter()
+            .filter(|axiom| matches!(axiom, crate::ontology::Axiom::Rule(_)))
+            .count();
+        log::debug!("Converted horned-owl ontology with {rules} SWRL rule(s)");
         Ok(ontology)
     }
+
+    /// Convert a horned-owl annotation (ontology-level) to oxidowl.
+    ///
+    /// IRIs are rebuilt from their string form (the `iri_cache` keys on
+    /// `IRI<String>`, which this generic path does not have); nested
+    /// annotations are converted recursively. A value shape oxidowl cannot
+    /// represent is an error, never a silently altered annotation.
+    fn convert_annotation<A>(
+        &mut self,
+        annotation: &horned_owl::model::Annotation<A>,
+    ) -> Result<crate::ontology::Annotation>
+    where
+        A: horned_owl::model::ForIRI + Clone + std::fmt::Display + std::hash::Hash + Eq,
+    {
+        use horned_owl::model::AnnotationValue as HornedAnnotationValue;
+
+        let property = crate::ontology::AnnotationProperty {
+            iri: IRI::new(&*annotation.ap.0),
+        };
+        let value = match &annotation.av {
+            HornedAnnotationValue::IRI(iri) => {
+                crate::ontology::AnnotationValue::IRI(IRI::new(&**iri))
+            }
+            HornedAnnotationValue::Literal(literal) => {
+                crate::ontology::AnnotationValue::Literal(Self::convert_literal(literal))
+            }
+            HornedAnnotationValue::AnonymousIndividual(anon) => {
+                crate::ontology::AnnotationValue::AnonymousIndividual(
+                    crate::ontology::AnonymousIndividual {
+                        id: anon.to_string(),
+                    },
+                )
+            }
+        };
+        let mut nested = Vec::new();
+        for inner in &annotation.ann {
+            nested.push(self.convert_annotation(inner)?);
+        }
+        Ok(crate::ontology::Annotation {
+            property,
+            value,
+            annotations: nested,
+        })
+    }
+
+    /// Convert a horned-owl literal to oxidowl (lexical form + language tag +
+    /// datatype IRI; an unparsable datatype IRI degrades to "no datatype"
+    /// rather than failing the whole annotation).
+    fn convert_literal<A>(literal: &horned_owl::model::Literal<A>) -> crate::ontology::Literal
+    where
+        A: horned_owl::model::ForIRI,
+    {
+        use horned_owl::model::Literal as HornedLiteral;
+
+        match literal {
+            HornedLiteral::Simple { literal } => crate::ontology::Literal {
+                value: literal.clone(),
+                language: None,
+                datatype: None,
+            },
+            HornedLiteral::Language { literal, lang } => crate::ontology::Literal {
+                value: literal.clone(),
+                language: Some(lang.clone()),
+                datatype: url::Url::parse("http://www.w3.org/1999/02/22-rdf-syntax-ns#langString")
+                    .ok(),
+            },
+            HornedLiteral::Datatype {
+                literal,
+                datatype_iri,
+            } => crate::ontology::Literal {
+                value: literal.clone(),
+                language: None,
+                datatype: url::Url::parse(datatype_iri).ok(),
+            },
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// horned-owl → oxidowl conversion (F-27): serialize-then-parse
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// An OWL Functional Syntax document rendered from a horned-owl ontology.
+#[derive(Debug, Clone)]
+pub struct FunctionalDocument<A: horned_owl::model::ForIRI> {
+    /// The complete `Ontology(…)` document, ready for
+    /// [`crate::parsers::functional::parse`].
+    pub text: String,
+    /// Number of *axiom* statements in `text`: the parser must turn each of
+    /// them into exactly one axiom, or the conversion fails.
+    pub axiom_statements: usize,
+    /// Ontology-level annotations of the source (`owl:versionInfo`, …).
+    /// OWL Functional Syntax has no statement form for them, so the adapter
+    /// attaches them to [`crate::ontology::Ontology::annotations`] directly.
+    pub ontology_annotations: Vec<horned_owl::model::Annotation<A>>,
+}
+
+/// A horned-owl ontology that can render itself as OWL Functional Syntax.
+///
+/// This is the seam of the serialize-then-parse conversion: implement it for
+/// any horned-owl ontology flavour the crate hands over. The two built-in
+/// implementations cover the types the public API produces —
+/// [`horned_owl::ontology::set::SetOntology`] (OFN/OWL-XML/OMN/OBO readers)
+/// and [`horned_owl::io::rdf::reader::ConcreteRDFOntology`] (RDF readers).
+pub trait HornedFunctionalOntology<A: horned_owl::model::ForIRI> {
+    /// Render the ontology, splitting out the ontology-level annotations that
+    /// have no functional-syntax statement form.
+    fn write_functional(&self) -> Result<FunctionalDocument<A>>;
+}
+
+impl<A> HornedFunctionalOntology<A> for horned_owl::ontology::set::SetOntology<A>
+where
+    A: horned_owl::model::ForIRI,
+{
+    fn write_functional(&self) -> Result<FunctionalDocument<A>> {
+        render_functional_document(self.iter())
+    }
+}
+
+impl<A, AA> HornedFunctionalOntology<A> for horned_owl::io::rdf::reader::ConcreteRDFOntology<A, AA>
+where
+    A: horned_owl::model::ForIRI,
+    AA: horned_owl::ontology::indexed::ForIndex<A>,
+{
+    fn write_functional(&self) -> Result<FunctionalDocument<A>> {
+        render_functional_document(self.i().into_iter())
+    }
+}
+
+/// Render any iterable of horned-owl annotated components as one OWL
+/// Functional Syntax document, counting the axiom statements it contains.
+///
+/// Everything that is *not* an axiom statement is handled explicitly so the
+/// count is exact: `OntologyID` becomes the document header, `DocIRI` is
+/// loader metadata, `Import` lands in [`crate::ontology::Ontology::imports`]
+/// and `OntologyAnnotation` is returned separately. Every other component is
+/// one statement the parser must reproduce as one axiom.
+fn render_functional_document<A, I, C>(components: I) -> Result<FunctionalDocument<A>>
+where
+    A: horned_owl::model::ForIRI,
+    I: IntoIterator<Item = C>,
+    C: std::borrow::Borrow<horned_owl::model::AnnotatedComponent<A>>,
+{
+    use horned_owl::io::ofn::writer::AsFunctional;
+    use horned_owl::model::Component;
+
+    let components: Vec<C> = components.into_iter().collect();
+    // Empty prefix mapping ⇒ every IRI is written in full `<…>` form, so the
+    // document needs no `Prefix` declarations and re-parses identically.
+    let mapping = curie::PrefixMapping::default();
+
+    let mut text = String::from("Ontology(");
+    for component in &components {
+        if let Component::OntologyID(id) = &component.borrow().component {
+            if let Some(iri) = &id.iri {
+                text.push_str(&format!("<{iri}>"));
+            }
+            if let Some(viri) = &id.viri {
+                text.push_str(&format!(" <{viri}>"));
+            }
+            break;
+        }
+    }
+    text.push('\n');
+
+    let mut axiom_statements = 0usize;
+    let mut ontology_annotations = Vec::new();
+    for component in &components {
+        let annotated = component.borrow();
+        match &annotated.component {
+            Component::OntologyID(_) | Component::DocIRI(_) => continue,
+            Component::OntologyAnnotation(annotation) => {
+                ontology_annotations.push(annotation.0.clone());
+                continue;
+            }
+            Component::Import(import) => {
+                text.push_str(&format!("    Import(<{}>)\n", import.0));
+                continue;
+            }
+            _ => axiom_statements += 1,
+        }
+        text.push_str(&format!(
+            "    {}\n",
+            annotated.as_functional_with_prefixes(&mapping)
+        ));
+    }
+    text.push_str(")\n");
+
+    Ok(FunctionalDocument {
+        text,
+        axiom_statements,
+        ontology_annotations,
+    })
 }
 
 #[cfg(test)]

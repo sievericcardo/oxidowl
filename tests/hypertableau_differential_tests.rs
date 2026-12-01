@@ -776,8 +776,9 @@ fn hyper_verdict(onto: &Ontology) -> Result<Option<bool>> {
     })
 }
 
-/// The traditional engine's verdict. The factory default is hyper since
-/// 2026-11-30, so build the traditional consistency tableau directly.
+/// The traditional engine's verdict. Built directly (env-independent — the
+/// factory default is traditional since 2026-12-01, but a bare path would
+/// follow any ambient `OXIDOWL_HYPER`).
 fn traditional_verdict(onto: &Ontology) -> Result<bool> {
     let mut config = ReasonerConfig::default();
     config.reasoning.timeout = Some(Duration::from_secs(30));

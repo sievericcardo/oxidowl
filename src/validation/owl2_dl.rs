@@ -102,6 +102,8 @@ pub enum ValidationErrorType {
     NonSimplePropertyInAsymmetricProperty,
     NonSimplePropertyInDisjointProperties,
     NonSimplePropertyInObjectHasSelf,
+    /// F-09: non-simple object property used as a `HasKey` key property
+    NonSimplePropertyInHasKey,
     // ── Property Chain / Cycle ──
     UseOfPropertyInChainCausesCycle,
     LastPropertyInChainNotInImposedRange,
@@ -255,6 +257,9 @@ impl std::fmt::Display for ValidationErrorType {
             }
             ValidationErrorType::NonSimplePropertyInObjectHasSelf => {
                 write!(f, "Non-simple property in ObjectHasSelf restriction")
+            }
+            ValidationErrorType::NonSimplePropertyInHasKey => {
+                write!(f, "Non-simple property in HasKey axiom")
             }
             ValidationErrorType::UseOfPropertyInChainCausesCycle => {
                 write!(f, "Property in chain causes cycle")
@@ -550,6 +555,35 @@ impl OWL2DLValidator {
                         axiom_id: Some(inverse_functional_axiom.id.to_string()),
                         location: None,
                     });
+                }
+                // F-09: HasKey operands — the key *class expression* is walked
+                // like every other class expression (§11.2 applies to "each
+                // class expression"), and every object *key property* must be
+                // simple (data properties are always simple).
+                Axiom::HasKey(key_axiom) => {
+                    errors.extend(self.validate_class_expression_simple_roles(&key_axiom.class)?);
+                    for prop in &key_axiom.object_properties {
+                        if !self.is_simple_property_expression(prop) {
+                            errors.push(ValidationError {
+                                error_type: ValidationErrorType::NonSimplePropertyInHasKey,
+                                message: format!(
+                                    "Non-simple property {prop} used as a key property in \
+                                     HasKey axiom"
+                                ),
+                                severity: ValidationSeverity::Error,
+                                axiom_id: Some(key_axiom.id.to_string()),
+                                location: None,
+                            });
+                        }
+                    }
+                }
+                // F-09: DisjointUnion operands are class expressions and are
+                // walked exactly like the DisjointClasses operands above.
+                Axiom::DisjointUnion(union_axiom) => {
+                    errors.extend(self.validate_class_expression_simple_roles(&union_axiom.class)?);
+                    for ce in &union_axiom.disjoint_classes {
+                        errors.extend(self.validate_class_expression_simple_roles(ce)?);
+                    }
                 }
                 _ => {}
             }
@@ -2691,6 +2725,472 @@ impl OWL2DLValidator {
             _ => false, // Conservative for other expressions
         }
     }
+}
+
+/// OWL 2 §11 global **role** restrictions checked at tableau load (F-09).
+///
+/// Deliberately narrower than [`OWL2DLValidator::validate`]: only the two
+/// role-focused checks HermiT runs at reasoner construction, so that a legal
+/// OWL 2 DL ontology is never refused:
+///
+/// * **§11.2 simple-role restriction** — every class expression and the
+///   `Functional` / `InverseFunctional` / `Irreflexive` / `Asymmetric` /
+///   `DisjointObjectProperties` axioms use only *simple* object properties.
+///   Non-simplicity is computed exactly as §11.1 defines it: the *composite*
+///   expressions (`owl:topObjectProperty`, `owl:bottomObjectProperty`,
+///   transitive properties and property-chain **super**-properties, plus
+///   their inverses) propagate upward over the property hierarchy `→*`
+///   (plain sub/equivalent/inverse/symmetric edges, inverse-closed).
+///   `≥1 R.C` is accepted on a non-simple role because it is definitionally
+///   `∃R.C` — HermiT normalises it away too (probe `p12`, 2026-12-01).
+///
+/// * **§11.1/§11.2 property-hierarchy regularity** — every property chain
+///   `R1∘…∘Rn ⊑ S` (n ≥ 2) must admit the strict partial order `<` of §11.2.
+///   Each chain contributes the forced `<` pairs of the spec's five position
+///   cases; their union is inverse- and transitively closed and must be
+///   irreflexive and free of pairs `A < B` with `B →* A`. HermiT rejects the
+///   cyclic fixture with "The given property hierarchy is not regular"
+///   (probe `p3`) and accepts the regular one (probe `p4`).
+///
+/// A `PropertyChain` in *property position* (e.g. inside `≥n`) is a
+/// structural misuse the engines already decline loudly ("outside OWL 2
+/// DL", pinned by `card_chain_role_declines_outside_owl2_dl`); it is skipped
+/// here so that decline contract stays reachable.
+///
+/// Returns the violations; an empty vector means reasoning may proceed.
+#[must_use]
+pub fn validate_global_role_restrictions(ontology: &Ontology) -> Vec<ValidationError> {
+    const TOP: &str = "http://www.w3.org/2002/07/owl#topObjectProperty";
+    const BOTTOM: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
+
+    /// §11.2 class-expression walk: flag cardinality / `HasSelf` uses of a
+    /// non-simple property. `≥1` is skipped (≡ `∃R.C`, HermiT probe `p12`);
+    /// a chain in property position is structural, not a simplicity question.
+    fn walk_class_expression(
+        expr: &ClassExpression,
+        is_non_simple: &dyn Fn(&ObjectPropertyExpression) -> bool,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        let flag = |property: &ObjectPropertyExpression,
+                    errors: &mut Vec<ValidationError>,
+                    error_type: ValidationErrorType,
+                    what: &str| {
+            if matches!(property, ObjectPropertyExpression::PropertyChain(_)) {
+                return;
+            }
+            if is_non_simple(property) {
+                errors.push(ValidationError {
+                    error_type,
+                    message: format!("Non-simple property {property} used in {what} (OWL 2 §11.2)"),
+                    severity: ValidationSeverity::Error,
+                    axiom_id: None,
+                    location: Some(property.to_string()),
+                });
+            }
+        };
+        match expr {
+            ClassExpression::ObjectMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                if *cardinality >= 2 {
+                    flag(
+                        property,
+                        errors,
+                        ValidationErrorType::NonSimplePropertyInCardinalityRestriction,
+                        "cardinality restriction",
+                    );
+                }
+                walk_class_expression(filler, is_non_simple, errors);
+            }
+            ClassExpression::ObjectMaxCardinality {
+                property, filler, ..
+            }
+            | ClassExpression::ObjectExactCardinality {
+                property, filler, ..
+            } => {
+                flag(
+                    property,
+                    errors,
+                    ValidationErrorType::NonSimplePropertyInCardinalityRestriction,
+                    "cardinality restriction",
+                );
+                walk_class_expression(filler, is_non_simple, errors);
+            }
+            ClassExpression::ObjectHasSelf { property } => {
+                flag(
+                    property,
+                    errors,
+                    ValidationErrorType::NonSimplePropertyInObjectHasSelf,
+                    "ObjectHasSelf restriction",
+                );
+            }
+            ClassExpression::ObjectIntersectionOf(exprs)
+            | ClassExpression::ObjectUnionOf(exprs) => {
+                for e in exprs {
+                    walk_class_expression(e, is_non_simple, errors);
+                }
+            }
+            ClassExpression::ObjectComplementOf(inner) => {
+                walk_class_expression(inner, is_non_simple, errors);
+            }
+            ClassExpression::ObjectSomeValuesFrom { filler, .. }
+            | ClassExpression::ObjectAllValuesFrom { filler, .. } => {
+                walk_class_expression(filler, is_non_simple, errors);
+            }
+            _ => {}
+        }
+    }
+
+    let is_chain =
+        |e: &ObjectPropertyExpression| matches!(e, ObjectPropertyExpression::PropertyChain(_));
+
+    // ── Pass 1: composite sources, → hierarchy edges, chains ────────────────
+    let mut composite: HashSet<ObjectPropertyExpression> = HashSet::new();
+    let mut edges: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> = Vec::new();
+    let mut chains: Vec<(Vec<ObjectPropertyExpression>, ObjectPropertyExpression)> = Vec::new();
+
+    let push_edge =
+        |edges: &mut Vec<_>, a: &ObjectPropertyExpression, b: &ObjectPropertyExpression| {
+            if !is_chain(a) && !is_chain(b) {
+                edges.push((a.clone(), b.clone()));
+            }
+        };
+
+    for axiom in ontology.axioms() {
+        match axiom {
+            Axiom::TransitiveObjectProperty(a) if !is_chain(&a.property) => {
+                // Transitive(X) makes X (and INV(X), §11.1) composite.
+                composite.insert(a.property.clone());
+                composite.insert(a.property.get_inverse());
+            }
+            Axiom::SubObjectPropertyOf(a) => {
+                if let ObjectPropertyExpression::PropertyChain(body) = &a.sub_property {
+                    chains.push((body.clone(), a.super_property.clone()));
+                    // The chain *super*-property is composite (§11.1); body
+                    // members are not (the spec's hasFather example).
+                    if !is_chain(&a.super_property) {
+                        composite.insert(a.super_property.clone());
+                        composite.insert(a.super_property.get_inverse());
+                    }
+                } else {
+                    push_edge(&mut edges, &a.sub_property, &a.super_property);
+                }
+            }
+            Axiom::EquivalentObjectProperties(a) => {
+                for i in 0..a.properties.len() {
+                    for j in (i + 1)..a.properties.len() {
+                        push_edge(&mut edges, &a.properties[i], &a.properties[j]);
+                        push_edge(&mut edges, &a.properties[j], &a.properties[i]);
+                    }
+                }
+            }
+            Axiom::InverseObjectProperties(a) => {
+                // InverseObjectProperties(p, q) ⇒ p ≡ INV(q) in both directions.
+                let inv_q = a.property2.get_inverse();
+                push_edge(&mut edges, &a.property1, &inv_q);
+                push_edge(&mut edges, &inv_q, &a.property1);
+            }
+            Axiom::SymmetricObjectProperty(a) => {
+                push_edge(&mut edges, &a.property, &a.property.get_inverse());
+            }
+            _ => {}
+        }
+    }
+    // owl:top/bottomObjectProperty are composite by definition (§11.1).
+    for iri in [TOP, BOTTOM] {
+        composite.insert(ObjectPropertyExpression::ObjectProperty(
+            crate::ontology::ObjectProperty {
+                iri: crate::ontology::IRI::new(iri),
+            },
+        ));
+    }
+
+    // ── →* : reflexive-transitive closure of the inverse-closed edges ───────
+    let mut nodes: HashSet<ObjectPropertyExpression> = composite.clone();
+    for (a, b) in &edges {
+        nodes.insert(a.clone());
+        nodes.insert(b.clone());
+        nodes.insert(a.get_inverse());
+        nodes.insert(b.get_inverse());
+    }
+    for (body, super_expr) in &chains {
+        for e in body {
+            if !is_chain(e) {
+                nodes.insert(e.clone());
+            }
+        }
+        if !is_chain(super_expr) {
+            nodes.insert(super_expr.clone());
+        }
+    }
+
+    let mut reach: HashSet<(ObjectPropertyExpression, ObjectPropertyExpression)> =
+        nodes.iter().map(|n| (n.clone(), n.clone())).collect();
+    let mut seed: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> = edges.clone();
+    for (a, b) in &edges {
+        // §11.1: if OPE1 → OPE2 then INV(OPE1) → INV(OPE2).
+        seed.push((a.get_inverse(), b.get_inverse()));
+    }
+    for pair in seed {
+        reach.insert(pair);
+    }
+    loop {
+        let mut added = false;
+        let current: Vec<_> = reach.iter().cloned().collect();
+        for (a, b) in &current {
+            for (c, d) in &current {
+                if b == c && !reach.contains(&(a.clone(), d.clone())) {
+                    reach.insert((a.clone(), d.clone()));
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let is_non_simple = |expr: &ObjectPropertyExpression| -> bool {
+        if let ObjectPropertyExpression::ObjectProperty(p) = expr {
+            let s = p.iri.as_str();
+            if s == TOP || s == BOTTOM {
+                return true;
+            }
+        }
+        composite
+            .iter()
+            .any(|c| reach.contains(&(c.clone(), expr.clone())))
+    };
+
+    // ── Pass 2: §11.2 restricted contexts ───────────────────────────────────
+    let mut errors: Vec<ValidationError> = Vec::new();
+
+    let flag_axiom_property = |property: &ObjectPropertyExpression,
+                               axiom_id: Option<String>,
+                               error_type: ValidationErrorType,
+                               what: &str,
+                               errors: &mut Vec<ValidationError>| {
+        if is_chain(property) || !is_non_simple(property) {
+            return;
+        }
+        errors.push(ValidationError {
+            error_type,
+            message: format!("Non-simple property {property} used in {what} (OWL 2 §11.2)"),
+            severity: ValidationSeverity::Error,
+            axiom_id,
+            location: Some(property.to_string()),
+        });
+    };
+
+    for axiom in ontology.axioms() {
+        match axiom {
+            Axiom::FunctionalObjectProperty(a) => flag_axiom_property(
+                &a.property,
+                Some(a.id.to_string()),
+                ValidationErrorType::NonSimplePropertyInFunctionalProperty,
+                "FunctionalObjectProperty axiom",
+                &mut errors,
+            ),
+            Axiom::InverseFunctionalObjectProperty(a) => flag_axiom_property(
+                &a.property,
+                Some(a.id.to_string()),
+                ValidationErrorType::NonSimplePropertyInInverseFunctionalProperty,
+                "InverseFunctionalObjectProperty axiom",
+                &mut errors,
+            ),
+            Axiom::IrreflexiveObjectProperty(a) => flag_axiom_property(
+                &a.property,
+                Some(a.id.to_string()),
+                ValidationErrorType::NonSimplePropertyInIrreflexiveProperty,
+                "IrreflexiveObjectProperty axiom",
+                &mut errors,
+            ),
+            Axiom::AsymmetricObjectProperty(a) => flag_axiom_property(
+                &a.property,
+                Some(a.id.to_string()),
+                ValidationErrorType::NonSimplePropertyInAsymmetricProperty,
+                "AsymmetricObjectProperty axiom",
+                &mut errors,
+            ),
+            Axiom::DisjointObjectProperties(a) => {
+                for p in &a.properties {
+                    flag_axiom_property(
+                        p,
+                        Some(a.id.to_string()),
+                        ValidationErrorType::NonSimplePropertyInDisjointProperties,
+                        "DisjointObjectProperties axiom",
+                        &mut errors,
+                    );
+                }
+            }
+            Axiom::SubClassOf(a) => {
+                walk_class_expression(&a.subclass, &is_non_simple, &mut errors);
+                walk_class_expression(&a.superclass, &is_non_simple, &mut errors);
+            }
+            Axiom::EquivalentClasses(a) => {
+                for ce in &a.classes {
+                    walk_class_expression(ce, &is_non_simple, &mut errors);
+                }
+            }
+            Axiom::DisjointClasses(a) => {
+                for ce in &a.classes {
+                    walk_class_expression(ce, &is_non_simple, &mut errors);
+                }
+            }
+            Axiom::DisjointUnion(a) => {
+                walk_class_expression(&a.class, &is_non_simple, &mut errors);
+                for ce in &a.disjoint_classes {
+                    walk_class_expression(ce, &is_non_simple, &mut errors);
+                }
+            }
+            Axiom::ClassAssertion(a) => {
+                walk_class_expression(&a.class, &is_non_simple, &mut errors);
+            }
+            // The key *class expression* is a class expression like any other
+            // (§11.2 walks every class expression). The key *properties* are
+            // checked by the profile validator only: §11.2's list does not
+            // include HasKey and HermiT accepts non-simple key properties
+            // (probe `p9`, 2026-12-01).
+            Axiom::HasKey(a) => {
+                walk_class_expression(&a.class, &is_non_simple, &mut errors);
+            }
+            Axiom::ObjectPropertyDomain(a) => {
+                walk_class_expression(&a.domain, &is_non_simple, &mut errors);
+            }
+            Axiom::ObjectPropertyRange(a) => {
+                walk_class_expression(&a.range, &is_non_simple, &mut errors);
+            }
+            Axiom::DataPropertyDomain(a) => {
+                walk_class_expression(&a.domain, &is_non_simple, &mut errors);
+            }
+            _ => {}
+        }
+    }
+
+    // ── Pass 3: §11.1/§11.2 property-hierarchy regularity ───────────────────
+    // Forced `A < B` pairs from every chain (spec's five position cases).
+    let mut required: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> = Vec::new();
+    for (body, super_expr) in &chains {
+        if body.len() < 2 || is_chain(super_expr) || body.iter().any(|e| is_chain(e)) {
+            continue;
+        }
+        if let ObjectPropertyExpression::ObjectProperty(p) = super_expr
+            && p.iri.as_str() == TOP
+        {
+            continue; // §11.2 case 1: OPE = owl:topObjectProperty.
+        }
+        let positions: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| *e == super_expr)
+            .map(|(i, _)| i)
+            .collect();
+        let case_pairs: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> =
+            if positions.is_empty() {
+                // Case 3: OPEi < OPE for every 1 ≤ i ≤ n.
+                body.iter()
+                    .map(|r| (r.clone(), super_expr.clone()))
+                    .collect()
+            } else if positions.len() == 1 && positions[0] == 0 {
+                // Case 4: OPE1 = OPE and OPEi < OPE for 2 ≤ i ≤ n.
+                body[1..]
+                    .iter()
+                    .map(|r| (r.clone(), super_expr.clone()))
+                    .collect()
+            } else if positions.len() == 1 && positions[0] + 1 == body.len() {
+                // Case 5: OPEn = OPE and OPEi < OPE for 1 ≤ i ≤ n-1.
+                body[..body.len() - 1]
+                    .iter()
+                    .map(|r| (r.clone(), super_expr.clone()))
+                    .collect()
+            } else if body.len() == 2 && positions.len() == 2 {
+                // Case 2: n = 2 and OPE1 = OPE2 = OPE — no constraints.
+                Vec::new()
+            } else {
+                // The super-property sits inside its own body somewhere the
+                // three disjunctive cases cannot place it: no strict partial
+                // order < can satisfy §11.2 for this chain.
+                errors.push(ValidationError {
+                    error_type: ValidationErrorType::UseOfPropertyInChainCausesCycle,
+                    message: format!(
+                        "Irregular property chain ⊑ {super_expr}: the super-property also \
+                         occurs inside its own body at position(s) {positions:?} of {body:?}, \
+                         so no strict partial order < of OWL 2 §11.1 can satisfy the chain \
+                         regularity conditions"
+                    ),
+                    severity: ValidationSeverity::Error,
+                    axiom_id: None,
+                    location: Some(super_expr.to_string()),
+                });
+                continue;
+            };
+        // §11.1 condition 1: OP1 < OP2 iff INV(OP1) < OP2 — close on the left.
+        for (a, b) in &case_pairs {
+            required.push((a.clone(), b.clone()));
+            required.push((a.get_inverse(), b.clone()));
+        }
+    }
+
+    // Transitive closure of the forced pairs (any strict partial order
+    // extending them must contain this closure).
+    let mut closure: HashSet<(ObjectPropertyExpression, ObjectPropertyExpression)> =
+        required.iter().cloned().collect();
+    loop {
+        let mut added = false;
+        let current: Vec<_> = closure.iter().cloned().collect();
+        for (a, b) in &current {
+            for (c, d) in &current {
+                if b == c && !closure.contains(&(a.clone(), d.clone())) {
+                    closure.insert((a.clone(), d.clone()));
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Irreflexivity: a forced cycle A < … < A rules out every strict order.
+    let mut reported: HashSet<(ObjectPropertyExpression, ObjectPropertyExpression)> =
+        HashSet::new();
+    for (a, b) in &closure {
+        if a == b && reported.insert((a.clone(), b.clone())) {
+            errors.push(ValidationError {
+                error_type: ValidationErrorType::UseOfPropertyInChainCausesCycle,
+                message: format!(
+                    "Irregular property hierarchy: chain regularity forces {a} < {a} (a cycle \
+                     in the OWL 2 §11.1 strict partial order <)"
+                ),
+                severity: ValidationSeverity::Error,
+                axiom_id: None,
+                location: Some(a.to_string()),
+            });
+        }
+    }
+    // §11.1 condition 2: if A < B holds then B →* A must not hold.
+    for (a, b) in &closure {
+        if a != b
+            && reach.contains(&(b.clone(), a.clone()))
+            && reported.insert((a.clone(), b.clone()))
+        {
+            errors.push(ValidationError {
+                error_type: ValidationErrorType::UseOfPropertyInChainCausesCycle,
+                message: format!(
+                    "Irregular property hierarchy: chain regularity requires {a} < {b}, but \
+                     {b} is a (transitive) sub-property of {a} ({b} →* {a}); OWL 2 §11.1 \
+                     forbids A < B when B →* A"
+                ),
+                severity: ValidationSeverity::Error,
+                axiom_id: None,
+                location: Some(format!("{a} < {b}")),
+            });
+        }
+    }
+
+    errors
 }
 
 #[cfg(test)]

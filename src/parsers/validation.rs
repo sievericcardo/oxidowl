@@ -27,10 +27,13 @@ fn strip_markup_declarations(s: &str) -> String {
             && chars[i + 1] == '!'
             && chars[i + 2] == '-'
             && chars[i + 3] == '-';
-        let is_cdata = chars[i] == '<'
-            && chars[i..].iter().take(9).collect::<String>() == "<![CDATA[";
-        let is_decl =
-            chars[i] == '<' && i + 1 < chars.len() && chars[i + 1] == '!' && !is_comment && !is_cdata;
+        let is_cdata =
+            chars[i] == '<' && chars[i..].iter().take(9).collect::<String>() == "<![CDATA[";
+        let is_decl = chars[i] == '<'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '!'
+            && !is_comment
+            && !is_cdata;
 
         if is_comment || !is_decl {
             if is_cdata {
@@ -234,6 +237,21 @@ impl SyntaxValidator {
             // Semicolon (;) means same subject, new predicate-object pair
             // Comma (,) means same subject and predicate, new object
             // Dot (.) terminates the statement completely
+
+            // Statement terminators for multi-line bracket/collection
+            // statements written at column 0: `] .`, `) .`, `] ;`, or a lone
+            // `.` line. They close a statement opened by an earlier line and
+            // must clear the pending-termination state — the continuation
+            // skip below would otherwise leave it stuck and reject the whole
+            // (legal) document with "File ends with unterminated statement".
+            if trimmed == "."
+                || ((trimmed.starts_with(']') || trimmed.starts_with(')'))
+                    && (trimmed.ends_with('.') || trimmed.ends_with(';') || trimmed.ends_with(',')))
+            {
+                expecting_end = false;
+                previous_was_object = !trimmed.ends_with('.');
+                continue;
+            }
 
             // Skip validation for lines that are clearly continuations:
             // - Indented lines (spaces or tabs at start)

@@ -1507,6 +1507,27 @@ impl Tableau {
     pub fn load_ontology(&mut self, ontology: &Ontology) -> Result<()> {
         use crate::dl_clauses::DLClauseGenerator;
 
+        // F-09 — OWL 2 §11 global restrictions: refuse to reason over an
+        // ontology that has no OWL 2 DL interpretation. HermiT raises
+        // `UnsupportedOntologyException` for the same inputs; both OxidOWL
+        // engines and every entry point (consistency, classification probes,
+        // instance/subsumption/entailment witnesses) share this single choke
+        // point, so an illegal RBox can never be silently reasoned over.
+        let violations = crate::validation::owl2_dl::validate_global_role_restrictions(ontology);
+        if !violations.is_empty() {
+            let detail = violations
+                .iter()
+                .map(|v| v.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ontology is not in OWL 2 DL: {} global restriction violation(s): {detail}",
+                    violations.len()
+                ),
+            });
+        }
+
         // Phase C: the RBox cache is derived from `self.ontology`'s axioms —
         // drop it before (re)loading so a caller that reloads axioms into an
         // existing tableau can never observe a stale role-axiom extraction.
@@ -1558,6 +1579,25 @@ impl Tableau {
                             }
                             self.register_subclass_rule(ci, cj);
                         }
+                    }
+                }
+                crate::ontology::Axiom::DisjointUnion(du) => {
+                    // F-06 — DisjointUnion coverage: `C ≡ C1 ⊔ … ⊔ Cn` is an
+                    // *equivalence*, not only pairwise disjointness. The
+                    // backwards half `Ci ⊑ C` and the coverage half
+                    // `C ⊑ C1 ⊔ … ⊔ Cn` are both forward rules here; the
+                    // union consequent is applied by the OR rule, which turns
+                    // it into a disjunctive choice point with backtracking on
+                    // the existing trail (exactly like `A ⊑ B ⊔ C`). Pairwise
+                    // disjointness keeps its own seed in `process_axiom`.
+                    self.register_subclass_rule(
+                        &du.class,
+                        &crate::ontology::ClassExpression::ObjectUnionOf(
+                            du.disjoint_classes.clone(),
+                        ),
+                    );
+                    for member in &du.disjoint_classes {
+                        self.register_subclass_rule(member, &du.class);
                     }
                 }
                 _ => {}

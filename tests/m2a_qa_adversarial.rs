@@ -65,9 +65,9 @@ fn hyper_verdict(ont: &Ontology) -> Result<Verdict> {
 
 /// The **traditional** engine explicitly.
 ///
-/// Since the 2026-11-30 default flip a bare `Reasoner` builds hyper, so this
-/// helper must use the traditional consistency builder directly; otherwise the
-/// differential assertions below would compare hyper with itself.
+/// Built through the traditional consistency builder directly so the helper
+/// never depends on the ambient `OXIDOWL_HYPER` env; otherwise the
+/// differential assertions below could compare an engine with itself.
 fn traditional_verdict(ont: &Ontology) -> Result<bool> {
     let factory = TableauFactory::new(ReasonerConfig::default())?;
     let mut tableau = factory.tableau_builder().build_for_consistency(ont)?;
@@ -4913,14 +4913,14 @@ fn f3_reasoner_owllink_surface_agrees_with_query_processor() -> Result<()> {
     Ok(())
 }
 
-// ── M3 phase 3 — hyper oracle behind classification (default-on) ───────────
+// ── M3 phase 3 — env-gated hyper oracle behind classification ──────────────
 //
 // `OXIDOWL_HYPER` is process-wide and the suite runs multi-threaded, so the
-// traditional reference runs happen in **child processes** of the same test
-// binary with `OXIDOWL_HYPER=0` (the established factory env-switch pattern).
-// Protocol: the parent classifies under the default (hyper) oracle, spawns the
-// same test with `OXIDOWL_HYPER=0` + `M3_QA_CHILD=1`, and the child prints
-// sorted `M3HIER|` / `M3EQ|` / `M3UNSAT|` collection lines plus one `M3STATS|`
+// hyper runs happen in **child processes** of the same test binary (the
+// established factory env-switch pattern). Protocol: the parent classifies
+// under the default (traditional) oracle, spawns the same test with
+// `OXIDOWL_HYPER=1` + `M3_QA_CHILD=1`, and the child prints sorted
+// `M3HIER|` / `M3EQ|` / `M3UNSAT|` collection lines plus one `M3STATS|`
 // line; the parent parses stdout and compares.
 
 const M3_QA_CHILD: &str = "OXIDOWL_M3_QA_CHILD";
@@ -4953,22 +4953,22 @@ fn m3_unsat_lines(result: &ClassificationResult) -> Vec<String> {
     lines
 }
 
-/// Spawn the same test under `OXIDOWL_HYPER=0` (traditional engine) and
+/// Spawn the same test with `OXIDOWL_HYPER` pinned to `hyper_value` and
 /// return its stdout.
-fn m3_run_traditional_child(test_name: &str) -> String {
+fn m3_run_pinned_child(test_name: &str, hyper_value: &str) -> String {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .env("OXIDOWL_HYPER", "0")
+        .env("OXIDOWL_HYPER", hyper_value)
         .env(M3_QA_CHILD, "1")
         .arg(test_name)
         .arg("--exact")
         .arg("--nocapture")
         .output()
-        .expect("spawn OXIDOWL_HYPER=0 child process");
+        .expect("spawn pinned-env child process");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
-        "hyper child {test_name} failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        "child {test_name} (OXIDOWL_HYPER={hyper_value}) failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
     stdout
 }
@@ -5082,13 +5082,13 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
     let ontology = fixture_m3_parity();
 
     if std::env::var(M3_QA_CHILD).is_ok() {
-        // ── child (OXIDOWL_HYPER=0): traditional reference ────────────────
+        // ── child (OXIDOWL_HYPER=1): hyper oracle behind phase 3 ──────────
         let factory = TableauFactory::new(ReasonerConfig::default())?;
         let runner = factory.create_for_consistency(&ontology)?;
         assert_eq!(
             runner.engine_name(),
-            "traditional",
-            "OXIDOWL_HYPER=0 must select the traditional engine"
+            "hyper",
+            "OXIDOWL_HYPER=1 must select the hyper engine"
         );
         let start = Instant::now();
         let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
@@ -5122,7 +5122,7 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
         return Ok(());
     }
 
-    // ── parent (default path): hyper oracle ───────────────────────────────
+    // ── parent (default path): traditional oracle ─────────────────────────
     assert!(
         std::env::var("OXIDOWL_HYPER").is_err(),
         "the default-branch measurement must run without OXIDOWL_HYPER"
@@ -5131,26 +5131,26 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
     let runner = factory.create_for_consistency(&ontology)?;
     assert_eq!(
         runner.engine_name(),
-        "hyper",
-        "the default path (no env) must build the hypertableau engine"
+        "traditional",
+        "the default path (no env) must still build the traditional engine"
     );
 
     let start = Instant::now();
     let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
     reasoner.load_ontology(ontology)?;
-    let hyper = reasoner.classify()?;
-    let hyper_ms = start.elapsed().as_millis();
-    let hyper_hier = m3_map_lines(&hyper.hierarchy);
-    let hyper_eq = m3_map_lines(&hyper.equivalents);
-    let hyper_unsat = m3_unsat_lines(&hyper);
+    let traditional = reasoner.classify()?;
+    let trad_ms = start.elapsed().as_millis();
+    let trad_hier = m3_map_lines(&traditional.hierarchy);
+    let trad_eq = m3_map_lines(&traditional.equivalents);
+    let trad_unsat = m3_unsat_lines(&traditional);
     assert!(
-        hyper.counters.real_tableau_checks > 0,
+        traditional.counters.real_tableau_checks > 0,
         "fixture must reach phase-3 probes (non-vacuous parity): {:?}",
-        hyper.counters
+        traditional.counters
     );
-    assert_eq!(hyper.counters.real_tableau_budget_exhausted, 0);
+    assert_eq!(traditional.counters.real_tableau_budget_exhausted, 0);
 
-    let stdout = m3_run_traditional_child("m3_phase3_hyper_classification_matches_traditional");
+    let stdout = m3_run_pinned_child("m3_phase3_hyper_classification_matches_traditional", "1");
     let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
         .iter()
         .map(|s| (*s).to_string())
@@ -5168,23 +5168,24 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
         .map(|s| (*s).to_string())
         .unwrap_or_else(|| panic!("child printed no M3STATS line:\n{stdout}"));
 
-    println!("=== M3 hierarchy (hyper, parent default) ===");
-    for line in &hyper_hier {
+    println!("=== M3 hierarchy (traditional, parent) ===");
+    for line in &trad_hier {
         println!("  {line}");
     }
-    println!("=== M3 hierarchy (traditional, OXIDOWL_HYPER=0 child) ===");
+    println!("=== M3 hierarchy (hyper, OXIDOWL_HYPER=1 child) ===");
     for line in &child_hier {
         println!("  {line}");
     }
     println!(
-        "M3STATS(hyper parent)|real_tableau_checks={}|budget_exhausted={}|ms={hyper_ms}",
-        hyper.counters.real_tableau_checks, hyper.counters.real_tableau_budget_exhausted
+        "M3STATS(traditional)|real_tableau_checks={}|budget_exhausted={}|ms={trad_ms}",
+        traditional.counters.real_tableau_checks,
+        traditional.counters.real_tableau_budget_exhausted
     );
-    println!("M3STATS(traditional child)|{child_stats}");
+    println!("M3STATS(hyper child)|{child_stats}");
 
     // Golden anchors (semantic expectations, independent of engine parity).
-    let all_trad: Vec<String> = child_hier.iter().chain(child_eq.iter()).cloned().collect();
-    let all_hyper: Vec<String> = hyper_hier.iter().chain(hyper_eq.iter()).cloned().collect();
+    let all_trad: Vec<String> = trad_hier.iter().chain(trad_eq.iter()).cloned().collect();
+    let all_child: Vec<String> = child_hier.iter().chain(child_eq.iter()).cloned().collect();
     for (sub, sup, why) in [
         (&format!("{EX}A"), &format!("{EX}B"), "told"),
         (&format!("{EX}A"), &format!("{EX}C"), "transitive"),
@@ -5196,8 +5197,8 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
             "traditional hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_trad:?}"
         );
         assert!(
-            m3_has_pair(&all_hyper, sub, sup),
-            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_hyper:?}"
+            m3_has_pair(&all_child, sub, sup),
+            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_child:?}"
         );
     }
     // The ≥2 GCI probe edges: hyper must have BOTH (hard, golden).
@@ -5210,8 +5211,8 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
         ),
     ] {
         assert!(
-            m3_has_pair(&all_hyper, sub, sup),
-            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_hyper:?}"
+            m3_has_pair(&all_child, sub, sup),
+            "hyper hierarchy must contain {sub} ⊑ {sup} ({why}); got {all_child:?}"
         );
     }
     assert!(
@@ -5229,13 +5230,13 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
     // lose an edge), and the only permitted gap is exactly that edge — any
     // other divergence fails this test.
     let pairs_trad = m3_pairs(&all_trad);
-    let pairs_hyper = m3_pairs(&all_hyper);
-    let lost_by_hyper: Vec<_> = pairs_trad.difference(&pairs_hyper).collect();
+    let pairs_child = m3_pairs(&all_child);
+    let lost_by_hyper: Vec<_> = pairs_trad.difference(&pairs_child).collect();
     assert!(
         lost_by_hyper.is_empty(),
         "hyper must never lose an edge traditional derived; lost: {lost_by_hyper:?}"
     );
-    let gained_by_hyper: Vec<_> = pairs_hyper.difference(&pairs_trad).collect();
+    let gained_by_hyper: Vec<_> = pairs_child.difference(&pairs_trad).collect();
     let known_gap: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::from([(format!("{EX}A"), format!("{EX}E"))]);
     let unexpected: Vec<_> = gained_by_hyper
@@ -5254,23 +5255,20 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
         );
     }
 
-    assert_eq!(
-        child_eq, hyper_eq,
-        "equivalent-class maps must be identical"
-    );
-    assert_eq!(child_unsat, hyper_unsat, "unsat sets must be identical");
+    assert_eq!(child_eq, trad_eq, "equivalent-class maps must be identical");
+    assert_eq!(child_unsat, trad_unsat, "unsat sets must be identical");
     assert_eq!(
         m3_stat(&child_stats, "real_tableau_checks"),
-        Some(hyper.counters.real_tableau_checks as u64),
+        Some(traditional.counters.real_tableau_checks as u64),
         "both engines must probe the same number of pairs"
     );
     let child_ms = m3_stat(&child_stats, "ms").unwrap_or(0);
     println!(
-        "[M3-PERF] traditional={child_ms}ms hyper={hyper_ms}ms ratio={:.2}x (flag >2.0x)",
-        if child_ms == 0 {
+        "[M3-PERF] traditional={trad_ms}ms hyper={child_ms}ms ratio={:.2}x (flag >2.0x)",
+        if trad_ms == 0 {
             0.0
         } else {
-            f64::from(hyper_ms as u32) / f64::from(child_ms as u32)
+            f64::from(child_ms as u32) / f64::from(trad_ms as u32)
         }
     );
     Ok(())
@@ -5281,7 +5279,7 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
     let ontology = fixture_m3_decline();
 
     if std::env::var(M3_QA_CHILD).is_ok() {
-        // ── child (OXIDOWL_HYPER=0): traditional reference ────────────────
+        // ── child (OXIDOWL_HYPER=1): hyper probes must be decided ──────────
         let start = Instant::now();
         let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
         reasoner.load_ontology(ontology)?;
@@ -5308,20 +5306,22 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
         return Ok(());
     }
 
-    // ── parent (default path): hyper hierarchy ────────────────────────────
+    // ── parent (traditional): reference hierarchy ─────────────────────────
     assert!(std::env::var("OXIDOWL_HYPER").is_err());
     let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
     reasoner.load_ontology(ontology)?;
-    let hyper = reasoner.classify()?;
-    let hyper_hier = m3_map_lines(&hyper.hierarchy);
-    let hyper_stats = reasoner.get_statistics();
+    let traditional = reasoner.classify()?;
+    let trad_hier = m3_map_lines(&traditional.hierarchy);
+    let trad_stats = reasoner.get_statistics();
     assert_eq!(
-        hyper_stats.hyper_declines, 0,
-        "the default (hyper) path must not decline this decided fixture"
+        trad_stats.hyper_declines, 0,
+        "the default path must never decline (traditional oracle)"
     );
 
-    let stdout =
-        m3_run_traditional_child("m3_phase3_declined_probe_falls_back_with_correct_hierarchy");
+    let stdout = m3_run_pinned_child(
+        "m3_phase3_declined_probe_falls_back_with_correct_hierarchy",
+        "1",
+    );
     let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
         .iter()
         .map(|s| (*s).to_string())
@@ -5331,23 +5331,23 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
         .map(|s| (*s).to_string())
         .unwrap_or_else(|| panic!("child printed no M3STATS line:\n{stdout}"));
 
-    println!("=== M3 decline fixture hierarchy (hyper, default) ===");
-    for line in &hyper_hier {
+    println!("=== M3 decline fixture hierarchy (traditional) ===");
+    for line in &trad_hier {
         println!("  {line}");
     }
     println!(
-        "M3STATS(hyper)|hyper_declines=0|real_tableau_checks={}|ms=?",
-        hyper.counters.real_tableau_checks
+        "M3STATS(traditional)|hyper_declines=0|real_tableau_checks={}|ms=?",
+        traditional.counters.real_tableau_checks
     );
-    println!("M3STATS(traditional child)|{child_stats}");
+    println!("M3STATS(hyper child)|{child_stats}");
 
     let declines = m3_stat(&child_stats, "hyper_declines").unwrap_or(0);
     assert_eq!(
         declines, 0,
-        "≤2 R.C is decided; neither engine may fall back, got: {child_stats}"
+        "≤2 R.C is decided; the hyper child must not fall back, got: {child_stats}"
     );
     assert_eq!(
-        child_hier, hyper_hier,
+        child_hier, trad_hier,
         "the hyper hierarchy must equal the traditional reference"
     );
     Ok(())
@@ -5358,11 +5358,15 @@ fn m3_diagnostic_traditional_probe_verdicts_for_parity_fixture() -> Result<()> {
     use oxidowl::cache::{CacheConfig, CacheManager};
     use oxidowl::core::reasoner::{statistics::ReasoningStatistics, tasks::ReasoningTaskService};
 
-    // The diagnostic must exercise the *traditional* oracle; the parent runs
-    // hyper by default, so re-exec the test with OXIDOWL_HYPER=0.
+    // The diagnostic must exercise the *traditional* oracle; re-exec with
+    // OXIDOWL_HYPER=0 pinned so the label stays honest whatever the ambient
+    // env is (the default is traditional since the 2026-12-01 ruling, but a
+    // pinned child also survives an OXIDOWL_HYPER=1 suite run).
     if std::env::var(M3_QA_CHILD).is_err() {
-        let stdout =
-            m3_run_traditional_child("m3_diagnostic_traditional_probe_verdicts_for_parity_fixture");
+        let stdout = m3_run_pinned_child(
+            "m3_diagnostic_traditional_probe_verdicts_for_parity_fixture",
+            "0",
+        );
         for line in m3_prefixed(&stdout, "DIAG|") {
             println!("DIAG|{line}");
         }
@@ -5402,24 +5406,27 @@ fn m3_unsatisfiable_snapshot_matches_and_query_gate_identical() -> Result<()> {
     let ontology = fixture_m3_inconsistent();
 
     if std::env::var(M3_QA_CHILD).is_ok() {
-        // ── child (OXIDOWL_HYPER=0): traditional runner ───────────────────
+        // ── child (OXIDOWL_HYPER=1): env-selected hyper runner ────────────
         let factory = TableauFactory::new(ReasonerConfig::default())?;
         let mut runner = factory.create_for_consistency(&ontology)?;
         assert_eq!(
             runner.engine_name(),
-            "traditional",
-            "OXIDOWL_HYPER=0 must select the traditional runner for consistency"
+            "hyper",
+            "OXIDOWL_HYPER=1 must select the hyper runner for consistency"
         );
         let state = runner.run()?;
-        assert_eq!(
-            state,
-            TableauState::Unsatisfiable,
-            "traditional must decide"
-        );
+        assert_eq!(state, TableauState::Unsatisfiable, "hyper must decide");
         let snapshot = runner
             .completed_snapshot()
-            .expect("traditional unsat run must publish a snapshot (§14.3)");
-        assert!(!snapshot.satisfiable, "traditional unsat snapshot flag");
+            .expect("hyper unsat run must publish a snapshot (§14.3)");
+        assert!(!snapshot.satisfiable, "hyper unsat snapshot flag");
+        assert!(
+            snapshot.edges.is_empty()
+                && snapshot.individual_nodes.is_empty()
+                && snapshot.data_edges.is_empty()
+                && snapshot.node_concepts.is_empty(),
+            "canonical unsat shape must be empty on all collections"
+        );
 
         let df = DF::new();
         let a_class = df.class_ce(format!("{EX}A"));
@@ -5435,60 +5442,55 @@ fn m3_unsatisfiable_snapshot_matches_and_query_gate_identical() -> Result<()> {
             .expect_err("get_types on an inconsistent ontology must be gated")
             .to_string();
 
-        println!("M3SNAP|engine=traditional|satisfiable=false");
+        println!("M3SNAP|engine=hyper|satisfiable=false");
         println!("M3QUERY|instances={instances_err}");
         println!("M3QUERY|types={types_err}");
         return Ok(());
     }
 
-    // ── parent (default path): hyper runner ───────────────────────────────
+    // ── parent (default path): traditional runner ─────────────────────────
     assert!(std::env::var("OXIDOWL_HYPER").is_err());
     let factory = TableauFactory::new(ReasonerConfig::default())?;
-    let mut hyper_runner = factory.create_for_consistency(&ontology)?;
+    let mut traditional_runner = factory.create_for_consistency(&ontology)?;
     assert_eq!(
-        hyper_runner.engine_name(),
-        "hyper",
-        "default path (no env) must build the hypertableau engine"
+        traditional_runner.engine_name(),
+        "traditional",
+        "default path (no env) must build the traditional engine"
     );
-    let state = hyper_runner.run()?;
+    let state = traditional_runner.run()?;
     assert_eq!(state, TableauState::Unsatisfiable);
-    let hyper_snapshot = hyper_runner
+    let trad_snapshot = traditional_runner
         .completed_snapshot()
-        .expect("hyper unsat run must publish a snapshot");
-    assert!(!hyper_snapshot.satisfiable);
-    assert!(
-        hyper_snapshot.edges.is_empty()
-            && hyper_snapshot.individual_nodes.is_empty()
-            && hyper_snapshot.data_edges.is_empty()
-            && hyper_snapshot.node_concepts.is_empty(),
-        "canonical hyper unsat shape must be empty on all collections"
-    );
+        .expect("traditional unsat run must publish a snapshot");
+    assert!(!trad_snapshot.satisfiable);
 
     // Explicit hyper constructor (no env required) — same §14.3 contract.
-    let mut explicit_hyper = factory.create_for_consistency_hyper(&ontology)?;
-    assert_eq!(explicit_hyper.engine_name(), "hyper");
-    assert_eq!(explicit_hyper.run()?, TableauState::Unsatisfiable);
-    let explicit_snapshot = explicit_hyper
+    let mut hyper_runner = factory.create_for_consistency_hyper(&ontology)?;
+    assert_eq!(hyper_runner.engine_name(), "hyper");
+    assert_eq!(hyper_runner.run()?, TableauState::Unsatisfiable);
+    let hyper_snapshot = hyper_runner
         .completed_snapshot()
         .expect("hyper unsat run must publish a snapshot (explicit constructor)");
-    assert!(!explicit_snapshot.satisfiable);
+    assert!(!hyper_snapshot.satisfiable);
 
     let df = DF::new();
     let a_class = df.class_ce(format!("{EX}A"));
     let i = df.named(format!("{EX}a"));
     let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
     reasoner.load_ontology(ontology)?;
-    let hyper_instances_err = reasoner
+    let trad_instances_err = reasoner
         .get_instances(&a_class, false)
-        .expect_err("gated on the hyper engine")
+        .expect_err("gated on the traditional engine")
         .to_string();
-    let hyper_types_err = reasoner
+    let trad_types_err = reasoner
         .get_types(&i, false)
-        .expect_err("gated on the hyper engine")
+        .expect_err("gated on the traditional engine")
         .to_string();
 
-    let stdout =
-        m3_run_traditional_child("m3_unsatisfiable_snapshot_matches_and_query_gate_identical");
+    let stdout = m3_run_pinned_child(
+        "m3_unsatisfiable_snapshot_matches_and_query_gate_identical",
+        "1",
+    );
     let child_instances = m3_prefixed(&stdout, "M3QUERY|instances=")
         .first()
         .map(|s| (*s).to_string())
@@ -5500,17 +5502,17 @@ fn m3_unsatisfiable_snapshot_matches_and_query_gate_identical() -> Result<()> {
     assert_eq!(
         m3_prefixed(&stdout, "M3SNAP|").len(),
         1,
-        "child must publish the traditional unsat snapshot marker exactly once:\n{stdout}"
+        "child must publish the hyper unsat snapshot marker exactly once:\n{stdout}"
     );
 
-    println!("M3QUERY(hyper)|instances={hyper_instances_err}");
-    println!("M3QUERY(traditional child)|instances={child_instances}");
+    println!("M3QUERY(traditional)|instances={trad_instances_err}");
+    println!("M3QUERY(hyper child)|instances={child_instances}");
     assert_eq!(
-        child_instances, hyper_instances_err,
+        child_instances, trad_instances_err,
         "the instance query must be gated identically on both engines"
     );
     assert_eq!(
-        child_types, hyper_types_err,
+        child_types, trad_types_err,
         "the types query must be gated identically on both engines"
     );
     Ok(())

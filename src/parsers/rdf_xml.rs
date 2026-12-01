@@ -161,9 +161,7 @@ impl RdfXmlParser {
         let doc: String = if content.contains("<rdf:RDF") || content.contains("<RDF") {
             content.to_string()
         } else if content.trim().starts_with('<') {
-            if !(content.contains("rdf:")
-                || content.contains("owl:")
-                || content.contains("rdfs:"))
+            if !(content.contains("rdf:") || content.contains("owl:") || content.contains("rdfs:"))
             {
                 return Err(Error::ParseError(
                     "This does not appear to be an RDF/XML document (no RDF/OWL content found)"
@@ -651,9 +649,7 @@ impl RdfXmlParser {
                     // A mid-document parse failure must be a loud error —
                     // breaking silently returned a partial/empty ontology
                     // that looked consistent (W3C baseline defect).
-                    return Err(Error::xml_parsing(format!(
-                        "RDF/XML parsing failed: {e}"
-                    )));
+                    return Err(Error::xml_parsing(format!("RDF/XML parsing failed: {e}")));
                 }
                 _ => {}
             }
@@ -1138,8 +1134,7 @@ impl OntologySerializer for RdfXmlSerializer {
         let bytes = writer
             .finish()
             .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))?;
-        String::from_utf8(bytes)
-            .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))
+        String::from_utf8(bytes).map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))
     }
 }
 
@@ -1213,12 +1208,14 @@ pub(crate) fn shared_triple_to_oxrdf(t: &crate::semantics::Triple) -> Result<oxr
 }
 
 /// Convert an oxrdf subject (IRI or blank node) into the shared RDF term.
-pub(crate) fn ox_subject_to_term(subject: &oxrdf::NamedOrBlankNode) -> Result<crate::semantics::RdfTerm> {
+pub(crate) fn ox_subject_to_term(
+    subject: &oxrdf::NamedOrBlankNode,
+) -> Result<crate::semantics::RdfTerm> {
     match subject {
         oxrdf::NamedOrBlankNode::NamedNode(node) => ox_node_to_term(node),
-        oxrdf::NamedOrBlankNode::BlankNode(bnode) => {
-            Ok(crate::semantics::RdfTerm::BlankNode(bnode.as_str().to_string()))
-        }
+        oxrdf::NamedOrBlankNode::BlankNode(bnode) => Ok(crate::semantics::RdfTerm::BlankNode(
+            bnode.as_str().to_string(),
+        )),
     }
 }
 
@@ -1235,19 +1232,17 @@ pub(crate) fn ox_term_to_term(term: &oxrdf::Term) -> Result<crate::semantics::Rd
     use oxrdf::Literal as OxLiteral;
     match term {
         oxrdf::Term::NamedNode(node) => ox_node_to_term(node),
-        oxrdf::Term::BlankNode(bnode) => {
-            Ok(crate::semantics::RdfTerm::BlankNode(bnode.as_str().to_string()))
-        }
+        oxrdf::Term::BlankNode(bnode) => Ok(crate::semantics::RdfTerm::BlankNode(
+            bnode.as_str().to_string(),
+        )),
         oxrdf::Term::Literal(lit) => {
             let language = OxLiteral::language(lit).map(str::to_owned);
             let datatype = if language.is_some() {
                 None
             } else {
-                Some(
-                    url::Url::parse(lit.datatype().as_str()).map_err(|e| {
-                        Error::ParseError(format!("RDF/XML: invalid literal datatype: {e}"))
-                    })?,
-                )
+                Some(url::Url::parse(lit.datatype().as_str()).map_err(|e| {
+                    Error::ParseError(format!("RDF/XML: invalid literal datatype: {e}"))
+                })?)
             };
             Ok(crate::semantics::RdfTerm::Literal {
                 value: lit.value().to_owned(),

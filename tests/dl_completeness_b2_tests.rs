@@ -1,0 +1,1181 @@
+//! B2 — reasoning completeness (OWL2-DL-FIX-PLAN §B2).
+//!
+//! Red-before/green-after tests for the five B2 fixes:
+//!
+//! * **F-06** `DisjointUnion` coverage: `C ≡ C1 ⊔ … ⊔ Cn` must make every
+//!   `C(x)` member of at least one disjunct (disjunctive expansion with
+//!   backtracking), not only seed pairwise disjointness.
+//! * **F-07** `DisjointClasses` / `DisjointUnion` semantic entailment arms
+//!   (n-ary pairwise disjointness + membership/coverage subsumption).
+//! * **F-08** `Declaration` / `AnnotationAssertion` / `Rule` presence answered
+//!   by `Axiom::content_key` (parser-minted ids differ across files), at both
+//!   the `check_entailment` fast path and the semantic path.
+//! * **F-09** OWL 2 §11 global restrictions enforced at tableau load:
+//!   non-simple roles in cardinality/`HasSelf`/characteristic axioms and an
+//!   irregular property-chain hierarchy make reasoning return a clear `Err`
+//!   instead of silently answering; regular chains and legal ontologies are
+//!   unaffected. The `HasKey`/`DisjointUnion` operand holes are closed in the
+//!   profile validator.
+//! * **F-10** `HasKey`: data keys compare *literal values* (not label strings)
+//!   and the key class guard is matched semantically (complex class
+//!   expressions), so object/data/complex guards all merge.
+//! * **F-11** `DatatypeDefinition`: entailment of an identical definition by
+//!   content, and an ill-typed literal of a defined datatype stays a clash.
+//!
+//! §11 expectations are grounded in HermiT 1.4.6.519 probes (2026-12-01): the
+//! irregular-chain fixture is rejected by HermiT ("property hierarchy is not
+//! regular"), the regular one accepted; `≥2`/`≤1`/`=1` cardinality and
+//! `HasSelf`/`Functional` on a transitive role are rejected, `≥1` (≡ `∃`) and
+//! cardinality on a *sub*-property of a transitive role are accepted.
+
+mod helpers;
+
+use helpers::df::DF;
+use oxidowl::{
+    OWLReasoner, OWLReasonerConfiguration, ReasonerFactory, TableauReasonerFactory,
+    cache::CacheManager,
+    config::{ReasonerConfig, ReasoningConfig},
+    core::reasoner::{
+        Reasoner, statistics::ReasoningStatistics, tableau::TableauFactory,
+        tasks::ReasoningTaskService,
+    },
+    ontology::{
+        Axiom, IRI, Ontology,
+        axioms::{AxiomTrait, Entity},
+        datatypes::DatatypeDefinitionAxiom,
+    },
+    profiles::{OWL2Profile, validator::OWL2ProfileValidator},
+};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+const EX: &str = "http://ex.org/";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────────────────────────────────────────
+
+fn timeout_config() -> ReasonerConfig {
+    ReasonerConfig {
+        reasoning: ReasoningConfig {
+            timeout: Some(Duration::from_millis(10_000)),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Core tableau-backed `Reasoner` with the ontology loaded.
+fn reasoner_for(onto: Ontology) -> oxidowl::Result<Reasoner> {
+    let mut r = Reasoner::new(timeout_config())?;
+    r.load_ontology(onto)?;
+    Ok(r)
+}
+
+/// OWLReasoner-trait reasoner for `is_entailed` / `is_same_individual`.
+fn api_reasoner(onto: Ontology) -> Box<dyn OWLReasoner> {
+    let df = DF::new();
+    let mut onto = onto;
+    df.auto_declare(&mut onto);
+    let onto_ref = df.onto_ref(onto);
+    TableauReasonerFactory
+        .create_reasoner(&onto_ref, &OWLReasonerConfiguration::default())
+        .expect("create reasoner")
+}
+
+fn onto_ref(o: Ontology) -> Arc<RwLock<Ontology>> {
+    Arc::new(RwLock::new(o))
+}
+
+/// Assert that reasoning over `onto` *refuses* with the §11 message rather
+/// than answering a boolean (F-09).
+fn assert_dl_global_restriction_error(onto: Ontology, what: &str) {
+    let mut r = Reasoner::new(timeout_config()).expect("reasoner");
+    r.load_ontology(onto).expect("install must succeed");
+    match r.is_consistent() {
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("OWL 2 DL"),
+                "{what}: the refusal must name the OWL 2 DL restriction, got: {msg}"
+            );
+        }
+        Ok(v) => panic!(
+            "{what}: an ontology violating the OWL 2 DL global restrictions must be \
+             refused with Err, not answered {v}"
+        ),
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-06 — DisjointUnion coverage (C(x) ⇒ C1(x) ⊔ … ⊔ Cn)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Coverage at subsumption level on the **traditional tableau**: with
+/// `C ≡ C1 ⊔ C2` and both members below `D`, the probe `C ⊓ ¬D` must clash
+/// (the minimal oracle probe from FIX-PLAN §0.2 — oxidowl's classification
+/// used to report `C → []`).
+///
+/// The probe is built directly through `TableauBuilder` because
+/// `Reasoner::is_subclass_of` answers named-class pairs from a *syntactic*
+/// BFS over the axiom index (it never runs a tableau), and the default
+/// (hyper) engine already discharges this shape from its multi-head coverage
+/// clause — the traditional engine is the one F-06 fixes.
+#[test]
+fn disjoint_union_coverage_subclass_probe() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let c1 = df.class_ce(format!("{EX}C1"));
+    let c2 = df.class_ce(format!("{EX}C2"));
+    let d = df.class_ce(format!("{EX}D"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![c1.clone(), c2.clone()]),
+        df.sub_class_of(c1.clone(), d.clone()),
+        df.sub_class_of(c2.clone(), d.clone()),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory
+        .tableau_builder()
+        .build_for_subsumption_typed(&ont, &c, &d)?;
+    let state = tableau.run()?;
+    assert!(
+        state == oxidowl::core::tableau::TableauState::Unsatisfiable,
+        "DisjointUnion(C,[C1,C2]) with C1⊑D, C2⊑D must make C ⊓ ¬D unsatisfiable \
+         (F-06 coverage), got {state:?}"
+    );
+    Ok(())
+}
+
+/// Coverage at instance level: `C(i)` must land the individual in some
+/// disjunct, so the shared superclass `D` is derived for `i`.
+#[test]
+fn disjoint_union_coverage_instance_entails_member_superclass() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let d = df.class_ce(format!("{EX}D"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.sub_class_of(a.clone(), d.clone()),
+        df.sub_class_of(b.clone(), d.clone()),
+        df.class_assertion(c, i.clone()),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        r.is_consistent()?,
+        "coverage over a consistent TBox is fine"
+    );
+    assert!(
+        r.is_instance_of(&i, &d)?,
+        "C(i) must reach D(i): coverage forces i into A or B, and both are ⊑ D"
+    );
+    Ok(())
+}
+
+/// Coverage makes an all-`⊥` union inconsistent: every disjunct clashes, so
+/// `C(i)` has no model.
+#[test]
+fn disjoint_union_coverage_members_unsatisfiable_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.sub_class_of(a, df.owl_nothing()),
+        df.sub_class_of(b, df.owl_nothing()),
+        df.class_assertion(c, i),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        !r.is_consistent()?,
+        "C(i) with C ≡ A⊔B and A,B ⊑ ⊥ must be inconsistent (F-06 coverage)"
+    );
+    Ok(())
+}
+
+/// Control: coverage alone must not push `C` to `⊥` — `C(i)` with an
+/// unconstrained union stays consistent (`C ⊑ ⊥` is absent).
+#[test]
+fn disjoint_union_coverage_control_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.class_assertion(c, i),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        r.is_consistent()?,
+        "DisjointUnion alone must not make C unsatisfiable (control)"
+    );
+    Ok(())
+}
+
+/// The disjunctive choice must **backtrack**: the first disjunct clashes
+/// (`A ⊑ ⊥`), so the trail retries the second and the ontology stays
+/// consistent with `i ∈ B`.
+#[test]
+fn disjoint_union_coverage_backtracks_to_second_disjunct() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.sub_class_of(a, df.owl_nothing()),
+        df.class_assertion(c, i.clone()),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        r.is_consistent()?,
+        "the coverage choice must backtrack over the clashing disjunct"
+    );
+    assert!(
+        r.is_instance_of(&i, &b)?,
+        "after backtracking i must be in the surviving disjunct B"
+    );
+    Ok(())
+}
+
+/// Traditional-engine twin of the `⊥`-members pin: without F-06 the
+/// traditional tableau never expands `C` into its members, so the `⊥`
+/// disjuncts cannot clash and the ontology wrongly stays consistent.
+#[test]
+fn disjoint_union_coverage_members_unsatisfiable_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.sub_class_of(a, df.owl_nothing()),
+        df.sub_class_of(b, df.owl_nothing()),
+        df.class_assertion(c, i),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(&ont)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Unsatisfiable,
+        "traditional engine: C(i) with C ≡ A⊔B and A,B ⊑ ⊥ must clash through \
+         the coverage choice (F-06)"
+    );
+    Ok(())
+}
+
+/// Traditional-engine backtracking pin: the first coverage disjunct (`A`)
+/// clashes with `A ⊑ ⊥`; the trail must retry `B`, so `{i} ⊓ ¬B` is
+/// unsatisfiable (i.e. `i ∈ B` is derivable).
+#[test]
+fn disjoint_union_coverage_backtracks_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]),
+        df.sub_class_of(a, df.owl_nothing()),
+        df.class_assertion(c, i.clone()),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory
+        .tableau_builder()
+        .build_for_instance_check_typed(&ont, &i, &b)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Unsatisfiable,
+        "traditional engine: the coverage choice must backtrack over the \
+         clashing disjunct so i ∈ B (F-06)"
+    );
+    Ok(())
+}
+
+/// The backwards half `Ci ⊑ C` is entailed (plan F-06 red test: the axiom is
+/// *not* present in the premise, so the semantic path must derive it).
+#[test]
+fn disjoint_union_member_subclass_entailed() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let c = df.class_ce(format!("{EX}C"));
+    let c1 = df.class_ce(format!("{EX}C1"));
+    let c2 = df.class_ce(format!("{EX}C2"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_union(c.clone(), vec![c1.clone(), c2.clone()]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    let result = reasoner
+        .is_entailed(&df.sub_class_of(c1.clone(), c.clone()))
+        .expect("is_entailed");
+    assert!(
+        result,
+        "DisjointUnion(C,[C1,C2]) must entail C1 ⊑ C (backwards coverage)"
+    );
+    Ok(())
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-07 — DisjointClasses / DisjointUnion entailment arms
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// `A ⊑ ¬B` entails `DisjointClasses(A,B)`; the n-ary form follows from the
+/// pairwise complements. None of the conclusion axioms is *present* in the
+/// premise, so only the semantic arm can answer.
+#[test]
+fn disjoint_classes_entailment_from_complements() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.complement_of(b.clone())),
+        df.sub_class_of(a.clone(), df.complement_of(c.clone())),
+        df.sub_class_of(b.clone(), df.complement_of(c.clone())),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        reasoner
+            .is_entailed(&df.disjoint_classes(vec![a.clone(), b.clone()]))
+            .expect("is_entailed"),
+        "A ⊑ ¬B must entail DisjointClasses(A,B)"
+    );
+    assert!(
+        reasoner
+            .is_entailed(&df.disjoint_classes(vec![a, b, c]))
+            .expect("is_entailed"),
+        "the pairwise complements must entail the n-ary DisjointClasses(A,B,C)"
+    );
+    Ok(())
+}
+
+/// Negative control: overlapping classes must not be reported disjoint.
+#[test]
+fn disjoint_classes_not_entailed_when_overlap_possible() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let mut ont = df.build_ontology(vec![df.sub_class_of(a.clone(), b.clone())]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        !reasoner
+            .is_entailed(&df.disjoint_classes(vec![a, b]))
+            .expect("is_entailed"),
+        "A ⊑ B must not entail DisjointClasses(A,B)"
+    );
+    Ok(())
+}
+
+/// `DisjointUnion(C,[A,B])` is entailed iff the premise asserts the full
+/// equivalence (both subsumptions) plus pairwise disjointness — and must NOT
+/// be entailed when the coverage half `C ⊑ A⊔B` is missing.
+#[test]
+fn disjoint_union_entailment_positive_and_negative() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let union_ab = df.union_of(vec![a.clone(), b.clone()]);
+
+    // Positive: pairwise disjoint + A ⊑ C + B ⊑ C + C ⊑ A⊔B.
+    let mut positive = df.build_ontology(vec![
+        df.disjoint_classes(vec![a.clone(), b.clone()]),
+        df.sub_class_of(a.clone(), c.clone()),
+        df.sub_class_of(b.clone(), c.clone()),
+        df.sub_class_of(c.clone(), union_ab.clone()),
+    ]);
+    df.auto_declare(&mut positive);
+    let reasoner = api_reasoner(positive);
+    assert!(
+        reasoner
+            .is_entailed(&df.disjoint_union(c.clone(), vec![a.clone(), b.clone()]))
+            .expect("is_entailed"),
+        "the decomposed premises must entail DisjointUnion(C,[A,B])"
+    );
+
+    // Negative: drop the coverage half `C ⊑ A⊔B` — C may be strictly larger,
+    // so the DisjointUnion axiom is not entailed.
+    let mut negative = df.build_ontology(vec![
+        df.disjoint_classes(vec![a.clone(), b.clone()]),
+        df.sub_class_of(a.clone(), c.clone()),
+        df.sub_class_of(b.clone(), c.clone()),
+    ]);
+    df.auto_declare(&mut negative);
+    let reasoner = api_reasoner(negative);
+    assert!(
+        !reasoner
+            .is_entailed(&df.disjoint_union(c, vec![a, b]))
+            .expect("is_entailed"),
+        "without C ⊑ A⊔B the DisjointUnion axiom must NOT be entailed"
+    );
+    Ok(())
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-08 — presence axioms answered by content_key (cross-file re-parse)
+// ══════════════════════════════════════════════════════════════════════════════
+
+fn write_ofn(
+    dir: &std::path::Path,
+    name: &str,
+    ontology_iri: &str,
+    body: &str,
+) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let content = format!("Ontology(<{ontology_iri}>\n{body})\n");
+    std::fs::write(&path, content).expect("fixture write");
+    path
+}
+
+/// Cross-file presence: the premise *file* carries the Declaration /
+/// AnnotationAssertion / Rule; the conclusion is the same content re-parsed
+/// from its own file (its own parser-minted axiom ids). Content equality, not
+/// identity, must answer `true` — at the `check_entailment` fast path *and*
+/// on the semantic path (`check_entailment_semantic`), which used to fall
+/// through to `_ => Ok(false)` for every presence axiom.
+#[test]
+fn presence_axioms_entailed_by_content_across_reparse() -> oxidowl::Result<()> {
+    use oxidowl::ontology::axioms::{
+        SWRLAtom, SWRLIArgument, SWRLRule, SWRLRuleAxiom, SWRLVariable,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = r#"  Declaration(Class(<http://ex.org/A>))
+  AnnotationAssertion(<http://ex.org/note> <http://ex.org/A> "hello")
+"#;
+    let premise = write_ofn(dir.path(), "premise.ofn", "http://ex.org/premise", body);
+    let conclusion = write_ofn(
+        dir.path(),
+        "conclusion.ofn",
+        "http://ex.org/conclusion",
+        body,
+    );
+
+    let premise_onto = Ontology::from_file(&premise, None)?;
+    let conclusion_onto = Ontology::from_file(&conclusion, None)?;
+    assert!(!premise_onto.axioms().is_empty());
+    // The two parses must disagree on ids (that is the whole point) but agree
+    // on content.
+    let premise_ids: Vec<_> = premise_onto.axioms().iter().map(|a| a.axiom_id()).collect();
+    let conclusion_ids: Vec<_> = conclusion_onto
+        .axioms()
+        .iter()
+        .map(|a| a.axiom_id())
+        .collect();
+    assert_ne!(
+        premise_ids, conclusion_ids,
+        "fixture bug: the two parses produced identical axiom ids"
+    );
+
+    let ref_onto = onto_ref(premise_onto);
+    let mut stats = ReasoningStatistics::new();
+    let mut cache = CacheManager::default();
+
+    // 1. Public fast path.
+    for axiom in conclusion_onto.axioms() {
+        assert!(
+            reasoner_check_entailment(&ref_onto, axiom, &mut stats, &mut cache)?,
+            "content-equal presence axiom must be entailed across a re-parse: {axiom:?}"
+        );
+    }
+
+    // 2. Semantic path directly — the `_ => Ok(false)` arms must answer by
+    //    content too (this is the path the fast path used to mask).
+    let tasks = ReasoningTaskService::new(TableauFactory::new(timeout_config())?);
+    for axiom in conclusion_onto.axioms() {
+        assert!(
+            tasks.check_entailment_semantic(axiom, &ref_onto, &mut stats, &mut cache)?,
+            "check_entailment_semantic must answer presence axioms by content: {axiom:?}"
+        );
+    }
+
+    // 3. Absent content ⇒ not entailed (no false positive).
+    let df = DF::new();
+    let absent = df.declaration_axiom(Entity::Class(IRI::new(&format!("{EX}absent"))));
+    assert!(
+        !reasoner_check_entailment(&ref_onto, &absent, &mut stats, &mut cache)?,
+        "an absent Declaration must not be entailed"
+    );
+
+    // 4. A Rule with equal content (different id) is entailed too.
+    let var_x = SWRLVariable::new(IRI::new("urn:var#x"));
+    let rule = SWRLRule::new(
+        vec![SWRLAtom::ClassAtom {
+            predicate: df.class_ce(format!("{EX}A")),
+            argument: SWRLIArgument::Variable(var_x.clone()),
+        }],
+        vec![SWRLAtom::ClassAtom {
+            predicate: df.class_ce(format!("{EX}B")),
+            argument: SWRLIArgument::Variable(var_x),
+        }],
+    );
+
+    let mut with_rule = Ontology::from_file(&premise, None)?;
+    with_rule.add_axiom(Axiom::Rule(SWRLRuleAxiom::new(99_001, rule.clone())));
+    let with_rule_ref = onto_ref(with_rule);
+    let rebuilt = Axiom::Rule(SWRLRuleAxiom::new(99_002, rule));
+    assert!(
+        reasoner_check_entailment(&with_rule_ref, &rebuilt, &mut stats, &mut cache)?,
+        "a content-equal Rule must be entailed (id differs)"
+    );
+    Ok(())
+}
+
+/// `Reasoner::check_entailment` without owning a whole Reasoner: build a
+/// minimal service-level call through the public API.
+fn reasoner_check_entailment(
+    onto: &Arc<RwLock<Ontology>>,
+    axiom: &Axiom,
+    stats: &mut ReasoningStatistics,
+    cache: &mut CacheManager,
+) -> oxidowl::Result<bool> {
+    let tasks = ReasoningTaskService::new(TableauFactory::new(timeout_config())?);
+    tasks.check_entailment(axiom, onto, stats, cache)
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-09 — OWL 2 §11 global restrictions at load (HermiT-parity refusal)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Non-simple (transitive) role in a `≥2` cardinality restriction: HermiT
+/// rejects (probe `p5d`), so reasoning must refuse with `Err`.
+#[test]
+fn non_simple_role_in_cardinality_rejected_at_load() {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.class_ce(format!("{EX}A"));
+    let c = df.class_ce(format!("{EX}C"));
+    let mut ont = df.build_ontology(vec![
+        df.transitive_object_property(r.clone()),
+        df.sub_class_of(c, df.min_cardinality(2, r, a)),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_dl_global_restriction_error(ont, "cardinality on a transitive role");
+}
+
+/// `ObjectHasSelf` on a non-simple role (HermiT probe `p6`).
+#[test]
+fn non_simple_role_in_has_self_rejected_at_load() {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let c = df.class_ce(format!("{EX}C"));
+    let mut ont = df.build_ontology(vec![
+        df.transitive_object_property(r.clone()),
+        df.sub_class_of(c, df.has_self(r)),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_dl_global_restriction_error(ont, "HasSelf on a transitive role");
+}
+
+/// The five §11.2 characteristic axioms all require simple roles (HermiT
+/// probe `p7` for Functional). Each axiom is rejected on its own.
+#[test]
+fn non_simple_role_in_characteristic_axioms_rejected_at_load() {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+
+    let characteristics: Vec<fn(&DF, oxidowl::ontology::ObjectPropertyExpression) -> Axiom> = vec![
+        |df, p| df.functional_object_property(p),
+        |df, p| df.inverse_functional_object_property(p),
+        |df, p| df.irreflexive_object_property(p),
+        |df, p| df.asymmetric_object_property(p),
+        |df, p| df.disjoint_object_properties(vec![p, df.obj_prop(format!("{EX}S"))]),
+    ];
+    for (index, build) in characteristics.into_iter().enumerate() {
+        let mut ont = df.build_ontology(vec![
+            df.transitive_object_property(r.clone()),
+            build(&df, r.clone()),
+        ]);
+        df.auto_declare(&mut ont);
+        let mut reasoner = Reasoner::new(timeout_config()).expect("reasoner");
+        reasoner.load_ontology(ont).expect("install must succeed");
+        match reasoner.is_consistent() {
+            Err(e) => assert!(
+                e.to_string().contains("OWL 2 DL"),
+                "case {index}: refusal must name the OWL 2 DL restriction, got: {e}"
+            ),
+            Ok(v) => panic!(
+                "case {index}: non-simple role in a characteristic axiom must be refused, \
+                 got {v}"
+            ),
+        }
+    }
+}
+
+/// The spec's canonical **regular** chain hierarchy (§11.1 example: uncle and
+/// aunt-in-law chains) must load and reason — HermiT probe `p4` accepts.
+#[test]
+fn regular_chain_hierarchy_accepted_at_load() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let father = df.obj_prop(format!("{EX}hasFather"));
+    let brother = df.obj_prop(format!("{EX}hasBrother"));
+    let uncle = df.obj_prop(format!("{EX}hasUncle"));
+    let wife = df.obj_prop(format!("{EX}hasWife"));
+    let aunt = df.obj_prop(format!("{EX}hasAuntInLaw"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_object_property_of(
+            oxidowl::ontology::ObjectPropertyExpression::PropertyChain(vec![
+                father.clone(),
+                brother.clone(),
+            ]),
+            uncle.clone(),
+        ),
+        df.sub_object_property_of(
+            oxidowl::ontology::ObjectPropertyExpression::PropertyChain(vec![uncle, wife]),
+            aunt,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        r.is_consistent()?,
+        "the spec's regular chain hierarchy must load and reason (HermiT accepts it)"
+    );
+    Ok(())
+}
+
+/// The spec's **irregular** chain hierarchy (brother and uncle defined in
+/// terms of each other) must be refused: HermiT probe `p3` throws
+/// "The given property hierarchy is not regular".
+#[test]
+fn irregular_chain_hierarchy_rejected_at_load() {
+    let df = DF::new();
+    let father = df.obj_prop(format!("{EX}hasFather"));
+    let brother = df.obj_prop(format!("{EX}hasBrother"));
+    let child = df.obj_prop(format!("{EX}hasChild"));
+    let uncle = df.obj_prop(format!("{EX}hasUncle"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_object_property_of(
+            oxidowl::ontology::ObjectPropertyExpression::PropertyChain(vec![
+                father,
+                brother.clone(),
+            ]),
+            uncle.clone(),
+        ),
+        df.sub_object_property_of(
+            oxidowl::ontology::ObjectPropertyExpression::PropertyChain(vec![child, uncle]),
+            brother,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert_dl_global_restriction_error(ont, "irregular chain hierarchy");
+}
+
+/// A legal ontology mixing transitivity, a chain and ordinary assertions must
+/// be completely unaffected by the §11 gate (HermiT probes `p1`/`role_chain`
+/// accept these shapes).
+#[test]
+fn legal_ontology_with_transitive_and_chains_unaffected() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let p = df.obj_prop(format!("{EX}P"));
+    let q = df.obj_prop(format!("{EX}Q"));
+    let s = df.obj_prop(format!("{EX}S"));
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let j = df.named(format!("{EX}j"));
+    let mut ont = df.build_ontology(vec![
+        df.transitive_object_property(r.clone()),
+        df.sub_object_property_of(
+            oxidowl::ontology::ObjectPropertyExpression::PropertyChain(vec![p.clone(), q]),
+            s.clone(),
+        ),
+        df.sub_object_property_of(p.clone(), r.clone()),
+        df.class_assertion(a.clone(), i.clone()),
+        df.object_property_assertion(p, i, j),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont)?;
+    assert!(
+        r.is_consistent()?,
+        "a legal transitive+chain ontology must reason normally (unaffected by F-09)"
+    );
+    Ok(())
+}
+
+/// Validator holes around `HasKey` (F-09):
+/// 1. a `HasKey` whose *class operand* carries a non-simple cardinality must
+///    be reported (§11.2 walks every class expression);
+/// 2. a `HasKey` whose **object key property** is non-simple must be reported
+///    (fix-plan red test `haskey_non_simple_key_rejected` — there was no
+///    `Axiom::HasKey` arm in `validate_simple_roles` at all).
+#[test]
+fn haskey_class_operand_and_key_property_rejected_by_validator() {
+    let df = DF::new();
+
+    // Case 1: non-simple cardinality inside the key class expression.
+    let r = df.obj_prop(format!("{EX}R"));
+    let guard = df.min_cardinality(2, r.clone(), df.owl_thing());
+    let mut operand_ont = df.build_ontology(vec![
+        df.transitive_object_property(r.clone()),
+        df.has_key(guard, vec![], vec![]),
+    ]);
+    df.auto_declare(&mut operand_ont);
+    let validator = OWL2ProfileValidator::new();
+    let report = validator
+        .validate_profile(&operand_ont, OWL2Profile::DL)
+        .unwrap();
+    assert!(
+        !report.is_valid(),
+        "a HasKey class operand with a non-simple cardinality must be rejected: {:?}",
+        report.violations
+    );
+
+    // Case 2: simple key class, non-simple (transitive) object key property.
+    let key_prop = df.obj_prop(format!("{EX}keyProp"));
+    let mut key_ont = df.build_ontology(vec![
+        df.transitive_object_property(key_prop.clone()),
+        df.has_key(df.owl_thing(), vec![key_prop], vec![]),
+    ]);
+    df.auto_declare(&mut key_ont);
+    let validator = OWL2ProfileValidator::new();
+    let report = validator
+        .validate_profile(&key_ont, OWL2Profile::DL)
+        .unwrap();
+    assert!(
+        !report.is_valid(),
+        "a non-simple object key property in HasKey must be rejected: {:?}",
+        report.violations
+    );
+}
+
+/// Validator hole 2: `DisjointUnion` operands are class expressions and must
+/// be walked exactly like `DisjointClasses` operands (§11.2).
+#[test]
+fn disjoint_union_operands_simple_role_rejected_by_validator() {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let c = df.class_ce(format!("{EX}C"));
+    let bad_operand = df.min_cardinality(2, r.clone(), df.owl_thing());
+    let mut ont = df.build_ontology(vec![
+        df.transitive_object_property(r.clone()),
+        df.disjoint_union(c, vec![bad_operand, df.class_ce(format!("{EX}B"))]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let validator = OWL2ProfileValidator::new();
+    let report = validator.validate_profile(&ont, OWL2Profile::DL).unwrap();
+    assert!(
+        !report.is_valid(),
+        "a DisjointUnion operand with a non-simple cardinality must be rejected: {:?}",
+        report.violations
+    );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-10 — HasKey: object keys, data keys (value equality), complex guards
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Two `Person`s sharing the object key value must merge (`spouse(x,v) ∧
+/// spouse(y,v) ⇒ x = y`).
+#[test]
+fn haskey_object_key_merges_individuals_sharing_value() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let spouse = df.obj_prop(format!("{EX}spouse"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let v = df.named(format!("{EX}v"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![spouse.clone()], vec![]),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.object_property_assertion(spouse.clone(), x.clone(), v.clone()),
+        df.object_property_assertion(spouse, y.clone(), v),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        reasoner.is_consistent().expect("is_consistent"),
+        "the key fixture must stay consistent"
+    );
+    assert!(
+        reasoner
+            .is_same_individual(&x, &y)
+            .expect("is_same_individual"),
+        "two Person individuals sharing the object key value must be the same individual"
+    );
+    Ok(())
+}
+
+/// Two `Person`s sharing a **data** key value must merge — the values are
+/// compared as *literals* (`"123"^^xsd:string` vs `"123"`), not by label
+/// string identity.
+#[test]
+fn haskey_data_key_merges_individuals_sharing_value() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let ssn = df.data_prop(format!("{EX}ssn"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.data_property_assertion(ssn.clone(), x.clone(), df.literal("123-45-6789")),
+        df.data_property_assertion(ssn, y.clone(), df.literal("123-45-6789")),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        reasoner.is_consistent().expect("is_consistent"),
+        "the data-key fixture must stay consistent"
+    );
+    assert!(
+        reasoner
+            .is_same_individual(&x, &y)
+            .expect("is_same_individual"),
+        "two Person individuals sharing the data key value must be the same individual"
+    );
+    Ok(())
+}
+
+/// Distinct data key values must NOT merge (the fixture stays consistent and
+/// the individuals stay different) — the over-eager-merge control.
+#[test]
+fn haskey_data_key_distinct_values_do_not_merge() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let ssn = df.data_prop(format!("{EX}ssn"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.data_property_assertion(ssn.clone(), x.clone(), df.literal("123-45-6789")),
+        df.data_property_assertion(ssn, y.clone(), df.literal("999-99-9999")),
+        df.different_individuals(vec![x.clone(), y.clone()]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        reasoner.is_consistent().expect("is_consistent"),
+        "distinct key values must not force a merge (must stay consistent)"
+    );
+    assert!(
+        !reasoner
+            .is_same_individual(&x, &y)
+            .expect("is_same_individual"),
+        "distinct data key values must not merge the individuals"
+    );
+    Ok(())
+}
+
+/// The key *class guard* may be a complex class expression: membership is
+/// semantic (`node_satisfies_expression`), so two individuals asserted into
+/// the conjuncts separately still count as key members.
+#[test]
+fn haskey_complex_class_guard_merges_members() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let guard = df.intersection_of(vec![a.clone(), b.clone()]);
+    let p = df.obj_prop(format!("{EX}p"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let v = df.named(format!("{EX}v"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(guard, vec![p.clone()], vec![]),
+        df.class_assertion(a.clone(), x.clone()),
+        df.class_assertion(b.clone(), x.clone()),
+        df.class_assertion(a, y.clone()),
+        df.class_assertion(b, y.clone()),
+        df.object_property_assertion(p.clone(), x.clone(), v.clone()),
+        df.object_property_assertion(p, y.clone(), v),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let reasoner = api_reasoner(ont);
+    assert!(
+        reasoner.is_consistent().expect("is_consistent"),
+        "the complex-guard key fixture must stay consistent"
+    );
+    assert!(
+        reasoner
+            .is_same_individual(&x, &y)
+            .expect("is_same_individual"),
+        "HasKey(A ⊓ B, p) must merge two members of A ⊓ B sharing the key value"
+    );
+    Ok(())
+}
+
+/// Traditional-engine twin of the data-key pin: the executor's HasKey rule
+/// must compare data successors by *literal **value*** — the key values here
+/// are the same decimal (`1.0` ≡ `1.00`) under different lexical spellings,
+/// so neither the label scan (the old `Nominal`-only code always came back
+/// empty) nor the DL clause (its terms are the raw lexical strings) can
+/// detect the match; only `DatatypeValidator::literal_values_equal` can. The
+/// value is reached through a sub-property of the key (`ssn`), which the RBox
+/// data-inclusion pass propagates. The fixture asserts `x ≠ y`, so a correct
+/// merge is a clash ⇒ unsatisfiable.
+#[test]
+fn haskey_data_key_merges_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let ssn = df.data_prop(format!("{EX}ssn"));
+    let sub_ssn = df.data_prop(format!("{EX}subSsn"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.sub_data_property_of(sub_ssn.clone(), ssn.clone()),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.data_property_assertion(
+            sub_ssn.clone(),
+            x.clone(),
+            df.typed_literal("1.0", &format!("{XSD}decimal")),
+        ),
+        df.data_property_assertion(
+            sub_ssn,
+            y.clone(),
+            df.typed_literal("1.00", &format!("{XSD}decimal")),
+        ),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(&ont)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Unsatisfiable,
+        "traditional engine: value-equal data key values (1.0 ≡ 1.00, through a \
+         sub-property) must clash with DifferentIndividuals (F-10 data-key value equality)"
+    );
+    Ok(())
+}
+
+/// Traditional-engine twin of the complex-guard pin: the executor's HasKey
+/// member scan must match the guard *semantically* (`A ⊓ B` satisfied by two
+/// separate conjunct labels), not by one literal `Complex(A ⊓ B)` label that
+/// never exists.
+#[test]
+fn haskey_complex_class_guard_merges_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let guard = df.intersection_of(vec![a.clone(), b.clone()]);
+    let p = df.obj_prop(format!("{EX}p"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let v = df.named(format!("{EX}v"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(guard, vec![p.clone()], vec![]),
+        df.class_assertion(a.clone(), x.clone()),
+        df.class_assertion(b.clone(), x.clone()),
+        df.class_assertion(a, y.clone()),
+        df.class_assertion(b, y.clone()),
+        df.object_property_assertion(p.clone(), x.clone(), v.clone()),
+        df.object_property_assertion(p, y.clone(), v),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(&ont)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Unsatisfiable,
+        "traditional engine: HasKey(A ⊓ B, p) must merge members satisfying \
+         the guard semantically (F-10 complex guard)"
+    );
+    Ok(())
+}
+
+/// Traditional-engine distinct-**object**-values pin: two key members with
+/// *different* key successors and `x ≠ y` must stay distinct — the key
+/// precondition (shared values) has to be checked *before* the inequality
+/// clash, otherwise every two known-distinct members collide (a false
+/// inconsistency).
+#[test]
+fn haskey_object_key_distinct_values_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let spouse = df.obj_prop(format!("{EX}spouse"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let v1 = df.named(format!("{EX}v1"));
+    let v2 = df.named(format!("{EX}v2"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![spouse.clone()], vec![]),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.object_property_assertion(spouse.clone(), x.clone(), v1.clone()),
+        df.object_property_assertion(spouse, y.clone(), v2.clone()),
+        df.different_individuals(vec![x, y]),
+        df.different_individuals(vec![v1, v2]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(&ont)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Satisfiable,
+        "traditional engine: distinct object key values must NOT merge or clash \
+         (F-10 key precondition before the inequality)"
+    );
+    Ok(())
+}
+
+/// Traditional-engine distinct-**data**-values twin of the object pin above.
+#[test]
+fn haskey_data_key_distinct_values_traditional() -> oxidowl::Result<()> {
+    use oxidowl::core::tableau::TableauState;
+
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let ssn = df.data_prop(format!("{EX}ssn"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.class_assertion(person.clone(), x.clone()),
+        df.class_assertion(person, y.clone()),
+        df.data_property_assertion(ssn.clone(), x.clone(), df.literal("111-11-1111")),
+        df.data_property_assertion(ssn, y.clone(), df.literal("999-99-9999")),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(&ont)?;
+    let state = tableau.run()?;
+    assert_eq!(
+        state,
+        TableauState::Satisfiable,
+        "traditional engine: distinct data key values must NOT merge or clash \
+         (F-10 key precondition before the inequality)"
+    );
+    Ok(())
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// F-11 — DatatypeDefinition entailment + contradiction
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// An identical `DatatypeDefinition` (rebuilt with a different parser id) is
+/// entailed; a *different* definition of the same datatype is not.
+#[test]
+fn datatype_definition_entailed_by_content() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let definition = |min: i64| {
+        Axiom::DatatypeDefinition(DatatypeDefinitionAxiom {
+            id: df.next_id(),
+            datatype: df.iri(&format!("{EX}MyInt")),
+            data_range: df.data_range_restriction(
+                &df.iri(&format!("{XSD}integer")),
+                vec![(df.iri(&format!("{XSD}minInclusive")), df.int_literal(min))],
+            ),
+            annotations: vec![],
+        })
+    };
+
+    let mut onto = df.build_ontology(vec![definition(0)]);
+    df.auto_declare(&mut onto);
+    let ref_onto = onto_ref(onto);
+
+    let mut stats = ReasoningStatistics::new();
+    let mut cache = CacheManager::default();
+
+    // Content-equal, different id ⇒ entailed.
+    assert!(
+        reasoner_check_entailment(&ref_onto, &definition(0), &mut stats, &mut cache)?,
+        "an identical DatatypeDefinition must be entailed by content"
+    );
+    // Different defining range ⇒ NOT entailed.
+    assert!(
+        !reasoner_check_entailment(&ref_onto, &definition(42), &mut stats, &mut cache)?,
+        "a DatatypeDefinition with a different defining range must not be entailed"
+    );
+    Ok(())
+}
+
+/// A literal outside the defining range of a user-defined datatype is a
+/// datatype clash: the ontology must be inconsistent (path (a) — the
+/// `DatatypeValidator` registration in `load_ontology`).
+#[test]
+fn datatype_definition_contradiction_detected() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let dt = df.iri(&format!("{EX}MyInt"));
+    let definition = Axiom::DatatypeDefinition(DatatypeDefinitionAxiom {
+        id: df.next_id(),
+        datatype: dt.clone(),
+        data_range: df.data_range_restriction(
+            &df.iri(&format!("{XSD}integer")),
+            vec![(df.iri(&format!("{XSD}minInclusive")), df.int_literal(0))],
+        ),
+        annotations: vec![],
+    });
+    let p = df.data_prop(format!("{EX}p"));
+    let a = df.named(format!("{EX}a"));
+    // "-1"^^MyInt is outside minInclusive 0 ⇒ ill-typed ⇒ clash.
+    let ill_typed = df.data_property_assertion(
+        p,
+        a,
+        oxidowl::ontology::Literal {
+            value: "-1".to_string(),
+            datatype: url::Url::parse(&format!("{EX}MyInt")).ok(),
+            language: None,
+        },
+    );
+    let mut onto = df.build_ontology(vec![definition, ill_typed]);
+    df.auto_declare(&mut onto);
+
+    let r = reasoner_for(onto)?;
+    assert!(
+        !r.is_consistent()?,
+        "an ill-typed literal of a defined datatype must make the ontology inconsistent"
+    );
+    Ok(())
+}

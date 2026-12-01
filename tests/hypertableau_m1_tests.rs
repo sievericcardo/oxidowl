@@ -12,8 +12,8 @@
 //! 2. **Clause model** — `introduce_definition` now emits the forward
 //!    existential clause with a scope-local `?e_…` head variable that never
 //!    appears in the body; the backward clause is retained.
-//! 3. **Factory env switch** — the default is the hypertableau engine;
-//!    `OXIDOWL_HYPER=0` opts out to the traditional engine (verified in a
+//! 3. **Factory env switch** — the default is the traditional engine;
+//!    `OXIDOWL_HYPER=1` selects the hypertableau engine (verified in a
 //!    child process so the process-wide environment of the main test run is
 //!    never mutated).
 //! 4. **Fragment guard** — disjunctive input yields `Unknown` (M1 is
@@ -45,8 +45,8 @@ fn parse(body: &str) -> Ontology {
 
 /// The traditional engine's verdict (the reference oracle for M1).
 ///
-/// The factory default is hyper since 2026-11-30, so build the traditional
-/// consistency tableau directly instead of relying on `TableauAlgorithm`.
+/// Built directly instead of relying on `TableauAlgorithm`/the env
+/// predicate, so the reference never depends on the ambient environment.
 fn traditional_verdict(onto: &Ontology) -> bool {
     let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
     let mut tableau = factory
@@ -965,11 +965,12 @@ fn disjunctive_input_is_decided_not_unknown() {
 /// process, so the main test run never mutates its process-wide environment.
 const ENV_CHILD: &str = "OXIDOWL_M1_ENV_CHILD";
 
-/// Default factory behaviour is the hypertableau engine; `OXIDOWL_HYPER=0`
-/// opts out to the traditional engine (verified in a child process — env vars
-/// are process-global and the suite runs multi-threaded).
+/// Default factory behaviour is the traditional engine (owner ruling
+/// 2026-12-01); `OXIDOWL_HYPER=1` selects the hypertableau engine (verified
+/// in child processes — env vars are process-global and the suite runs
+/// multi-threaded).
 #[test]
-fn factory_env_switch_default_hyper_opt_out_traditional() -> Result<()> {
+fn factory_env_switch_default_traditional_hyper_opt_in() -> Result<()> {
     let onto = parse(
         "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(NamedIndividual(:a)) \
          SubClassOf(:A :B) ClassAssertion(:A :a)",
@@ -977,12 +978,12 @@ fn factory_env_switch_default_hyper_opt_out_traditional() -> Result<()> {
     let factory = TableauFactory::new(ReasonerConfig::default())?;
 
     if std::env::var(ENV_CHILD).is_ok() {
-        // Child process: OXIDOWL_HYPER=0 was set by the parent.
+        // Child process: OXIDOWL_HYPER=1 was set by the parent.
         let runner = factory.create_for_consistency(&onto)?;
         assert_eq!(
             runner.engine_name(),
-            "traditional",
-            "OXIDOWL_HYPER=0 must opt out to the traditional engine"
+            "hyper",
+            "OXIDOWL_HYPER=1 must select the hypertableau engine"
         );
         let mut runner = runner;
         let state = runner.run()?;
@@ -993,26 +994,30 @@ fn factory_env_switch_default_hyper_opt_out_traditional() -> Result<()> {
         return Ok(());
     }
 
-    // Default run: hyper, no env involved.
+    // Default run: traditional, no env involved.
+    assert!(
+        std::env::var("OXIDOWL_HYPER").is_err(),
+        "the default measurement must run without OXIDOWL_HYPER"
+    );
     let runner = factory.create_for_consistency(&onto)?;
     assert_eq!(
         runner.engine_name(),
-        "hyper",
-        "the factory default must select the hypertableau engine"
+        "traditional",
+        "the factory default must stay the traditional engine"
     );
 
-    // Spawn the same test with OXIDOWL_HYPER=0 and assert the child selected
-    // the traditional engine (child exit status carries the assertion result).
+    // Spawn the same test with OXIDOWL_HYPER=1 and assert the child selected
+    // the hyper engine (child exit status carries the assertion result).
     let status = std::process::Command::new(std::env::current_exe()?)
-        .env("OXIDOWL_HYPER", "0")
+        .env("OXIDOWL_HYPER", "1")
         .env(ENV_CHILD, "1")
-        .arg("factory_env_switch_default_hyper_opt_out_traditional")
+        .arg("factory_env_switch_default_traditional_hyper_opt_in")
         .arg("--exact")
         .arg("--nocapture")
         .status()?;
     assert!(
         status.success(),
-        "child process with OXIDOWL_HYPER=0 failed: {status}"
+        "child process with OXIDOWL_HYPER=1 failed: {status}"
     );
     Ok(())
 }
@@ -1040,8 +1045,8 @@ fn factory_explicit_hyper_constructor_agrees_with_engine() -> Result<()> {
 }
 
 /// The explicit hyper constructor now accepts non-Horn (disjunctive) input and
-/// decides it; the default factory path selects the same hyper engine after
-/// the 2026-11-30 flip.
+/// decides it, while the default factory path (no `OXIDOWL_HYPER`) still
+/// selects the traditional engine.
 #[test]
 fn factory_hyper_constructor_decides_non_horn() -> Result<()> {
     let onto = parse(
@@ -1065,8 +1070,8 @@ fn factory_hyper_constructor_decides_non_horn() -> Result<()> {
     let runner = factory.create_for_consistency(&onto)?;
     assert_eq!(
         runner.engine_name(),
-        "hyper",
-        "the default path selects the hypertableau engine"
+        "traditional",
+        "the default path stays traditional"
     );
     Ok(())
 }

@@ -741,6 +741,121 @@ impl ClassificationService {
             }
         }
 
+        // ── F-32: publish the `C ⊑ owl:Nothing` edge for unsatisfiable classes ──
+        // `unsat` (below) is *derived* from this very edge, and every consumer
+        // reads it: `is_subclass_of`'s classification fast path, the
+        // `is_class_satisfiable` fast path and the `classification -o` writer.
+        // Nothing used to insert it, so an unsatisfiable class published a
+        // satisfiable-looking taxonomy row (`Good → [Bad]` instead of
+        // `Good → [owl:Nothing]`, oracle-measured on
+        // `tests/owl2_oracle/fixtures/unsat-class.ofn`).
+        //
+        // The verdict comes from the per-class satisfiability tableau (the same
+        // path `Reasoner::is_class_satisfiable` falls through to), so this is
+        // *not* circular: a real tableau answers it.  Soundness rules:
+        //   * only a proven `Unsatisfiable` verdict ever becomes a bottom edge
+        //     — an `Err`, a declined probe or an exhausted budget leaves the
+        //     class unflagged (incomplete, never wrong);
+        //   * the complementary-pair pre-filter is a sound shortcut: `C ⊑ D`
+        //     and `C ⊑ ¬D` entail `C ⊑ D ⊓ ¬D ≡ owl:Nothing` with no tableau.
+        // The sweep is bounded exactly like the phase-3 tableau fallback
+        // (count + total-time budget, deterministic class order) so one slow
+        // class cannot dominate a classification run; truncation is recorded
+        // in `counters` instead of being silent.
+        let mut bottom_checks = 0usize;
+        let mut bottom_time = std::time::Duration::ZERO;
+        let mut bottom_truncated = false;
+        {
+            let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_nothing(),
+            ));
+            // Deterministic order: `HashMap` iteration is not, and the sweep is
+            // time-budgeted, so a stable sequence is what keeps the (truncated)
+            // result reproducible for a given machine.
+            let mut candidates: Vec<ClassExpression> = result
+                .hierarchy
+                .keys()
+                .filter(|c| c.is_named_class() && **c != owl_nothing)
+                .cloned()
+                .collect();
+            candidates.sort_by_key(std::string::ToString::to_string);
+
+            'sweep: for class in candidates {
+                let Some(sups) = result.hierarchy.get(&class) else {
+                    continue;
+                };
+                if sups.contains(&owl_nothing) {
+                    continue;
+                }
+
+                // (b) pre-filter: the closure already holds `D` and `¬D`.
+                let sup_keys: HashSet<String> =
+                    sups.iter().map(std::string::ToString::to_string).collect();
+                let complementary = sups.iter().any(|sup| {
+                    matches!(
+                        sup,
+                        ClassExpression::ObjectComplementOf(inner)
+                            if sup_keys.contains(&inner.to_string())
+                    )
+                });
+                if complementary {
+                    result
+                        .hierarchy
+                        .entry(class)
+                        .or_default()
+                        .insert(owl_nothing.clone());
+                    continue;
+                }
+
+                if bottom_checks >= self.max_real_tableau_checks
+                    || bottom_time >= self.max_real_tableau_time
+                {
+                    bottom_truncated = true;
+                    break 'sweep;
+                }
+
+                let probe_start = Instant::now();
+                let satisfiable = self.task_service.check_satisfiability(
+                    &class.to_string(),
+                    ontology,
+                    statistics,
+                    cache,
+                );
+                bottom_time += probe_start.elapsed();
+                bottom_checks += 1;
+                match satisfiable {
+                    Ok(false) => {
+                        // Proven unsatisfiable ⇒ publish the bottom edge.
+                        result
+                            .hierarchy
+                            .entry(class)
+                            .or_default()
+                            .insert(owl_nothing.clone());
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        // Soundness first: a probe that could not decide must
+                        // not become a published bottom edge.
+                        warn!(
+                            "satisfiability sweep could not decide {:?}: {err}; \
+                             leaving the class unflagged",
+                            class.to_string()
+                        );
+                    }
+                }
+            }
+        }
+        if bottom_truncated {
+            warn!(
+                "unsatisfiable-class sweep truncated after {bottom_checks} checks / {:?} — \
+                 classes beyond the budget keep their pre-existing (unflagged) taxonomy row",
+                bottom_time
+            );
+        }
+        info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
+        result.counters.bottom_satisfiability_checks = bottom_checks;
+        result.counters.bottom_sweep_truncated = bottom_truncated;
+
         // Unsatisfiable classes: derived subsumer set contains owl:Nothing.
         let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
             crate::ontology::IRI::owl_nothing(),

@@ -133,8 +133,14 @@ fn big_integers_above_2_pow_53_stay_distinct() {
 fn decimal_and_integer_of_equal_value_are_equal() {
     let one_decimal = typed("1.0", xsd("decimal"));
     let one_integer = typed("1", xsd("integer"));
-    assert!(equal(&one_decimal, &one_integer), "1.0 decimal == 1 integer");
-    assert!(equal(&one_integer, &one_decimal), "1 integer == 1.0 decimal");
+    assert!(
+        equal(&one_decimal, &one_integer),
+        "1.0 decimal == 1 integer"
+    );
+    assert!(
+        equal(&one_integer, &one_decimal),
+        "1 integer == 1.0 decimal"
+    );
 
     let scaled = typed("1.10", xsd("decimal"));
     let unscaled = typed("1.1", xsd("decimal"));
@@ -178,8 +184,7 @@ fn rational_values_are_exact() {
         "1/3 ≤ 0.34"
     );
     assert!(
-        !member(&third, &rational_range("0.33", MAX_INCLUSIVE))
-            .expect("membership must not error"),
+        !member(&third, &rational_range("0.33", MAX_INCLUSIVE)).expect("membership must not error"),
         "1/3 > 0.33"
     );
     assert!(
@@ -412,25 +417,21 @@ fn date_time_and_duration_ordering_facets() {
 
     // duration: months first, then seconds.
     assert!(
-        in_bound("P1M", "duration", MAX_INCLUSIVE, "P1M")
-            .expect("membership must not error"),
+        in_bound("P1M", "duration", MAX_INCLUSIVE, "P1M").expect("membership must not error"),
         "P1M ≤ P1M"
     );
     assert!(
-        !in_bound("P2M", "duration", MAX_INCLUSIVE, "P1M")
-            .expect("membership must not error"),
+        !in_bound("P2M", "duration", MAX_INCLUSIVE, "P1M").expect("membership must not error"),
         "P2M > P1M"
     );
 
     // gYear: calendar order.
     assert!(
-        in_bound("2021", "gYear", MIN_INCLUSIVE, "2020")
-            .expect("membership must not error"),
+        in_bound("2021", "gYear", MIN_INCLUSIVE, "2020").expect("membership must not error"),
         "2021 ≥ 2020"
     );
     assert!(
-        !in_bound("2019", "gYear", MIN_INCLUSIVE, "2020")
-            .expect("membership must not error"),
+        !in_bound("2019", "gYear", MIN_INCLUSIVE, "2020").expect("membership must not error"),
         "2019 < 2020"
     );
 }
@@ -523,8 +524,7 @@ fn lang_range_facet_applies_to_lang_string() {
         "RFC 4647: range \"en\" matches tag \"en-GB\""
     );
     assert!(
-        !member(&typed("chat", xsd("string")), &range("fr"))
-            .expect("membership must not error"),
+        !member(&typed("chat", xsd("string")), &range("fr")).expect("membership must not error"),
         "an untagged literal has no language to match"
     );
 }
@@ -751,20 +751,11 @@ fn datatype_disjointness_covers_subranges_primitives_and_kinds() {
 
     // String versus everything else.
     assert!(disjoint("int", "string"), "int ⊓ string = ⊥");
-    assert!(
-        disjoint("boolean", "integer"),
-        "boolean ⊓ integer = ⊥"
-    );
+    assert!(disjoint("boolean", "integer"), "boolean ⊓ integer = ⊥");
 
     // ── Negative twins: these must NOT be reported as disjoint ──
-    assert!(
-        !disjoint("int", "integer"),
-        "int ⊑ integer → they overlap"
-    );
-    assert!(
-        !disjoint("int", "decimal"),
-        "int ⊑ decimal → they overlap"
-    );
+    assert!(!disjoint("int", "integer"), "int ⊑ integer → they overlap");
+    assert!(!disjoint("int", "decimal"), "int ⊑ decimal → they overlap");
     assert!(
         !disjoint("decimal", "positiveInteger"),
         "decimal contains the positive integers"
@@ -822,7 +813,9 @@ Ontology(<http://example.org/x>
         .load_ontology(ontology)
         .expect("ontology must load");
     assert!(
-        !reasoner.is_consistent().expect("consistency check must run"),
+        !reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
         "positiveInteger ⊓ negativeInteger is empty → the ontology is inconsistent"
     );
 
@@ -846,7 +839,9 @@ Ontology(<http://example.org/x>
         .load_ontology(ontology)
         .expect("ontology must load");
     assert!(
-        reasoner.is_consistent().expect("consistency check must run"),
+        reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
         "int ⊓ integer contains 5 → the ontology stays consistent"
     );
 }
@@ -865,14 +860,61 @@ fn literal_in_disjoint_intersection_is_not_a_member() {
         "7 ∉ positiveInteger ⊓ negativeInteger"
     );
 
-    let overlap = DataRange::DataIntersectionOf(vec![
-        datatype_range("int"),
-        datatype_range("integer"),
-    ]);
+    let overlap =
+        DataRange::DataIntersectionOf(vec![datatype_range("int"), datatype_range("integer")]);
     let five = typed("5", xsd("int"));
     assert!(
         member(&five, &overlap).expect("membership must not error"),
         "5 ∈ int ⊓ integer"
+    );
+}
+
+/// A `DataOneOf` witness cycles through the enumerated members with the seed,
+/// and a one-value enumeration (even across datatypes: `0.5^^decimal` **is**
+/// `1/2^^owl:rational`) cannot provide a second distinct value.
+#[test]
+fn data_one_of_witness_cycling_and_exhaustion() {
+    use oxidowl::core::reasoner::datatype_validation::RangeValue;
+    use std::collections::HashSet;
+
+    let validator = DatatypeValidator::new();
+    let two = DataRange::DataOneOf(vec![
+        typed("0.5", xsd("decimal")),
+        typed("0.6", xsd("decimal")),
+    ]);
+    let (RangeValue::Value(first), RangeValue::Value(second)) = (
+        validator.generate_literal_for_range(&two, 0),
+        validator.generate_literal_for_range(&two, 1),
+    ) else {
+        panic!("both members must be mintable");
+    };
+    assert_ne!(
+        first.value, second.value,
+        "seed 1 must cycle to the second member"
+    );
+
+    // One mathematical value spelled twice across datatypes: no second
+    // distinct value exists → the range is exhausted for ≥2.
+    let one_value = DataRange::DataOneOf(vec![
+        typed("0.5", xsd("decimal")),
+        typed("1/2", iri(OWL, "rational")),
+    ]);
+    let used: HashSet<Literal> = [first].into_iter().collect();
+    assert!(
+        matches!(
+            validator.generate_distinct_literal_for_range(&one_value, 1, &used),
+            RangeValue::Empty
+        ),
+        "0.5^^xsd:decimal and 1/2^^owl:rational are one value: a second distinct value must be unobtainable"
+    );
+    // …while a genuinely distinct second member IS obtainable.
+    let two_used: HashSet<Literal> = [typed("0.5", xsd("decimal"))].into_iter().collect();
+    assert!(
+        matches!(
+            validator.generate_distinct_literal_for_range(&two, 1, &two_used),
+            RangeValue::Value(v) if v.value == "0.6"
+        ),
+        "the second member of the 0.5/0.6 enumeration must be mintable"
     );
 }
 
@@ -893,10 +935,7 @@ fn untyped_and_typed_literals_keep_their_semantics() {
         !equal(&plain, &typed_string),
         "(Some, None) stays unequal: an untagged literal is not a declared datatype's value"
     );
-    assert!(
-        !equal(&typed_string, &plain),
-        "and symmetrically"
-    );
+    assert!(!equal(&typed_string, &plain), "and symmetrically");
 }
 
 /// `xsd:boolean` still normalises `true`/`1` and `false`/`0`.
@@ -937,4 +976,3 @@ fn contradictory_facets_still_report_an_empty_range() {
         "[minInclusive 10, maxInclusive 5] is empty"
     );
 }
-

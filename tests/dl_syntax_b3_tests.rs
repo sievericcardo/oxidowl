@@ -110,10 +110,7 @@ fn all_axiom_kinds_ontology(df: &DF) -> Ontology {
         // Individual axioms.
         df.same_individual(vec![i1.clone(), i2.clone()]),
         df.different_individuals(vec![i1.clone(), i2.clone()]),
-        df.class_assertion(
-            df.some_values_from(p.clone(), b.clone()),
-            i1.clone(),
-        ),
+        df.class_assertion(df.some_values_from(p.clone(), b.clone()), i1.clone()),
         df.object_property_assertion(r.clone(), i1.clone(), i2.clone()),
         df.data_property_assertion(dp.clone(), i1.clone(), lit.clone()),
         df.negative_object_property_assertion(p.clone(), i1.clone(), i2.clone()),
@@ -139,25 +136,19 @@ fn all_axiom_kinds_ontology(df: &DF) -> Ontology {
             annotations: vec![],
         }),
         // HasKey / DatatypeDefinition / Rule.
-        df.has_key(
-            a.clone(),
-            vec![p.clone()],
-            vec![dp.clone()],
-        ),
-        Axiom::DatatypeDefinition(
-            oxidowl::ontology::datatypes::DatatypeDefinitionAxiom {
-                id: df.next_id(),
-                datatype: df.iri("http://ex.org/myDT"),
-                data_range: df.data_range_restriction(
-                    &df.iri("http://www.w3.org/2001/XMLSchema#integer"),
-                    vec![(
-                        df.iri("http://www.w3.org/2001/XMLSchema#minInclusive"),
-                        df.int_literal(0),
-                    )],
-                ),
-                annotations: vec![],
-            },
-        ),
+        df.has_key(a.clone(), vec![p.clone()], vec![dp.clone()]),
+        Axiom::DatatypeDefinition(oxidowl::ontology::datatypes::DatatypeDefinitionAxiom {
+            id: df.next_id(),
+            datatype: df.iri("http://ex.org/myDT"),
+            data_range: df.data_range_restriction(
+                &df.iri("http://www.w3.org/2001/XMLSchema#integer"),
+                vec![(
+                    df.iri("http://www.w3.org/2001/XMLSchema#minInclusive"),
+                    df.int_literal(0),
+                )],
+            ),
+            annotations: vec![],
+        }),
         Axiom::Rule(SWRLRuleAxiom::new(
             df.next_id(),
             SWRLRule::new(
@@ -230,7 +221,11 @@ fn owl_xml_roundtrip_identity_every_class_expression_and_data_range() {
         // Qualified + unqualified cardinalities (filler always emitted).
         df.min_cardinality(1, p.clone(), df.owl_thing()),
         df.max_cardinality(2, p.clone(), b.clone()),
-        df.exact_cardinality(3, inv.clone(), df.intersection_of(vec![a.clone(), b.clone()])),
+        df.exact_cardinality(
+            3,
+            inv.clone(),
+            df.intersection_of(vec![a.clone(), b.clone()]),
+        ),
         // Data restrictions.
         df.data_some_values_from(dp.clone(), df.data_range_integer()),
         df.data_all_values_from(
@@ -270,10 +265,7 @@ fn owl_xml_roundtrip_identity_every_class_expression_and_data_range() {
             df.data_range_integer(),
             df.data_range_dt("http://www.w3.org/2001/XMLSchema#string"),
         ]),
-        df.data_range_union_of(vec![
-            df.data_range_integer(),
-            df.data_range_boolean(),
-        ]),
+        df.data_range_union_of(vec![df.data_range_integer(), df.data_range_boolean()]),
         df.data_range_complement_of(df.data_range_integer()),
         df.data_range_one_of(vec![df.int_literal(1), df.int_literal(2)]),
         df.data_range_restriction(
@@ -293,10 +285,7 @@ fn owl_xml_roundtrip_identity_every_class_expression_and_data_range() {
 
     let mut axioms: Vec<Axiom> = Vec::new();
     for (n, ce) in expressions.into_iter().enumerate() {
-        axioms.push(df.sub_class_of(
-            df.class_ce(format!("http://ex.org/C{n}")),
-            ce,
-        ));
+        axioms.push(df.sub_class_of(df.class_ce(format!("http://ex.org/C{n}")), ce));
     }
     for (n, dr) in data_ranges.into_iter().enumerate() {
         axioms.push(df.data_property_range(dp.clone(), dr.clone()));
@@ -379,9 +368,7 @@ fn find_equivalent_second(ont: &Ontology) -> ClassExpression {
     ont.axioms()
         .iter()
         .find_map(|a| match a {
-            Axiom::EquivalentClasses(eq) if eq.classes.len() == 2 => {
-                Some(eq.classes[1].clone())
-            }
+            Axiom::EquivalentClasses(eq) if eq.classes.len() == 2 => Some(eq.classes[1].clone()),
             _ => None,
         })
         .expect("Expected an EquivalentClasses axiom")
@@ -422,7 +409,10 @@ fn owl_xml_reads_has_value_and_cardinality() {
             ..
         } => {
             assert_eq!(cardinality, 2);
-            assert_eq!(*filler, ClassExpression::Class(Class::new(IRI::new("http://ex.org/B"))));
+            assert_eq!(
+                *filler,
+                ClassExpression::Class(Class::new(IRI::new("http://ex.org/B")))
+            );
         }
         other => panic!("expected ObjectMinCardinality, got {other:?}"),
     }
@@ -451,18 +441,23 @@ fn owl_xml_reads_has_value_and_cardinality() {
         .collect();
     assert_eq!(subs.len(), 2);
     match &subs[0].superclass {
-        ClassExpression::ObjectExactCardinality { cardinality, filler, .. } => {
+        ClassExpression::ObjectExactCardinality {
+            cardinality,
+            filler,
+            ..
+        } => {
             assert_eq!(*cardinality, 1);
             assert_eq!(
                 **filler,
-                ClassExpression::Class(Class::new(IRI::new(
-                    "http://www.w3.org/2002/07/owl#Thing"
-                )))
+                ClassExpression::Class(Class::new(IRI::new("http://www.w3.org/2002/07/owl#Thing")))
             );
         }
         other => panic!("expected ObjectExactCardinality, got {other:?}"),
     }
-    assert!(matches!(subs[1].superclass, ClassExpression::ObjectHasSelf { .. }));
+    assert!(matches!(
+        subs[1].superclass,
+        ClassExpression::ObjectHasSelf { .. }
+    ));
 
     // Data restrictions: DataHasValue + data cardinality with onDataRange.
     let ont = parse_fixture(
@@ -529,7 +524,10 @@ fn owl_xml_reads_data_ranges() {
             datatype,
             restrictions,
         } => {
-            assert_eq!(datatype, IRI::new("http://www.w3.org/2001/XMLSchema#integer"));
+            assert_eq!(
+                datatype,
+                IRI::new("http://www.w3.org/2001/XMLSchema#integer")
+            );
             assert_eq!(restrictions.len(), 1);
             assert_eq!(
                 restrictions[0].facet,
@@ -573,14 +571,10 @@ fn owl_xml_reads_data_ranges() {
 /// Second operand of the (single) `EquivalentClasses` axiom, or the
 /// superclass of the (single) `SubClassOf` axiom — whichever the fixture used.
 fn find_equivalent_second_or_subclass(ont: &Ontology) -> ClassExpression {
-    if let Some(ce) = ont
-        .axioms()
-        .iter()
-        .find_map(|a| match a {
-            Axiom::EquivalentClasses(eq) => eq.classes.get(1).cloned(),
-            _ => None,
-        })
-    {
+    if let Some(ce) = ont.axioms().iter().find_map(|a| match a {
+        Axiom::EquivalentClasses(eq) => eq.classes.get(1).cloned(),
+        _ => None,
+    }) {
         return ce;
     }
     ont.axioms()
@@ -674,8 +668,14 @@ fn owl_xml_reads_annotation_axioms_and_imports() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(aa.subject, AnnotationSubject::IRI(IRI::new("http://ex.org/A")));
-    assert_eq!(aa.value, AnnotationValue::Literal(Literal::new("label value".into())));
+    assert_eq!(
+        aa.subject,
+        AnnotationSubject::IRI(IRI::new("http://ex.org/A"))
+    );
+    assert_eq!(
+        aa.value,
+        AnnotationValue::Literal(Literal::new("label value".into()))
+    );
 }
 
 #[test]
@@ -726,14 +726,16 @@ fn owl_xml_reads_negative_assertions() {
           <targetValue><Literal datatypeIRI="http://www.w3.org/2001/XMLSchema#int">5</Literal></targetValue>
         </NegativeDataPropertyAssertion>"#,
     );
-    assert!(ont
-        .axioms()
-        .iter()
-        .any(|a| matches!(a, Axiom::NegativeObjectPropertyAssertion(_))));
-    assert!(ont
-        .axioms()
-        .iter()
-        .any(|a| matches!(a, Axiom::NegativeDataPropertyAssertion(_))));
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::NegativeObjectPropertyAssertion(_)))
+    );
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::NegativeDataPropertyAssertion(_)))
+    );
 }
 
 #[test]
@@ -802,4 +804,344 @@ fn owl_xml_unknown_data_range_is_an_error_not_a_coercion() {
             );
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. Shared RDF→OWL mapper gaps (B3 F-16 / F-17)
+// ═══════════════════════════════════════════════════════════════════════════
+
+use oxidowl::parsers::rdf_to_owl::map_rdf_triples;
+use oxidowl::semantics::{RdfTerm, Triple as RdfTriple};
+
+fn iri_term(s: &str) -> RdfTerm {
+    RdfTerm::Iri(url::Url::parse(s).expect("valid IRI"))
+}
+
+fn bnode_term(id: &str) -> RdfTerm {
+    RdfTerm::BlankNode(id.to_string())
+}
+
+fn triple(s: RdfTerm, p: &str, o: RdfTerm) -> RdfTriple {
+    RdfTriple {
+        subject: s,
+        predicate: iri_term(p),
+        object: o,
+    }
+}
+
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
+const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// F-16: `_:x rdf:type owl:AllDisjointClasses ; owl:members ( C1 C2 C3 )`
+/// must become ONE `DisjointClasses` axiom with three operands.
+#[test]
+fn nary_disjoint_classes_via_members_rdf_map() {
+    // rdf:list ( C1 C2 C3 )
+    let triples = vec![
+        triple(bnode_term("l1"), RDF_FIRST, iri_term("http://ex.org/C1")),
+        triple(bnode_term("l1"), RDF_REST, bnode_term("l2")),
+        triple(bnode_term("l2"), RDF_FIRST, iri_term("http://ex.org/C2")),
+        triple(bnode_term("l2"), RDF_REST, bnode_term("l3")),
+        triple(bnode_term("l3"), RDF_FIRST, iri_term("http://ex.org/C3")),
+        triple(bnode_term("l3"), RDF_REST, iri_term(RDF_NIL)),
+        // _:d a owl:AllDisjointClasses ; owl:members ( … )
+        triple(
+            bnode_term("d"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDisjointClasses")),
+        ),
+        triple(bnode_term("d"), &format!("{OWL}members"), bnode_term("l1")),
+    ];
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let dc: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointClasses(_)))
+        .collect();
+    assert_eq!(dc.len(), 1, "exactly one DisjointClasses axiom, got {dc:?}");
+    if let Axiom::DisjointClasses(d) = dc[0] {
+        assert_eq!(
+            d.classes.len(),
+            3,
+            "n-ary DisjointClasses must keep 3 operands, got {:?}",
+            d.classes
+        );
+    }
+    // No spurious assertion from `owl:members`.
+    assert!(
+        !ont.axioms().iter().any(|a| matches!(
+            a,
+            Axiom::ObjectPropertyAssertion(o)
+                if o.property.to_string().contains("members")
+        )),
+        "owl:members must never become a property assertion"
+    );
+}
+
+/// F-16 parse-side: the same pattern written as Turtle / JSON-LD.
+#[test]
+fn nary_disjoint_classes_survives_turtle_and_jsonld() {
+    let ttl = format!(
+        r#"
+@prefix owl: <{OWL}> .
+@prefix : <http://ex.org/> .
+:C1 a owl:Class .
+:C2 a owl:Class .
+:C3 a owl:Class .
+_:d a owl:AllDisjointClasses ;
+   owl:members ( :C1 :C2 :C3 ) .
+"#
+    );
+    let ont = parse_str(&ttl, OntologyFormat::Turtle).expect("turtle parses");
+    let dc: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointClasses(d) if d.classes.len() == 3))
+        .collect();
+    assert_eq!(
+        dc.len(),
+        1,
+        "Turtle must yield one 3-operand DisjointClasses: {dc:?}"
+    );
+
+    let jsonld = format!(
+        r#"{{
+  "@context": {{"owl": "{OWL}", "ex": "http://ex.org/"}},
+  "@graph": [
+    {{"@id": "ex:C1", "@type": "owl:Class"}},
+    {{"@id": "ex:C2", "@type": "owl:Class"}},
+    {{"@id": "ex:C3", "@type": "owl:Class"}},
+    {{"@id": "_:d", "@type": "owl:AllDisjointClasses",
+      "owl:members": {{"@list": [{{"@id": "ex:C1"}}, {{"@id": "ex:C2"}}, {{"@id": "ex:C3"}}]}}}}
+  ]
+}}"#
+    );
+    let ont = parse_str(&jsonld, OntologyFormat::JsonLd).expect("jsonld parses");
+    let dc: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointClasses(d) if d.classes.len() == 3))
+        .collect();
+    assert_eq!(
+        dc.len(),
+        1,
+        "JSON-LD must yield one 3-operand DisjointClasses: {dc:?}"
+    );
+}
+
+/// F-17: a key data property declared only inside the document must land in
+/// `data_properties`; an item declared as NEITHER property kind must be
+/// skipped with a warning instead of guessed into `object_properties`.
+#[test]
+fn haskey_property_classification_survives_rdf_map() {
+    let ttl = format!(
+        r#"
+@prefix owl: <{OWL}> .
+@prefix : <http://ex.org/> .
+:C a owl:Class .
+:dp a owl:DatatypeProperty .
+:op a owl:ObjectProperty .
+:C owl:hasKey ( :dp :op ) .
+:C2 a owl:Class .
+:C2 owl:hasKey ( :undeclared ) .
+"#
+    );
+    let ont = parse_str(&ttl, OntologyFormat::Turtle).expect("turtle parses");
+    let keys: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter_map(|a| match a {
+            Axiom::HasKey(h) => Some(h.clone()),
+            _ => None,
+        })
+        .collect();
+    let with_dp = keys
+        .iter()
+        .find(|h| {
+            h.data_properties
+                .iter()
+                .any(|p| p.to_string().contains("/dp"))
+                || h.object_properties
+                    .iter()
+                    .any(|p| p.to_string().contains("/dp"))
+        })
+        .expect("HasKey with :dp");
+    assert!(
+        with_dp
+            .data_properties
+            .iter()
+            .any(|p| p.to_string().contains("/dp")),
+        ":dp must be classified as a DATA key, got data={:?} object={:?}",
+        with_dp.data_properties,
+        with_dp.object_properties
+    );
+    assert!(
+        with_dp
+            .object_properties
+            .iter()
+            .any(|p| p.to_string().contains("/op")),
+        ":op must stay an OBJECT key, got {:?}",
+        with_dp.object_properties
+    );
+
+    // The axiom itself survives, but the undeclared item is skipped — it
+    // must appear in NEITHER key kind (never guessed into object_properties).
+    let undeclared = keys
+        .iter()
+        .find(|h| format!("{:?}", h.class).contains("ex.org/C2"))
+        .expect("HasKey axiom for :C2 present even when its key item is skipped");
+    assert!(
+        undeclared.object_properties.is_empty() && undeclared.data_properties.is_empty(),
+        "an undeclared key item must be skipped, not guessed: object={:?} data={:?}",
+        undeclared.object_properties,
+        undeclared.data_properties
+    );
+}
+
+/// F-17: `:D owl:equivalentDatatype [ … ]` must rebuild the defining range.
+#[test]
+fn datatype_definition_survives_rdf_map() {
+    let ttl = format!(
+        r#"
+@prefix owl: <{OWL}> .
+@prefix xsd: <{XSD}> .
+@prefix : <http://ex.org/> .
+:MyDT owl:equivalentDatatype [
+   owl:onDatatype xsd:integer ;
+   owl:withRestrictions ( [ xsd:minInclusive "0"^^xsd:integer ] )
+] .
+"#
+    );
+    let ont = parse_str(&ttl, OntologyFormat::Turtle).expect("turtle parses");
+    let dd: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DatatypeDefinition(_)))
+        .collect();
+    assert_eq!(
+        dd.len(),
+        1,
+        "expected one DatatypeDefinition, got {dd:?} (axioms: {:?})",
+        ont.axioms()
+    );
+    if let Axiom::DatatypeDefinition(d) = dd[0] {
+        assert!(
+            matches!(d.data_range, DataRange::DatatypeRestriction { .. }),
+            "defining range must be the restriction, got {:?}",
+            d.data_range
+        );
+    }
+    // No spurious property assertion from the structural predicate.
+    assert!(
+        !ont.axioms().iter().any(|a| matches!(
+            a,
+            Axiom::ObjectPropertyAssertion(o)
+                if o.property.to_string().contains("equivalentDatatype")
+        )),
+        "owl:equivalentDatatype must not become a property assertion"
+    );
+}
+
+/// Annotation-property hierarchy/domain/range must map to the annotation
+/// axiom kinds, not to their object-property twins.
+#[test]
+fn annotation_property_hierarchy_and_domain_range_survive_rdf_map() {
+    let ttl = format!(
+        r#"
+@prefix owl: <{OWL}> .
+@prefix rdfs: <{RDFS}> .
+@prefix xsd: <{XSD}> .
+@prefix : <http://ex.org/> .
+:ap a owl:AnnotationProperty .
+:ap2 a owl:AnnotationProperty .
+:ap rdfs:subPropertyOf :ap2 .
+:ap rdfs:domain :C .
+:ap rdfs:range xsd:string .
+:C a owl:Class .
+"#
+    );
+    let ont = parse_str(&ttl, OntologyFormat::Turtle).expect("turtle parses");
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::SubAnnotationPropertyOf(_))),
+        "rdfs:subPropertyOf on an annotation property must be SubAnnotationPropertyOf: {:?}",
+        ont.axioms()
+    );
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::AnnotationPropertyDomain(_))),
+        "rdfs:domain on an annotation property must be AnnotationPropertyDomain"
+    );
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::AnnotationPropertyRange(_))),
+        "rdfs:range on an annotation property must be AnnotationPropertyRange"
+    );
+    assert!(
+        !ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::ObjectPropertyDomain(_))),
+        "annotation domain must not become ObjectPropertyDomain"
+    );
+}
+
+/// Bare class definitions — `C owl:intersectionOf ( … )` / `unionOf` /
+/// `oneOf` / `complementOf` with a NAMED class subject and NO enclosing
+/// `owl:equivalentClass` — are the definition form used throughout the W3C
+/// corpus (`WebOnt-description-logic-*`: `A.14`, `C.1`–`C.3`). The shared
+/// mapper used to drop them silently.
+#[test]
+fn bare_class_definitions_survive_rdf_map() {
+    let ttl = format!(
+        r#"
+@prefix owl: <{OWL}> .
+@prefix : <http://ex.org/> .
+:C1 a owl:Class .
+:C2 a owl:Class .
+:i1 a owl:NamedIndividual .
+:i2 a owl:NamedIndividual .
+:C owl:intersectionOf ( :C1 :C2 ) .
+:D owl:complementOf :C1 .
+:E owl:oneOf ( :i1 :i2 ) .
+:F owl:unionOf ( :C1 :C2 ) .
+"#
+    );
+    let ont = parse_str(&ttl, OntologyFormat::Turtle).expect("turtle parses");
+    let defs: Vec<String> = ont
+        .axioms()
+        .iter()
+        .filter_map(|a| match a {
+            Axiom::EquivalentClasses(e) if e.classes.len() == 2 => Some(format!("{:?}", e.classes)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        defs.iter()
+            .any(|d| d.contains("ex.org/C") && d.contains("ObjectIntersectionOf")),
+        "bare owl:intersectionOf definition missing: {defs:?}"
+    );
+    assert!(
+        defs.iter()
+            .any(|d| d.contains("ex.org/D") && d.contains("ObjectComplementOf")),
+        "bare owl:complementOf definition missing: {defs:?}"
+    );
+    assert!(
+        defs.iter()
+            .any(|d| d.contains("ex.org/E") && d.contains("ObjectOneOf")),
+        "bare owl:oneOf definition missing: {defs:?}"
+    );
+    assert!(
+        defs.iter()
+            .any(|d| d.contains("ex.org/F") && d.contains("ObjectUnionOf")),
+        "bare owl:unionOf definition missing: {defs:?}"
+    );
 }

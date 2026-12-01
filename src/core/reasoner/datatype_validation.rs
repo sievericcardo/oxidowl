@@ -1079,8 +1079,14 @@ impl DatatypeValidator {
                     None => RangeValue::Witness,
                 }
             }
-            DataRange::DataOneOf(literals) => match literals.first() {
-                Some(first) => RangeValue::Value(first.clone()),
+            DataRange::DataOneOf(literals) => match literals.get(seed % literals.len().max(1)) {
+                // Cycle through the enumerated values with `seed` so that
+                // `generate_distinct_literal_for_range` can mint a *second*
+                // distinct member (`{0.5, 0.6} ∧ ≥2` must be satisfiable),
+                // while a one-value enumeration (`{"0.5"^^xsd:decimal,
+                // "1/2"^^owl:rational}` — one value twice) still exhausts and
+                // reports the range as unable to provide another value.
+                Some(lit) => RangeValue::Value(lit.clone()),
                 None => RangeValue::Empty, // DataOneOf() is the empty range.
             },
             DataRange::DatatypeRestriction {
@@ -1242,7 +1248,8 @@ impl DatatypeValidator {
             let v = r.value.value.as_str();
             // A bound is parsed in the *base* datatype's value space (the
             // lexical form of a facet value must belong to the base type).
-            let bound = Numeric::parse_for(v, base_dt.as_ref()).or_else(|| Numeric::parse_inferred(v));
+            let bound =
+                Numeric::parse_for(v, base_dt.as_ref()).or_else(|| Numeric::parse_inferred(v));
             match r.facet.as_str() {
                 "http://www.w3.org/2001/XMLSchema#minInclusive" => min_inc = bound,
                 "http://www.w3.org/2001/XMLSchema#maxInclusive" => max_inc = bound,
@@ -1288,7 +1295,9 @@ impl DatatypeValidator {
             // Integer-family bases are discrete: their value sets are counted
             // in whole numbers, so the interval itself decides emptiness and
             // the witness is a plain integer (never `1.5` for `xsd:integer`).
-            let discrete = base_dt.as_ref().is_some_and(|dt| Self::integer_bounds(dt).is_some());
+            let discrete = base_dt
+                .as_ref()
+                .is_some_and(|dt| Self::integer_bounds(dt).is_some());
             if discrete {
                 let lower_int = {
                     let a = min_inc.as_ref().and_then(|b| b.ceil_i128());
@@ -1321,8 +1330,7 @@ impl DatatypeValidator {
                     let offset = i128::try_from(seed).unwrap_or(0);
                     for extra in 0..4 {
                         let value = lo.saturating_add(offset).saturating_add(extra);
-                        let candidate =
-                            Literal::with_datatype(value.to_string(), datatype.clone());
+                        let candidate = Literal::with_datatype(value.to_string(), datatype.clone());
                         if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
                             return RangeValue::Value(candidate);
                         }
@@ -1346,10 +1354,8 @@ impl DatatypeValidator {
                 // and *verified* — an overshoot is a witness, never a clash.
                 let lo = min_inc.as_ref().or(min_exc.as_ref()).expect("present");
                 for extra in 0..4 {
-                    let candidate = Literal::with_datatype(
-                        lo.advanced(extra).to_lexical(),
-                        datatype.clone(),
-                    );
+                    let candidate =
+                        Literal::with_datatype(lo.advanced(extra).to_lexical(), datatype.clone());
                     if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
                         return RangeValue::Value(candidate);
                     }
@@ -1686,8 +1692,10 @@ impl DatatypeValidator {
                 let ta = OWL2Datatype::from_iri(&ia);
                 let tb = OWL2Datatype::from_iri(&ib);
                 let numeric = (
-                    ta.as_ref().and_then(|dt| Numeric::parse_for(&a.value, Some(dt))),
-                    tb.as_ref().and_then(|dt| Numeric::parse_for(&b.value, Some(dt))),
+                    ta.as_ref()
+                        .and_then(|dt| Numeric::parse_for(&a.value, Some(dt))),
+                    tb.as_ref()
+                        .and_then(|dt| Numeric::parse_for(&b.value, Some(dt))),
                 );
                 if let (Some(x), Some(y)) = numeric {
                     // Compatible numeric datatypes across *different*
@@ -1778,7 +1786,9 @@ impl DatatypeValidator {
             // rdf:langString values are *language-tagged* strings: minting a
             // typed-but-untagged literal would not even be a member of its own
             // range (`literal_satisfies_data_range` requires the tag).
-            OWL2Datatype::LangString => Literal::with_language(format!("v{seed}"), "en".to_string()),
+            OWL2Datatype::LangString => {
+                Literal::with_language(format!("v{seed}"), "en".to_string())
+            }
             OWL2Datatype::HexBinary => Literal::with_datatype(format!("{seed:02x}"), iri),
             OWL2Datatype::Base64Binary => Literal::with_datatype("AA".to_string(), iri),
             OWL2Datatype::AnyURI => {

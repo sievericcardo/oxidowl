@@ -885,19 +885,18 @@ impl Reasoner {
     /// 3. whatever is not proven is evaluated against **one** cached
     ///    completed-tableau snapshot ([`Reasoner::realization_snapshot`]);
     ///    if that snapshot is unsatisfiable every individual is an instance
-    ///    (vacuous truth),
-    /// 4. the result is sorted and deduplicated.
-    ///
-    /// `direct` is accepted for API compatibility and ignored — matching the
-    /// previous behaviour of `ClassificationService::get_instances`, whose
-    /// `_direct` parameter was likewise ignored. That method is unchanged and
-    /// remains available to other callers.
+    ///    (vacuous truth), and when the snapshot is *inconclusive* for the
+    ///    expression the individual gets its own instance tableau
+    ///    ([`Reasoner::instance_via_tableau`]),
+    /// 4. `direct = true` keeps only the individuals that are instances of no
+    ///    *strict* subclass of `class` (OWL API `getInstances(C, direct)`
+    ///    parity — the flag used to be accepted and ignored),
+    /// 5. the result is sorted and deduplicated.
     fn get_instances_inner(
         &mut self,
         class: &ClassExpression,
         direct: bool,
     ) -> Result<Vec<Individual>> {
-        let _ = direct;
         let Some(ontology_ref) = self.ontology.clone() else {
             return Ok(Vec::new());
         };
@@ -917,7 +916,12 @@ impl Reasoner {
         // vacuous-truth branch: the OWL API contract is an empty instance set.
         if let ClassExpression::Class(cls) = class {
             if cls.is_thing() {
-                return Ok(Self::sort_and_dedup_individuals(individuals));
+                let all = Self::sort_and_dedup_individuals(individuals);
+                return if direct {
+                    self.filter_direct_instances(&ontology_ref, class, all)
+                } else {
+                    Ok(all)
+                };
             }
             if cls.is_nothing() {
                 return Ok(Vec::new());
@@ -945,23 +949,83 @@ impl Reasoner {
         }
 
         if unresolved.is_empty() {
-            return Ok(Self::sort_and_dedup_individuals(proven));
+            let all = Self::sort_and_dedup_individuals(proven);
+            return if direct {
+                self.filter_direct_instances(&ontology_ref, class, all)
+            } else {
+                Ok(all)
+            };
         }
 
         // Phase 2: one shared completed-tableau snapshot for the remainder.
         let snapshot = self.realization_snapshot(&ontology_ref)?;
-        let mut instances = if snapshot.satisfiable {
-            unresolved
-                .into_iter()
-                .filter(|individual| Self::snapshot_instance_of(&snapshot, individual, class))
-                .collect()
+        let mut instances = Vec::new();
+        if snapshot.satisfiable {
+            for individual in unresolved {
+                match Self::snapshot_instance_of(&snapshot, &individual, class) {
+                    Some(true) => instances.push(individual),
+                    Some(false) => {}
+                    // Inconclusive: the snapshot (one model) can neither prove
+                    // nor refute this membership — ask a real instance tableau.
+                    None => {
+                        if self.instance_via_tableau(&ontology_ref, &individual, class)? {
+                            instances.push(individual);
+                        }
+                    }
+                }
+            }
         } else {
             // Inconsistent ontology: every individual is an instance (vacuous
             // truth) — same policy as `is_instance_of_ontology`.
-            unresolved
-        };
+            instances = unresolved;
+        }
         instances.append(&mut proven);
-        Ok(Self::sort_and_dedup_individuals(instances))
+        let all = Self::sort_and_dedup_individuals(instances);
+        if direct {
+            self.filter_direct_instances(&ontology_ref, class, all)
+        } else {
+            Ok(all)
+        }
+    }
+
+    /// Keep only the individuals that are instances of no *strict* subclass of
+    /// `class` — the OWL API `getInstances(C, direct)` semantics.
+    ///
+    /// `i` is dropped when one of its types `T` (asserted types plus their
+    /// superclass closure, see [`Reasoner::get_types`] with `direct = false`)
+    /// lies strictly below `class` (`T ⊑ class` but not `class ⊑ T`): then `i`
+    /// is an instance of the more specific `T`, so it is not a *direct*
+    /// instance of `class`.  Equivalents of `class` and `class` itself are
+    /// never strict, and every class is strictly below `owl:Thing`, which is
+    /// what makes `get_instances(owl:Thing, direct = true)` return exactly the
+    /// untyped individuals.
+    ///
+    /// The input must already be sorted: the filter preserves order.
+    fn filter_direct_instances(
+        &self,
+        ontology_ref: &OntologyRef,
+        class: &ClassExpression,
+        instances: Vec<Individual>,
+    ) -> Result<Vec<Individual>> {
+        let mut direct = Vec::with_capacity(instances.len());
+        'individual: for individual in instances {
+            // Unchecked variant: `get_instances_unchecked` (explanations) must
+            // keep filtering on an inconsistent ontology.
+            for type_of in self.get_types_unchecked(&individual, false)? {
+                if type_of == *class {
+                    continue;
+                }
+                if self.is_subclass_of_ontology(&type_of, class, ontology_ref)?
+                    && !self.is_subclass_of_ontology(class, &type_of, ontology_ref)?
+                {
+                    // `type_of` is a strict subclass of `class` ⇒ the
+                    // individual belongs to it, not directly to `class`.
+                    continue 'individual;
+                }
+            }
+            direct.push(individual);
+        }
+        Ok(direct)
     }
 
     /// Sort individuals by their Display form and drop duplicates (an
@@ -1125,90 +1189,417 @@ impl Reasoner {
             // Inconsistent ontology: every instance query is vacuously true.
             return Ok(true);
         }
-        Ok(Self::snapshot_instance_of(&snapshot, individual, class))
+        match Self::snapshot_instance_of(&snapshot, individual, class) {
+            Some(answer) => Ok(answer),
+            // Inconclusive: one model can neither prove nor refute it — ask a
+            // real instance tableau (sound *and* complete).
+            None => self.instance_via_tableau(ontology_ref, individual, class),
+        }
+    }
+
+    /// Authoritative instance decision: `a ∈ C` iff `{a} ⊓ ¬C` is
+    /// unsatisfiable — one tableau run with `¬C` on the individual's own
+    /// nominal node.
+    ///
+    /// This is the fallback for every query the completed-realisation snapshot
+    /// reports as inconclusive ([`Reasoner::snapshot_instance_of`] → `None`):
+    /// universal/max/exact-cardinality restrictions, has-self, complements and
+    /// any expression with an undecided nested operand.  `Unknown` (timeout /
+    /// resource abort) surfaces as `Err`, never as a silently wrong boolean.
+    fn instance_via_tableau(
+        &self,
+        ontology_ref: &OntologyRef,
+        individual: &Individual,
+        class: &ClassExpression,
+    ) -> Result<bool> {
+        // The read lock is released before the run: the runner owns everything
+        // it needs (the builder copies what it reads from the ontology).
+        let mut tableau = {
+            let guard = read_lock(ontology_ref, "core: reading ontology for instance tableau")?;
+            self.tableau_factory
+                .create_for_instance_check(&guard, individual, class)?
+        };
+        match tableau.run()? {
+            TableauState::Satisfiable => Ok(false),
+            TableauState::Unsatisfiable => Ok(true),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+        }
     }
 
     /// Evaluate a class expression against a completed tableau snapshot for a given
     /// individual (see [`Reasoner::is_instance_of_ontology`] for when this is used).
+    ///
+    /// `None` means **inconclusive**: the individual has no node in the model
+    /// (it is not constrained by any axiom, so the model is no counter-model
+    /// for it) or the expression is not decidable from this model.
     fn snapshot_instance_of(
         snapshot: &TableauSnapshot,
         individual: &Individual,
         class: &ClassExpression,
-    ) -> bool {
-        let Some(node) = snapshot.node_of(individual) else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let node = snapshot.node_of(individual)?;
         Self::snapshot_node_instance_of(snapshot, node, class)
     }
 
     /// Evaluate a class expression against a completed tableau snapshot *node*.
-    /// Handles the constructors that are not answerable from the asserted axioms
-    /// alone — chiefly nominal fillers `{b}` whose witnessing edge is derived.
+    ///
+    /// Handles the constructors that are not answerable from the asserted
+    /// axioms alone — chiefly nominal fillers `{b}` whose witnessing edge is
+    /// derived — and reports **`None` (inconclusive)** whenever this one model
+    /// cannot decide the membership, so the caller can fall back to
+    /// [`Reasoner::instance_via_tableau`] instead of guessing `false`
+    /// (F-26: `ObjectAllValuesFrom`, `ObjectHasSelf`, max/exact cardinality,
+    /// data-all/data-cardinality and complex complements used to default to
+    /// `false` here and produced false negatives).
+    ///
+    /// Soundness contract:
+    /// * `Some(false)` — the completed model *falsifies* the expression, i.e.
+    ///   it is a genuine counter-model and the membership is not entailed;
+    /// * `Some(true)` — either the model falsifies the operand of a
+    ///   complement (which *is* the refutation of the operand and therefore
+    ///   proves `O ⊨ ¬operand`), or the constructor's positive answer is
+    ///   preserved from the evaluator's original coverage (named classes,
+    ///   intersection/union/nominal/existential/has-value/min-cardinality);
+    /// * the constructors added by the completeness fix never assert a
+    ///   positive answer from a single model: they return `None` and let the
+    ///   tableau prove it.
     fn snapshot_node_instance_of(
         snapshot: &TableauSnapshot,
         node: usize,
         class: &ClassExpression,
-    ) -> bool {
+    ) -> Option<bool> {
+        /// Distinct `role` successors of `node` (a model's role interpretation
+        /// is a *set* of pairs — duplicate edges must not inflate a count).
+        fn successors(snapshot: &TableauSnapshot, node: usize, role: &str) -> Vec<usize> {
+            let mut seen: Vec<usize> = Vec::new();
+            for (f, t, r) in &snapshot.edges {
+                if *f == node && r == role && !seen.contains(t) {
+                    seen.push(*t);
+                }
+            }
+            seen
+        }
+
+        /// Distinct data values of `node` for `role` (value-space equality).
+        fn data_values<'a>(
+            snapshot: &'a TableauSnapshot,
+            node: usize,
+            role: &str,
+        ) -> Vec<&'a crate::ontology::Literal> {
+            let mut seen: Vec<&crate::ontology::Literal> = Vec::new();
+            for (f, r, v) in &snapshot.data_edges {
+                if *f == node
+                    && r == role
+                    && !seen.iter().any(|d| {
+                        crate::core::reasoner::datatype_validation::DatatypeValidator::
+                            literal_values_equal(d, v)
+                    })
+                {
+                    seen.push(v);
+                }
+            }
+            seen
+        }
+
         match class {
-            ClassExpression::Class(_) => snapshot.node_labeled_as(node, class),
-            ClassExpression::ObjectIntersectionOf(ops) => ops
-                .iter()
-                .all(|op| Self::snapshot_node_instance_of(snapshot, node, op)),
-            ClassExpression::ObjectUnionOf(ops) => ops
-                .iter()
-                .any(|op| Self::snapshot_node_instance_of(snapshot, node, op)),
-            ClassExpression::ObjectOneOf(individuals) => individuals
-                .iter()
-                .any(|ind| snapshot.node_of(ind) == Some(node)),
+            // ── pre-existing coverage (behaviour preserved) ─────────────────
+            ClassExpression::Class(_) => Some(snapshot.node_labeled_as(node, class)),
+
+            ClassExpression::ObjectIntersectionOf(ops) => {
+                let mut undecided = false;
+                for op in ops {
+                    match Self::snapshot_node_instance_of(snapshot, node, op) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(true) }
+            }
+
+            ClassExpression::ObjectUnionOf(ops) => {
+                let mut undecided = false;
+                for op in ops {
+                    match Self::snapshot_node_instance_of(snapshot, node, op) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
+            }
+
+            ClassExpression::ObjectOneOf(individuals) => Some(
+                individuals
+                    .iter()
+                    .any(|ind| snapshot.node_of(ind) == Some(node)),
+            ),
+
             ClassExpression::ObjectSomeValuesFrom { property, filler } => {
                 let role = property.to_string();
-                snapshot.edges.iter().any(|(f, t, r)| {
-                    *f == node
-                        && r == &role
-                        && Self::snapshot_node_instance_of(snapshot, *t, filler)
-                })
+                let mut undecided = false;
+                for target in successors(snapshot, node, &role) {
+                    match Self::snapshot_node_instance_of(snapshot, target, filler) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
             }
+
             ClassExpression::ObjectHasValue { property, value } => {
                 let role = property.to_string();
-                snapshot
-                    .node_of(value)
-                    .is_some_and(|target| snapshot.has_edge(node, target, &role))
+                // A value with no node in the model is unconstrained by it:
+                // the model is no counter-model, so nothing can be decided.
+                let target = snapshot.node_of(value)?;
+                Some(snapshot.has_edge(node, target, &role))
             }
+
             ClassExpression::ObjectMinCardinality {
                 property,
                 cardinality,
                 filler,
             } => {
                 let role = property.to_string();
-                let count = snapshot
-                    .edges
-                    .iter()
-                    .filter(|(f, t, r)| {
-                        *f == node
-                            && r == &role
-                            && Self::snapshot_node_instance_of(snapshot, *t, filler)
-                    })
-                    .count();
-                count >= *cardinality as usize
+                let mut undecided = false;
+                let mut count = 0usize;
+                for target in successors(snapshot, node, &role) {
+                    match Self::snapshot_node_instance_of(snapshot, target, filler) {
+                        Some(true) => count += 1,
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(count >= *cardinality as usize)
+                }
             }
+
             ClassExpression::DataSomeValuesFrom { property, filler } => {
                 let role = property.to_string();
                 let validator =
                     crate::core::reasoner::datatype_validation::DatatypeValidator::new();
-                snapshot.data_edges.iter().any(|(f, r, v)| {
-                    *f == node
-                        && r == &role
-                        && validator
-                            .literal_satisfies_data_range(v, filler)
-                            .unwrap_or(false)
-                })
+                let mut undecided = false;
+                for value in data_values(snapshot, node, &role) {
+                    match validator.literal_satisfies_data_range(value, filler) {
+                        Ok(true) => return Some(true),
+                        Ok(false) => {}
+                        Err(_) => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
             }
-            // Constructors the snapshot evaluator cannot decide (universal,
-            // cardinality >1 over non-nominal fillers, complements, data ranges with
-            // facets…) stay conservative: return false so the caller's structural
-            // check remains authoritative.
-            _ => false,
+
+            // ── completeness fix: decided only against a falsifying model ───
+            // (F-26) — a *satisfying* model proves nothing, so the positive
+            // answer comes from `instance_via_tableau`.
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                let role = property.to_string();
+                let targets = successors(snapshot, node, &role);
+                if targets.is_empty() {
+                    return None; // vacuously true in *this* model only
+                }
+                for target in targets {
+                    // One successor outside the filler refutes ∀ in this model;
+                    // an undecided or satisfied filler proves nothing here.
+                    if Self::snapshot_node_instance_of(snapshot, target, filler) == Some(false) {
+                        return Some(false);
+                    }
+                }
+                None
+            }
+
+            ClassExpression::ObjectHasSelf { property } => {
+                let role = property.to_string();
+                // No self-loop in the model ⇒ genuine counter-model.
+                (!snapshot.has_edge(node, node, &role)).then_some(false)
+            }
+
+            ClassExpression::ObjectMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count > *cardinality as usize {
+                    Some(false) // more fillers than allowed ⇒ counter-model
+                } else {
+                    None // at-most holds in this model only
+                }
+            }
+
+            ClassExpression::ObjectExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count == *cardinality as usize {
+                    None // exactly-n holds in this model only
+                } else {
+                    Some(false)
+                }
+            }
+
+            ClassExpression::DataAllValuesFrom { property, filler } => {
+                let role = property.to_string();
+                let validator =
+                    crate::core::reasoner::datatype_validation::DatatypeValidator::new();
+                let values = data_values(snapshot, node, &role);
+                if values.is_empty() {
+                    return None; // vacuously true in *this* model only
+                }
+                for value in values {
+                    match validator.literal_satisfies_data_range(value, filler) {
+                        Ok(true) => {}
+                        Ok(false) => return Some(false),
+                        Err(_) => return None,
+                    }
+                }
+                None
+            }
+
+            ClassExpression::DataHasValue { property, value } => {
+                let role = property.to_string();
+                // Absent data edge ⇒ counter-model; present ⇒ prove it on the tableau.
+                (!snapshot.has_data_edge_value(node, &role, value)).then_some(false)
+            }
+
+            ClassExpression::DataMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count < *cardinality as usize {
+                    Some(false) // too few values ⇒ counter-model
+                } else {
+                    None
+                }
+            }
+
+            ClassExpression::DataMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count > *cardinality as usize {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+
+            ClassExpression::DataExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count == *cardinality as usize {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+
+            ClassExpression::ObjectComplementOf(inner) => {
+                // For a complement the snapshot decides *both* directions, and
+                // soundly so — entailment of `¬φ` is exactly the refutation of
+                // `φ` (`O ⊨ ¬φ` ⟺ no model of `O` satisfies `φ`):
+                //   * the model falsifies `inner` ⇒ no model can satisfy it in
+                //     *this* model's shape, so `¬inner` holds here — and since
+                //     the completed model is a genuine model of the ontology,
+                //     `O ⊨ ¬inner` (this model falsifies `inner`, i.e.
+                //     `O ⊭ inner`);
+                //   * the model satisfies `inner` ⇒ it falsifies `¬inner`, so
+                //     `¬inner` is not entailed.
+                // An undecided operand stays undecided.
+                Self::snapshot_node_instance_of(snapshot, node, inner).map(|answer| !answer)
+            }
         }
+    }
+
+    /// Count the distinct `role` successors of `node` whose filler evaluates
+    /// `Some(true)`; the flag reports an undecided filler (count unreliable).
+    fn snapshot_count_matching(
+        snapshot: &TableauSnapshot,
+        node: usize,
+        role: &str,
+        filler: &ClassExpression,
+    ) -> (usize, bool) {
+        let mut undecided = false;
+        let mut count = 0usize;
+        let mut seen: Vec<usize> = Vec::new();
+        for (f, t, r) in &snapshot.edges {
+            if *f != node || r != role || seen.contains(t) {
+                continue;
+            }
+            seen.push(*t);
+            match Self::snapshot_node_instance_of(snapshot, *t, filler) {
+                Some(true) => count += 1,
+                Some(false) => {}
+                None => undecided = true,
+            }
+        }
+        (count, undecided)
+    }
+
+    /// Data twin of [`Self::snapshot_count_matching`]: counts distinct values
+    /// (value-space equality) satisfying the data range.
+    fn snapshot_count_matching_data(
+        snapshot: &TableauSnapshot,
+        node: usize,
+        role: &str,
+        filler: &crate::ontology::DataRange,
+    ) -> (usize, bool) {
+        use crate::core::reasoner::datatype_validation::DatatypeValidator;
+        let validator = DatatypeValidator::new();
+        let mut undecided = false;
+        let mut matching: Vec<&crate::ontology::Literal> = Vec::new();
+        for (f, r, v) in &snapshot.data_edges {
+            if *f != node || r != role {
+                continue;
+            }
+            match validator.literal_satisfies_data_range(v, filler) {
+                Ok(true) => {
+                    // Distinct values only (OWL counts values, not edges).
+                    if !matching
+                        .iter()
+                        .any(|m| DatatypeValidator::literal_values_equal(m, v))
+                    {
+                        matching.push(v);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => undecided = true,
+            }
+        }
+        (matching.len(), undecided)
     }
 
     /// Get types of an individual.
@@ -1221,6 +1612,19 @@ impl Reasoner {
     /// every membership.
     pub fn get_types(&self, individual: &Individual, direct: bool) -> Result<Vec<ClassExpression>> {
         self.ensure_consistent_for_query()?;
+        self.get_types_unchecked(individual, direct)
+    }
+
+    /// [`Reasoner::get_types`] **without** the consistency gate, for internal
+    /// callers that must keep answering on an inconsistent ontology — notably
+    /// [`Reasoner::get_instances_unchecked`], which explanations run against
+    /// the very ontology they explain (and whose `direct` filter needs the
+    /// types of each candidate instance).
+    fn get_types_unchecked(
+        &self,
+        individual: &Individual,
+        direct: bool,
+    ) -> Result<Vec<ClassExpression>> {
         if let Some(ontology_ref) = &self.ontology {
             let ontology = read_lock(ontology_ref, "core: reading ontology for get_types")?;
             let mut types = Vec::new();

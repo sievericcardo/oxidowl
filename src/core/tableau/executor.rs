@@ -1055,6 +1055,20 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &ClassExpression,
     ) -> Result<()> {
+        // The root is a TBox encoding, not an individual: minting `≥n`
+        // witnesses there creates spurious successors (and spurious filler
+        // clashes) for consistent TBoxes with no instance — the same bug
+        // class the DATATYPE rule guards against. Real individuals get their
+        // own `≥n` labels unfolded onto them.
+        if tableau
+            .nodes
+            .get(node_id)
+            .is_some_and(|n| n.node_type == NodeType::Root)
+        {
+            debug!("AT_LEAST skipped at root node {node_id} (TBox encoding)");
+            return Ok(());
+        }
+
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = Self::prop_to_role_name(property);
 
@@ -1309,6 +1323,24 @@ impl TableauExecutor {
         max_count: usize,
         is_data: bool,
     ) -> Result<()> {
+        // The root encodes TBox axioms as a virtual witness — it is not an
+        // individual, so `≤n` never applies to it. The root carries *every*
+        // GCI's cardinality label at once (e.g. `C.2 ≡ =0 P.⊤` next to
+        // `C.2.comp ≡ ≥1 P.⊤`), and evaluating them against successors the
+        // root materialised for a *different* GCI reports a cardinality clash
+        // for a perfectly consistent TBox with no instance of either class —
+        // exactly the false `INCONSISTENT` of W3C `WebOnt-description-logic-606`
+        // (same class of bug the DATATYPE rule already guards against below).
+        // Real individuals get their own `≤n` labels unfolded onto them.
+        if tableau
+            .nodes
+            .get(node_id)
+            .is_some_and(|n| n.node_type == NodeType::Root)
+        {
+            debug!("AT_MOST skipped at root node {node_id} (TBox encoding)");
+            return Ok(());
+        }
+
         if successors.len() <= max_count {
             return Ok(());
         }
@@ -4214,11 +4246,16 @@ impl TableauExecutor {
         // ── 9. HasKey: C(x) ∧ C(y) ∧ (∀i ∃v. Pi(x,v) ∧ Pi(y,v)) ⇒ x = y. ───────────
         // The common value may differ per key property (OWL 2 semantics), so each key
         // property is checked independently for a *shared* successor node (object) or a
-        // shared nominal value label (data).
+        // value-equal data successor (data).
         for (class_ce, obj_props, data_props) in has_keys {
-            let class_label = ConceptLabel::Complex(Box::new(class_ce.clone()));
+            // F-10: semantic membership instead of an exact-label lookup. The
+            // key guard may be a complex class expression (`A ⊓ B`, `A ⊔ B`,
+            // `owl:Thing`) whose members carry the conjuncts as separate
+            // labels (E30 label semantics) — `node_satisfies_expression` is
+            // the same recursive test the forward rules use, so a guard
+            // satisfied by unfolding or by conjunct labels still matches.
             let members: Vec<NodeId> = (0..node_count)
-                .filter(|&n| tableau.nodes[n].concepts.contains(&class_label))
+                .filter(|&n| super::Tableau::node_satisfies_expression(&tableau.nodes[n], class_ce))
                 .collect();
             let mut merges: Vec<(NodeId, NodeId)> = Vec::new();
             for i in 0..members.len() {
@@ -4228,27 +4265,12 @@ impl TableauExecutor {
                     if x == y {
                         continue;
                     }
-                    if tableau.are_inequal(x, y) {
-                        // HasKey forces x = y but the ontology asserts x ≠ y → clash.
-                        let clash = Clash {
-                            clash_type: ClashType::ClauseViolation {
-                                clause_id: "has_key_inequality".to_string(),
-                                node: x,
-                                description: format!(
-                                    "HasKey forces nodes {x} and {y} to be equal, but they are known distinct"
-                                ),
-                            },
-                            nodes: vec![x, y],
-                            dependencies: Arc::new(DependencySet::new()),
-                            explanation: format!(
-                                "HasKey({class_ce:?}) merges {x} and {y}, contradicting an inequality atom"
-                            ),
-                        };
-                        tableau.clash_detector.add_clash(clash);
-                        tableau.statistics.increment_clashes();
-                        changed = true;
-                        continue;
-                    }
+                    // Key precondition FIRST: HasKey only forces x = y when
+                    // the two members coincide on *every* key property's
+                    // value. The inequality clash below must therefore be
+                    // checked after `shared` — checking it before made any
+                    // two known-distinct members clash (a false
+                    // inconsistency whenever the key values differ).
                     let mut shared = true;
                     for p in obj_props {
                         let pname = p.to_string();
@@ -4270,29 +4292,59 @@ impl TableauExecutor {
                         }
                     }
                     if shared {
+                        use crate::core::reasoner::datatype_validation::DatatypeValidator;
                         for d in data_props {
                             let dname = d.to_string();
-                            let vx = Self::data_successor_value_labels(tableau, x, &dname);
-                            let vy = Self::data_successor_value_labels(tableau, y, &dname);
-                            if vx.intersection(&vy).next().is_none() {
+                            let vx = Self::data_successor_values(tableau, x, &dname);
+                            let vy = Self::data_successor_values(tableau, y, &dname);
+                            // F-10: key equality is *literal value* equality
+                            // (`1.0` and `1.00`^^xsd:decimal are the same
+                            // key value), not label-string or lexical identity.
+                            if !vx.iter().any(|a| {
+                                vy.iter()
+                                    .any(|b| DatatypeValidator::literal_values_equal(a, b))
+                            }) {
                                 shared = false;
                                 break;
                             }
                         }
                     }
-                    if shared {
-                        // Nominal-avoidance: prefer the node carrying a nominal label.
-                        let (survivor, away) = match (
-                            tableau.node_nominal(x).is_some(),
-                            tableau.node_nominal(y).is_some(),
-                        ) {
-                            (true, false) => (x, y),
-                            (false, true) => (y, x),
-                            _ => (x.min(y), x.max(y)),
+                    if !shared {
+                        continue;
+                    }
+                    if tableau.are_inequal(x, y) {
+                        // They coincide on all key values, yet the ontology
+                        // declares them distinct → clash.
+                        let clash = Clash {
+                            clash_type: ClashType::ClauseViolation {
+                                clause_id: "has_key_inequality".to_string(),
+                                node: x,
+                                description: format!(
+                                    "HasKey forces nodes {x} and {y} to be equal, but they are known distinct"
+                                ),
+                            },
+                            nodes: vec![x, y],
+                            dependencies: Arc::new(DependencySet::new()),
+                            explanation: format!(
+                                "HasKey({class_ce:?}) merges {x} and {y}, contradicting an inequality atom"
+                            ),
                         };
-                        if !merges.contains(&(survivor, away)) {
-                            merges.push((survivor, away));
-                        }
+                        tableau.clash_detector.add_clash(clash);
+                        tableau.statistics.increment_clashes();
+                        changed = true;
+                        continue;
+                    }
+                    // Nominal-avoidance: prefer the node carrying a nominal label.
+                    let (survivor, away) = match (
+                        tableau.node_nominal(x).is_some(),
+                        tableau.node_nominal(y).is_some(),
+                    ) {
+                        (true, false) => (x, y),
+                        (false, true) => (y, x),
+                        _ => (x.min(y), x.max(y)),
+                    };
+                    if !merges.contains(&(survivor, away)) {
+                        merges.push((survivor, away));
                     }
                 }
             }
@@ -4581,22 +4633,32 @@ impl TableauExecutor {
         Ok(changed)
     }
 
-    /// The nominal value labels of the data successors of `node` for data role `role`.
-    /// Used by `HasKey` to detect shared data values between two individuals.
-    fn data_successor_value_labels(
+    /// The value labels of the data successors of `node` for data role `role`.
+    ///
+    /// F-10: data successors carry [`ConceptLabel::DataValue`] literals — not
+    /// `Nominal` labels — so the old `Nominal`-only scan always returned an
+    /// empty set and data keys never merged. Values are returned as
+    /// [`crate::ontology::Literal`]s for a pairwise *value* comparison
+    /// ([`DatatypeValidator::literal_values_equal`]); a stray `Nominal` label
+    /// is kept as an untyped literal so it still participates.
+    fn data_successor_values(
         tableau: &super::Tableau,
         node: NodeId,
         role: &str,
-    ) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
+    ) -> Vec<crate::ontology::Literal> {
+        let mut out = Vec::new();
         if let Some(n) = tableau.nodes.get(node)
             && let Some(succs) = n.role_successors.get(role)
         {
             for s in succs {
                 if let Some(sn) = tableau.nodes.get(*s) {
                     for c in &sn.concepts {
-                        if let ConceptLabel::Nominal(v) = c {
-                            out.insert(v.clone());
+                        match c {
+                            ConceptLabel::DataValue(v) => out.push(v.clone()),
+                            ConceptLabel::Nominal(name) => {
+                                out.push(crate::ontology::Literal::new(name.clone()))
+                            }
+                            _ => {}
                         }
                     }
                 }

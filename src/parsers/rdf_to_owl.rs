@@ -23,18 +23,20 @@ use std::collections::{HashMap, HashSet};
 
 use crate::Result;
 use crate::ontology::{
-    Annotation, AnnotationAssertionAxiom, AnnotationProperty, AnnotationSubject, AnnotationValue,
-    AnonymousIndividual, AsymmetricObjectPropertyAxiom, Axiom, Class, ClassAssertionAxiom,
-    ClassExpression, DataProperty, DataPropertyAssertionAxiom, DataPropertyDomainAxiom,
-    DataPropertyExpression, DataPropertyRangeAxiom, DataRange, DeclarationAxiom,
-    DifferentIndividualsAxiom, DisjointClassesAxiom, DisjointUnionAxiom, Entity,
-    EquivalentClassesAxiom, FacetRestriction, FunctionalObjectPropertyAxiom, HasKeyAxiom, IRI,
-    Individual, InverseFunctionalObjectPropertyAxiom, InverseObjectPropertiesAxiom,
+    Annotation, AnnotationAssertionAxiom, AnnotationProperty, AnnotationPropertyDomainAxiom,
+    AnnotationPropertyRangeAxiom, AnnotationSubject, AnnotationValue, AnonymousIndividual,
+    AsymmetricObjectPropertyAxiom, Axiom, Class, ClassAssertionAxiom, ClassExpression,
+    DataProperty, DataPropertyAssertionAxiom, DataPropertyDomainAxiom, DataPropertyExpression,
+    DataPropertyRangeAxiom, DataRange, DeclarationAxiom, DifferentIndividualsAxiom,
+    DisjointClassesAxiom, DisjointUnionAxiom, Entity, EquivalentClassesAxiom, FacetRestriction,
+    FunctionalObjectPropertyAxiom, HasKeyAxiom, IRI, Individual,
+    InverseFunctionalObjectPropertyAxiom, InverseObjectPropertiesAxiom,
     IrreflexiveObjectPropertyAxiom, Literal, NamedIndividual, NegativeDataPropertyAssertionAxiom,
     NegativeObjectPropertyAssertionAxiom, ObjectProperty, ObjectPropertyAssertionAxiom,
     ObjectPropertyDomainAxiom, ObjectPropertyExpression, ObjectPropertyRangeAxiom, Ontology,
-    ReflexiveObjectPropertyAxiom, SameIndividualAxiom, SubClassOfAxiom, SubDataPropertyOfAxiom,
-    SubObjectPropertyOfAxiom, SymmetricObjectPropertyAxiom, TransitiveObjectPropertyAxiom,
+    ReflexiveObjectPropertyAxiom, SameIndividualAxiom, SubAnnotationPropertyOfAxiom,
+    SubClassOfAxiom, SubDataPropertyOfAxiom, SubObjectPropertyOfAxiom,
+    SymmetricObjectPropertyAxiom, TransitiveObjectPropertyAxiom,
 };
 use crate::semantics::owl_rdf_mapping;
 use crate::semantics::{RdfTerm, Triple as RdfTriple};
@@ -107,6 +109,13 @@ pub const OWL_ON_DATATYPE: &str = "http://www.w3.org/2002/07/owl#onDatatype";
 pub const OWL_WITH_RESTRICTIONS: &str = "http://www.w3.org/2002/07/owl#withRestrictions";
 pub const OWL_PROPERTY_CHAIN_AXIOM: &str = "http://www.w3.org/2002/07/owl#propertyChainAxiom";
 pub const OWL_HAS_KEY: &str = "http://www.w3.org/2002/07/owl#hasKey";
+// F-16/F-17: n-ary disjointness and datatype definitions in RDF form.
+pub const OWL_ALL_DISJOINT_CLASSES: &str = "http://www.w3.org/2002/07/owl#AllDisjointClasses";
+pub const OWL_MEMBERS: &str = "http://www.w3.org/2002/07/owl#members";
+pub const OWL_EQUIVALENT_DATATYPE: &str = "http://www.w3.org/2002/07/owl#equivalentDatatype";
+pub const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
+pub const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
+pub const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 pub const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 // F-04: reified `owl:NegativePropertyAssertion` pattern (object + data variants).
 pub const OWL_NEGATIVE_PROPERTY_ASSERTION: &str =
@@ -290,6 +299,7 @@ pub fn is_structural_owl_predicate(predicate: &str) -> bool {
             | "http://www.w3.org/2002/07/owl#onDatatype"
             | "http://www.w3.org/2002/07/owl#propertyChainAxiom"
             | "http://www.w3.org/2002/07/owl#hasKey"
+            | OWL_EQUIVALENT_DATATYPE
             | RDF_FIRST
             | RDF_REST
             | RDF_NIL
@@ -556,6 +566,11 @@ pub fn process_triple(
                     // the Turtle / RDF/XML statement groupers). Never a ClassAssertion
                     // on the (usually blank) reification node.
                 }
+                OWL_ALL_DISJOINT_CLASSES => {
+                    // F-16: structural marker — the n-ary `DisjointClasses`
+                    // axiom is rebuilt by `map_rdf_triples` from the
+                    // `owl:members` list; never a ClassAssertion.
+                }
                 _ => {
                     // Class assertion
                     let individual = Individual::Named(NamedIndividual {
@@ -619,9 +634,21 @@ pub fn process_triple(
             };
             ontology.add_axiom(Axiom::DisjointClasses(axiom));
         }
-        "http://www.w3.org/2000/01/rdf-schema#domain" => {
-            // Fix 1.2: route to DataPropertyDomain when the subject is a DatatypeProperty
-            if is_data_property(subject, ontology) {
+        RDFS_DOMAIN => {
+            // F-17: `rdfs:domain` on an annotation property is an
+            // `AnnotationPropertyDomain` axiom (checked before the object
+            // property fallback).
+            if is_annotation_property(subject, ontology) {
+                let axiom = AnnotationPropertyDomainAxiom {
+                    id: generate_axiom_id(),
+                    property: AnnotationProperty {
+                        iri: IRI::new(subject),
+                    },
+                    domain: ClassExpression::Class(Class::new(IRI::new(object))),
+                    annotations: vec![],
+                };
+                ontology.add_axiom(Axiom::AnnotationPropertyDomain(axiom));
+            } else if is_data_property(subject, ontology) {
                 let prop = DataProperty {
                     iri: IRI::new(subject),
                 };
@@ -644,7 +671,21 @@ pub fn process_triple(
                 ontology.add_axiom(Axiom::ObjectPropertyDomain(axiom));
             }
         }
-        "http://www.w3.org/2000/01/rdf-schema#range" => {
+        RDFS_RANGE => {
+            // F-17: `rdfs:range` on an annotation property is an
+            // `AnnotationPropertyRange` axiom.
+            if is_annotation_property(subject, ontology) {
+                let axiom = AnnotationPropertyRangeAxiom {
+                    id: generate_axiom_id(),
+                    property: AnnotationProperty {
+                        iri: IRI::new(subject),
+                    },
+                    range: DataRange::Datatype(IRI::new(object)),
+                    annotations: vec![],
+                };
+                ontology.add_axiom(Axiom::AnnotationPropertyRange(axiom));
+                return Ok(());
+            }
             // Fix 1.2: route to DataPropertyRange when subject is DatatypeProperty
             // or when the range is an XSD / RDF datatype IRI.
             let is_xsd_range = object.starts_with(XSD_PREFIX)
@@ -700,9 +741,23 @@ pub fn process_triple(
             };
             ontology.add_axiom(Axiom::DifferentIndividuals(axiom));
         }
-        "http://www.w3.org/2000/01/rdf-schema#subPropertyOf" => {
-            // Fix 1.3: route to SubDataPropertyOf when subject is a DatatypeProperty
-            if is_data_property(subject, ontology) {
+        RDFS_SUB_PROPERTY_OF => {
+            // F-17: `rdfs:subPropertyOf` between annotation properties is a
+            // `SubAnnotationPropertyOf` axiom, not an object/data property
+            // hierarchy edge.
+            if is_annotation_property(subject, ontology) {
+                let axiom = SubAnnotationPropertyOfAxiom {
+                    id: generate_axiom_id(),
+                    sub_property: AnnotationProperty {
+                        iri: IRI::new(subject),
+                    },
+                    super_property: AnnotationProperty {
+                        iri: IRI::new(object),
+                    },
+                    annotations: vec![],
+                };
+                ontology.add_axiom(Axiom::SubAnnotationPropertyOf(axiom));
+            } else if is_data_property(subject, ontology) {
                 let sub_prop = DataProperty {
                     iri: IRI::new(subject),
                 };
@@ -769,6 +824,7 @@ pub fn process_triple(
         | "http://www.w3.org/2002/07/owl#disjointUnionOf"
         | "http://www.w3.org/2002/07/owl#withRestrictions"
         | "http://www.w3.org/2002/07/owl#onDatatype"
+        | OWL_EQUIVALENT_DATATYPE
         // F-04: the four predicates of the reified `owl:NegativePropertyAssertion`
         // pattern — structural, never a property assertion of their own. The axiom is
         // rebuilt from the complete pattern in `map_rdf_triples` / the statement
@@ -1101,12 +1157,16 @@ struct BNodeIndex<'a> {
     nodes: HashMap<&'a str, Vec<(&'a str, &'a RdfTerm)>>,
     /// IRIs declared as `owl:DatatypeProperty`
     data_properties: HashSet<&'a str>,
+    /// IRIs declared as `owl:ObjectProperty` (F-17: `owl:hasKey` item
+    /// classification must not guess an undeclared item into a key kind)
+    object_properties: HashSet<&'a str>,
 }
 
 impl<'a> BNodeIndex<'a> {
     fn build(triples: &'a [RdfTriple]) -> Self {
         let mut nodes: HashMap<&str, Vec<(&str, &RdfTerm)>> = HashMap::new();
         let mut data_properties = HashSet::new();
+        let mut object_properties = HashSet::new();
         for t in triples {
             if let RdfTerm::BlankNode(subj_id) = &t.subject
                 && let RdfTerm::Iri(pred_url) = &t.predicate
@@ -1119,14 +1179,18 @@ impl<'a> BNodeIndex<'a> {
             if let (RdfTerm::Iri(subj), RdfTerm::Iri(pred), RdfTerm::Iri(obj)) =
                 (&t.subject, &t.predicate, &t.object)
                 && pred.as_str() == RDF_TYPE
-                && obj.as_str() == OWL_DATATYPE_PROPERTY
             {
-                data_properties.insert(subj.as_str());
+                if obj.as_str() == OWL_DATATYPE_PROPERTY {
+                    data_properties.insert(subj.as_str());
+                } else if obj.as_str() == OWL_OBJECT_PROPERTY {
+                    object_properties.insert(subj.as_str());
+                }
             }
         }
         Self {
             nodes,
             data_properties,
+            object_properties,
         }
     }
 
@@ -1766,6 +1830,168 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
         let subject = &t.subject;
         let object = &t.object;
 
+        // ── F-16: n-ary `DisjointClasses` — `_:x rdf:type
+        //    owl:AllDisjointClasses ; owl:members ( C1 … Cn )`. ─────────────────
+        if predicate == RDF_TYPE
+            && let RdfTerm::Iri(obj) = object
+            && obj.as_str() == OWL_ALL_DISJOINT_CLASSES
+        {
+            let mut members_head: Option<&RdfTerm> = None;
+            for (j, t) in triples.iter().enumerate() {
+                if t.subject == *subject
+                    && let RdfTerm::Iri(p) = &t.predicate
+                    && p.as_str() == OWL_MEMBERS
+                {
+                    members_head = Some(&t.object);
+                    processed[j] = true;
+                }
+            }
+            processed[i] = true;
+            match members_head.and_then(|head| resolve_list(&index, head)) {
+                Some(items) => {
+                    let classes: Vec<ClassExpression> = items
+                        .into_iter()
+                        .filter_map(|it| resolve_class_expression(it, &index, 1))
+                        .collect();
+                    if classes.len() >= 2 {
+                        ontology.add_axiom(Axiom::DisjointClasses(DisjointClassesAxiom {
+                            id: generate_axiom_id(),
+                            classes,
+                            annotations: Vec::new(),
+                        }));
+                    } else {
+                        log::warn!(
+                            "rdf_to_owl: owl:AllDisjointClasses with fewer than 2 resolvable \
+                             members — axiom skipped"
+                        );
+                    }
+                }
+                None => {
+                    log::warn!(
+                        "rdf_to_owl: owl:AllDisjointClasses without a resolvable owl:members \
+                         list — axiom skipped"
+                    );
+                }
+            }
+            continue;
+        }
+
+        // ── F-17: `:D owl:equivalentDatatype _:range` → `DatatypeDefinition`. ──
+        if predicate == OWL_EQUIVALENT_DATATYPE
+            && let RdfTerm::Iri(sub) = subject
+            && let Some(range) = resolve_data_range(object, &index, 0)
+        {
+            processed[i] = true;
+            ontology.add_axiom(Axiom::DatatypeDefinition(
+                crate::ontology::datatypes::DatatypeDefinitionAxiom {
+                    id: generate_axiom_id(),
+                    datatype: IRI::new(sub.as_str()),
+                    data_range: range,
+                    annotations: Vec::new(),
+                },
+            ));
+            continue;
+        }
+
+        // ── F-16/F-17: `rdfs:domain` / `rdfs:range` with a *blank* object —
+        //    complex domains/ranges (and annotation-property domain/range)
+        //    must resolve to the right axiom instead of falling through to a
+        //    spurious `ObjectPropertyAssertion` on the structural predicate.
+        if matches!(predicate, RDFS_DOMAIN | RDFS_RANGE)
+            && matches!(object, RdfTerm::BlankNode(_))
+            && let RdfTerm::Iri(sub) = subject
+        {
+            processed[i] = true;
+            let sub_iri = sub.as_str();
+            let is_annotation = is_annotation_property(sub_iri, ontology);
+            let is_data = index.data_properties.contains(sub_iri);
+            if predicate == RDFS_DOMAIN {
+                match resolve_class_expression(object, &index, 0) {
+                    Some(domain) => {
+                        let axiom = if is_annotation {
+                            Axiom::AnnotationPropertyDomain(AnnotationPropertyDomainAxiom {
+                                id: generate_axiom_id(),
+                                property: AnnotationProperty {
+                                    iri: IRI::new(sub_iri),
+                                },
+                                domain,
+                                annotations: Vec::new(),
+                            })
+                        } else if is_data {
+                            Axiom::DataPropertyDomain(DataPropertyDomainAxiom {
+                                id: generate_axiom_id(),
+                                property: DataPropertyExpression::DataProperty(DataProperty {
+                                    iri: IRI::new(sub_iri),
+                                }),
+                                domain,
+                                annotations: Vec::new(),
+                            })
+                        } else {
+                            Axiom::ObjectPropertyDomain(ObjectPropertyDomainAxiom {
+                                id: generate_axiom_id(),
+                                property: ObjectPropertyExpression::ObjectProperty(
+                                    ObjectProperty {
+                                        iri: IRI::new(sub_iri),
+                                    },
+                                ),
+                                domain,
+                                annotations: Vec::new(),
+                            })
+                        };
+                        ontology.add_axiom(axiom);
+                    }
+                    None => log::warn!(
+                        "rdf_to_owl: could not resolve blank rdfs:domain object for '{sub_iri}'"
+                    ),
+                }
+            } else if is_data || is_annotation {
+                match resolve_data_range(object, &index, 0) {
+                    Some(range) => {
+                        let axiom = if is_annotation {
+                            Axiom::AnnotationPropertyRange(AnnotationPropertyRangeAxiom {
+                                id: generate_axiom_id(),
+                                property: AnnotationProperty {
+                                    iri: IRI::new(sub_iri),
+                                },
+                                range,
+                                annotations: Vec::new(),
+                            })
+                        } else {
+                            Axiom::DataPropertyRange(DataPropertyRangeAxiom {
+                                id: generate_axiom_id(),
+                                property: DataPropertyExpression::DataProperty(DataProperty {
+                                    iri: IRI::new(sub_iri),
+                                }),
+                                range,
+                                annotations: Vec::new(),
+                            })
+                        };
+                        ontology.add_axiom(axiom);
+                    }
+                    None => log::warn!(
+                        "rdf_to_owl: could not resolve blank rdfs:range object for '{sub_iri}'"
+                    ),
+                }
+            } else {
+                match resolve_class_expression(object, &index, 0) {
+                    Some(range) => {
+                        ontology.add_axiom(Axiom::ObjectPropertyRange(ObjectPropertyRangeAxiom {
+                            id: generate_axiom_id(),
+                            property: ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                                iri: IRI::new(sub_iri),
+                            }),
+                            range,
+                            annotations: Vec::new(),
+                        }));
+                    }
+                    None => log::warn!(
+                        "rdf_to_owl: could not resolve blank rdfs:range object for '{sub_iri}'"
+                    ),
+                }
+            }
+            continue;
+        }
+
         // ── F-04: reified `owl:NegativePropertyAssertion` (object + data). ──────
         // `_:n rdf:type owl:NegativePropertyAssertion` anchors the pattern; the
         // remaining structural triples of `_:n` are consumed here so they can never
@@ -1856,6 +2082,66 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                 continue;
             }
 
+            // Bare class definitions: `C owl:intersectionOf ( … )` /
+            // `unionOf` / `oneOf` / `complementOf` with a NAMED class
+            // subject mean `C ≡ expr` (the OWL 1 RDF definition form, still
+            // accepted by OWLAPI/HermiT and used throughout the W3C corpus,
+            // e.g. `WebOnt-description-logic-*`). Previously these were
+            // silently dropped because only blank-node subjects were
+            // resolved (as operands of equivalentClass/subClassOf).
+            OWL_INTERSECTION_OF | OWL_UNION_OF | OWL_ONE_OF | OWL_COMPLEMENT_OF => {
+                if let RdfTerm::Iri(sub) = subject {
+                    let expr = if predicate == OWL_COMPLEMENT_OF {
+                        resolve_class_expression(object, &index, 0)
+                            .map(ClassExpression::complement_of)
+                    } else {
+                        // The object is an RDF list head; resolve its members.
+                        resolve_list(&index, object).and_then(|items| {
+                            if predicate == OWL_ONE_OF {
+                                let individuals: Vec<Individual> =
+                                    items.into_iter().filter_map(term_to_individual).collect();
+                                if individuals.is_empty() {
+                                    None
+                                } else {
+                                    Some(ClassExpression::ObjectOneOf(individuals))
+                                }
+                            } else {
+                                let exprs: Vec<ClassExpression> = items
+                                    .into_iter()
+                                    .filter_map(|it| resolve_class_expression(it, &index, 1))
+                                    .collect();
+                                if exprs.is_empty() {
+                                    None
+                                } else if predicate == OWL_INTERSECTION_OF {
+                                    Some(ClassExpression::intersection_of(exprs))
+                                } else {
+                                    Some(ClassExpression::union_of(exprs))
+                                }
+                            }
+                        })
+                    };
+                    if let Some(expr) = expr {
+                        ontology.add_axiom(Axiom::EquivalentClasses(EquivalentClassesAxiom {
+                            id: generate_axiom_id(),
+                            classes: vec![
+                                ClassExpression::Class(Class::new(IRI::new(sub.as_str()))),
+                                expr,
+                            ],
+                            annotations: Vec::new(),
+                        }));
+                    } else {
+                        log::warn!(
+                            "rdf_to_owl: could not resolve bare class definition \
+                             ({predicate}) for subject '{sub}'"
+                        );
+                    }
+                    continue;
+                }
+                // Blank-node subjects are operands of an enclosing
+                // equivalentClass/subClassOf and were already consumed there.
+                continue;
+            }
+
             // List-valued single-triple axioms.
             OWL_DISJOINT_UNION_OF => {
                 if let (RdfTerm::Iri(sub), RdfTerm::BlankNode(_)) = (subject, object)
@@ -1918,10 +2204,18 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                                 data_properties.push(DataPropertyExpression::DataProperty(
                                     DataProperty { iri: IRI::new(iri) },
                                 ));
-                            } else {
+                            } else if index.object_properties.contains(iri) {
                                 object_properties.push(ObjectPropertyExpression::ObjectProperty(
                                     ObjectProperty { iri: IRI::new(iri) },
                                 ));
+                            } else {
+                                // F-17: never guess — an item with no
+                                // `rdf:type owl:{Object,Datatype}Property`
+                                // declaration is skipped with a warning.
+                                log::warn!(
+                                    "rdf_to_owl: owl:hasKey item '{iri}' is neither a declared \
+                                     owl:ObjectProperty nor owl:DatatypeProperty — skipped"
+                                );
                             }
                         }
                     }
