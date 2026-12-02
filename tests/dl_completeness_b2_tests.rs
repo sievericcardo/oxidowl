@@ -2025,9 +2025,11 @@ fn negative_self_assertion_alone_is_consistent() -> oxidowl::Result<()> {
     let df = DF::new();
     let likes = df.obj_prop(format!("{EX}likes"));
     let peter = df.named(format!("{EX}Peter"));
-    let mut ont = df.build_ontology(vec![
-        df.negative_object_property_assertion(likes, peter.clone(), peter),
-    ]);
+    let mut ont = df.build_ontology(vec![df.negative_object_property_assertion(
+        likes,
+        peter.clone(),
+        peter,
+    )]);
     df.auto_declare(&mut ont);
     assert!(
         traditional_consistent(&ont)?,
@@ -2050,6 +2052,69 @@ fn negative_self_assertion_with_edge_clashes() -> oxidowl::Result<()> {
     assert!(
         !traditional_consistent(&ont)?,
         "¬likes(P,P) together with likes(P,P) must clash"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Negated-cardinality decomposition (W3C WebOnt-cardinality-001..004)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// The `=1p ⊑ ≤1p` probe witness: `=1 R.⊤ ⊓ ¬≤1 R.⊤` — `¬≤1` must
+/// decompose to `≥2`, which clashes with `=1`'s bound.
+#[test]
+fn negated_max_cardinality_decomposes_to_lower_bound() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let witness = df.intersection_of(vec![
+        df.exact_cardinality(1, r.clone(), df.owl_thing()),
+        df.complement_of(df.max_cardinality(1, r, df.owl_thing())),
+    ]);
+    let mut ont = df.build_ontology(vec![df.class_assertion(witness, i)]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "=1 R.⊤ ⊓ ¬≤1 R.⊤ must clash through the ¬≤1 → ≥2 decomposition"
+    );
+    Ok(())
+}
+
+/// `¬=0` is just `≥1`: `=0 R.⊤ ⊓ ¬=0 R.⊤` contradicts itself.
+#[test]
+fn negated_zero_exact_decomposes_to_min_one() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let witness = df.intersection_of(vec![
+        df.exact_cardinality(0, r.clone(), df.owl_thing()),
+        df.complement_of(df.exact_cardinality(0, r, df.owl_thing())),
+    ]);
+    let mut ont = df.build_ontology(vec![df.class_assertion(witness, i)]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "=0 R.⊤ ⊓ ¬=0 R.⊤ must clash through the ¬=0 → ≥1 decomposition"
+    );
+    Ok(())
+}
+
+/// Control: `=1 ⊓ ¬=2` keeps a satisfiable branch (`≤1`), so the disjunctive
+/// decomposition must not over-fire.
+#[test]
+fn negated_exact_keeps_satisfiable_branch() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let witness = df.intersection_of(vec![
+        df.exact_cardinality(1, r.clone(), df.owl_thing()),
+        df.complement_of(df.exact_cardinality(2, r, df.owl_thing())),
+    ]);
+    let mut ont = df.build_ontology(vec![df.class_assertion(witness, i)]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "=1 R.⊤ ⊓ ¬=2 R.⊤ is satisfiable via the ≤1 branch (control)"
     );
     Ok(())
 }

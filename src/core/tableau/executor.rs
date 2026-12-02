@@ -636,16 +636,18 @@ impl TableauExecutor {
                 // `Consistent-but-all-unsat`). A clean derivation completes on
                 // the spot: the labels are already in the closure the
                 // entailment path inspects.
-                {
-                    let loops = tableau.edges.iter().filter(|e| e.from == e.to).count();
-                    log::debug!("TEMP-COMPLETE entry self_loops={loops} stack={}", tableau.backtrack_stack.len());
-                }
-                if Self::derive_has_self_labels(tableau)? {
-                    Self::detect_clashes(tableau)?;
-                    if tableau.clash_detector.has_clashes() {
-                        log::debug!("TEMP-COMPLETE derive-clash -> continue");
-                        continue;
-                    }
+                // Completion-only HasSelf derivation (see
+                // `derive_has_self_labels`), and *only* a genuine
+                // `HasSelf(R) ⊓ ¬HasSelf(R)` contradiction may send the
+                // search back in. Any other latent clash discovered here
+                // (e.g. a `seed_concept`-seeded label pair that never marked
+                // its node dirty) must NOT re-enter: the backtrack would drop
+                // the freshly derived labels, the next completion would
+                // re-derive and re-find the same clash — an unbounded
+                // complete↔backtrack oscillation (W3C
+                // `Consistent-but-all-unsat` ran 6 746 completion cycles).
+                if !Self::derive_has_self_labels(tableau)?.is_empty() {
+                    continue;
                 }
                 debug!("Tableau is complete and satisfiable");
                 tableau.state = TableauState::Satisfiable;
@@ -4439,7 +4441,7 @@ impl TableauExecutor {
     /// path inspects (W3C `New-Feature-SelfRestriction-002`). Returns `true`
     /// when at least one label was added, so the loop re-enters once (dirty
     /// clash detection + the queued no-op SELF rules) before completing.
-    fn derive_has_self_labels(tableau: &mut super::Tableau) -> Result<bool> {
+    fn derive_has_self_labels(tableau: &mut super::Tableau) -> Result<Vec<NodeId>> {
         let self_loops: Vec<(NodeId, String)> = tableau
             .edges
             .iter()
@@ -4456,23 +4458,31 @@ impl TableauExecutor {
                 }
             })
             .collect();
-        let mut added = false;
+        let mut contradicted: Vec<NodeId> = Vec::new();
         for (n, name) in self_loops {
             if tableau.nodes.get(n).is_none_or(|node| node.status.clashed) {
                 continue;
             }
-            let property = crate::ontology::ObjectProperty::new(crate::ontology::IRI::new(&name))
-                .map_err(|e| Error::reasoning(format!("invalid role in self-loop: {e}")))?;
-            let label = ConceptLabel::Complex(Box::new(ClassExpression::ObjectHasSelf {
+            let property =
+                crate::ontology::ObjectProperty::new(crate::ontology::IRI::new(&name))
+                    .map_err(|e| Error::reasoning(format!("invalid role in self-loop: {e}")))?;
+            let has_self = ClassExpression::ObjectHasSelf {
                 property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-            }));
-            if tableau.nodes[n].concepts.contains(&label) {
-                continue;
+            };
+            let label = ConceptLabel::Complex(Box::new(has_self.clone()));
+            let negated = ConceptLabel::Complex(Box::new(ClassExpression::ObjectComplementOf(
+                Box::new(has_self),
+            )));
+            let node = &tableau.nodes[n];
+            let contradicts = node.concepts.contains(&negated);
+            if !node.concepts.contains(&label) {
+                tableau.add_concept_to_node(n, label)?;
             }
-            tableau.add_concept_to_node(n, label)?;
-            added = true;
+            if contradicts && !contradicted.contains(&n) {
+                contradicted.push(n);
+            }
         }
-        Ok(added)
+        Ok(contradicted)
     }
 
     /// Phase 2: Check for DL clause violations after tableau expansion
@@ -5016,9 +5026,7 @@ impl TableauExecutor {
                     // `marriedTo`-witness shared Peter's SSN, the key rule
                     // merged the witness with Peter and an absent conclusion
                     // came back "entailed".
-                    if tableau.node_nominal(x).is_none()
-                        || tableau.node_nominal(y).is_none()
-                    {
+                    if tableau.node_nominal(x).is_none() || tableau.node_nominal(y).is_none() {
                         continue;
                     }
                     // Key precondition FIRST: HasKey only forces x = y when

@@ -687,6 +687,14 @@ impl Tableau {
             inserted
         });
         if inserted {
+            // Dirty-drive the node so `detect_clashes` re-scans it: seeded
+            // labels (superclass-chase targets, ABox seeds added mid-search)
+            // can create a complementary/disjoint pair exactly like a queued
+            // label does, and without this mark the pair stayed latent — the
+            // tableau completed "Satisfiable" with a contradiction already on
+            // the node (W3C `Consistent-but-all-unsat`: the `b ⊓ c` probe
+            // witness on disjoint `b`/`c` never clashed).
+            self.dirty_nodes.push(node_id);
             self.touch_label_revision();
         }
     }
@@ -2728,6 +2736,39 @@ impl Tableau {
                             filler: filler.clone(),
                         },
                     ))),
+                    // `¬(=n R.C)` ⇔ `≤(n−1) R.C ⊔ ≥(n+1) R.C` — disjunctive,
+                    // so it is seeded as a union and the OR rule branches
+                    // (both branches clash against the premise's `=n`: W3C
+                    // `WebOnt-cardinality-002/004`, `c ⊑ =1p` / `c ⊑ =2p`).
+                    // `¬(=0 …)` is just `≥1`.
+                    ClassExpression::ObjectExactCardinality {
+                        property,
+                        cardinality,
+                        filler,
+                    } => Some(if *cardinality == 0 {
+                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectMinCardinality {
+                            property: property.clone(),
+                            cardinality: 1,
+                            filler: filler.clone(),
+                        }))
+                    } else {
+                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectUnionOf(vec![
+                            ClassExpression::ObjectMaxCardinality {
+                                property: property.clone(),
+                                cardinality: *cardinality - 1,
+                                filler: filler.clone(),
+                            },
+                            ClassExpression::ObjectMinCardinality {
+                                property: property.clone(),
+                                cardinality: *cardinality + 1,
+                                filler: filler.clone(),
+                            },
+                        ])))
+                    }),
+                    // `¬DataExact` would need a *union of data
+                    // cardinalities, which `ClassExpression` cannot express
+                    // (no `DataUnionOf` variant) — left to the datatype
+                    // machinery; no corpus fixture needs it.
                     _ => None,
                 },
                 _ => None,
