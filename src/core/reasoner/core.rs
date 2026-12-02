@@ -1329,6 +1329,22 @@ impl Reasoner {
                 return Ok(true);
             }
         }
+        // NOTE (hand-back to B2): the two natural reductions for
+        // `a ∈ HasSelf(R)` are both blocked in the tableau today, so this
+        // deliberately falls through to the ordinary instance path rather
+        // than leaning on a broken primitive:
+        //
+        // * `O ∪ {¬R(a,a)}` — encoded as `NegativeObjectPropertyAssertion(R,a,a)`
+        //   — is reported **inconsistent on an empty ontology** whenever the
+        //   two endpoints are the same individual (the rule reads the shared
+        //   endpoint as a violated inequality), which would make every
+        //   `HasSelf` query answer `true`;
+        // * `O ∪ {a : ¬HasSelf(R)}` — the canonical instance probe — never
+        //   clashes with an ABox self-loop `R(a,a)`, so it answers `false`
+        //   for a genuine member.
+        //
+        // W3C `New-Feature-SelfRestriction-002` stays open until one of the
+        // two works; both are one-line repros in `tests/`.
         {
             let ontology = read_lock(ontology_ref, "core: reading ontology for is_instance_of")?;
             if self

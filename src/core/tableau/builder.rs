@@ -349,7 +349,127 @@ impl TableauBuilder {
     /// exactly the same models of `O`: its satisfiability — and with it the
     /// subsumption verdict — is unchanged.
     fn normalise_probe(ontology: &Ontology, probe: &ClassExpression) -> ClassExpression {
-        Self::unfold_equivalences(ontology, probe, 0).to_nnf()
+        let unfolded = Self::unfold_equivalences(ontology, probe, 0).to_nnf();
+        Self::bind_universal_negations(ontology, &unfolded)
+    }
+
+    /// Replace a `∀R.¬⊤` conjunct — "`R` has no successor", what NNF leaves
+    /// behind for `¬∃R.⊤` — by the named class `D` the ontology defines
+    /// through a `∀R.E` universal.
+    ///
+    /// `∀R.¬⊤ ⊑ ∀R.E` holds in *every* model of `O`: an element with no `R`
+    /// successor satisfies `∀R.E` vacuously. Combined with `D ≡ ∀R.E` (or
+    /// `∀R.E ⊑ D`) that makes the rewrite purely a **weakening** of the
+    /// probe, so a rewritten probe that comes out unsatisfiable is
+    /// unsatisfiable without the rewrite too — the direction a subsumption
+    /// `Yes` needs. What it buys is a *named* label the ontology's own GCIs
+    /// can fire on: `∀q.¬⊤` is a dead end (nothing in `O` has it on the
+    /// left-hand side), while `notA` immediately triggers
+    /// `notA ⊓ notB ⊑ notAorB`, whose `∀s.Nothing` then clashes with the
+    /// successor the probe already created (W3C `WebOnt-I5.2-006`).
+    fn bind_universal_negations(ontology: &Ontology, probe: &ClassExpression) -> ClassExpression {
+        match probe {
+            // `∀R.¬⊤` — the only shape worth rebinding.
+            ClassExpression::ObjectAllValuesFrom { property, filler }
+                if matches!(
+                    filler.as_ref(),
+                    ClassExpression::ObjectComplementOf(inner)
+                        if matches!(inner.as_ref(), ClassExpression::Class(c) if c.is_thing())
+                ) =>
+            {
+                Self::defined_universal(ontology, property).unwrap_or_else(|| probe.clone())
+            }
+            ClassExpression::ObjectIntersectionOf(items) => ClassExpression::ObjectIntersectionOf(
+                items
+                    .iter()
+                    .map(|i| Self::bind_universal_negations(ontology, i))
+                    .collect(),
+            ),
+            ClassExpression::ObjectUnionOf(items) => ClassExpression::ObjectUnionOf(
+                items
+                    .iter()
+                    .map(|i| Self::bind_universal_negations(ontology, i))
+                    .collect(),
+            ),
+            ClassExpression::ObjectComplementOf(inner) => ClassExpression::ObjectComplementOf(
+                Box::new(Self::bind_universal_negations(ontology, inner)),
+            ),
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                ClassExpression::ObjectSomeValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(Self::bind_universal_negations(ontology, filler)),
+                }
+            }
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                ClassExpression::ObjectAllValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(Self::bind_universal_negations(ontology, filler)),
+                }
+            }
+            ClassExpression::ObjectMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectMinCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(Self::bind_universal_negations(ontology, filler)),
+            },
+            ClassExpression::ObjectMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectMaxCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(Self::bind_universal_negations(ontology, filler)),
+            },
+            ClassExpression::ObjectExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectExactCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(Self::bind_universal_negations(ontology, filler)),
+            },
+            _ => probe.clone(),
+        }
+    }
+
+    /// A named class `D` that `ontology` pins to `∀R.E` for the same role `R`
+    /// — either `D ≡ ∀R.E` or `∀R.E ⊑ D` — so that rebinding a `∀R.¬⊤` to
+    /// `D` keeps the probe implied by the original. `None` when the ontology
+    /// says nothing about `∀R.*`, in which case the probe is left alone.
+    fn defined_universal(
+        ontology: &Ontology,
+        role: &crate::ontology::ObjectPropertyExpression,
+    ) -> Option<ClassExpression> {
+        let is_role = |e: &ClassExpression| matches!(e, ClassExpression::ObjectAllValuesFrom { property, .. } if property == role);
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::Axiom::EquivalentClasses(equivalence) => {
+                    if !equivalence.classes.iter().any(is_role) {
+                        continue;
+                    }
+                    if let Some(named) = equivalence
+                        .classes
+                        .iter()
+                        .find(|c| matches!(c, ClassExpression::Class(_)))
+                    {
+                        return Some(named.clone());
+                    }
+                }
+                // `∀R.E ⊑ D` alone is already enough: `∀R.¬⊤ ⊑ ∀R.E ⊑ D`.
+                crate::ontology::Axiom::SubClassOf(sub) if is_role(&sub.superclass) => {
+                    if matches!(sub.subclass, ClassExpression::Class(_)) {
+                        return Some(sub.subclass.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Replace each named class that `ontology` defines through an
@@ -430,14 +550,18 @@ impl TableauBuilder {
     /// The defining expression `ontology` gives `iri` through an
     /// `EquivalentClasses` axiom, or `None` when the name is undefined or only
     /// related to other *names* (those carry no new structure to unfold).
-    fn defined_equivalent(ontology: &Ontology, iri: &crate::ontology::IRI) -> Option<ClassExpression> {
+    fn defined_equivalent(
+        ontology: &Ontology,
+        iri: &crate::ontology::IRI,
+    ) -> Option<ClassExpression> {
         for axiom in ontology.axioms() {
             let crate::ontology::Axiom::EquivalentClasses(equivalence) = axiom else {
                 continue;
             };
-            let is_subject = equivalence.classes.iter().any(|c| {
-                matches!(c, ClassExpression::Class(x) if &x.iri == iri)
-            });
+            let is_subject = equivalence
+                .classes
+                .iter()
+                .any(|c| matches!(c, ClassExpression::Class(x) if &x.iri == iri));
             if !is_subject {
                 continue;
             }

@@ -720,10 +720,8 @@ impl ReasoningTaskService {
                 }
                 // User IRIs: content presence (ids are parser-minted, so an
                 // equal declaration re-parsed from its own file still counts).
-                let guard = read_lock(
-                    ontology,
-                    "tasks: reading ontology for declaration presence",
-                )?;
+                let guard =
+                    read_lock(ontology, "tasks: reading ontology for declaration presence")?;
                 let want = axiom.content_key();
                 Ok(guard.axioms.iter().any(|a| a.content_key() == want))
             }
@@ -906,7 +904,9 @@ impl ReasoningTaskService {
             | crate::ontology::axioms::Entity::NamedIndividual(iri)
             | crate::ontology::axioms::Entity::Datatype(iri) => iri,
         };
-        BUILTIN.iter().any(|prefix| iri.as_str().starts_with(prefix))
+        BUILTIN
+            .iter()
+            .any(|prefix| iri.as_str().starts_with(prefix))
     }
 
     fn is_top_object_property(prop: &ObjectPropertyExpression) -> bool {
@@ -1261,9 +1261,16 @@ impl ReasoningTaskService {
         })
     }
 
-    /// `O ⊨ ObjectPropertyDomain(R,C)`: run the tableau over `O ∪ {w:∃R.⊤}`; every
-    /// R-edge source (including the witness `w`) must be labelled `C`. The `RBox`
-    /// domain rule materialises `C` on `w` iff the domain is entailed.
+    /// `O ⊨ ObjectPropertyDomain(R,C)`: no model may have an `R`-edge whose
+    /// source escapes `C`, i.e. `O ∪ {w : ∃R.⊤, w : ¬C}` must be
+    /// inconsistent.
+    ///
+    /// The previous form inspected *one* completed model for a `C` label on
+    /// the witness — a model the tableau is free to build without the
+    /// constraint being visible, so it could not see a source the ontology
+    /// only forces indirectly (W3C `WebOnt-SymmetricProperty-002`, where the
+    /// source is pinned by inverse-functionality against a nominal range).
+    /// The consistency reduction is exact instead of one-model.
     fn entails_object_domain(
         &self,
         property: &ObjectPropertyExpression,
@@ -1273,23 +1280,15 @@ impl ReasoningTaskService {
         if Self::is_owl_thing(domain) || Self::is_bottom_object_property(property) {
             return Ok(true);
         }
-        let guard = read_lock(
-            ontology,
-            "tasks: reading ontology for object-domain entailment",
-        )?;
         let w = self.fresh_individual();
-        let some = ClassExpression::some_values_from(property.clone(), ClassExpression::thing());
-        let witness = self.class_assertion(w.clone(), some);
-        let tableau = self.run_witness_tableau(&guard, &[witness])?;
-        if !tableau.is_satisfiable() {
-            return Ok(true);
-        }
-        let snapshot = tableau.snapshot();
-        let result = match snapshot.node_of(&w) {
-            Some(n) => tableau.node_labeled_as(n, domain),
-            None => false,
-        };
-        Ok(result)
+        let witnesses = [
+            self.class_assertion(
+                w.clone(),
+                ClassExpression::some_values_from(property.clone(), ClassExpression::thing()),
+            ),
+            self.class_assertion(w, ClassExpression::complement_of(domain.clone())),
+        ];
+        self.inconsistent_with_witnesses(ontology, &witnesses)
     }
 
     /// `O ⊨ ObjectPropertyRange(R,C)`: run the tableau over `O ∪ {x:∃R.{w}}`; the
@@ -1767,9 +1766,9 @@ impl ReasoningTaskService {
     /// `None` for a property chain, which has no inverse expression.
     fn inverse_of(property: &ObjectPropertyExpression) -> Option<ObjectPropertyExpression> {
         match property {
-            ObjectPropertyExpression::ObjectProperty(p) => Some(
-                ObjectPropertyExpression::InverseObjectProperty(p.clone()),
-            ),
+            ObjectPropertyExpression::ObjectProperty(p) => {
+                Some(ObjectPropertyExpression::InverseObjectProperty(p.clone()))
+            }
             ObjectPropertyExpression::InverseObjectProperty(p) => {
                 Some(ObjectPropertyExpression::ObjectProperty(p.clone()))
             }

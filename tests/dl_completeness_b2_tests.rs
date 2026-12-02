@@ -1602,3 +1602,454 @@ fn data_has_value_without_subclass_antecedent_stays_consistent() -> oxidowl::Res
     );
     Ok(())
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// OWL 2 special-vocabulary properties (W3C New-Feature-Bottom/Top-*-001)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// `owl:bottom{Object,Data}Property` relates no pair, so an existential over it
+// can never be witnessed; `¬∃owl:topObjectProperty.⊤` demands an empty
+// domain (top relates every pair, the domain is non-empty).
+
+const BOTTOM_OBJ: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
+const BOTTOM_DATA: &str = "http://www.w3.org/2002/07/owl#bottomDataProperty";
+const TOP_OBJ: &str = "http://www.w3.org/2002/07/owl#topObjectProperty";
+
+/// `i : ∃owl:bottomObjectProperty.⊤` — no triple can witness it.
+#[test]
+fn bottom_object_property_existential_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![df.class_assertion(
+        df.some_values_from(df.obj_prop(BOTTOM_OBJ), df.owl_thing()),
+        i,
+    )]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "an existential over owl:bottomObjectProperty must clash \
+         (W3C New-Feature-BottomObjectProperty-001)"
+    );
+    Ok(())
+}
+
+/// `i : ∃owl:bottomDataProperty.rdfs:Literal` — the data twin.
+#[test]
+fn bottom_data_property_existential_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![df.class_assertion(
+        df.data_some_values_from(
+            df.data_prop(BOTTOM_DATA),
+            df.data_range_dt("http://www.w3.org/2000/01/rdf-schema#Literal"),
+        ),
+        i,
+    )]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "a data existential over owl:bottomDataProperty must clash \
+         (W3C New-Feature-BottomDataProperty-001)"
+    );
+    Ok(())
+}
+
+/// `i : ¬∃owl:topObjectProperty.⊤` — top relates every pair in the
+/// non-empty domain, so the negation is unsatisfiable.
+#[test]
+fn negated_top_object_property_existential_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![df.class_assertion(
+        df.complement_of(df.some_values_from(df.obj_prop(TOP_OBJ), df.owl_thing())),
+        i,
+    )]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "¬∃owl:topObjectProperty.⊤ must clash \
+         (W3C New-Feature-TopObjectProperty-001)"
+    );
+    Ok(())
+}
+
+/// Control: the *negation* of a bottom-property existential is satisfiable
+/// (bottom relates nothing, so the negation holds everywhere).
+#[test]
+fn negated_bottom_object_property_existential_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![df.class_assertion(
+        df.complement_of(df.some_values_from(df.obj_prop(BOTTOM_OBJ), df.owl_thing())),
+        i,
+    )]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "¬∃owl:bottomObjectProperty.⊤ holds in every model (control)"
+    );
+    Ok(())
+}
+
+/// Control: an ordinary role's existential and its negation are both
+/// satisfiable — the special-vocabulary clash must not over-fire.
+#[test]
+fn ordinary_role_existential_and_negation_stay_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(df.some_values_from(r.clone(), df.owl_thing()), i.clone()),
+        df.class_assertion(df.complement_of(df.some_values_from(r, df.owl_thing())), x),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "∃R.⊤ on one individual and ¬∃R.⊤ on another must stay consistent (control)"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// `⊤ ≡ ⊥` through the equivalence closure (W3C WebOnt-Thing-003)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Direct `EquivalentClasses(owl:Thing, owl:Nothing)`: the domain would be
+/// empty, which OWL 2 forbids. No node ever carries both operands (empty
+/// ABox), so the check lives on the closure in `load_ontology`.
+#[test]
+fn top_bottom_equivalence_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![df.owl_thing(), df.owl_nothing()]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "EquivalentClasses(owl:Thing, owl:Nothing) must be inconsistent \
+         (W3C WebOnt-Thing-003)"
+    );
+    Ok(())
+}
+
+/// The *chained* form: `A ≡ ⊤` and `A ≡ ⊥` put Thing and Nothing in one
+/// closure class — the closure, not the axiom operands, is what the check
+/// must see.
+#[test]
+fn chained_top_bottom_equivalence_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![a.clone(), df.owl_thing()]),
+        df.equivalent_classes(vec![a, df.owl_nothing()]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "an equivalence chain joining owl:Thing to owl:Nothing must be inconsistent"
+    );
+    Ok(())
+}
+
+/// Control: a run-of-the-mill equivalence stays consistent.
+#[test]
+fn ordinary_equivalence_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let mut ont = df.build_ontology(vec![df.equivalent_classes(vec![a, b])]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "EquivalentClasses(A, B) alone must stay consistent (control)"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Functional *data* property with distinct literals (W3C WebOnt-miscellaneous-203/204)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// The corpus declares `<owl:FunctionalProperty/>` *before* the property's
+// `DatatypeProperty` typing, so the parser mints the object-typed axiom. The
+// RBox cache must route that functionality to the *data* side only — leaving
+// it in the object list as well lets the object merge collapse the two data
+// value nodes before the distinct-literals clash can fire.
+
+/// Properly-typed `FunctionalDataProperty` + two distinct literals.
+#[test]
+fn functional_data_property_two_distinct_literals_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let dp = df.data_prop(format!("{EX}fp"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.functional_data_property(dp.clone()),
+        df.data_property_assertion(dp.clone(), i.clone(), df.int_literal(1)),
+        df.data_property_assertion(dp, i, df.int_literal(2)),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "a functional data property with two distinct literals must clash"
+    );
+    Ok(())
+}
+
+/// The corpus shape: the functionality axiom is object-typed (minted before
+/// the data typing was known) but the property is used with literals —
+/// functionality must still be enforced on the data side, and the object
+/// merge must NOT collapse the value nodes first.
+#[test]
+fn object_typed_functionality_on_data_used_property_still_clashes() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let dp_iri = format!("{EX}fp2");
+    let dp = df.data_prop(dp_iri.clone());
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        // What the parser mints for `<owl:FunctionalProperty/>` preceding
+        // `<owl:DatatypeProperty/>`:
+        oxidowl::ontology::Axiom::FunctionalObjectProperty(
+            oxidowl::ontology::axioms::FunctionalObjectPropertyAxiom {
+                id: df.next_id(),
+                property: df.obj_prop(&dp_iri),
+                annotations: vec![],
+            },
+        ),
+        // The data typing that the parser learns afterwards:
+        oxidowl::ontology::Axiom::Declaration(oxidowl::ontology::axioms::DeclarationAxiom {
+            id: df.next_id(),
+            entity: oxidowl::ontology::axioms::Entity::DataProperty(oxidowl::ontology::IRI::new(
+                &dp_iri,
+            )),
+        }),
+        df.data_property_assertion(dp.clone(), i.clone(), df.int_literal(1)),
+        df.data_property_assertion(dp, i, df.int_literal(2)),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "object-typed functionality on a data-used IRI must clash on the data side \
+         (W3C WebOnt-miscellaneous-203/204)"
+    );
+    Ok(())
+}
+
+/// Control: the same value asserted twice dedups — no clash.
+#[test]
+fn functional_data_property_repeated_value_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let dp = df.data_prop(format!("{EX}fp3"));
+    let i = df.named(format!("{EX}i"));
+    let one = df.int_literal(7);
+    let mut ont = df.build_ontology(vec![
+        df.functional_data_property(dp.clone()),
+        df.data_property_assertion(dp.clone(), i.clone(), one.clone()),
+        df.data_property_assertion(dp, i, one),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "a repeated identical literal must not clash (control)"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Merge successor inheritance (W3C DisjointDataProperties-002, fp-differentFrom)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// `merge_nodes_inner` redirects the edge list but the successor-index swap
+// only covers *incoming* edges — the survivor must inherit the merged-away
+// node's *outgoing* successors, or the §8b/§8c value sweeps and the
+// `multi_successor_roles` gate (rebuilt from the index) never see them.
+
+/// `SameIndividual(Peter, Peter_Griffin)` merges the two named individuals;
+/// the survivor must carry BOTH data values so the disjoint-pair sweep fires.
+#[test]
+fn disjoint_data_properties_clash_after_same_individual_merge() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let name = df.data_prop(format!("{EX}hasName"));
+    let addr = df.data_prop(format!("{EX}hasAddress"));
+    let peter = df.named(format!("{EX}Peter"));
+    let griffin = df.named(format!("{EX}Peter_Griffin"));
+    let mut ont = df.build_ontology(vec![
+        df.disjoint_data_properties(vec![name.clone(), addr.clone()]),
+        df.data_property_assertion(name, peter.clone(), df.literal("Peter Griffin")),
+        df.data_property_assertion(addr, griffin.clone(), df.literal("Peter Griffin")),
+        df.same_individual(vec![peter, griffin]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "after SameIndividual the survivor holds two disjoint data properties \
+         with the same value — must clash (W3C DisjointDataProperties-002)"
+    );
+    Ok(())
+}
+
+/// Functional object property: after `SameIndividual(Y1, Y2)` the survivor
+/// has two fp-successors known distinct — functionality must clash.
+#[test]
+fn functional_object_property_clashes_after_same_individual_merge() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let fp = df.obj_prop(format!("{EX}fp"));
+    let y1 = df.named(format!("{EX}Y1"));
+    let y2 = df.named(format!("{EX}Y2"));
+    let x1 = df.named(format!("{EX}X1"));
+    let x2 = df.named(format!("{EX}X2"));
+    let mut ont = df.build_ontology(vec![
+        df.functional_object_property(fp.clone()),
+        df.object_property_assertion(fp.clone(), y2.clone(), x2.clone()),
+        df.object_property_assertion(fp, y1.clone(), x1.clone()),
+        df.different_individuals(vec![x1, x2]),
+        df.same_individual(vec![y1, y2]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "after SameIndividual the survivor's two fp-successors are known distinct — \
+         functionality must clash (W3C owl2-rl-rules-fp-differentFrom)"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// HasKey applies to named individuals only (W3C New-Feature-Keys-007)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// The Key-007 shape with a disjointness kicker: the anonymous
+/// `marriedTo`-witness shares Peter's SSN (and is a `Person` through
+/// `Man ⊑ Person`) but carries `¬C` while Peter carries `C`. If the key rule
+/// merged the witness with Peter, the labels would clash — the ontology must
+/// stay consistent because HasKey never forces an anonymous filler equal to a
+/// named individual.
+#[test]
+fn has_key_does_not_merge_anonymous_witness() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let man = df.class_ce(format!("{EX}Man"));
+    let c = df.class_ce(format!("{EX}C"));
+    let ssn = df.data_prop(format!("{EX}hasSSN"));
+    let married = df.obj_prop(format!("{EX}marriedTo"));
+    let peter = df.named(format!("{EX}Peter"));
+    let lois = df.named(format!("{EX}Lois"));
+    let key_literal = df.literal("123-45-6789");
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.data_property_assertion(ssn.clone(), peter.clone(), key_literal.clone()),
+        df.class_assertion(person.clone(), peter.clone()),
+        df.class_assertion(c.clone(), peter),
+        df.class_assertion(
+            df.some_values_from(
+                married,
+                df.intersection_of(vec![
+                    man.clone(),
+                    df.data_has_value(ssn.clone(), key_literal),
+                    df.complement_of(c),
+                ]),
+            ),
+            lois,
+        ),
+        df.sub_class_of(man, person),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "HasKey must not merge an anonymous witness with a named individual \
+         (W3C New-Feature-Keys-007)"
+    );
+    Ok(())
+}
+
+/// Control: two *named* members with equal key values and contradictory
+/// labels must still merge (and clash) — the gate may not disable keys
+/// altogether.
+#[test]
+fn has_key_still_merges_two_named_individuals() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let person = df.class_ce(format!("{EX}Person"));
+    let c = df.class_ce(format!("{EX}C"));
+    let ssn = df.data_prop(format!("{EX}hasSSN"));
+    let peter = df.named(format!("{EX}Peter"));
+    let bob = df.named(format!("{EX}Bob"));
+    let key_literal = df.literal("123-45-6789");
+    let mut ont = df.build_ontology(vec![
+        df.has_key(person.clone(), vec![], vec![ssn.clone()]),
+        df.data_property_assertion(ssn.clone(), peter.clone(), key_literal.clone()),
+        df.data_property_assertion(ssn, bob.clone(), key_literal),
+        df.class_assertion(person.clone(), peter.clone()),
+        df.class_assertion(person, bob.clone()),
+        df.class_assertion(c.clone(), peter),
+        df.class_assertion(df.complement_of(c), bob),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "two named key-mates with contradictory labels must merge and clash (control)"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// HasSelf derivation + negative self-assertions (W3C SelfRestriction-002)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// A self-loop derives `ObjectHasSelf(R)` on the node, which then meets the
+/// asserted `¬HasSelf(R)` — complement clash.
+#[test]
+fn self_loop_clashes_with_negated_has_self() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let likes = df.obj_prop(format!("{EX}likes"));
+    let peter = df.named(format!("{EX}Peter"));
+    let mut ont = df.build_ontology(vec![
+        df.object_property_assertion(likes.clone(), peter.clone(), peter.clone()),
+        df.class_assertion(
+            df.complement_of(oxidowl::ontology::ClassExpression::ObjectHasSelf { property: likes }),
+            peter,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "a self-loop must derive HasSelf, which clashes with ¬HasSelf"
+    );
+    Ok(())
+}
+
+/// `¬likes(Peter, Peter)` alone forbids the self-loop but does not assert
+/// one — an empty ontology must stay consistent (the shared-endpoint arm
+/// B5 reverted on the core path must not fire here either).
+#[test]
+fn negative_self_assertion_alone_is_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let likes = df.obj_prop(format!("{EX}likes"));
+    let peter = df.named(format!("{EX}Peter"));
+    let mut ont = df.build_ontology(vec![
+        df.negative_object_property_assertion(likes, peter.clone(), peter),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "a lone negative self-assertion must not make the ontology inconsistent"
+    );
+    Ok(())
+}
+
+/// Control: the negative assertion clashes once the edge exists.
+#[test]
+fn negative_self_assertion_with_edge_clashes() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let likes = df.obj_prop(format!("{EX}likes"));
+    let peter = df.named(format!("{EX}Peter"));
+    let mut ont = df.build_ontology(vec![
+        df.object_property_assertion(likes.clone(), peter.clone(), peter.clone()),
+        df.negative_object_property_assertion(likes, peter.clone(), peter),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "¬likes(P,P) together with likes(P,P) must clash"
+    );
+    Ok(())
+}

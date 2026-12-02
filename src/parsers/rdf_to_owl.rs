@@ -313,12 +313,53 @@ pub fn is_structural_owl_predicate(predicate: &str) -> bool {
     )
 }
 
-/// Is this IRI a well-known RDF/RDFS/OWL vocabulary term (used to decide
-/// whether `_:b rdf:type <iri>` is a structural marker or a real assertion)?
-fn is_wellknown_vocab_term(iri: &str) -> bool {
-    iri.starts_with("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
-        || iri.starts_with("http://www.w3.org/2000/01/rdf-schema#")
-        || iri.starts_with("http://www.w3.org/2002/07/owl#")
+/// Is `iri` a *structural* `rdf:type` marker on a blank node — an
+/// expression/declaration/reification pattern node — rather than a class
+/// membership?
+///
+/// The previous check was a blanket namespace test ("any rdf/rdfs/owl
+/// term"), which also swallowed REAL membership assertions in built-in
+/// classes: `_:b rdf:type owl:Nothing` is the entire content of the W3C
+/// `WebOnt-Nothing-001` inconsistency test, and dropping it made the
+/// ontology parse to 0 axioms so the expected inconsistency was missed
+/// (B3 follow-up). Membership in `owl:Nothing` / `owl:Thing` (or any class
+/// outside the marker set below) is now asserted; pattern nodes
+/// (`owl:Restriction`, class/property expression nodes, containers and
+/// reification anchors, blank-node declaration kinds) stay skipped.
+fn is_structural_type_marker(iri: &str) -> bool {
+    matches!(
+        iri,
+        // Class/property/individual/ontology expression + declaration nodes
+        "http://www.w3.org/2002/07/owl#Restriction"
+            | "http://www.w3.org/2002/07/owl#Class"
+            | "http://www.w3.org/2002/07/owl#ObjectProperty"
+            | "http://www.w3.org/2002/07/owl#DatatypeProperty"
+            | "http://www.w3.org/2002/07/owl#AnnotationProperty"
+            | "http://www.w3.org/2002/07/owl#NamedIndividual"
+            | "http://www.w3.org/2002/07/owl#Ontology"
+            // Blank-node property-kind markers (declaration forms)
+            | "http://www.w3.org/2002/07/owl#FunctionalProperty"
+            | "http://www.w3.org/2002/07/owl#InverseFunctionalProperty"
+            | "http://www.w3.org/2002/07/owl#TransitiveProperty"
+            | "http://www.w3.org/2002/07/owl#SymmetricProperty"
+            | "http://www.w3.org/2002/07/owl#AsymmetricProperty"
+            | "http://www.w3.org/2002/07/owl#ReflexiveProperty"
+            | "http://www.w3.org/2002/07/owl#IrreflexiveProperty"
+            // Data-range / class EXPRESSION nodes
+            | "http://www.w3.org/2000/01/rdf-schema#Datatype"
+            | "http://www.w3.org/2000/01/rdf-schema#Class"
+            // Containers + reification pattern anchors
+            | "http://www.w3.org/2002/07/owl#AllDisjointClasses"
+            | "http://www.w3.org/2002/07/owl#AllDisjointProperties"
+            | "http://www.w3.org/2002/07/owl#AllDifferent"
+            | "http://www.w3.org/2002/07/owl#NegativePropertyAssertion"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#List"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#Statement"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#Bag"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#Seq"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#Alt"
+            | "http://www.w3.org/1999/02/22-rdf-syntax-ns#Property"
+    )
 }
 
 /// Datatype IRIs that make an `owl:someValuesFrom`/`owl:allValuesFrom`
@@ -600,8 +641,24 @@ pub fn process_triple(
             ontology.set_version_iri(Some(IRI::new(object)));
         }
         "http://www.w3.org/2002/07/owl#imports" => {
-            // Prevent owl:imports falling through to a spurious ObjectPropertyAssertion.
-            // (Full import-following is handled separately; here we just no-op.)
+            // B3 follow-up: record the import when the subject IS the
+            // ontology. `core::Reasoner::ontology_has_imports` gates the
+            // whole import-closure resolution on `ontology.imports` (or an
+            // `owl:imports` annotation), and this arm used to no-op the
+            // statement on the RDF path — so an RDF ontology never got its
+            // imports resolved (`WebOnt-imports-011`: the harness had to
+            // retarget the subject to the preservation fallback to work
+            // around it). The IRI-less/fallback-subject form is already
+            // recorded as an annotation by the pre-passes above; remote
+            // imports stay denied by the security default while
+            // `file://`/local imports resolve. Non-ontology subjects keep
+            // the no-op guard: `owl:imports` there must still never fall
+            // through to a spurious ObjectPropertyAssertion.
+            if ontology.get_iri().map(IRI::as_str) == Some(subject) {
+                ontology.imports.push(crate::ontology::ImportsDeclaration {
+                    imported_ontology_iri: IRI::new(object),
+                });
+            }
         }
         RDFS_SUBCLASS_OF => {
             let subclass = Class::new(IRI::new(subject));
@@ -1074,7 +1131,7 @@ pub fn process_term_triple(
             RdfTerm::Iri(sub) => process_triple(ontology, sub.as_str(), predicate, obj.as_str()),
             RdfTerm::BlankNode(id) => {
                 if predicate == RDF_TYPE {
-                    if is_wellknown_vocab_term(obj.as_str()) {
+                    if is_structural_type_marker(obj.as_str()) {
                         // e.g. `_:b a owl:Restriction` — structural marker.
                         return Ok(());
                     }

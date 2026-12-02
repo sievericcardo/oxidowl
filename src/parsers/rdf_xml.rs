@@ -1005,30 +1005,68 @@ impl RdfXmlParser {
     }
 
     /// Validate XML structure
+    ///
+    /// Comment- and CDATA-aware (B3 follow-up): everything between
+    /// `<!-- … -->` and `<![CDATA[ … ]]>` is void and must never reach the
+    /// tag balancer — the byte-exact W3C `support011-A.rdf` copyright header
+    /// contains `<http://www.w3.org/…>` (and `<a href=…>`), which the naive
+    /// `<`-resetting scanner read as real tags and rejected with
+    /// `Unclosed XML tags detected`. `<!DOCTYPE …>`/`<!ENTITY …>` fragments
+    /// keep being ignored via the `!` prefix in [`Self::process_xml_tag`].
     fn validate_xml_structure(&self, content: &str) -> Result<()> {
-        // Basic XML well-formedness check
+        let chars: Vec<char> = content.chars().collect();
         let mut tag_stack = Vec::new();
-        let mut in_tag = false;
-        let mut tag_content = String::new();
+        let mut i = 0;
 
-        for ch in content.chars() {
-            match ch {
-                '<' => {
-                    in_tag = true;
-                    tag_content.clear();
-                }
-                '>' => {
-                    if in_tag {
-                        in_tag = false;
-                        self.process_xml_tag(&tag_content, &mut tag_stack)?;
-                    }
-                }
-                _ => {
-                    if in_tag {
-                        tag_content.push(ch);
-                    }
-                }
+        while i < chars.len() {
+            if chars[i] != '<' {
+                i += 1;
+                continue;
             }
+
+            // XML comment: <!-- … -->
+            if i + 3 < chars.len()
+                && chars[i + 1] == '!'
+                && chars[i + 2] == '-'
+                && chars[i + 3] == '-'
+            {
+                i += 4;
+                while i + 2 < chars.len()
+                    && !(chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>')
+                {
+                    i += 1;
+                }
+                i = std::cmp::min(i + 3, chars.len());
+                continue;
+            }
+
+            // CDATA section: <![CDATA[ … ]]>
+            if i + 9 <= chars.len()
+                && chars[i + 1..i + 9] == ['[', 'C', 'D', 'A', 'T', 'A', '[', '[']
+            {
+                i += 9;
+                while i + 2 < chars.len()
+                    && !(chars[i] == ']' && chars[i + 1] == ']' && chars[i + 2] == '>')
+                {
+                    i += 1;
+                }
+                i = std::cmp::min(i + 3, chars.len());
+                continue;
+            }
+
+            // Ordinary tag: read up to the first '>' (raw '<' inside a tag
+            // is malformed XML and is not supported by this balancer).
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '>' {
+                j += 1;
+            }
+            if j >= chars.len() {
+                break; // unterminated trailing markup — reported by the stack check
+            }
+            let tag_content: String = chars[start..j].iter().collect();
+            self.process_xml_tag(&tag_content, &mut tag_stack)?;
+            i = j + 1;
         }
 
         if !tag_stack.is_empty() {

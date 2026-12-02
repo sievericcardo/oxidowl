@@ -115,6 +115,41 @@ impl RBoxCache {
     pub fn build(ontology: &crate::ontology::Ontology) -> Self {
         use crate::ontology::{Axiom, ObjectPropertyExpression};
 
+        // IRIs used *as data properties* anywhere in the ontology. A
+        // `FunctionalProperty` declaration on such an IRI is a functional
+        // **data** property (the W3C corpus writes
+        // `<owl:FunctionalProperty rdf:ID="fp"/>` *before*
+        // `<owl:DatatypeProperty rdf:about="#fp"/>`, and the parser mints the
+        // object-typed axiom first — there is no later repair pass). Without
+        // this set, `fp` never reaches `functional_data` and two distinct
+        // literals on one individual go unnoticed (W3C
+        // `WebOnt-miscellaneous-203/204`: false-consistent). The object-side
+        // check stays registered too — it is a no-op for an IRI with no
+        // object edges.
+        let data_property_iris: std::collections::HashSet<String> = ontology
+            .axioms()
+            .iter()
+            .filter_map(|a| match a {
+                Axiom::Declaration(d) => match &d.entity {
+                    crate::ontology::axioms::Entity::DataProperty(iri) => Some(iri.to_string()),
+                    _ => None,
+                },
+                Axiom::DataPropertyAssertion(x) => Some(x.property.to_string()),
+                Axiom::NegativeDataPropertyAssertion(x) => Some(x.property.to_string()),
+                Axiom::DataPropertyDomain(x) => Some(x.property.to_string()),
+                Axiom::DataPropertyRange(x) => Some(x.property.to_string()),
+                Axiom::EquivalentDataProperties(x) => Some(
+                    x.properties
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\0"),
+                ),
+                _ => None,
+            })
+            .flat_map(|joined| joined.split('\0').map(str::to_string).collect::<Vec<_>>())
+            .collect();
+
         let mut cache = Self::default();
         for axiom in ontology.axioms() {
             match axiom {
@@ -125,7 +160,22 @@ impl RBoxCache {
                     cache.irreflexive.push(a.property.to_string());
                 }
                 Axiom::ReflexiveObjectProperty(a) => cache.reflexive.push(a.property.to_string()),
-                Axiom::FunctionalObjectProperty(a) => cache.functional.push(a.property.to_string()),
+                Axiom::FunctionalObjectProperty(a) => {
+                    let name = a.property.to_string();
+                    if data_property_iris.contains(&name) {
+                        // Functionality declared before the property's data
+                        // typing was known: enforce it on the *data* side
+                        // only. Leaving it in the object list as well would
+                        // let `merge_forced_equal_successors` treat the data
+                        // value nodes as object successors and collapse them
+                        // (source cleared + clashed) before
+                        // `check_functional_data_property` can see the two
+                        // distinct literals (W3C WebOnt-miscellaneous-203/204).
+                        cache.functional_data.push(name);
+                    } else {
+                        cache.functional.push(name);
+                    }
+                }
                 Axiom::FunctionalDataProperty(a) => {
                     cache.functional_data.push(a.property.to_string());
                 }
@@ -369,6 +419,37 @@ impl TableauExecutor {
     /// property IRI, so this is exactly `prop.to_string() == role` without the
     /// per-call `String` allocation.
     #[inline]
+    /// `owl:bottomObjectProperty` relates no pair, so an existential over it
+    /// can never be witnessed (W3C `New-Feature-BottomObjectProperty-001`).
+    fn is_bottom_object_property(prop: &crate::ontology::ObjectPropertyExpression) -> bool {
+        matches!(
+            prop,
+            crate::ontology::ObjectPropertyExpression::ObjectProperty(p)
+                if p.iri.as_str() == crate::ontology::vocabulary::owl::BOTTOM_OBJECT_PROPERTY
+        )
+    }
+
+    /// `owl:topObjectProperty` relates every pair (W3C
+    /// `New-Feature-TopObjectProperty-001`).
+    fn is_top_object_property(prop: &crate::ontology::ObjectPropertyExpression) -> bool {
+        matches!(
+            prop,
+            crate::ontology::ObjectPropertyExpression::ObjectProperty(p)
+                if p.iri.as_str() == crate::ontology::vocabulary::owl::TOP_OBJECT_PROPERTY
+        )
+    }
+
+    /// `owl:bottomDataProperty` relates no pair — the data twin of
+    /// [`Self::is_bottom_object_property`] (W3C
+    /// `New-Feature-BottomDataProperty-001`).
+    fn is_bottom_data_property(prop: &crate::ontology::DataPropertyExpression) -> bool {
+        matches!(
+            prop,
+            crate::ontology::DataPropertyExpression::DataProperty(p)
+                if p.iri.as_str() == crate::ontology::vocabulary::owl::BOTTOM_DATA_PROPERTY
+        )
+    }
+
     fn data_prop_matches_role(prop: &crate::ontology::DataPropertyExpression, role: &str) -> bool {
         use crate::ontology::DataPropertyExpression as DPE;
         match prop {
@@ -543,6 +624,28 @@ impl TableauExecutor {
                 // so re-enter the fixpoint; otherwise the tableau is complete.
                 if tableau.evaluate_complex_antecedent_rules()? {
                     continue;
+                }
+                // Completion-only HasSelf derivation (see
+                // `derive_has_self_labels`): the labels land now, and only a
+                // *clash* may send the search back in (a `¬HasSelf` pair).
+                // Re-entering unconditionally would let the freshly derived
+                // labels change blocking signatures mid-search — they defeat
+                // the textbook subset direction (no earlier blocker carries
+                // them yet), the unblocked nodes re-cascade the functional
+                // merge search and the fixture never settles (W3C
+                // `Consistent-but-all-unsat`). A clean derivation completes on
+                // the spot: the labels are already in the closure the
+                // entailment path inspects.
+                {
+                    let loops = tableau.edges.iter().filter(|e| e.from == e.to).count();
+                    log::debug!("TEMP-COMPLETE entry self_loops={loops} stack={}", tableau.backtrack_stack.len());
+                }
+                if Self::derive_has_self_labels(tableau)? {
+                    Self::detect_clashes(tableau)?;
+                    if tableau.clash_detector.has_clashes() {
+                        log::debug!("TEMP-COMPLETE derive-clash -> continue");
+                        continue;
+                    }
                 }
                 debug!("Tableau is complete and satisfiable");
                 tableau.state = TableauState::Satisfiable;
@@ -1666,6 +1769,38 @@ impl TableauExecutor {
                             successors.remove(&source);
                             successors.insert(target);
                         }
+                    }
+                }
+                // The survivor must also inherit the merged-away node's
+                // *outgoing* successors: the edge list was redirected above,
+                // but the swap loop only covers sets in which the source
+                // appears as a successor (incoming edges). Without this, the
+                // survivor's `role_successors` silently drops every successor
+                // the source had, and every rule that reads the index misses
+                // them: the `multi_successor_roles` gate (rebuilt from this
+                // index) keeps the functional sweep shut — W3C
+                // `owl2-rl-rules-fp-differentFrom`; the §8b/§8c value sweeps
+                // never see the inherited literals — W3C
+                // `New-Feature-DisjointDataProperties-002`. The undo path
+                // re-derives the whole index from the restored edge list
+                // (`attempt_backtrack`), so no journal entry is needed here.
+                let inherited: Vec<(std::sync::Arc<str>, Vec<NodeId>)> = tableau
+                    .nodes
+                    .get(source)
+                    .map(|n| {
+                        n.role_successors
+                            .iter()
+                            .map(|(role, succs)| (role.clone(), succs.iter().copied().collect()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (role, successors) in inherited {
+                    let set = tableau.nodes[target]
+                        .role_successors
+                        .entry(role)
+                        .or_insert_with(std::collections::HashSet::new);
+                    for s in successors {
+                        set.insert(s);
                     }
                 }
             }
@@ -2822,8 +2957,23 @@ impl TableauExecutor {
         if let RuleContext::Concept { concept, .. } = &rule_app.context {
             match concept {
                 ClassExpression::ObjectHasSelf { property } => {
-                    // Create self-loop: add R-edge from node to itself
+                    // Create self-loop: add R-edge from node to itself — but
+                    // only when none exists yet. `add_edge` appends a row to
+                    // `tableau.edges` unconditionally, so a re-fired SELF rule
+                    // (the HasSelf label is re-derived after every backtrack
+                    // that dropped it) grew the edge list without bound: every
+                    // snapshot then differed, the visited-state memo could
+                    // never prune, and the search cycled for ever (W3C
+                    // `Consistent-but-all-unsat` entailment timed out).
                     let role_name = Self::prop_to_role_name(property);
+                    let has_self_loop = tableau
+                        .nodes
+                        .get(node_id)
+                        .and_then(|n| n.role_successors.get(role_name.as_str()))
+                        .is_some_and(|succs| succs.contains(&node_id));
+                    if has_self_loop {
+                        return Ok(());
+                    }
                     let role_label = RoleLabel::Atomic(role_name);
                     tableau.add_edge(node_id, node_id, role_label)?;
                     debug!("Applied SELF rule at node {node_id}: created self-loop");
@@ -4276,6 +4426,55 @@ impl TableauExecutor {
         None
     }
 
+    /// Completion-only `HasSelf` derivation: a self-loop `R(x,x)` derives
+    /// `ObjectHasSelf(R)` on its node, but only once the queue is exhausted
+    /// (see the call site in the main loop). Deriving during the search was
+    /// pathological: the label changes every blocking signature, defeats the
+    /// textbook subset-direction gate (the earlier blockers do not carry the
+    /// freshly derived label), and the resulting unblocked nodes re-cascade
+    /// the functional-merge search — W3C `Consistent-but-all-unsat` ran 76k
+    /// backtracks in 6 s. At completion the search is already settled, so the
+    /// label only has to (a) meet a `¬HasSelf` label for the dirty-driven
+    /// clash sweep and (b) be present in the final closure the entailment
+    /// path inspects (W3C `New-Feature-SelfRestriction-002`). Returns `true`
+    /// when at least one label was added, so the loop re-enters once (dirty
+    /// clash detection + the queued no-op SELF rules) before completing.
+    fn derive_has_self_labels(tableau: &mut super::Tableau) -> Result<bool> {
+        let self_loops: Vec<(NodeId, String)> = tableau
+            .edges
+            .iter()
+            .filter_map(|e| {
+                if e.from != e.to {
+                    return None;
+                }
+                // Only named roles denote `HasSelf` (OWL 2 restricts the
+                // operand to an object property expression); a self-loop under
+                // a chain/composite label says nothing about a single property.
+                match &e.role {
+                    super::node::RoleLabel::Atomic(name) => Some((e.from, name.to_string())),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut added = false;
+        for (n, name) in self_loops {
+            if tableau.nodes.get(n).is_none_or(|node| node.status.clashed) {
+                continue;
+            }
+            let property = crate::ontology::ObjectProperty::new(crate::ontology::IRI::new(&name))
+                .map_err(|e| Error::reasoning(format!("invalid role in self-loop: {e}")))?;
+            let label = ConceptLabel::Complex(Box::new(ClassExpression::ObjectHasSelf {
+                property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+            }));
+            if tableau.nodes[n].concepts.contains(&label) {
+                continue;
+            }
+            tableau.add_concept_to_node(n, label)?;
+            added = true;
+        }
+        Ok(added)
+    }
+
     /// Phase 2: Check for DL clause violations after tableau expansion
     /// This method checks tableau nodes against the DL clauses to detect violations
     /// that only become apparent during reasoning (e.g., derived concept combinations)
@@ -4808,6 +5007,20 @@ impl TableauExecutor {
                     if x == y {
                         continue;
                     }
+                    // OWL 2 HasKey forces equality between *named* individuals
+                    // only: an existential witness whose key values coincide
+                    // with a named member is not merged with it (nor clashed
+                    // against a recorded inequality — the key simply says
+                    // nothing about the anonymous filler). W3C
+                    // `New-Feature-Keys-007`: Lois's anonymous
+                    // `marriedTo`-witness shared Peter's SSN, the key rule
+                    // merged the witness with Peter and an absent conclusion
+                    // came back "entailed".
+                    if tableau.node_nominal(x).is_none()
+                        || tableau.node_nominal(y).is_none()
+                    {
+                        continue;
+                    }
                     // Key precondition FIRST: HasKey only forces x = y when
                     // the two members coincide on *every* key property's
                     // value. The inequality clash below must therefore be
@@ -5005,27 +5218,14 @@ impl TableauExecutor {
             let a = tableau.individual_map.get(&src_name).copied();
             let b = tableau.individual_map.get(&tgt_name).copied();
             match (a, b) {
-                (Some(a), Some(b)) if a == b => {
-                    // The negative assertion forces a ≠ b, but the two individuals have been
-                    // merged into a single node (e.g. SameIndividual).
-                    let clash = Clash {
-                        clash_type: ClashType::ClauseViolation {
-                            clause_id: format!("negative_assertion_eq({p})"),
-                            node: a,
-                            description: format!(
-                                "NegativeObjectPropertyAssertion(¬{p}, {src_name}, {tgt_name}) violated: {src_name} and {tgt_name} are the same node"
-                            ),
-                        },
-                        nodes: vec![a],
-                        dependencies: Arc::new(DependencySet::new()),
-                        explanation: format!(
-                            "¬{p}({src_name}, {tgt_name}) forces {src_name} ≠ {tgt_name}, but they are the same individual"
-                        ),
-                    };
-                    tableau.clash_detector.add_clash(clash);
-                    tableau.statistics.increment_clashes();
-                    changed = true;
-                }
+                // NB: coinciding endpoints are *not* a violation. A negative
+                // property assertion `¬P(a,b)` only forbids the *edge* — it
+                // never asserts `a ≠ b` (even `¬P(a,a)` merely forbids a
+                // self-loop). Reading the shared endpoint as an inequality made
+                // `¬likes(Peter, Peter)` alone report an empty ontology
+                // inconsistent — the same false positive B5 reverted on the
+                // core.rs instance path; the edge-existence arm below covers
+                // every real violation, merged names and self-loops included.
                 (Some(a), Some(b)) if Self::has_edge(tableau, a, b, &p) => {
                     let clash = Clash {
                         clash_type: ClashType::ClauseViolation {
@@ -5624,6 +5824,107 @@ impl TableauExecutor {
     /// Cost: `O(|labels|)` for the named-class half (two string sets) plus
     /// `O(c²)` only over the non-named `Complex` labels `c`.
     fn node_concept_clash(node: &super::node::TableauNode) -> Option<(String, String)> {
+        // OWL 2 special vocabulary (§16.1): an existential over
+        // `owl:bottom{Object,Data}Property` can never be witnessed (the
+        // property relates no pair), and `¬∃owl:topObjectProperty.⊤` demands
+        // an empty domain (top relates every pair and the domain is
+        // non-empty) — both are immediate clashes on any non-Root node.
+        // W3C `New-Feature-Bottom{Object,Data}Property-001`,
+        // `New-Feature-TopObjectProperty-001`.
+        for label in &node.concepts {
+            let ConceptLabel::Complex(expr) = label else {
+                continue;
+            };
+            match expr.as_ref() {
+                ClassExpression::ObjectSomeValuesFrom { property, .. }
+                    if Self::is_bottom_object_property(property) =>
+                {
+                    return Some((
+                        format!("∃{property}.⊤ over owl:bottomObjectProperty"),
+                        format!(
+                            "Node {} asserts an existential over owl:bottomObjectProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::ObjectMinCardinality {
+                    property,
+                    cardinality,
+                    ..
+                } if *cardinality >= 1 && Self::is_bottom_object_property(property) => {
+                    return Some((
+                        format!("≥{cardinality} {property} over owl:bottomObjectProperty"),
+                        format!(
+                            "Node {} demands a successor over owl:bottomObjectProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::ObjectHasValue { property, .. }
+                    if Self::is_bottom_object_property(property) =>
+                {
+                    return Some((
+                        format!("{property} has-value over owl:bottomObjectProperty"),
+                        format!(
+                            "Node {} demands a has-value over owl:bottomObjectProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::DataSomeValuesFrom { property, .. }
+                    if Self::is_bottom_data_property(property) =>
+                {
+                    return Some((
+                        format!("∃{property}.⊤ over owl:bottomDataProperty"),
+                        format!(
+                            "Node {} asserts a data existential over owl:bottomDataProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::DataMinCardinality {
+                    property,
+                    cardinality,
+                    ..
+                } if *cardinality >= 1 && Self::is_bottom_data_property(property) => {
+                    return Some((
+                        format!("≥{cardinality} {property} over owl:bottomDataProperty"),
+                        format!(
+                            "Node {} demands a data successor over owl:bottomDataProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::DataHasValue { property, .. }
+                    if Self::is_bottom_data_property(property) =>
+                {
+                    return Some((
+                        format!("{property} has-value over owl:bottomDataProperty"),
+                        format!(
+                            "Node {} demands a data has-value over owl:bottomDataProperty,                              which relates no pair",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::ObjectComplementOf(inner) => {
+                    if let ClassExpression::ObjectSomeValuesFrom { property, filler } =
+                        inner.as_ref()
+                        && Self::is_top_object_property(property)
+                        && matches!(&**filler, ClassExpression::Class(c)
+                            if c.iri.as_str() == crate::ontology::vocabulary::owl::THING)
+                    {
+                        return Some((
+                            "¬∃owl:topObjectProperty.⊤".to_string(),
+                            format!(
+                                "Node {} is outside owl:topObjectProperty, which relates                                  every pair in the non-empty domain",
+                                node.id
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut positive: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut negative: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut complex: Vec<&ClassExpression> = Vec::new();

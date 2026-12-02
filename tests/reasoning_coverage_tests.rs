@@ -427,13 +427,15 @@ fn annotation_axioms_do_not_affect_reasoning() -> Result<()> {
         "logical entailment (a:B via A ⊑ B) must hold alongside annotation axioms"
     );
 
-    // `AnnotationAssertion` is answered presence-only (it *is* entailment-
-    // checkable: an equal assertion in the ontology is entailed), while the
-    // annotation-schema axioms stay unsupported.
+    // Every annotation axiom type is entailment-checkable: `AnnotationAssertion`
+    // from content (or vacuously — annotations carry no semantics), and the
+    // annotation-schema axioms the same way. `is_entailment_checking_supported`
+    // must agree with what `is_entailed` actually answers rather than
+    // under-report the set.
     let reasoner = api_reasoner(ont);
     assert!(
         reasoner.is_entailment_checking_supported(&AxiomType::AnnotationAssertion),
-        "AnnotationAssertion must be entailment-checkable (presence answer)"
+        "AnnotationAssertion must be entailment-checkable"
     );
     for t in [
         AxiomType::SubAnnotationPropertyOf,
@@ -441,8 +443,8 @@ fn annotation_axioms_do_not_affect_reasoning() -> Result<()> {
         AxiomType::AnnotationPropertyRange,
     ] {
         assert!(
-            !reasoner.is_entailment_checking_supported(&t),
-            "annotation axiom type {t:?} must not be entailment-checkable"
+            reasoner.is_entailment_checking_supported(&t),
+            "annotation axiom type {t:?} must be entailment-checkable — it is answered"
         );
     }
     Ok(())

@@ -691,6 +691,16 @@ impl Tableau {
         }
     }
 
+    /// The `owl:Nothing` label — the bottom clash marker for a non-Root node
+    /// (used when a negated cardinality is unsatisfiable outright, e.g. `¬≥0`).
+    fn bottom_label() -> ConceptLabel {
+        ConceptLabel::Complex(Box::new(ClassExpression::Class(
+            crate::ontology::Class::new(crate::ontology::IRI::new(
+                crate::ontology::vocabulary::owl::NOTHING,
+            )),
+        )))
+    }
+
     /// `owl:Thing` as a node label — every *individual* node carries it so
     /// `⊤ ⊑ φ` GCIs reach ABox nodes.
     ///
@@ -1675,7 +1685,30 @@ impl Tableau {
 
         let checker = if has_equiv_or_disjoint {
             // Create EquivalenceClosure and DisjointnessMap for enhanced reasoning
-            let eq_closure = EquivalenceClosure::from_ontology(ontology)?;
+            let mut eq_closure = EquivalenceClosure::from_ontology(ontology)?;
+
+            // `⊤ ≡ ⊥` — directly (`EquivalentClasses(owl:Thing,
+            // owl:Nothing)`) or through a chain of equivalences — forces an
+            // empty domain, which OWL 2 forbids, so the ontology is
+            // inconsistent whatever the ABox says. Nothing else can see it:
+            // the operands are only ever *rules* (whose antecedent needs a
+            // carrying node — an empty ABox has none), the clause-candidate
+            // index keys on `Atomic` labels (these are `Complex`), and Root
+            // labels are clash-exempt. W3C `WebOnt-Thing-003` reported
+            // "consistent". The closure is the single place chained operands
+            // meet, so the check lives here — the tableau then short-circuits
+            // on the pre-set state exactly like the initial-clash path below.
+            let thing = equivalence::ConceptId(crate::ontology::vocabulary::owl::THING.to_string());
+            let nothing =
+                equivalence::ConceptId(crate::ontology::vocabulary::owl::NOTHING.to_string());
+            let closure_class = eq_closure.get_equivalence_class(&thing);
+            if closure_class.iter().any(|c| *c == nothing) {
+                log::warn!(
+                    "owl:Thing is equivalent to owl:Nothing — the domain would be empty,                      so the ontology is inconsistent"
+                );
+                self.state = super::TableauState::Unsatisfiable;
+            }
+
             let disj_map = DisjointnessMap::from_ontology(ontology, &eq_closure)?;
             ClauseChecker::with_reasoning_support(clause_set, eq_closure, disj_map)
         } else {
@@ -2635,6 +2668,73 @@ impl Tableau {
             _ => None,
         };
 
+        // Negated cardinality ≡ its numeric complement (classically exact):
+        // `¬≥n R.C ⇔ ≤(n−1) R.C` and `¬≤n R.C ⇔ ≥(n+1) R.C`. The tableau only
+        // expands *positive* cardinality labels, so without this seed a probe
+        // witness such as `=1 R.⊤ ⊓ ¬≤1 R.⊤` (the `=1p ⊑ ≤1p` subsumption)
+        // never derived `≥2`, never minted the second distinct successor and
+        // never clashed — the subsumption came back "No". W3C
+        // `WebOnt-cardinality-001..004`, `WebOnt-description-logic-901`.
+        // `¬≥0` is unsatisfiable outright (⊥). The translated label is a
+        // *positive* cardinality, so the recursion depth is exactly one.
+        let cardinality_translation: Option<ConceptLabel> = match &concept {
+            ConceptLabel::Complex(expr) => match expr.as_ref() {
+                ClassExpression::ObjectComplementOf(inner) => match inner.as_ref() {
+                    ClassExpression::ObjectMinCardinality {
+                        property,
+                        cardinality,
+                        filler,
+                    } => Some(if *cardinality == 0 {
+                        Self::bottom_label()
+                    } else {
+                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectMaxCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality - 1,
+                            filler: filler.clone(),
+                        }))
+                    }),
+                    ClassExpression::ObjectMaxCardinality {
+                        property,
+                        cardinality,
+                        filler,
+                    } => Some(ConceptLabel::Complex(Box::new(
+                        ClassExpression::ObjectMinCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality + 1,
+                            filler: filler.clone(),
+                        },
+                    ))),
+                    ClassExpression::DataMinCardinality {
+                        property,
+                        cardinality,
+                        filler,
+                    } => Some(if *cardinality == 0 {
+                        Self::bottom_label()
+                    } else {
+                        ConceptLabel::Complex(Box::new(ClassExpression::DataMaxCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality - 1,
+                            filler: filler.clone(),
+                        }))
+                    }),
+                    ClassExpression::DataMaxCardinality {
+                        property,
+                        cardinality,
+                        filler,
+                    } => Some(ConceptLabel::Complex(Box::new(
+                        ClassExpression::DataMinCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality + 1,
+                            filler: filler.clone(),
+                        },
+                    ))),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+
         let was_new = self.add_concept_to_node_inner(node_id, concept.clone(), true)?;
 
         // §12.3.2 row 2: the inserted complex label starts the drain, and any
@@ -2646,6 +2746,10 @@ impl Tableau {
         let mut seeds: Vec<ConceptLabel> = Vec::new();
         if was_new {
             seeds.push(concept);
+            if let Some(translated) = cardinality_translation {
+                // Wrapper recursion: queues the translated label's own rule.
+                self.add_concept_to_node(node_id, translated)?;
+            }
         }
         if let Some(expr) = named_expr {
             seeds.extend(self.unfold_named_superclasses(node_id, &expr)?);

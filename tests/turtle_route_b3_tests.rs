@@ -248,3 +248,26 @@ fn turtle_writer_emits_complex_subclassof() {
         "Turtle round-trip is not an identity\nmissing ({missing:?})\nextra ({extra:?})"
     );
 }
+
+/// Same fix via the shared mapper on the Turtle path: `_:b a owl:Nothing`
+/// (W3C `WebOnt-Nothing-001` written as Turtle) must assert membership in
+/// the bottom class instead of being swallowed as a "structural marker".
+#[test]
+fn turtle_bare_owl_nothing_blank_type_is_class_assertion() {
+    let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+[] a owl:Nothing .
+"#;
+    let ont = parse_ttl(ttl);
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::ClassAssertion(ca)
+            if matches!(&ca.class, ClassExpression::Class(c)
+                if c.iri.as_str() == "http://www.w3.org/2002/07/owl#Nothing")
+                && matches!(ca.individual, Individual::Anonymous(_)))),
+        "Turtle _:b a owl:Nothing must be asserted, got {:?}",
+        ont.axioms()
+    );
+}

@@ -239,3 +239,216 @@ fn rdfxml_garbage_xml_is_an_error_not_an_empty_ontology() {
         result.map(|o| o.axioms().len())
     );
 }
+
+/// W3C `WebOnt-Nothing-001` (InconsistencyTest): the payload is only
+/// `<owl:Ontology/>` + `<owl:Nothing/>`, i.e. `_:b rdf:type owl:Nothing` —
+/// a REAL class-membership assertion (an individual exists in the bottom
+/// class). The blanket "well-known vocabulary" skip in
+/// `rdf_to_owl::process_term_triple` swallowed it: the ontology parsed to
+/// **0 axioms** and the expected inconsistency was missed.
+#[test]
+fn rdfxml_bare_owl_nothing_blank_type_is_class_assertion() {
+    let doc = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xml:base="http://www.w3.org/2002/03owlt/Nothing/inconsistent001">
+  <owl:Ontology/>
+  <owl:Nothing/>
+</rdf:RDF>"#;
+    let ont = parse_str(doc, OntologyFormat::RdfXml).expect("parse");
+    let assertion = ont.axioms().iter().find(|a| {
+        matches!(a, Axiom::ClassAssertion(ca)
+            if matches!(&ca.class, ClassExpression::Class(c)
+                if c.iri.as_str() == "http://www.w3.org/2002/07/owl#Nothing")
+                && matches!(ca.individual, Individual::Anonymous(_)))
+    });
+    assert!(
+        assertion.is_some(),
+        "bare <owl:Nothing/> must assert an individual in owl:Nothing (got {} axioms: {:?})",
+        ont.axioms().len(),
+        ont.axioms()
+    );
+    // The `<owl:Ontology/>` marker stays structural — it must not mint a
+    // ClassAssertion of its own.
+    assert!(
+        !ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::ClassAssertion(ca)
+            if matches!(&ca.class, ClassExpression::Class(c)
+                if c.iri.as_str() == "http://www.w3.org/2002/07/owl#Ontology"))),
+        "owl:Ontology marker must stay structural"
+    );
+}
+
+/// Same path, positive built-in class: `_:b rdf:type owl:Thing` is also a
+/// real (trivial) membership assertion and must not be dropped.
+#[test]
+fn rdfxml_bare_owl_thing_blank_type_is_class_assertion() {
+    let doc = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Thing/>
+</rdf:RDF>"#;
+    let ont = parse_str(doc, OntologyFormat::RdfXml).expect("parse");
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::ClassAssertion(ca)
+            if matches!(&ca.class, ClassExpression::Class(c)
+                if c.iri.as_str() == "http://www.w3.org/2002/07/owl#Thing"))),
+        "bare <owl:Thing/> must assert membership, got {:?}",
+        ont.axioms()
+    );
+}
+
+/// The narrowed structural-marker skip must keep working: pattern nodes
+/// (`owl:Restriction` …) and blank-node *declaration* kinds never become
+/// ClassAssertions.
+#[test]
+fn rdfxml_structural_blank_type_markers_still_not_asserted() {
+    let doc = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#">
+  <owl:Restriction>
+    <owl:onProperty rdf:resource="http://example.org/p"/>
+    <owl:someValuesFrom rdf:resource="http://example.org/C"/>
+  </owl:Restriction>
+  <owl:Class rdf:nodeID="cls"/>
+  <owl:ObjectProperty rdf:nodeID="op"/>
+  <rdfs:Datatype rdf:nodeID="dt"/>
+</rdf:RDF>"#;
+    let ont = parse_str(doc, OntologyFormat::RdfXml).expect("parse");
+    let garbage: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::ClassAssertion(_)))
+        .collect();
+    assert!(
+        garbage.is_empty(),
+        "structural markers must never become ClassAssertions: {garbage:?}"
+    );
+}
+
+/// Gap 1: `owl:imports` on the *ontology subject* must be recorded in the
+/// structured `imports` field — `core::ontology_has_imports` gates the
+/// whole import-closure resolution on it (or on an `owl:imports`
+/// annotation), and the RDF path used to no-op the statement entirely, so
+/// an RDF ontology never got its imports resolved.
+#[test]
+fn rdfxml_owl_imports_on_ontology_subject_is_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Imported support ontology: A(a) plus A ⊑ owl:Nothing → contradiction.
+    let support = dir.path().join("support.rdf");
+    std::fs::write(
+        &support,
+        r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#">
+  <owl:Ontology rdf:about="http://example.org/support"/>
+  <owl:Class rdf:about="http://example.org/A"/>
+  <rdf:Description rdf:about="http://example.org/A">
+    <rdfs:subClassOf rdf:resource="http://www.w3.org/2002/07/owl#Nothing"/>
+  </rdf:Description>
+  <rdf:Description rdf:about="http://example.org/a">
+    <rdf:type rdf:resource="http://example.org/A"/>
+  </rdf:Description>
+</rdf:RDF>"#,
+    )
+    .expect("support write");
+    let support_uri = format!("file://{}", support.display());
+
+    let root = dir.path().join("root.rdf");
+    let root_text = format!(
+        r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Ontology rdf:about="http://example.org/root">
+    <owl:imports rdf:resource="{support_uri}"/>
+  </owl:Ontology>
+</rdf:RDF>"#
+    );
+    std::fs::write(&root, &root_text).expect("root write");
+
+    // (a) Direct parse: the import must be recorded (RED before the fix:
+    //     `imports` stayed empty because the arm was a no-op).
+    let parsed = parse_str(&root_text, OntologyFormat::RdfXml).expect("parse root");
+    assert_eq!(
+        parsed.imports.len(),
+        1,
+        "owl:imports on the ontology subject must be recorded, got {:?} (annotations: {:?})",
+        parsed.imports,
+        parsed.annotations
+    );
+    assert_eq!(
+        parsed.imports[0].imported_ontology_iri,
+        oxidowl::ontology::IRI::new(&support_uri)
+    );
+
+    // (b) End-to-end: the imports closure must load, and the contradictory
+    //     imported axioms must make the root ontology inconsistent.
+    let mut r = oxidowl::core::reasoner::Reasoner::new(oxidowl::config::ReasonerConfig::default())
+        .expect("reasoner");
+    r.load_ontology_from_file(&root, OntologyFormat::RdfXml)
+        .expect("load root with imports");
+    assert!(
+        !r.is_consistent().expect("consistency check"),
+        "the contradictory imported ontology must make the root inconsistent"
+    );
+}
+
+/// Gap 2: XML comments are semantically void — `<http://…>` (or any
+/// markup) inside `<!-- … -->` must not reach the tag balancer. The byte-exact
+/// W3C `support011-A.rdf` carries a copyright header with
+/// `<http://www.w3.org/…>` and used to fail with
+/// `XML parsing error: Unclosed XML tags detected`.
+#[test]
+fn rdfxml_parses_angle_bracket_content_inside_comments() {
+    let with_comment = r##"<!--
+  Copyright (…). Please see the full Copyright clause at
+  <http://www.w3.org/Consortium/Legal/copyright-software.html>
+  and a link <a href="#imports-001">imports-001</a>.
+-->
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#">
+  <owl:Ontology rdf:about="http://example.org/commented"/>
+  <owl:Class rdf:about="http://example.org/A">
+    <rdfs:subClassOf rdf:resource="http://example.org/B"/>
+  </owl:Class>
+</rdf:RDF>"##;
+    let stripped = with_comment.split("<!--").next().unwrap().to_string()
+        + &with_comment.split("-->").last().unwrap_or("");
+
+    let parsed = parse_str(with_comment, OntologyFormat::RdfXml)
+        .expect("a comment containing <…> must not break RDF/XML parsing");
+    let reference = parse_str(&stripped, OntologyFormat::RdfXml).expect("comment-free twin parses");
+    let a: BTreeSet<String> = parsed.axioms().iter().map(Axiom::content_key).collect();
+    let b: BTreeSet<String> = reference.axioms().iter().map(Axiom::content_key).collect();
+    assert_eq!(a, b, "comments must not change the axiom set");
+}
+
+/// The byte-exact vendored W3C import target parses (copyright header with
+/// `<http://…>` included) and carries its `Man ⊑ Mortal` axiom.
+#[test]
+fn vendored_w3c_support011_a_parses_verbatim() {
+    let path = std::path::Path::new("tests/fixtures/owl2-w3c/imports/support011-A.rdf");
+    let content = std::fs::read_to_string(path)
+        .expect("vendored support011-A.rdf present (sha256-pinned fixture)");
+    assert!(
+        content.contains("<http://www.w3.org/Consortium/Legal/copyright-software.html>"),
+        "fixture must keep the byte-exact comment header this test guards"
+    );
+    let ont = parse_str(&content, OntologyFormat::RdfXml)
+        .expect("byte-exact support011-A.rdf must parse (comment with <…> inside)");
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::SubClassOf(sc)
+            if sc.subclass.to_string().contains("Man")
+                && sc.superclass.to_string().contains("Mortal"))),
+        "Man ⊑ Mortal missing from parsed support011-A: {:?}",
+        ont.axioms()
+    );
+}
