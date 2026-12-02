@@ -28,7 +28,8 @@ use crate::ontology::{
     AsymmetricObjectPropertyAxiom, Axiom, Class, ClassAssertionAxiom, ClassExpression,
     DataProperty, DataPropertyAssertionAxiom, DataPropertyDomainAxiom, DataPropertyExpression,
     DataPropertyRangeAxiom, DataRange, DeclarationAxiom, DifferentIndividualsAxiom,
-    DisjointClassesAxiom, DisjointUnionAxiom, Entity, EquivalentClassesAxiom, FacetRestriction,
+    DisjointClassesAxiom, DisjointUnionAxiom, Entity, EquivalentClassesAxiom,
+    EquivalentDataPropertiesAxiom, EquivalentObjectPropertiesAxiom, FacetRestriction,
     FunctionalObjectPropertyAxiom, HasKeyAxiom, IRI, Individual,
     InverseFunctionalObjectPropertyAxiom, InverseObjectPropertiesAxiom,
     IrreflexiveObjectPropertyAxiom, Literal, NamedIndividual, NegativeDataPropertyAssertionAxiom,
@@ -83,6 +84,12 @@ pub const OWL_DATATYPE_PROPERTY: &str = "http://www.w3.org/2002/07/owl#DatatypeP
 pub const OWL_ANNOTATION_PROPERTY: &str = "http://www.w3.org/2002/07/owl#AnnotationProperty";
 pub const OWL_NAMED_INDIVIDUAL: &str = "http://www.w3.org/2002/07/owl#NamedIndividual";
 pub const OWL_EQUIVALENT_CLASS: &str = "http://www.w3.org/2002/07/owl#equivalentClass";
+/// `owl:equivalentProperty` — the RDF spelling of `EquivalentObjectProperties`
+/// / `EquivalentDataProperties`. Without this arm the triple fell through to
+/// the generic property-assertion default and the equivalence was lost
+/// entirely (zero DL clauses), so no test could ever derive it —
+/// W3C `WebOnt-equivalentProperty-001..004`.
+pub const OWL_EQUIVALENT_PROPERTY: &str = "http://www.w3.org/2002/07/owl#equivalentProperty";
 pub const OWL_DISJOINT_WITH: &str = "http://www.w3.org/2002/07/owl#disjointWith";
 pub const OWL_DISJOINT_UNION_OF: &str = "http://www.w3.org/2002/07/owl#disjointUnionOf";
 pub const OWL_INTERSECTION_OF: &str = "http://www.w3.org/2002/07/owl#intersectionOf";
@@ -794,6 +801,45 @@ pub fn process_triple(
             };
             ontology.add_axiom(Axiom::InverseObjectProperties(axiom));
         }
+        OWL_EQUIVALENT_PROPERTY => {
+            // `p owl:equivalentProperty q` is the RDF spelling of the
+            // equivalence axiom. It must NOT fall through to the generic
+            // property-assertion default: that produced an `ABox` triple and
+            // **zero DL clauses**, so the equivalence never reached the
+            // reasoner and `WebOnt-equivalentProperty-001..004` could not be
+            // derived. Disambiguate exactly like `rdfs:subPropertyOf` above.
+            if is_annotation_property(subject, ontology) {
+                // OWL 2 has no annotation-property equivalence axiom.
+            } else if is_data_property(subject, ontology) || is_data_property(object, ontology) {
+                ontology.add_axiom(Axiom::EquivalentDataProperties(
+                    EquivalentDataPropertiesAxiom {
+                        id: generate_axiom_id(),
+                        properties: vec![
+                            DataPropertyExpression::DataProperty(DataProperty {
+                                iri: IRI::new(subject),
+                            }),
+                            DataPropertyExpression::DataProperty(DataProperty {
+                                iri: IRI::new(object),
+                            }),
+                        ],
+                        annotations: vec![],
+                    },
+                ));
+            } else {
+                let p1 = ObjectProperty::new(IRI::new(subject))?;
+                let p2 = ObjectProperty::new(IRI::new(object))?;
+                ontology.add_axiom(Axiom::EquivalentObjectProperties(
+                    EquivalentObjectPropertiesAxiom {
+                        id: generate_axiom_id(),
+                        properties: vec![
+                            ObjectPropertyExpression::ObjectProperty(p1),
+                            ObjectPropertyExpression::ObjectProperty(p2),
+                        ],
+                        annotations: vec![],
+                    },
+                ));
+            }
+        }
         "http://www.w3.org/2002/07/owl#hasKey" => {
             // hasKey with non-list object – skip silently (Fix 1.7)
         }
@@ -1319,7 +1365,23 @@ fn filler_is_data(
     match filler {
         RdfTerm::Literal { .. } => true,
         RdfTerm::Iri(url) => is_datatype_iri(url.as_str()),
-        RdfTerm::BlankNode(_) => false,
+        // A blank filler that *describes a data range* (`owl:onDatatype` /
+        // `owl:withRestrictions` on the filler node itself) makes this a data
+        // restriction even when the property carries no
+        // `rdf:type owl:DatatypeProperty` declaration: in the OWL 2 RDF
+        // mapping the filler's form decides — a datatype expression maps to
+        // an `rdfs:Datatype`-typed node with `owl:onDatatype`, a class
+        // expression to `owl:Class`/restriction nodes (OWL 2 Specification,
+        // RDF Mapping §2.1.5 "Data restrictions"). Property declarations are
+        // a *profile* requirement (§11), not part of the mapping, and
+        // HermiT/OWLAPI classify the same way. Previously such fillers were
+        // treated as class expressions, failed to resolve and silently
+        // dropped the whole restriction.
+        RdfTerm::BlankNode(id) => index.entries(id).is_some_and(|filler_entries| {
+            filler_entries
+                .iter()
+                .any(|(p, _)| *p == OWL_ON_DATATYPE || *p == OWL_WITH_RESTRICTIONS)
+        }),
         _ => false,
     }
 }

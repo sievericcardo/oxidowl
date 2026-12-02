@@ -692,7 +692,15 @@ impl Numeric {
                 format!("{sign}{}.{}", &padded[..split], &padded[split..])
             }
             Numeric::Rat { num, den } => format!("{num}/{den}"),
+            // XSD spelling for the IEEE special values (`INF`/`-INF`/`NaN`);
+            // Rust's `Display` would emit the non-XSD `inf`/`NaN`.
+            Numeric::Float(v) if v.is_nan() => "NaN".to_string(),
+            Numeric::Float(v) if v == f32::INFINITY => "INF".to_string(),
+            Numeric::Float(v) if v == f32::NEG_INFINITY => "-INF".to_string(),
             Numeric::Float(v) => v.to_string(),
+            Numeric::Double(v) if v.is_nan() => "NaN".to_string(),
+            Numeric::Double(v) if v == f64::INFINITY => "INF".to_string(),
+            Numeric::Double(v) if v == f64::NEG_INFINITY => "-INF".to_string(),
             Numeric::Double(v) => v.to_string(),
         }
     }

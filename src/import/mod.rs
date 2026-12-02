@@ -12,7 +12,7 @@ use crate::error::OxidowlError;
 use crate::ontology::{Annotation, AnnotationValue, IRI, Ontology};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use url::{Host, Url};
@@ -83,10 +83,22 @@ pub struct ImportManagerConfig {
     /// HTTP timeout for remote ontology fetching (`None` falls back to
     /// `import_policy.import_timeout_secs`)
     pub timeout: Option<std::time::Duration>,
-    /// Remote-fetch network policy (SSRF guards, size/redirect caps).
+    /// Remote-fetch network policy (SSRF guards, size/redirect caps) **and**
+    /// the local-path confinement root (`import_policy.local_root`).
     /// **Remote imports are denied unless `import_policy.allow_remote_imports`
-    /// is `true`** (default-deny).  See [`crate::config::ImportConfig`].
+    /// is `true`** (default-deny); **local paths are confined only when
+    /// `import_policy.local_root` is set** (default `None` = local-CLI trust).
+    /// See [`crate::config::ImportConfig`] and [`confine_local_path`].
     pub import_policy: ImportConfig,
+}
+
+impl ImportManagerConfig {
+    /// The configured local-import confinement root (single source of truth:
+    /// [`ImportConfig::local_root`], `None` = local-CLI trust posture).
+    #[must_use]
+    pub fn local_root(&self) -> Option<&Path> {
+        self.import_policy.local_root.as_deref()
+    }
 }
 
 impl Default for ImportManagerConfig {
@@ -108,41 +120,152 @@ impl Default for ImportManagerConfig {
 // Remote-import (SSRF) policy helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Returns `true` when `ip` must never be reached by a remote import fetch:
-/// loopback (127.0.0.0/8, `::1`), RFC1918 private (10/8, 172.16/12,
-/// 192.168/16), link-local (169.254.0.0/16, `fe80::/10` — cloud metadata lives
-/// at `169.254.169.254`), unique-local (`fc00::/7`), unspecified (0.0.0.0,
-/// `::`), multicast, IPv4 broadcast, and any IPv4-mapped/compatible IPv6
-/// address whose embedded IPv4 address itself is blocked.
+/// Returns `true` when the IPv4 address `a` falls inside the prefix
+/// `net/prefix` (prefix-length addressing; `prefix == 0` matches everything).
+fn ipv4_in_prefix(a: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    if prefix >= 32 {
+        return a == net;
+    }
+    let mask = u32::MAX << u32::from(32 - prefix);
+    (u32::from(a) & mask) == (u32::from(net) & mask)
+}
+
+/// Returns `true` when the IPv6 address `a` falls inside the prefix
+/// `net/prefix`.
+fn ipv6_in_prefix(a: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    if prefix >= 128 {
+        return a == net;
+    }
+    let mask = u128::MAX << u32::from(128 - prefix);
+    (u128::from(a) & mask) == (u128::from(net) & mask)
+}
+
+/// Non-global IPv4 prefixes that must never be reached by a remote-import
+/// fetch, beyond the `std::net` checks in [`std_ipv4_blocked`] — exactly the
+/// IANA *IPv4 Special-Purpose Address Registry* entries that are **not**
+/// globally reachable (plus the RFC 5737 documentation ranges).  Each entry
+/// is `(network, prefix-length)`.
+const BLOCKED_IPV4_PREFIXES: [(Ipv4Addr, u8); 9] = [
+    (Ipv4Addr::new(0, 0, 0, 0), 8),       // 0.0.0.0/8 "this network"
+    (Ipv4Addr::new(100, 64, 0, 0), 10),   // 100.64.0.0/10 CGNAT (RFC 6598)
+    (Ipv4Addr::new(192, 0, 0, 0), 24),    // 192.0.0.0/24 IETF protocol assignments
+    (Ipv4Addr::new(192, 0, 2, 0), 24),    // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+    (Ipv4Addr::new(192, 88, 99, 0), 24),  // 192.88.99.0/24 6to4 relay (RFC 7526)
+    (Ipv4Addr::new(198, 18, 0, 0), 15),   // 198.18.0.0/15 benchmarking (RFC 2544)
+    (Ipv4Addr::new(198, 51, 100, 0), 24), // 198.51.100.0/24 TEST-NET-2
+    (Ipv4Addr::new(203, 0, 113, 0), 24),  // 203.0.113.0/24 TEST-NET-3
+    (Ipv4Addr::new(240, 0, 0, 0), 4),     // 240.0.0.0/4 reserved for future use
+];
+
+/// Non-global IPv6 prefixes that must never be reached by a remote-import
+/// fetch, beyond the `std::net` checks in [`std_ipv6_blocked`] — the IANA
+/// *IPv6 Special-Purpose Address Registry* entries inside global unicast
+/// space that are not globally reachable.  Each entry is
+/// `(network, prefix-length)`.  Everything outside `2000::/3` is refused
+/// anyway by the default-deny rule in [`is_ip_addr_blocked`]; these entries
+/// document the registry ranges explicitly (and keep the guard correct if
+/// that rule is ever relaxed).
+const BLOCKED_IPV6_PREFIXES: [(Ipv6Addr, u8); 6] = [
+    // NAT64 well-known prefix (RFC 6052): embeds an arbitrary IPv4 target,
+    // so the whole /96 must be refused (the embedded IPv4 is *not* decomposed
+    // by `to_ipv4_mapped`, which only matches `::ffff:`).
+    (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+    // NAT64 local-use prefix (RFC 8215).
+    (Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+    // 100::/64 discard-only (RFC 6666).
+    (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+    // fec0::/10 deprecated site-local.
+    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
+    // 2001:db8::/32 documentation (RFC 3849).
+    (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
+    // 3fff::/20 documentation (RFC 9637).
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+];
+
+/// Global unicast space (`2000::/3`): the only IPv6 range a remote-import
+/// fetch may connect to.  Everything else — the IETF-reserved `0000::/8`
+/// (which carries the NAT64/discard prefixes), link-local, ULA, deprecated
+/// site-local, multicast and the rest of the reserved space — is refused by
+/// default.  IPv4-mapped/compatible forms are judged by their embedded IPv4
+/// address *before* this rule, so `::ffff:8.8.8.8` stays reachable.
+const GLOBAL_UNICAST_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
+
+/// The `std::net` IPv4 checks: loopback (127.0.0.0/8), RFC1918 private,
+/// link-local (169.254.0.0/16 — cloud metadata lives at `169.254.169.254`),
+/// unspecified, multicast and broadcast (255.255.255.255).
+fn std_ipv4_blocked(a: Ipv4Addr) -> bool {
+    a.is_loopback()
+        || a.is_private()
+        || a.is_link_local()
+        || a.is_unspecified()
+        || a.is_multicast()
+        || a.is_broadcast()
+}
+
+/// The `std::net` IPv6 checks: `::1`, `::`, `ff00::/8` multicast,
+/// `fe80::/10` link-local and `fc00::/7` unique-local.
+fn std_ipv6_blocked(a: Ipv6Addr) -> bool {
+    a.is_loopback()
+        || a.is_unspecified()
+        || a.is_multicast()
+        || a.is_unicast_link_local()
+        || (a.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 (ULA)
+}
+
+/// Returns `true` when `ip` must never be reached by a remote import fetch.
+///
+/// **IPv4** — loopback (127.0.0.0/8), RFC1918 private (10/8, 172.16/12,
+/// 192.168/16), link-local (169.254.0.0/16), unspecified, multicast,
+/// broadcast, plus every non-global range in `BLOCKED_IPV4_PREFIXES`:
+/// `0.0.0.0/8` (the *whole* /8, not just `0.0.0.0`), CGNAT `100.64.0.0/10`,
+/// `192.0.0.0/24`, the three TEST-NET documentation ranges
+/// (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), the deprecated
+/// 6to4 relay `192.88.99.0/24`, benchmarking `198.18.0.0/15` and reserved
+/// `240.0.0.0/4`.
+///
+/// **IPv6** — `::1`, `::`, multicast, link-local (`fe80::/10`), unique-local
+/// (`fc00::/7`), every non-global range in `BLOCKED_IPV6_PREFIXES`
+/// (NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, discard-only `100::/64`,
+/// deprecated site-local `fec0::/10`, documentation `2001:db8::/32` and
+/// `3fff::/20`) and finally **default-deny outside `2000::/3`** (global
+/// unicast), which closes every remaining non-global range.
+///
+/// IPv4-mapped (`::ffff:a.b.c.d`) and deprecated IPv4-compatible
+/// (`::a.b.c.d`) embeddings are judged by their embedded IPv4 address —
+/// always **after** the native IPv6 tests (so `::1`/`::` cannot slip through
+/// as `0.0.0.1`/`0.0.0.0`) and **before** the default-deny rule (so
+/// `::ffff:8.8.8.8` stays reachable while `::ffff:127.0.0.1` does not).
 #[must_use]
 pub fn is_ip_addr_blocked(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
-            a.is_loopback()
-                || a.is_private()
-                || a.is_link_local()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || a.is_broadcast()
+            std_ipv4_blocked(a)
+                || BLOCKED_IPV4_PREFIXES
+                    .iter()
+                    .any(|(net, prefix)| ipv4_in_prefix(a, *net, *prefix))
         }
         IpAddr::V6(a) => {
-            let native_blocked = a.is_loopback()          // ::1
-                || a.is_unspecified()                      // ::
-                || a.is_multicast()                         // ff00::/8
-                || a.is_unicast_link_local()                // fe80::/10
-                || (a.segments()[0] & 0xfe00) == 0xfc00; // fc00::/7 (ULA)
-            if native_blocked {
+            if std_ipv6_blocked(a) {
                 return true;
             }
-            // IPv4-mapped (`::ffff:a.b.c.d`) and deprecated IPv4-compatible
-            // (`::a.b.c.d`) embeddings: judge by the embedded IPv4 address.
-            // Checked only *after* the native tests because `to_ipv4()`
-            // converts `::1`/`::` as well (0.0.0.1 / 0.0.0.0), which would
-            // otherwise slip past the IPv4 loopback/unspecified checks.
             if let Some(embedded) = a.to_ipv4_mapped().or_else(|| a.to_ipv4()) {
                 return is_ip_addr_blocked(IpAddr::V4(embedded));
             }
-            false
+            if BLOCKED_IPV6_PREFIXES
+                .iter()
+                .any(|(net, prefix)| ipv6_in_prefix(a, *net, *prefix))
+            {
+                return true;
+            }
+            // Default-deny: anything outside global unicast is non-global.
+            let (net, prefix) = GLOBAL_UNICAST_V6;
+            !ipv6_in_prefix(a, net, prefix)
         }
     }
 }
@@ -203,10 +326,211 @@ pub fn check_url_scheme_and_host(url: &Url, policy: &ImportConfig) -> Result<(),
 pub fn check_ip_address(ip: IpAddr) -> Result<(), String> {
     if is_ip_addr_blocked(ip) {
         Err(format!(
-            "address {ip} is in a blocked range (loopback/private/link-local/ULA/unspecified/multicast)"
+            "address {ip} is in a blocked range (loopback/private/link-local/ULA/unspecified/multicast/non-global)"
         ))
     } else {
         Ok(())
+    }
+}
+
+// ── DNS pinning (DNS-rebinding TOCTOU closure) ───────────────────────────
+
+/// A validated DNS pin for **one** request hop: the exact addresses the
+/// connection is allowed to use, plus the host key they are pinned under.
+///
+/// # Why this exists
+///
+/// Validating a host's DNS answers and *then* letting the HTTP client resolve
+/// the name again at connect time is a classic TOCTOU: an attacker-controlled
+/// authoritative server can answer the validation query with a public address
+/// and the connect-time query with `127.0.0.1` / `169.254.169.254`
+/// (DNS rebinding).  A `ResolvedPin` closes that window — the addresses are
+/// resolved and validated **once**, then injected into the client with
+/// [`ClientBuilder::resolve_to_addrs`] so no second lookup ever happens.
+///
+/// [`ClientBuilder::resolve_to_addrs`]: reqwest::ClientBuilder::resolve_to_addrs
+///
+/// Only DNS is overridden: the request URL (and therefore TLS SNI and the
+/// `Host` header) is untouched, and redirects are followed manually with
+/// every hop re-resolved and re-pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPin {
+    /// Host key the addresses are pinned under (lowercase domain).  `None`
+    /// for IP-literal hosts: hyper connects to a literal without consulting
+    /// the resolver, so there is nothing to pin.
+    host: Option<String>,
+    /// The validated addresses for this hop (port `0` = "use the URL's port",
+    /// see hyper-util's `set_port`).
+    addrs: Vec<SocketAddr>,
+}
+
+impl ResolvedPin {
+    /// Build a pin for `host` from already-validated addresses.
+    /// (Used by tests and by callers that resolved the host themselves; the
+    /// addresses must already have passed [`validate_resolved_addrs`].)
+    #[must_use]
+    pub fn new(host: impl Into<String>, addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            host: Some(host.into().to_ascii_lowercase()),
+            addrs,
+        }
+    }
+
+    /// The host key this pin is registered under, or `None` for IP literals.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// The exact addresses this hop may connect to.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    /// Inject this pin into a reqwest client builder so the connection
+    /// **cannot** be re-pointed by a second DNS answer.  Builders for IP
+    /// literals are returned unchanged (no DNS lookup happens for them).
+    #[cfg(feature = "http-imports")]
+    #[must_use]
+    pub fn apply<B: PinnableClientBuilder>(&self, builder: B) -> B {
+        match &self.host {
+            Some(host) => builder.pinned_resolve(host, &self.addrs),
+            None => builder,
+        }
+    }
+}
+
+/// The two reqwest client builders this crate pins (`http-imports` only):
+/// the blocking builder used by `ImportManager::fetch_url_guarded` / the
+/// JSON-LD context loader and the async builder used by [`ImportResolver`].
+#[cfg(feature = "http-imports")]
+pub trait PinnableClientBuilder: Sized {
+    /// See [`reqwest::ClientBuilder::resolve_to_addrs`].
+    fn pinned_resolve(self, host: &str, addrs: &[SocketAddr]) -> Self;
+}
+
+#[cfg(feature = "http-imports")]
+impl PinnableClientBuilder for reqwest::blocking::ClientBuilder {
+    fn pinned_resolve(self, host: &str, addrs: &[SocketAddr]) -> Self {
+        self.resolve_to_addrs(host, addrs)
+    }
+}
+
+#[cfg(feature = "http-imports")]
+impl PinnableClientBuilder for reqwest::ClientBuilder {
+    fn pinned_resolve(self, host: &str, addrs: &[SocketAddr]) -> Self {
+        self.resolve_to_addrs(host, addrs)
+    }
+}
+
+/// Scheme + host gate shared by the sync and async resolvers: rejects
+/// non-`http(s)` / non-allowlisted schemes, blocked hostnames and blocked IP
+/// literals **without touching DNS**, then reports what has to be resolved.
+enum HostTarget {
+    /// A domain name: must be resolved (and every answer validated).
+    Domain(String),
+    /// An IP literal: already validated, nothing to resolve.
+    Literal(IpAddr),
+}
+
+fn scheme_host_gate(url: &Url, policy: &ImportConfig) -> Result<HostTarget, String> {
+    check_url_scheme_and_host(url, policy)?;
+    match url.host() {
+        Some(Host::Domain(domain)) => Ok(HostTarget::Domain(domain.to_string())),
+        Some(Host::Ipv4(a)) => {
+            check_ip_address(IpAddr::V4(a))?;
+            Ok(HostTarget::Literal(IpAddr::V4(a)))
+        }
+        Some(Host::Ipv6(a)) => {
+            check_ip_address(IpAddr::V6(a))?;
+            Ok(HostTarget::Literal(IpAddr::V6(a)))
+        }
+        None => Err("URL has no host".to_string()),
+    }
+}
+
+/// Validate a set of addresses resolved for `host`: **every** address must be
+/// allowed and the set must not be empty (fail-closed — a host that resolves
+/// to nothing is rejected rather than silently skipped).
+///
+/// This is the exact set that ends up in a [`ResolvedPin`], so validating it
+/// here means the client can only ever connect to addresses that passed the
+/// policy.
+pub fn validate_resolved_addrs(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("host '{host}' resolved to no addresses"));
+    }
+    for addr in addrs {
+        check_ip_address(addr.ip())?;
+    }
+    Ok(())
+}
+
+/// Turn validated addresses into a pin for `domain`.  Ports are zeroed: the
+/// port in the URL (explicit, or the scheme default) always wins — see
+/// hyper-util's `set_port`.
+fn domain_pin(domain: &str, mut addrs: Vec<SocketAddr>) -> ResolvedPin {
+    for addr in &mut addrs {
+        addr.set_port(0);
+    }
+    ResolvedPin::new(domain, addrs)
+}
+
+/// Resolve `url`'s host **once**, validate every resolved address against
+/// [`is_ip_addr_blocked`], and return the [`ResolvedPin`] to inject into the
+/// client used for this request.
+///
+/// - IP-literal hosts are validated inline and produce a pin with no DNS
+///   entries (hyper connects to a literal directly);
+/// - domain hosts are resolved with `to_socket_addrs` — an error or an empty
+///   answer is **fail-closed**;
+/// - the returned pin is what [`ResolvedPin::apply`] hands to
+///   `ClientBuilder::resolve_to_addrs`, so reqwest/hyper never resolve the
+///   name a second time at connect time (DNS-rebinding TOCTOU).
+///
+/// The scheme allowlist, hostname blocklist and IP-literal checks run first
+/// and before any DNS query (see [`check_url_scheme_and_host`]).
+pub fn resolve_and_pin(url: &Url, policy: &ImportConfig) -> Result<ResolvedPin, String> {
+    match scheme_host_gate(url, policy)? {
+        HostTarget::Literal(ip) => Ok(ResolvedPin {
+            host: None,
+            addrs: vec![SocketAddr::new(ip, 0)],
+        }),
+        HostTarget::Domain(domain) => {
+            let port = url.port_or_known_default().unwrap_or(443);
+            use std::net::ToSocketAddrs;
+            let addrs: Vec<SocketAddr> = (domain.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?
+                .collect();
+            validate_resolved_addrs(&domain, &addrs)?;
+            Ok(domain_pin(&domain, addrs))
+        }
+    }
+}
+
+/// Async variant of [`resolve_and_pin`] (Tokio DNS resolver) used by the
+/// async [`ImportResolver`].  Same semantics: every resolved address must be
+/// allowed, and failure to resolve is fail-closed.
+pub async fn resolve_and_pin_async(
+    url: &Url,
+    policy: &ImportConfig,
+) -> Result<ResolvedPin, String> {
+    match scheme_host_gate(url, policy)? {
+        HostTarget::Literal(ip) => Ok(ResolvedPin {
+            host: None,
+            addrs: vec![SocketAddr::new(ip, 0)],
+        }),
+        HostTarget::Domain(domain) => {
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), port))
+                .await
+                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?
+                .collect();
+            validate_resolved_addrs(&domain, &addrs)?;
+            Ok(domain_pin(&domain, addrs))
+        }
     }
 }
 
@@ -214,50 +538,19 @@ pub fn check_ip_address(ip: IpAddr) -> Result<(), String> {
 /// resolution of domain hosts and validation of *every* resolved address
 /// (fail-closed: unresolvable hosts are rejected).  IP-literal hosts are fully
 /// checked by the scheme/host pass, so this adds no network traffic for them.
+///
+/// Equivalent to [`resolve_and_pin`] with the pin discarded — call
+/// [`resolve_and_pin`] directly when the addresses will be pinned into an
+/// HTTP client.
 pub fn check_url_security(url: &Url, policy: &ImportConfig) -> Result<(), String> {
-    check_url_scheme_and_host(url, policy)?;
-    match url.host() {
-        Some(Host::Domain(domain)) => {
-            use std::net::ToSocketAddrs;
-            let addrs = (domain, 443u16)
-                .to_socket_addrs()
-                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?;
-            let mut any = false;
-            for addr in addrs {
-                any = true;
-                check_ip_address(addr.ip())?;
-            }
-            if !any {
-                return Err(format!("host '{domain}' resolved to no addresses"));
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    resolve_and_pin(url, policy).map(|_| ())
 }
 
 /// Async variant of [`check_url_security`] (Tokio DNS resolver) used by the
 /// async [`ImportResolver`].  Same semantics: every resolved address must be
 /// allowed, and failure to resolve is fail-closed.
 pub async fn check_url_security_async(url: &Url, policy: &ImportConfig) -> Result<(), String> {
-    check_url_scheme_and_host(url, policy)?;
-    match url.host() {
-        Some(Host::Domain(domain)) => {
-            let addrs = tokio::net::lookup_host((domain, 443u16))
-                .await
-                .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?;
-            let mut any = false;
-            for addr in addrs {
-                any = true;
-                check_ip_address(addr.ip())?;
-            }
-            if !any {
-                return Err(format!("host '{domain}' resolved to no addresses"));
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    resolve_and_pin_async(url, policy).await.map(|_| ())
 }
 
 /// Resolve a `Location` redirect target against `current` (absolute or
@@ -287,6 +580,59 @@ pub fn increment_redirect_hops(hops: u32, policy: &ImportConfig) -> Result<u32, 
         ));
     }
     Ok(next)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Local-path confinement (F-08)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Confine a **local** path to the configured import root
+/// ([`ImportConfig::local_root`]).
+///
+/// # Posture decision (backlog F-08)
+///
+/// - **`root` is `None` (the default) → `Ok(())` immediately.**  That is the
+///   *local-CLI trust* posture: the operator runs OxidOWL locally, controls
+///   the files, and a document's `owl:imports` may name any readable path.
+///   Nothing is resolved, rewritten or rejected — behaviour is bit-for-bit
+///   the historical one.
+/// - **`root` is `Some` → the service posture.**  Both the root and the
+///   candidate path are `canonicalize`d (which resolves `..` components
+///   *and* symlinks, so a symlink planted inside the root cannot escape it)
+///   and the candidate must then live **under** the canonicalized root
+///   (`Path::starts_with` compares whole path components, so `/srv/ontologies-evil`
+///   does not match the root `/srv/ontologies`).  Anything else — including a
+///   path or root that cannot be canonicalized — is rejected **fail-closed**
+///   with a clear message *before* the file is opened.
+///
+/// Every local read path funnels through this helper: `ImportManager` file
+/// resolution, the async `ImportResolver`, `OntologyLoader` and the file
+/// document sources.
+pub fn confine_local_path(path: &Path, root: Option<&Path>) -> Result<(), String> {
+    let Some(root) = root else {
+        // Default posture: local-CLI trust, no confinement.
+        return Ok(());
+    };
+    let canonical_root = root.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize the configured import root {}: {e} (import.local_root is set, failing closed)",
+            root.display()
+        )
+    })?;
+    let canonical_path = path.canonicalize().map_err(|e| {
+        format!(
+            "cannot validate local path {}: {e} (import.local_root confinement)",
+            path.display()
+        )
+    })?;
+    if canonical_path.starts_with(&canonical_root) {
+        return Ok(());
+    }
+    Err(format!(
+        "local path {} resolves outside the configured import root {} (import.local_root confinement; unset [import] local_root for the local-CLI trust posture)",
+        canonical_path.display(),
+        canonical_root.display()
+    ))
 }
 
 /// Import resolution result
@@ -923,16 +1269,35 @@ impl ImportManager {
         Ok(result)
     }
 
-    /// Try to resolve import as a file path
+    /// Try to resolve import as a file path.
+    ///
+    /// The IRI is **document-controlled**, so every candidate that exists is
+    /// passed through [`confine_local_path`] first: no-op under the default
+    /// local-CLI trust posture, hard rejection outside
+    /// [`ImportConfig::local_root`] when a root is configured (F-08).
     fn try_resolve_as_file(&self, path_str: &str) -> Result<Option<Ontology>, OxidowlError> {
         // `file://` URIs denote local documents (e.g.
         // `Import(<file:///abs/child.owl>)`) — strip the scheme so they
         // resolve as paths instead of being attempted as HTTP fetches.
         let local_str = file_uri_to_path(path_str);
 
+        // F-08: the path comes from the *document*, so it must pass the local
+        // confinement gate before it is opened.  `confine_local_path` is a
+        // no-op while `import.local_root` is unset (default = local-CLI
+        // trust); with a root configured it canonicalizes (resolving `..`
+        // and symlinks) and rejects anything outside — fail-closed.
+        let confine = |candidate: &Path| -> Result<(), OxidowlError> {
+            confine_local_path(candidate, self.config.local_root()).map_err(|reason| {
+                OxidowlError::ImportError {
+                    message: format!("Blocked local import of {path_str}: {reason}"),
+                }
+            })
+        };
+
         // First try the path as-is
         let path = Path::new(local_str.as_ref());
         if path.exists() {
+            confine(path)?;
             return Ok(Some(self.load_ontology_from_file(path)?));
         }
 
@@ -940,6 +1305,7 @@ impl ImportManager {
         for base_dir in &self.config.base_directories {
             let full_path = base_dir.join(local_str.as_ref());
             if full_path.exists() {
+                confine(&full_path)?;
                 return Ok(Some(self.load_ontology_from_file(&full_path)?));
             }
         }
@@ -1001,8 +1367,16 @@ impl ImportManager {
     ///
     /// - scheme allowlist + hostname blocklist + resolved-IP validation on
     ///   **every hop**, including the initial URL and each redirect target;
+    /// - **DNS pinning**: each hop's host is resolved exactly once, every
+    ///   resolved address is validated, and *only* those addresses are pinned
+    ///   into the client used for that hop ([`ResolvedPin::apply`] →
+    ///   `ClientBuilder::resolve_to_addrs`), so reqwest/hyper cannot resolve
+    ///   the name again at connect time (DNS-rebinding TOCTOU).  TLS SNI and
+    ///   the `Host` header stay those of the URL because only DNS is
+    ///   overridden;
     /// - a **manual** redirect loop (client redirect following is disabled)
-    ///   capped at `policy.import_max_redirects`;
+    ///   capped at `policy.import_max_redirects`; every hop is re-resolved,
+    ///   re-validated and re-pinned with its own client;
     /// - connect + read timeout (`timeout`) and a streaming response byte cap
     ///   (`policy.import_max_bytes`) that aborts the transfer when exceeded —
     ///   the body is never buffered past the cap.
@@ -1015,25 +1389,58 @@ impl ImportManager {
         timeout: std::time::Duration,
         accept: &str,
     ) -> Result<(Option<String>, Vec<u8>), OxidowlError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("oxidowl/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| OxidowlError::ImportError {
-                message: format!("Failed to create HTTP client: {e}"),
-            })?;
+        Self::fetch_url_resolving(url, policy, timeout, accept, |target| {
+            resolve_and_pin(target, policy).map_err(|reason| OxidowlError::ImportError {
+                message: format!("Blocked remote import of {target}: {reason}"),
+            })
+        })
+    }
 
+    /// [`Self::fetch_url_guarded`] with the resolve-and-pin step injected, so
+    /// unit tests can drive the whole fetch (client build, request, redirect
+    /// loop, byte cap) from a synthetic pin without any DNS lookup.  `resolve`
+    /// must return a pin whose addresses have already passed
+    /// [`validate_resolved_addrs`].
+    #[cfg(feature = "http-imports")]
+    fn fetch_url_resolving<F>(
+        url: &Url,
+        policy: &ImportConfig,
+        timeout: std::time::Duration,
+        accept: &str,
+        resolve: F,
+    ) -> Result<(Option<String>, Vec<u8>), OxidowlError>
+    where
+        F: Fn(&Url) -> Result<ResolvedPin, OxidowlError>,
+    {
         let mut current = url.clone();
         let mut hops: u32 = 0;
         loop {
-            // Re-validate the URL (scheme, host, every resolved IP) before
-            // each connection — a redirect from a public URL to 127.0.0.1 or
-            // 169.254.169.254 dies here.
-            check_url_security(&current, policy).map_err(|reason| OxidowlError::ImportError {
-                message: format!("Blocked remote import of {current}: {reason}"),
+            // Resolve + validate + pin *before* each connection — a redirect
+            // from a public URL to 127.0.0.1 or 169.254.169.254 dies here,
+            // and a DNS answer that changes between the check and the connect
+            // cannot move the connection: the addresses below are the only
+            // ones this hop's client is allowed to use.
+            //
+            // The URL-level guards run here as well (not only inside the
+            // injected resolver), so no hop can ever skip the scheme/host/IP
+            // gate — only the DNS step itself is injectable for tests.
+            check_url_scheme_and_host(&current, policy).map_err(|reason| {
+                OxidowlError::ImportError {
+                    message: format!("Blocked remote import of {current}: {reason}"),
+                }
             })?;
+            let pin = resolve(&current)?;
+            let builder = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("oxidowl/", env!("CARGO_PKG_VERSION")));
+            let client = pin
+                .apply(builder)
+                .build()
+                .map_err(|e| OxidowlError::ImportError {
+                    message: format!("Failed to create HTTP client: {e}"),
+                })?;
 
             let mut response = client
                 .get(current.clone())
@@ -1736,6 +2143,252 @@ mod tests {
 
         // Test that manager can be created
         assert_eq!(manager.config.max_import_depth, 10);
+    }
+
+    // ── F7: DNS pinning (DNS-rebinding TOCTOU) ───────────────────────────
+
+    /// Every entry of the blocked-prefix tables is asserted at both
+    /// boundaries: the first and last address of the prefix must be *in* it,
+    /// the address immediately below and above must be *out* of it.
+    #[test]
+    fn blocked_prefix_tables_cover_both_boundaries_of_every_range() {
+        // The tables must contain exactly the ranges the policy documents.
+        let v4: Vec<String> = BLOCKED_IPV4_PREFIXES
+            .iter()
+            .map(|(net, prefix)| format!("{net}/{prefix}"))
+            .collect();
+        assert_eq!(
+            v4,
+            [
+                "0.0.0.0/8",
+                "100.64.0.0/10",
+                "192.0.0.0/24",
+                "192.0.2.0/24",
+                "192.88.99.0/24",
+                "198.18.0.0/15",
+                "198.51.100.0/24",
+                "203.0.113.0/24",
+                "240.0.0.0/4",
+            ]
+        );
+        let v6: Vec<String> = BLOCKED_IPV6_PREFIXES
+            .iter()
+            .map(|(net, prefix)| format!("{net}/{prefix}"))
+            .collect();
+        assert_eq!(
+            v6,
+            [
+                "64:ff9b::/96",
+                "64:ff9b:1::/48",
+                "100::/64",
+                "fec0::/10",
+                "2001:db8::/32",
+                "3fff::/20",
+            ]
+        );
+
+        for (net, prefix) in BLOCKED_IPV4_PREFIXES {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << u32::from(32 - prefix)
+            };
+            let first = u32::from(net);
+            let last = first | !mask;
+            assert!(ipv4_in_prefix(net, net, prefix), "{net}/{prefix}: first");
+            assert!(
+                ipv4_in_prefix(Ipv4Addr::from(last), net, prefix),
+                "{net}/{prefix}: last"
+            );
+            if first > 0 {
+                assert!(
+                    !ipv4_in_prefix(Ipv4Addr::from(first - 1), net, prefix),
+                    "{net}/{prefix}: address below must be outside"
+                );
+            }
+            if last < u32::MAX {
+                assert!(
+                    !ipv4_in_prefix(Ipv4Addr::from(last + 1), net, prefix),
+                    "{net}/{prefix}: address above must be outside"
+                );
+            }
+        }
+
+        for (net, prefix) in BLOCKED_IPV6_PREFIXES {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << u32::from(128 - prefix)
+            };
+            let first = u128::from(net);
+            let last = first | !mask;
+            assert!(ipv6_in_prefix(net, net, prefix), "{net}/{prefix}: first");
+            assert!(
+                ipv6_in_prefix(Ipv6Addr::from(last), net, prefix),
+                "{net}/{prefix}: last"
+            );
+            if first > 0 {
+                assert!(
+                    !ipv6_in_prefix(Ipv6Addr::from(first - 1), net, prefix),
+                    "{net}/{prefix}: address below must be outside"
+                );
+            }
+            if last < u128::MAX {
+                assert!(
+                    !ipv6_in_prefix(Ipv6Addr::from(last + 1), net, prefix),
+                    "{net}/{prefix}: address above must be outside"
+                );
+            }
+        }
+
+        // Global unicast 2000::/3: its own boundaries decide the default-deny
+        // rule for everything else.
+        let (net, prefix) = GLOBAL_UNICAST_V6;
+        assert!(ipv6_in_prefix(
+            Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0),
+            net,
+            prefix
+        ));
+        assert!(ipv6_in_prefix(
+            Ipv6Addr::new(
+                0x3fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
+            ),
+            net,
+            prefix
+        ));
+        assert!(!ipv6_in_prefix(
+            Ipv6Addr::new(
+                0x1fff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
+            ),
+            net,
+            prefix
+        ));
+        assert!(!ipv6_in_prefix(
+            Ipv6Addr::new(0x4000, 0, 0, 0, 0, 0, 0, 0),
+            net,
+            prefix
+        ));
+    }
+
+    /// The pin must actually reach the reqwest client builders: both the
+    /// blocking builder (import fetch / JSON-LD contexts) and the async
+    /// builder (ImportResolver) record the host→addresses override that
+    /// `DnsResolverWithOverrides` short-circuits at connect time.
+    #[test]
+    #[cfg(feature = "http-imports")]
+    fn resolved_pin_is_recorded_in_both_client_builders() {
+        let addrs = [SocketAddr::from(([93, 184, 216, 34], 0))];
+        // `new` lower-cases the key exactly as reqwest does.
+        let pin = ResolvedPin::new("Example.COM", addrs.to_vec());
+        assert_eq!(pin.host(), Some("example.com"));
+
+        let blocking = format!("{:?}", pin.apply(reqwest::blocking::Client::builder()));
+        assert!(blocking.contains("example.com"), "{blocking}");
+        assert!(blocking.contains("93.184.216.34"), "{blocking}");
+
+        let asynchronous = format!("{:?}", pin.apply(reqwest::Client::builder()));
+        assert!(asynchronous.contains("example.com"), "{asynchronous}");
+        assert!(asynchronous.contains("93.184.216.34"), "{asynchronous}");
+
+        // An IP-literal pin carries no override: hyper connects to a literal
+        // without consulting the resolver at all.
+        let literal = ResolvedPin {
+            host: None,
+            addrs: vec![SocketAddr::from(([93, 184, 216, 34], 0))],
+        };
+        let unpinned = format!("{:?}", literal.apply(reqwest::blocking::Client::builder()));
+        assert!(
+            !unpinned.contains("dns_overrides"),
+            "an IP literal must not register a DNS override: {unpinned}"
+        );
+    }
+
+    /// End-to-end proof that the pin is load-bearing: the target host does
+    /// **not resolve** (`.test` is a reserved, non-resolvable TLD), yet the
+    /// guarded fetch succeeds because the client is pinned to the loopback
+    /// server — i.e. no DNS lookup happens at connect time, so a second
+    /// (attacker) answer cannot re-point the connection.  Loopback only: no
+    /// external network, no external DNS.
+    #[test]
+    #[cfg(feature = "http-imports")]
+    fn pinned_fetch_connects_without_a_dns_lookup() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Read the request head before answering.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                request.starts_with(b"GET /onto "),
+                "unexpected request head: {:?}",
+                String::from_utf8_lossy(&request)
+            );
+            let body = b"pinned";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .expect("write response head");
+            stream.write_all(body).expect("write response body");
+        });
+
+        let url = Url::parse(&format!("http://oxidowl-rebind.test:{port}/onto")).expect("url");
+        let policy = ImportConfig::default();
+        let pin = ResolvedPin::new(
+            "oxidowl-rebind.test",
+            vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        );
+        let (_content_type, bytes) = ImportManager::fetch_url_resolving(
+            &url,
+            &policy,
+            std::time::Duration::from_secs(10),
+            "*/*",
+            |_| Ok(pin.clone()),
+        )
+        .expect("the pinned address must be used without any DNS lookup");
+        assert_eq!(bytes, b"pinned");
+        server.join().expect("loopback server thread");
+    }
+
+    /// The URL-level gate runs even when the DNS step is injected: a blocked
+    /// IP-literal target cannot be fetched through the internal fetch, no
+    /// matter what pin the caller supplies.
+    #[test]
+    #[cfg(feature = "http-imports")]
+    fn injected_resolver_still_gates_blocked_targets() {
+        let url = Url::parse("http://169.254.169.254/latest/meta-data/").expect("url");
+        let policy = ImportConfig::default();
+        let err = ImportManager::fetch_url_resolving(
+            &url,
+            &policy,
+            std::time::Duration::from_secs(1),
+            "*/*",
+            |_| {
+                Ok(ResolvedPin::new(
+                    "169.254.169.254",
+                    vec![SocketAddr::from(([169, 254, 169, 254], 80))],
+                ))
+            },
+        )
+        .expect_err("the metadata endpoint must be rejected before any connection");
+        assert!(
+            err.to_string().contains("blocked"),
+            "unexpected error: {err}"
+        );
     }
 }
 

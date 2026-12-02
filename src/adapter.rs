@@ -311,10 +311,10 @@ impl HornedOwlAdapter {
                 // an unrepresentable construct is a loud error (F-27), so the
                 // caller can report exactly what could not be converted.
                 use horned_owl::io::ofn::writer::AsFunctional;
-                return Err(crate::Error::ontology_parsing(format!(
+                Err(crate::Error::ontology_parsing(format!(
                     "unsupported horned-owl class expression: {}",
                     other.as_functional()
-                )));
+                )))
             }
         }
     }
@@ -679,12 +679,10 @@ impl HornedOwlAdapter {
         use horned_owl::model::AnnotationValue as HornedAnnotationValue;
 
         let property = crate::ontology::AnnotationProperty {
-            iri: IRI::new(&*annotation.ap.0),
+            iri: IRI::new(&annotation.ap.0),
         };
         let value = match &annotation.av {
-            HornedAnnotationValue::IRI(iri) => {
-                crate::ontology::AnnotationValue::IRI(IRI::new(&**iri))
-            }
+            HornedAnnotationValue::IRI(iri) => crate::ontology::AnnotationValue::IRI(IRI::new(iri)),
             HornedAnnotationValue::Literal(literal) => {
                 crate::ontology::AnnotationValue::Literal(Self::convert_literal(literal))
             }
@@ -787,7 +785,7 @@ where
     AA: horned_owl::ontology::indexed::ForIndex<A>,
 {
     fn write_functional(&self) -> Result<FunctionalDocument<A>> {
-        render_functional_document(self.i().into_iter())
+        render_functional_document(self.i())
     }
 }
 

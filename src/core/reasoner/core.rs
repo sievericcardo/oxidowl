@@ -11,7 +11,9 @@ use crate::{
         lock_helpers::{read_lock, write_lock},
         reasoner::{
             abox_rules::abox_classification_rules,
-            classification::ClassificationService,
+            classification::{
+                ClassificationService, ComplementGraph, ProbeTableau, prove_top_equivalent_classes,
+            },
             explanation::ExplanationService,
             queries::QueryProcessor,
             results::{ClassificationResult, RealisationResult},
@@ -594,15 +596,24 @@ impl Reasoner {
 
     /// Run the pre-check + tableau consistency computation (uncached).
     fn compute_consistency(&self) -> Result<bool> {
-        if let Some(ontology) = &self.ontology {
-            let ontology_ref = read_lock(ontology, "core: reading ontology for consistency check")?;
+        let Some(ontology) = &self.ontology else {
+            return Ok(true); // Empty ontology is consistent (cheap, nothing to memoise).
+        };
+
+        // The guard is scoped to the pre-check + tableau *build*: every probe
+        // below (`cross_check_top_equivalences`) re-enters the lock, so it
+        // must not be held here.
+        let state = {
+            let ontology_guard =
+                read_lock(ontology, "core: reading ontology for consistency check")?;
 
             // Pre-consistency check (fast detection of certain inconsistencies)
             log::info!("Running pre-consistency check");
-            let mut pre_checker = crate::core::reasoner::PreConsistencyChecker::new(&ontology_ref)?;
+            let mut pre_checker =
+                crate::core::reasoner::PreConsistencyChecker::new(&ontology_guard)?;
 
             // If pre-check detects inconsistency, return early
-            match pre_checker.check(&ontology_ref) {
+            match pre_checker.check(&ontology_guard) {
                 Err(_) => {
                     log::info!("Pre-consistency check detected inconsistency");
                     return Ok(false);
@@ -613,7 +624,9 @@ impl Reasoner {
             }
 
             // PHASE 2: Tableau-based consistency checking (if pre-check passed)
-            let mut tableau = self.tableau_factory.create_for_consistency(&ontology_ref)?;
+            let mut tableau = self
+                .tableau_factory
+                .create_for_consistency(&ontology_guard)?;
 
             // Run the tableau algorithm
             let state = tableau.run()?;
@@ -636,16 +649,166 @@ impl Reasoner {
                 *slot = Some(std::sync::Arc::new(snapshot));
             }
 
-            // A timed-out / resource-aborted tableau (`Unknown`) proves
-            // nothing: surface an error instead of claiming consistency.
-            match state {
-                TableauState::Satisfiable => Ok(true),
-                TableauState::Unsatisfiable => Ok(false),
-                TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+            state
+        };
+
+        // A timed-out / resource-aborted tableau (`Unknown`) proves
+        // nothing: surface an error instead of claiming consistency.
+        match state {
+            TableauState::Satisfiable => {
+                // The tableau may have missed a `⊤ ⊑ C`-driven clash (see
+                // `cross_check_top_equivalences`); run that cross-check only
+                // on the verdict that would otherwise be published as
+                // "consistent".
+                self.cross_check_top_equivalences()
             }
-        } else {
-            Ok(true) // Empty ontology is consistent
+            TableauState::Unsatisfiable => Ok(false),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
         }
+    }
+
+    /// W3C `WebOnt-description-logic-601` cross-check.
+    ///
+    /// The plain tableau cannot derive `⊤ ⊑ C` for a class whose complement
+    /// is unsatisfiable: the clause compiled from `SubClassOf(owl:Thing, C)`
+    /// is guarded by an `owl:Thing` label that no node ever carries. So when
+    /// [`prove_top_equivalent_classes`] has *proved* `C ≡ ⊤`, this re-runs the
+    /// consistency tableau on an ontology carrying the consequences the
+    /// tableau can actually apply — `X ⊑ C` for every named class `X` and
+    /// `C(i)` for every individual `i`, both of which are theorems of
+    /// `⊤ ⊑ C`. The augmented ontology is equisatisfiable with the original
+    /// *only* because every added axiom is a consequence: a clash found there
+    /// is a clash of the original ontology.
+    ///
+    /// Nothing is derived when no complement pair is present (the common
+    /// case), so a normal consistency check pays **zero** extra tableaux.
+    fn cross_check_top_equivalences(&self) -> Result<bool> {
+        /// Bounded number of satisfiability probes the derivation may run.
+        /// Only named partners of an occurring complement are probed, so this
+        /// cap only ever bites on pathological complement-pair ontologies.
+        const MAX_TOP_EQUIVALENCE_PROBES: usize = 64;
+        /// Wall-clock bound for that probe loop (the count alone cannot stop
+        /// one slow tableau from dominating a consistency run).
+        const TOP_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let Some(ontology) = &self.ontology else {
+            return Ok(true);
+        };
+
+        let tops = {
+            let guard = read_lock(
+                ontology,
+                "core: reading ontology for top-equivalence cross-check",
+            )?;
+            let graph = ComplementGraph::from_ontology(&guard)?;
+            // ONE shared probe tableau for the whole derivation: its clause
+            // set is generated on the first probe and `reset()` between
+            // classes — reconstructing a runner per class recreated a
+            // hypertableau runner every few milliseconds and pushed the W3C
+            // `601`/`642` hyper consistency runs past their timeout.
+            let mut probe = ProbeTableau::new(&self.tableau_factory, &guard);
+            prove_top_equivalent_classes(
+                &graph,
+                MAX_TOP_EQUIVALENCE_PROBES,
+                Some(std::time::Instant::now() + TOP_PROBE_BUDGET),
+                |expr| {
+                    // Cheap fast path: a classification run may already have
+                    // proved this class unsatisfiable.
+                    if let Some(classif) = self.classification_service.cached_classification()
+                        && classif.unsat.contains(expr)
+                    {
+                        return Ok(false);
+                    }
+                    probe.is_satisfiable(expr)
+                },
+            )?
+        };
+        if tops.is_empty() {
+            return Ok(true);
+        }
+        log::info!(
+            "Top-equivalence cross-check: {} class(es) proved equivalent to owl:Thing",
+            tops.len()
+        );
+
+        let augmented = {
+            let guard = read_lock(
+                ontology,
+                "core: reading ontology to augment with top-equivalent classes",
+            )?;
+            Self::augmented_with_top_classes(&guard, &tops)?
+        };
+        let state = {
+            let mut tableau = self.tableau_factory.create_for_consistency(&augmented)?;
+            tableau.run()?
+        };
+        match state {
+            TableauState::Unsatisfiable => {
+                log::info!("Top-equivalence cross-check detected the inconsistency");
+                Ok(false)
+            }
+            TableauState::Satisfiable => Ok(true),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+        }
+    }
+
+    /// Clone `ontology` with the consequences of `⊤ ⊑ top` for each `top`
+    /// expressed as axioms the tableau *does* apply:
+    /// `SubClassOf(X top)` for every named class `X` and
+    /// `ClassAssertion(top i)` for every individual `i`.
+    ///
+    /// Both are theorems of `⊤ ⊑ top`, so the clone is equisatisfiable with
+    /// the input — a clash found in it is a clash of the original ontology.
+    /// (`SubClassOf(owl:Thing, top)` itself is deliberately *not* used: its
+    /// clause is guarded by an `owl:Thing` label no node ever carries.)
+    fn augmented_with_top_classes(
+        ontology: &crate::ontology::Ontology,
+        tops: &[ClassExpression],
+    ) -> Result<crate::ontology::Ontology> {
+        let mut augmented = ontology.clone();
+        let signature = augmented.signature()?;
+        // Fresh ids above every existing one, so no axiom of the clone can
+        // collide with an id the source ontology already uses.
+        let mut next_id = augmented
+            .axioms()
+            .iter()
+            .map(|axiom| axiom.axiom_id())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut fresh_id = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        for top in tops {
+            for class in &signature.classes {
+                let subclass = ClassExpression::Class(class.clone());
+                if &subclass == top {
+                    continue; // never emit a reflexive `top ⊑ top`
+                }
+                augmented.add_axiom(crate::ontology::Axiom::SubClassOf(
+                    crate::ontology::SubClassOfAxiom {
+                        id: fresh_id(),
+                        subclass,
+                        superclass: top.clone(),
+                        annotations: Vec::new(),
+                    },
+                ));
+            }
+            for individual in &signature.individuals {
+                augmented.add_axiom(crate::ontology::Axiom::ClassAssertion(
+                    crate::ontology::ClassAssertionAxiom {
+                        id: fresh_id(),
+                        class: top.clone(),
+                        individual: individual.clone(),
+                        annotations: Vec::new(),
+                    },
+                ));
+            }
+        }
+        Ok(augmented)
     }
 
     /// Check if a class is satisfiable
@@ -1154,6 +1317,17 @@ impl Reasoner {
             if cls.is_nothing() {
                 return Ok(false);
             }
+            // Every built-in OWL 2 datatype is an `rdfs:Datatype` by
+            // definition, so an *empty* ontology already entails
+            // `xsd:integer rdf:type rdfs:Datatype` (W3C `WebOnt-I5.8-011`).
+            // Only the OWL 2 datatype map counts — an arbitrary user IRI is
+            // never silently promoted to a datatype.
+            if cls.iri.as_str() == "http://www.w3.org/2000/01/rdf-schema#Datatype"
+                && let Individual::Named(named) = individual
+                && crate::ontology::OWL2Datatype::from_iri(&named.iri).is_some()
+            {
+                return Ok(true);
+            }
         }
         {
             let ontology = read_lock(ontology_ref, "core: reading ontology for is_instance_of")?;
@@ -1443,10 +1617,9 @@ impl Reasoner {
                 let role = property.to_string();
                 let (count, undecided) =
                     Self::snapshot_count_matching(snapshot, node, &role, filler);
-                if undecided {
+                if undecided || count == *cardinality as usize {
+                    // Undecided, or "exactly n" holds in *this* model only.
                     None
-                } else if count == *cardinality as usize {
-                    None // exactly-n holds in this model only
                 } else {
                     Some(false)
                 }
@@ -1518,9 +1691,7 @@ impl Reasoner {
                 let role = property.to_string();
                 let (count, undecided) =
                     Self::snapshot_count_matching_data(snapshot, node, &role, filler);
-                if undecided {
-                    None
-                } else if count == *cardinality as usize {
+                if undecided || count == *cardinality as usize {
                     None
                 } else {
                     Some(false)
@@ -2450,7 +2621,23 @@ impl Reasoner {
         // general check_entailment tableau path.
         match axiom {
             crate::ontology::Axiom::SubClassOf(sa) => {
-                self.is_subclass_of_ontology(&sa.subclass, &sa.superclass, ontology)
+                // The syntactic pass (identity → cached classification → BFS
+                // over the told subsumption index → built-in OWL semantics) is
+                // cheap and complete for what it covers, but it answers `false`
+                // for every subsumption that needs actual reasoning —
+                // cardinality, union/complement, GCI chains. Fall through to
+                // the tableau subsumption oracle so `check-entailment` is a
+                // real semantic test (W3C `cardinality-*`, `dl-901`, …).
+                if self.is_subclass_of_ontology(&sa.subclass, &sa.superclass, ontology)? {
+                    return Ok(true);
+                }
+                self.task_service.check_subsumption_expressions(
+                    &sa.subclass,
+                    &sa.superclass,
+                    ontology,
+                    stats,
+                    &mut self.cache_manager,
+                )
             }
             crate::ontology::Axiom::ClassAssertion(ca) => {
                 self.is_instance_of_ontology(&ca.individual, &ca.class, ontology)

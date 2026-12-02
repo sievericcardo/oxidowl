@@ -97,6 +97,10 @@ enum RuleDisc {
     All(Arc<str>),
     HasValue(Arc<str>),
     HasSelf(Arc<str>),
+    /// Data-property has-value antecedent (`DataHasValue(P, lit)`), keyed by
+    /// the data-property IRI. A separate variant from [`Self::HasValue`] so
+    /// an object- and a data-property IRI can never share a bucket.
+    DataHasValue(Arc<str>),
     MinCard(Arc<str>),
     MaxCard(Arc<str>),
     ExactCard(Arc<str>),
@@ -130,14 +134,21 @@ impl RuleDisc {
             ClassExpression::ObjectExactCardinality { property, .. } => {
                 role_disc_key(property).map_or(RuleDisc::Unsupported, RuleDisc::ExactCard)
             }
-            // Named classes never reach the expression index (they live in the
-            // legacy IRI map); data restrictions and enumerations are out of
-            // scope, so their buckets stay unpopulated.
+            // Handoff C — `DataHasValue` is label-matchable like its object
+            // twin, so it gets its own bucket: without it,
+            // `SubClassOf(DataHasValue(P, v), C)` built no forward rule at
+            // all and `C(a)` was never derived (W3C
+            // `inconsistent-integer-filler`). The remaining data shapes and
+            // enumerations stay out of scope — their buckets remain
+            // unpopulated (`Unsupported` below).
+            ClassExpression::DataHasValue {
+                property: crate::ontology::DataPropertyExpression::DataProperty(p),
+                ..
+            } => RuleDisc::DataHasValue(Arc::from(p.iri.as_str())),
             ClassExpression::Class(_)
             | ClassExpression::ObjectOneOf(_)
             | ClassExpression::DataSomeValuesFrom { .. }
             | ClassExpression::DataAllValuesFrom { .. }
-            | ClassExpression::DataHasValue { .. }
             | ClassExpression::DataMinCardinality { .. }
             | ClassExpression::DataMaxCardinality { .. }
             | ClassExpression::DataExactCardinality { .. } => RuleDisc::Unsupported,
@@ -404,6 +415,20 @@ pub struct Tableau {
     /// (Phase D skip). Only [`executor::TableauExecutor`] writes it.
     pub(crate) blocking_revision: u64,
 
+    /// Search-state memo for the traditional DFS (visited-on-entry).
+    ///
+    /// Nominal-merge choice points can reach the *same* tableau state through
+    /// different decision orders (W3C `WebOnt-description-logic-501/502` revisit
+    /// identical states thousands of times — ~240k backtracks for a 21-node
+    /// tableau). Every state is recorded when a backtrack-apply enters it; a
+    /// re-entry is pruned because a state that is not on the current path has
+    /// already had its subtree exhausted, and one that *is* on the path is a
+    /// cycle — either way re-exploring it cannot change the verdict. Keyed on
+    /// the semantic state (node labels + types, edges, inequalities, identity
+    /// map); queue order is deliberately excluded (it only affects the order
+    /// the same reachable states are enumerated in).
+    pub(crate) visited_states: std::collections::HashSet<u64>,
+
     /// Phase E: per-node `label_version` as of that node's last clause check.
     ///
     /// [`executor::TableauExecutor::check_clause_violations`] only calls
@@ -629,6 +654,7 @@ impl Tableau {
             ),
             label_revision: 0,
             blocking_revision: 0,
+            visited_states: std::collections::HashSet::new(),
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
             role_predecessor_counts: HashMap::default(),
@@ -663,6 +689,23 @@ impl Tableau {
         if inserted {
             self.touch_label_revision();
         }
+    }
+
+    /// `owl:Thing` as a node label — every *individual* node carries it so
+    /// `⊤ ⊑ φ` GCIs reach ABox nodes.
+    ///
+    /// `SubClassOf(owl:Thing, φ)` registers the forward rule
+    /// `owl:Thing → φ` (keyed on this IRI), but no node ever used to carry
+    /// the label, so the rule never fired anywhere: `⊤ ⊑ ≤1 R.⊤` was
+    /// invisible to the traditional tableau and fixtures built on it stayed
+    /// wrongly "consistent" (W3C `WebOnt-description-logic-617/626/630`).
+    /// Root is exempt (it is a clash-exempt TBox encoding, and its own
+    /// `Thing ⊓ ¬φ` seeds already provide the label there); data-value nodes
+    /// are literals, not individuals, and never receive it.
+    pub(crate) fn thing_label() -> ConceptLabel {
+        ConceptLabel::Complex(Box::new(ClassExpression::Class(
+            crate::ontology::Class::thing(),
+        )))
     }
 
     /// Iteratively unfold a named class on `node_id` into its transitive
@@ -718,17 +761,18 @@ impl Tableau {
                     self.queue_rule_for_concept(node_id, &expr)?;
                     // Chase every complex superclass target transitively, not
                     // only named ones, so `A ⊑ B, B ⊑ ¬C` reaches `¬C` on the
-                    // ABox node (E20). Cardinality restrictions are the one
-                    // exception: the ABox treats explicit anonymous individuals
-                    // as distinct successors, so eagerly imposing an inherited
-                    // `≤n` can produce a spurious clash on an otherwise
-                    // consistent ontology (the ORE fixture that motivated the
-                    // original narrowing). The root's own targets are seeded
-                    // exactly as before (they are already in `pending`).
+                    // ABox node (E20). Cardinality restrictions are narrowed —
+                    // see [`chase_target_allowed`]: inherited `≤n`/`=n` with
+                    // `n ≥ 1` stay excluded (the ORE fixture where explicit
+                    // anonymous individuals are pairwise non-mergeable made an
+                    // inherited bound clash spuriously), while inherited `≥n`
+                    // and `≤0`/`=0` are seeded because they can never report a
+                    // false clash. The root's own targets are seeded exactly as
+                    // before (they are already in `pending`).
                     if let Some(next) = self.concept_unfolding_rules.get(&super_iri) {
                         pending.extend(
                             next.iter()
-                                .filter(|target| !is_cardinality_restriction(target))
+                                .filter(|target| chase_target_allowed(target))
                                 .cloned(),
                         );
                     }
@@ -781,9 +825,14 @@ impl Tableau {
         {
             self.register_complex_antecedent_rule(ant, con);
         }
+        // Consequent-side data/cardinality shapes stay out of scope (§12.4),
+        // and cardinality *antecedents* belong to the E33 post-saturation
+        // index — but a data antecedent must be able to reach the label-match
+        // index (Handoff C): `DataHasValue(P, v) → C` had no other home and
+        // was silently dropped. `RuleDisc::of` still marks every other data
+        // shape `Unsupported`, so only `DataHasValue` actually registers.
         if is_cardinality_restriction(ant)
             || is_cardinality_restriction(con)
-            || is_data_restriction(ant)
             || is_data_restriction(con)
         {
             return;
@@ -1210,7 +1259,11 @@ impl Tableau {
                     .map(|consequents| {
                         consequents
                             .iter()
-                            .filter(|consequent| !is_cardinality_restriction(consequent))
+                            // Same chase rule as `unfold_named_superclasses`:
+                            // inherited `≥n`/`≤0`/`=0` are sound on an ABox
+                            // node, inherited `≤n`/`=n` (n ≥ 1) keep the E20
+                            // exclusion (see `chase_target_allowed`).
+                            .filter(|consequent| chase_target_allowed(consequent))
                             .cloned()
                             .collect()
                     })
@@ -1671,15 +1724,27 @@ impl Tableau {
 
         match axiom {
             // Handle EquivalentClasses axioms
-            Axiom::EquivalentClasses(equiv) => {
-                // For C1 ≡ C2, add both C1 and C2 to the root
-                // This allows the tableau to check their consistency
-                for class_expr in &equiv.classes {
-                    let concept = ConceptLabel::Complex(Box::new(class_expr.clone()));
-                    self.seed_concept(root_id, concept);
-                    // Queue rules if needed
-                    self.queue_rule_for_concept(root_id, class_expr)?;
-                }
+            Axiom::EquivalentClasses(_equiv) => {
+                // A/B temporarily OFF
+                // Equivalence operands are deliberately **not** seeded on the
+                // Root node, and their expansion rules are not queued there.
+                // Root labels are clash- and clause-exempt TBox encodings, so
+                // a `C1 ≡ C2` seed on the root exists only to fire the
+                // operands' rules *at the root* — and those rules treat the
+                // encoding as an assertion: SOME creates real successors of
+                // the root and the inline ALL-propagation copies the root's
+                // `∀R.C` fillers onto them, so a genuine witness carries
+                // constraints no individual asserted. W3C
+                // `WebOnt-I5.2-003/005`: `notA ≡ ∀q.first:Nothing` reached a
+                // real q-successor, unfolded `≥1p ⊓ ≤0p` there and an
+                // *empty-ABox* ontology was reported inconsistent (HermiT:
+                // consistent). The consequences of `C1 ≡ C2` still reach
+                // every real node through the global forward rules built
+                // from the axioms (`concept_unfolding_rules` /
+                // `expression_rules`), which fire wherever an operand is
+                // actually carried. GCI conjunctions (`C ⊓ ¬φ`, the root's
+                // clash-exempt encoding) are seeded by the SubClassOf /
+                // Disjoint* branches and are unaffected.
             }
 
             // Handle DisjointUnion axioms - most important for this test case!
@@ -2697,6 +2762,10 @@ impl Tableau {
         // Label the node with its nominal so clash detection, blocking and merging can
         // identify it. `add_concept_to_node` marks it dirty for clash detection.
         self.add_concept_to_node(id, ConceptLabel::Nominal(key))?;
+        // Every individual carries `owl:Thing` so `⊤ ⊑ φ` GCIs apply to it
+        // (see `Self::thing_label`). Added through the wrapper so the
+        // `owl:Thing → φ` forward rules are walked and queued immediately.
+        self.add_concept_to_node(id, Self::thing_label())?;
         Ok(id)
     }
 
@@ -2902,6 +2971,44 @@ fn is_cardinality_restriction(expr: &ClassExpression) -> bool {
             | ClassExpression::DataMaxCardinality { .. }
             | ClassExpression::DataExactCardinality { .. }
     )
+}
+
+/// Whether a *transitively* reached (depth ≥ 2) forward-rule target may be
+/// seeded on an ABox node by [`Tableau::unfold_named_superclasses`].
+///
+/// E20 narrowed the chase to non-cardinality targets because the ABox treats
+/// explicit anonymous individuals as pairwise distinct successors (each gets
+/// its own `Nominal` label, so [`executor::merge_candidates`] refuses to merge
+/// them): inheriting `≤n`/`=n` with `n ≥ 1` onto a node with two such
+/// successors then clashes even though OWL allows those individuals to
+/// coincide — the spurious clash on the ORE fixture that motivated the
+/// narrowing. Two shapes of inherited cardinality target are *sound* and are
+/// therefore let through (W3C `WebOnt-description-logic-601/608/641/642/643/
+/// 644/650` depend on them once root-level cardinality is clash-exempt):
+///
+/// * `≥n` (any `n`) — it only mints fresh successors; it can never clash by
+///   itself, and a clash against an already-present `≤m` with `m < n` is a
+///   genuine `≥n ∧ ≤m` contradiction of the node's own class memberships;
+/// * `≤0` / `=0` — a node with *any* successor for the role genuinely
+///   violates them (merging successors never drops a non-empty count to
+///   zero), so the clash is real regardless of nominal distinctness.
+///
+/// `≤n`/`=n` with `n ≥ 1` keep the E20 exclusion (the ORE spurious-clash
+/// case). Root-level targets never pass through this filter — they are seeded
+/// unfiltered as the walk's own `pending`.
+fn chase_target_allowed(target: &ClassExpression) -> bool {
+    if !is_cardinality_restriction(target) {
+        return true;
+    }
+    match target {
+        ClassExpression::ObjectMinCardinality { .. }
+        | ClassExpression::DataMinCardinality { .. } => true,
+        ClassExpression::ObjectMaxCardinality { cardinality, .. }
+        | ClassExpression::DataMaxCardinality { cardinality, .. }
+        | ClassExpression::ObjectExactCardinality { cardinality, .. }
+        | ClassExpression::DataExactCardinality { cardinality, .. } => *cardinality == 0,
+        _ => unreachable!("guarded by is_cardinality_restriction above"),
+    }
 }
 
 impl std::fmt::Debug for Tableau {

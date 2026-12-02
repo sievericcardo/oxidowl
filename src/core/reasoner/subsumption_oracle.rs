@@ -110,6 +110,11 @@ impl ProbeStats {
 /// shared through an `Arc`; mutable bookkeeping uses interior mutability.
 pub(crate) trait SubsumptionOracle: Send + Sync + std::fmt::Debug {
     /// `subclass ⊑ superclass` under `ontology`.
+    ///
+    /// The canonical subsumption entry point: it asks for the satisfiability of
+    /// `subclass ⊓ ¬superclass`, shaped by
+    /// `TableauBuilder::build_for_subsumption_typed` (which unfolds defined
+    /// classes and pushes the probe to negation normal form first).
     fn subsumes(
         &self,
         ontology: &Ontology,

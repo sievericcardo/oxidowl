@@ -60,10 +60,18 @@ impl OntologyDocumentSource for StringDocumentSource {
 }
 
 /// A local file source.
+///
+/// The path is supplied explicitly by the caller.  Attaching
+/// [`FileDocumentSource::with_local_root`] opts the source into the F-08
+/// confinement (service posture); without it the source keeps the default
+/// **local-CLI trust** posture and reads whatever path it was given.
 pub struct FileDocumentSource {
     path: PathBuf,
     document_iri: IRI,
     format: Option<OntologyFormat>,
+    /// Confinement root (F-08): `None` = local-CLI trust, a path = the file
+    /// must canonicalize under it (see [`crate::import::confine_local_path`]).
+    local_root: Option<PathBuf>,
 }
 
 impl FileDocumentSource {
@@ -79,6 +87,7 @@ impl FileDocumentSource {
             path,
             document_iri,
             format,
+            local_root: None,
         })
     }
 
@@ -89,15 +98,33 @@ impl FileDocumentSource {
         self
     }
 
+    /// Confine this source to `root` (F-08, service posture): `read_to_string`
+    /// canonicalizes both sides (resolving `..` and symlinks) and fails with
+    /// a clear error **before** opening the file when the path lands outside
+    /// the root.  Omit this call for the default local-CLI trust posture.
+    #[must_use]
+    pub fn with_local_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.local_root = Some(root.into());
+        self
+    }
+
     /// Get the underlying path.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+
+    /// Run the F-08 confinement gate for this source's path (no-op unless a
+    /// root was attached with [`Self::with_local_root`]).
+    fn confine(&self) -> Result<()> {
+        crate::import::confine_local_path(&self.path, self.local_root.as_deref())
+            .map_err(crate::Error::import_error)
+    }
 }
 
 impl OntologyDocumentSource for FileDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
+        self.confine()?;
         std::fs::read_to_string(&self.path)
             .map_err(|e| crate::Error::io(format!("Failed to read {}: {e}", self.path.display())))
     }
@@ -182,10 +209,21 @@ impl GzipDocumentSource {
             inner: FileDocumentSource::new(path)?,
         })
     }
+
+    /// Confine the underlying file to `root` (F-08, service posture — see
+    /// [`FileDocumentSource::with_local_root`]).
+    #[must_use]
+    pub fn with_local_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.inner = self.inner.with_local_root(root);
+        self
+    }
 }
 
 impl OntologyDocumentSource for GzipDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
+        // F-08: run the same confinement gate as the plain file source
+        // before touching the archive.
+        self.inner.confine()?;
         let compressed = std::fs::read(self.inner.path())
             .map_err(|e| crate::Error::io(format!("Failed to read gzip file: {e}")))?;
         let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);

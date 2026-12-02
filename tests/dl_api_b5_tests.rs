@@ -519,9 +519,21 @@ fn is_instance_of_covers_object_complement_of() -> Result<(), Box<dyn std::error
     let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
     reasoner.load_ontology(onto)?;
 
-    let not_b = df.complement_of(b);
+    let not_b = df.complement_of(b.clone());
     assert_membership(&mut reasoner, &not_b, &i, true, "i ∈ ¬B")?;
     assert_membership(&mut reasoner, &not_b, &j, false, "j ∉ ¬B")?;
+
+    // The `A ⊑ ¬B` GCI variant (the shape the consistency tableau does not
+    // unfold into a clash — see the OWL API parity residuals): membership of
+    // the complement must still be *decided*, not left at the old `false`.
+    let a = df.class_ce(format!("{EX}A"));
+    let onto = df.build_ontology(vec![
+        df.sub_class_of(a.clone(), df.complement_of(b.clone())),
+        df.class_assertion(a, i.clone()),
+    ]);
+    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    reasoner.load_ontology(onto)?;
+    assert_membership(&mut reasoner, &not_b, &i, true, "i ∈ ¬B via the A ⊑ ¬B GCI")?;
     Ok(())
 }
 

@@ -6,7 +6,11 @@
 use crate::{Error, Result};
 use enumset::{EnumSet, EnumSetType};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Features that can be enabled in reasoning
 #[derive(EnumSetType, Debug, Serialize, Deserialize)]
@@ -109,6 +113,32 @@ pub struct ImportConfig {
     /// Default `["https", "http"]`; `file` is handled separately as a local
     /// path and must not be listed here.
     pub import_allowed_schemes: Vec<String>,
+    /// Optional root directory that **every** local (`file://`, absolute or
+    /// relative) import path must canonicalize under.  Default `None`.
+    ///
+    /// # Posture decision (backlog F-08)
+    ///
+    /// - **`None` (default) = local-CLI trust.**  This is the historical
+    ///   behaviour and stays the default: a document's `owl:imports` may name
+    ///   any path the process can read (the operator runs OxidOWL locally and
+    ///   controls the files).  Nothing is confined, nothing is rewritten.
+    /// - **Set it for service deployments.**  With a root configured, every
+    ///   local path is canonicalized (resolving `..` components *and*
+    ///   symlinks) and must live **under** the canonicalized root; anything
+    ///   else is rejected with a clear error before the file is opened.  The
+    ///   root itself is canonicalized fail-closed, so a missing/unreadable
+    ///   root refuses local imports instead of silently widening the window.
+    ///
+    /// ```toml
+    /// [import]
+    /// local_root = "/srv/ontologies"   # service posture; omit for CLI trust
+    /// ```
+    ///
+    /// Applied on every local read path: `ImportManager` file resolution,
+    /// the async `ImportResolver`, `OntologyLoader` (import closure and its
+    /// explicit `load_file`/`load_gzip`/`load_xz` entry points) and
+    /// `FileDocumentSource`/`GzipDocumentSource` when a root is attached.
+    pub local_root: Option<PathBuf>,
 }
 
 impl Default for ImportConfig {
@@ -119,6 +149,10 @@ impl Default for ImportConfig {
             import_max_bytes: 16 * 1024 * 1024, // 16 MiB
             import_max_redirects: 3,
             import_allowed_schemes: vec!["https".to_string(), "http".to_string()],
+            // F-08: `None` = local-CLI trust (no confinement).  Service
+            // deployments set `local_root` to confine every local import
+            // path under one canonicalized directory.
+            local_root: None,
         }
     }
 }
@@ -869,6 +903,16 @@ impl ReasonerConfig {
         if self.import.import_allowed_schemes.is_empty() {
             return Err(Error::config(
                 "import.import_allowed_schemes cannot be empty".to_string(),
+            ));
+        }
+        if self
+            .import
+            .local_root
+            .as_ref()
+            .is_some_and(|root| root.as_os_str().is_empty())
+        {
+            return Err(Error::config(
+                "import.local_root cannot be empty when set".to_string(),
             ));
         }
 

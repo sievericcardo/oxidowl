@@ -17,12 +17,14 @@ use crate::{
             },
             statistics::ReasoningStatistics,
             subsumption_oracle::ProbeBudget,
+            tableau::TableauFactory,
             tasks::ReasoningTaskService,
         },
         saturation::{
             DependencyClassifier, SaturationConfig, SaturationEngine, SaturationStatus, absorb,
             absorption::collect_named_classes,
         },
+        tableau::{ConceptLabel, NodeType, Tableau, TableauState},
     },
     ontology::{
         ClassExpression, DataPropertyExpression, IRI, Individual, ObjectPropertyExpression,
@@ -201,6 +203,494 @@ fn named_intersection_conjuncts(expr: &ClassExpression, out: &mut Vec<IRI>) {
         }
         _ => {}
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `C ≡ ⊤` — top equivalence from an unsatisfiable complement
+// (W3C `WebOnt-description-logic-601`, fix-plan B5 follow-up)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Canonical key under which two class expressions are recognised as
+/// **provably equivalent**.
+///
+/// Everything matches syntactically (the [`ClassExpression`] `Display` form is
+/// built from the IRIs/literals of the expression only) except the single
+/// non-syntactic identity this key deliberately quotients out:
+///
+/// > **zero-count theorem.** A role-filler count is never negative, so
+/// > `≤0 R.F` and `=0 R.F` denote exactly the same set — both say "no `R.F`
+/// > successor". The key therefore maps `Object/DataMaxCardinality(0, …)` and
+/// > `Object/DataExactCardinality(0, …)` onto one `zero:` key.
+///
+/// No other identities are applied, so a key match is always a proof of
+/// equivalence — the derivation below can never over-derive from it.
+fn complement_key(expr: &ClassExpression) -> String {
+    match expr {
+        ClassExpression::ObjectMaxCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        }
+        | ClassExpression::ObjectExactCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        } => format!("zero:obj:{property}.{filler}"),
+        ClassExpression::DataMaxCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        }
+        | ClassExpression::DataExactCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        } => format!("zero:data:{property}.{filler}"),
+        other => other.to_string(),
+    }
+}
+
+/// The equivalence structure a [`prove_top_equivalent_classes`] run needs,
+/// collected **without holding the ontology lock** — every satisfiability
+/// probe re-enters that lock internally, so the graph must be built first and
+/// the lock released before the first probe.
+#[derive(Debug, Default)]
+pub(crate) struct ComplementGraph {
+    /// `D → [E …]`: the *other* operands of every `EquivalentClasses` axiom
+    /// `D` takes part in (the told equivalents through which `¬D` is
+    /// computed). Classes without an equivalence axiom get no entry and fall
+    /// back to the class itself as the only candidate.
+    equivalents: HashMap<ClassExpression, Vec<ClassExpression>>,
+    /// Every named class of the signature (the derivation's iteration order).
+    named: Vec<ClassExpression>,
+    /// `canonical key → [named class …]`: the named classes that are (by
+    /// told equivalence) equivalent to an expression with that key. This is
+    /// the *only* probe map: every satisfiability probe the derivation runs
+    /// targets a **named** class, because the tableau decides named classes
+    /// reliably while it does not unfold the reverse direction of an
+    /// equivalence out of a complex label.
+    partners: HashMap<String, Vec<ClassExpression>>,
+}
+
+impl ComplementGraph {
+    /// Build the graph from the ontology's `EquivalentClasses` axioms and
+    /// signature (self-entries for every named class).
+    pub(crate) fn from_ontology(ontology: &Ontology) -> Result<Self> {
+        fn add_partner(
+            partners: &mut HashMap<String, Vec<ClassExpression>>,
+            key: String,
+            target: ClassExpression,
+        ) {
+            let bucket = partners.entry(key).or_default();
+            if !bucket.contains(&target) {
+                bucket.push(target);
+            }
+        }
+
+        let mut graph = Self::default();
+
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::EquivalentClasses(equivalent) = axiom {
+                let named: Vec<ClassExpression> = equivalent
+                    .classes
+                    .iter()
+                    .filter(|c| c.is_named_class())
+                    .cloned()
+                    .collect();
+                // Without a named operand there is no class the tableau could
+                // probe, so the axiom contributes no partners (soundness is
+                // unaffected — this only narrows *when* the rule fires).
+                if named.is_empty() {
+                    continue;
+                }
+                for class in &named {
+                    let entry = graph.equivalents.entry(class.clone()).or_default();
+                    for operand in &equivalent.classes {
+                        if operand != class && !entry.contains(operand) {
+                            entry.push(operand.clone());
+                        }
+                    }
+                }
+                for operand in &equivalent.classes {
+                    let key = complement_key(operand);
+                    for class in &named {
+                        add_partner(&mut graph.partners, key.clone(), class.clone());
+                    }
+                }
+            }
+        }
+
+        // Self-entries: `prove_unsatisfiable(D)` for a named `D` must probe
+        // `D` itself (used by the `¬¬D` / `D ≡ ¬E` shapes).
+        for class in ontology.signature()?.classes {
+            let class = ClassExpression::Class(class);
+            add_partner(&mut graph.partners, complement_key(&class), class.clone());
+            graph.named.push(class);
+        }
+
+        Ok(graph)
+    }
+}
+
+/// One **reusable** satisfiability probe tableau for a top-equivalence run.
+///
+/// The DL clause set of an ontology is generated exactly once: the first
+/// probe builds the tableau through
+/// [`TableauFactory::tableau_builder`]`::build_for_satisfiability_typed`
+/// (which clones the ontology and loads its clauses), every following class
+/// only `reset()`s that tableau and attaches a fresh witness node — the
+/// clause set survives a reset, the ABox is re-seeded by the next `run()`.
+///
+/// Why this exists: reconstructing a runner *per class* (the naive
+/// `is_class_satisfiable` loop) recreated a hypertableau runner every few
+/// milliseconds on W3C `WebOnt-description-logic-601`/`-642` and pushed the
+/// hyper consistency run past its timeout. With this runner the construction
+/// count is **O(1) per derivation**, not O(classes).
+///
+/// The builder's tableau is the *traditional* engine — the same reference
+/// path [`TableauFactory::create_for_satisfiability`] documents as
+/// "explicitly traditional by design" — so the derived `⊤ ⊑ C` set is
+/// identical under `OXIDOWL_HYPER=0` and `OXIDOWL_HYPER=1` (and traditional
+/// is the engine that proves the `601` complement partners unsatisfiable in
+/// the first place).
+pub(crate) struct ProbeTableau<'a> {
+    factory: &'a TableauFactory,
+    ontology: &'a Ontology,
+    tableau: Option<Tableau>,
+}
+
+impl<'a> ProbeTableau<'a> {
+    #[must_use]
+    pub(crate) fn new(factory: &'a TableauFactory, ontology: &'a Ontology) -> Self {
+        Self {
+            factory,
+            ontology,
+            tableau: None,
+        }
+    }
+
+    /// Whether `class` has a model — one run of the shared tableau with
+    /// `class` attached to a fresh witness node.
+    pub(crate) fn is_satisfiable(&mut self, class: &ClassExpression) -> Result<bool> {
+        // `owl:Nothing` is unsatisfiable by definition (same short-circuit as
+        // `Reasoner::is_class_satisfiable`).
+        if let ClassExpression::Class(c) = class
+            && c.is_nothing()
+        {
+            return Ok(false);
+        }
+
+        if self.tableau.is_none() {
+            // First probe: build (and pay the clause generation) once.
+            self.tableau = Some(
+                self.factory
+                    .tableau_builder()
+                    .build_for_satisfiability_typed(self.ontology, class)?,
+            );
+        } else if let Some(tableau) = self.tableau.as_mut() {
+            // Re-use: the clauses stay, the query state does not.
+            tableau.reset();
+            let witness = tableau.add_node(NodeType::Generated)?;
+            tableau.add_concept_to_node(witness, ConceptLabel::Complex(Box::new(class.clone())))?;
+        }
+
+        let tableau = self
+            .tableau
+            .as_mut()
+            .expect("probe tableau is built on the first probe");
+        match tableau.run()? {
+            TableauState::Satisfiable => Ok(true),
+            TableauState::Unsatisfiable => Ok(false),
+            TableauState::Unknown => Err(crate::Error::reasoning(
+                "Tableau returned unknown result during the top-equivalence derivation",
+            )),
+        }
+    }
+}
+
+/// Mutable state of one [`prove_top_equivalent_classes`] run.
+struct TopProbes<'a> {
+    graph: &'a ComplementGraph,
+    is_satisfiable: &'a mut dyn FnMut(&ClassExpression) -> Result<bool>,
+    /// `canonical key → already proved unsatisfiable` (per-run memo, so a
+    /// partner tableau is never run twice for the same key).
+    unsat: HashMap<String, bool>,
+    probes: usize,
+    max_probes: usize,
+    /// Wall-clock bound for the probe loop (the count alone cannot stop a
+    /// single slow tableau from dominating a consistency/classification run).
+    deadline: Option<Instant>,
+    truncated: bool,
+}
+
+impl TopProbes<'_> {
+    /// Prove that `expr` is unsatisfiable — **only** through a named class
+    /// that the ontology states to be equivalent to `expr` (up to
+    /// [`complement_key`]). Returns `false` when no such partner exists or
+    /// none of them is tableau-proven unsatisfiable: an inconclusive answer
+    /// is never converted into a positive one.
+    fn prove_unsatisfiable(&mut self, expr: &ClassExpression) -> Result<bool> {
+        let key = complement_key(expr);
+        if let Some(answer) = self.unsat.get(&key) {
+            return Ok(*answer);
+        }
+        let mut answer = false;
+        if let Some(partners) = self.graph.partners.get(&key) {
+            for partner in partners {
+                if self.probes >= self.max_probes
+                    || self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.truncated = true;
+                    break;
+                }
+                self.probes += 1;
+                if !(self.is_satisfiable)(partner)? {
+                    answer = true;
+                    break;
+                }
+            }
+        }
+        self.unsat.insert(key, answer);
+        Ok(answer)
+    }
+
+    /// Prove that `¬expr` is unsatisfiable, i.e. that `expr` is a tautology.
+    ///
+    /// Only equivalence-preserving laws of negation are used (double
+    /// negation, De Morgan, `¬∃R.C ≡ ∀R.¬C`, `¬(≥n R.F) ≡ ≤(n-1) R.F`,
+    /// `¬(≤n R.F) ≡ ≥(n+1) R.F`, `¬(=n R.F) ≡ ≥(n+1) R.F ⊔ ≤(n-1) R.F` with
+    /// `≤m` for `m < 0` unsatisfiable by itself); the leaves are decided by
+    /// [`Self::prove_unsatisfiable`]. Every step is an equivalence, so a
+    /// `true` answer is always a proof — never a heuristic.
+    fn prove_complement_unsatisfiable(&mut self, expr: &ClassExpression) -> Result<bool> {
+        match expr {
+            // ¬¬X ≡ X
+            ClassExpression::ObjectComplementOf(inner) => self.prove_unsatisfiable(inner),
+            // ¬(X ⊓ Y) ≡ ¬X ⊔ ¬Y — a disjunction is unsatisfiable only if
+            // every disjunct is.
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                for operand in operands {
+                    if !self.prove_complement_unsatisfiable(operand)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // ¬(X ⊔ Y) ≡ ¬X ⊓ ¬Y — one unsatisfiable conjunct suffices.
+            ClassExpression::ObjectUnionOf(operands) => {
+                for operand in operands {
+                    if self.prove_complement_unsatisfiable(operand)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            // ¬(≥n R.F) ≡ ≤(n-1) R.F  (`≤m` with m < 0 is impossible, but
+            // `≥0` is the tautology, so the n == 0 case is handled here).
+            ClassExpression::ObjectMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if *cardinality == 0 {
+                    return Ok(true); // ¬≥0 R.F ≡ ⊥
+                }
+                self.prove_unsatisfiable(&ClassExpression::ObjectMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            // ¬(≤n R.F) ≡ ≥(n+1) R.F
+            ClassExpression::ObjectMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => self.prove_unsatisfiable(&ClassExpression::ObjectMinCardinality {
+                cardinality: cardinality + 1,
+                property: property.clone(),
+                filler: filler.clone(),
+            }),
+            // ¬(=n R.F) ≡ ≥(n+1) R.F ⊔ ≤(n-1) R.F — both disjuncts must be
+            // unsatisfiable; `≤-1 R.F` is unsatisfiable by itself.
+            ClassExpression::ObjectExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if !self.prove_unsatisfiable(&ClassExpression::ObjectMinCardinality {
+                    cardinality: cardinality + 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })? {
+                    return Ok(false);
+                }
+                if *cardinality == 0 {
+                    return Ok(true); // the `≤-1` disjunct is impossible
+                }
+                self.prove_unsatisfiable(&ClassExpression::ObjectMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            // ¬∃R.C ≡ ∀R.¬C
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::ObjectAllValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(ClassExpression::ObjectComplementOf(filler.clone())),
+                })
+            }
+            // ¬∀R.C ≡ ∃R.¬C
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::ObjectSomeValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(ClassExpression::ObjectComplementOf(filler.clone())),
+                })
+            }
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if *cardinality == 0 {
+                    return Ok(true);
+                }
+                self.prove_unsatisfiable(&ClassExpression::DataMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => self.prove_unsatisfiable(&ClassExpression::DataMinCardinality {
+                cardinality: cardinality + 1,
+                property: property.clone(),
+                filler: filler.clone(),
+            }),
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if !self.prove_unsatisfiable(&ClassExpression::DataMinCardinality {
+                    cardinality: cardinality + 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })? {
+                    return Ok(false);
+                }
+                if *cardinality == 0 {
+                    return Ok(true);
+                }
+                self.prove_unsatisfiable(&ClassExpression::DataMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            ClassExpression::DataSomeValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::DataAllValuesFrom {
+                    property: property.clone(),
+                    filler: crate::ontology::DataRange::DataComplementOf(Box::new(filler.clone())),
+                })
+            }
+            ClassExpression::DataAllValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::DataSomeValuesFrom {
+                    property: property.clone(),
+                    filler: crate::ontology::DataRange::DataComplementOf(Box::new(filler.clone())),
+                })
+            }
+            // Anything else (named classes, nominals, has-self, complex
+            // shapes without a simplifying negation law): ask the tableau
+            // about the raw complement — partner-gated, so an unmatched
+            // complement simply stays unproved.
+            other => self.prove_unsatisfiable(&ClassExpression::ObjectComplementOf(Box::new(
+                other.clone(),
+            ))),
+        }
+    }
+}
+
+/// Derive the named classes `D` with `⊤ ⊑ D` — i.e. `D ≡ ⊤` — because the
+/// complement `¬D` is unsatisfiable.
+///
+/// This is the missing "complement-contraposition" step of the OWL 2 DL
+/// parity plan (W3C `WebOnt-description-logic-601`): the chase already proves
+/// `C.6.comp`/`C.7.comp`/`C.8.comp` unsatisfiable, and each of those is the
+/// *told equivalent of the complement* of `C.6`/`C.7`/`C.8`, so
+/// `¬C.6`/`¬C.7`/`¬C.8` are unsatisfiable and the three classes are `⊤` —
+/// which in turn forces `⊤ ⊑ C.6 ⊓ C.7 ⊓ C.8 ≡ Unsatisfiable.comp ≡ ≥1 P.5`
+/// and turns the asserted `…#Unsatisfiable ≡ =0 P.5` individual into the
+/// inconsistency HermiT reports.
+///
+/// **Soundness (no over-derivation possible):** every returned `D` comes with
+/// a chain of *equivalences only*
+/// `¬D ≡ NNF(¬E)` (told `D ≡ E` + equivalence-preserving negation laws)
+/// `≡` matched key (the zero-count theorem) `≡ U` (told `U ≡ G`),
+/// closed by a **tableau proof** that the named class `U` is unsatisfiable.
+/// `¬D ≡ ⊥` therefore holds, i.e. `⊤ ⊑ D`. An inconclusive probe (no
+/// partner, budget exhausted, tableau says "satisfiable") never yields a
+/// class.
+///
+/// **Cost:** the tableau only runs for *named* partners of a complement
+/// that actually occurs in the ontology — an ontology without complement
+/// pairs (the common case) performs **zero** probes. `max_probes` bounds the
+/// pathological case; truncation only ever removes derivations (soundness is
+/// preserved) and is reported through the returned value's `truncated` flag.
+pub(crate) fn prove_top_equivalent_classes(
+    graph: &ComplementGraph,
+    max_probes: usize,
+    deadline: Option<Instant>,
+    mut is_satisfiable: impl FnMut(&ClassExpression) -> Result<bool>,
+) -> Result<Vec<ClassExpression>> {
+    let mut probes = TopProbes {
+        graph,
+        is_satisfiable: &mut is_satisfiable,
+        unsat: HashMap::new(),
+        probes: 0,
+        max_probes,
+        deadline,
+        truncated: false,
+    };
+
+    // Deterministic order: the probe budget is a count, so the sequence must
+    // be reproducible for the truncation to be reproducible.
+    let mut classes: Vec<&ClassExpression> = graph.named.iter().collect();
+    classes.sort_by_key(std::string::ToString::to_string);
+
+    let mut tops = Vec::new();
+    for class in classes {
+        let mut candidates: Vec<&ClassExpression> = vec![class];
+        if let Some(others) = graph.equivalents.get(class) {
+            candidates.extend(others.iter());
+        }
+        for candidate in candidates {
+            if probes.prove_complement_unsatisfiable(candidate)? {
+                tops.push(class.clone());
+                break;
+            }
+        }
+    }
+    info!(
+        "Top-equivalence derivation: {} satisfiability probe(s) against one shared \
+         runner, {} class(es) proved equivalent to owl:Thing",
+        probes.probes,
+        tops.len()
+    );
+    if probes.truncated {
+        warn!(
+            "top-equivalence derivation truncated after {}/{} satisfiability probes — \
+             classes beyond the budget keep their pre-existing taxonomy row",
+            probes.probes, probes.max_probes
+        );
+    }
+    Ok(tops)
 }
 
 /// Service for complex reasoning operations like classification and realisation
@@ -855,6 +1345,87 @@ impl ClassificationService {
         info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
         result.counters.bottom_satisfiability_checks = bottom_checks;
         result.counters.bottom_sweep_truncated = bottom_truncated;
+
+        // ── `C ≡ ⊤` from an unsatisfiable complement (W3C
+        // `WebOnt-description-logic-601`, the "complement-contraposition"
+        // step).  Runs *after* the sweep above so every named partner probe
+        // hits the sweep's satisfiability cache.
+        //
+        // Soundness and cost: see `prove_top_equivalent_classes` — only a
+        // chain of equivalences closed by a tableau proof ever yields a
+        // class, and ontologies without complement pairs run zero probes.
+        let top_classes = {
+            let guard = read_lock(
+                ontology,
+                "classification: reading ontology for top-equivalence derivation",
+            )?;
+            let graph = ComplementGraph::from_ontology(&guard)?;
+            // One shared probe tableau for every class of this derivation:
+            // the clause set is generated once and `reset()` between classes,
+            // never reconstructed per class.
+            let mut probe = ProbeTableau::new(&self.task_service.tableau_factory, &guard);
+            prove_top_equivalent_classes(
+                &graph,
+                self.max_real_tableau_checks,
+                Some(Instant::now() + self.max_real_tableau_time),
+                |expr| probe.is_satisfiable(expr),
+            )?
+        };
+        if !top_classes.is_empty() {
+            let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_thing(),
+            ));
+            // Every named class of the taxonomy (the cascade's domain).
+            let keys: Vec<ClassExpression> = result.hierarchy.keys().cloned().collect();
+            for top in &top_classes {
+                let top_supers: HashSet<ClassExpression> =
+                    result.hierarchy.get(top).cloned().unwrap_or_default();
+
+                // `⊤ ⊑ top` — the fact itself.
+                result
+                    .hierarchy
+                    .entry(owl_thing.clone())
+                    .or_default()
+                    .insert(top.clone());
+
+                // Cascade: `X ⊑ ⊤ ⊑ top` and `X ⊑ top ⊑ E` for every `E`
+                // above `top`.  Every step is a transitivity rule over a
+                // *proved* `⊤ ⊑ top`, so no new (wrong) subsumption can be
+                // introduced — and the taxonomy must not keep a half-published
+                // top class that `is_subsumed(X, top)` cannot see.
+                for class in &keys {
+                    if class == top {
+                        continue; // never write a reflexive entry
+                    }
+                    let entry = result.hierarchy.entry(class.clone()).or_default();
+                    entry.insert(top.clone());
+                    for super_class in &top_supers {
+                        if super_class != class {
+                            entry.insert(super_class.clone());
+                        }
+                    }
+                }
+
+                // The equivalence loop above already ran: record
+                // `top ≡ owl:Thing` explicitly (both directions are true —
+                // `owl:Thing ⊑ top` was just published, `top ⊑ owl:Thing`
+                // is in every taxonomy row).
+                result
+                    .equivalents
+                    .entry(owl_thing.clone())
+                    .or_default()
+                    .insert(top.clone());
+                result
+                    .equivalents
+                    .entry(top.clone())
+                    .or_default()
+                    .insert(owl_thing.clone());
+            }
+            info!(
+                "Top-equivalence derivation: {} class(es) proved equivalent to owl:Thing",
+                top_classes.len()
+            );
+        }
 
         // Unsatisfiable classes: derived subsumer set contains owl:Nothing.
         let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(

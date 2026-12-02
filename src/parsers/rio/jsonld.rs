@@ -26,7 +26,10 @@
 //! Opt in explicitly with [`JsonLdParser::with_remote_contexts`] (requires
 //! the `http-imports` feature); otherwise oxjsonld fails with a clear
 //! `LoadingRemoteContextFailed` error — remote contexts are never silently
-//! ignored.
+//! ignored.  When opted in, every fetch goes through the guarded import
+//! fetch (`ImportManager::fetch_url_guarded`): scheme allowlist, hostname/IP
+//! blocklist, DNS pinning, per-hop redirect revalidation, timeout and a
+//! 5 MiB streaming byte cap.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -34,6 +37,8 @@ use oxrdf::{BlankNode, GraphNameRef, Literal as OxLiteral, NamedNode, Term as Ox
 use oxrdfio::{JsonLdProfileSet, LoadedDocument, RdfFormat, RdfParser};
 use serde_json::Value;
 
+#[cfg(feature = "http-imports")]
+use crate::config::ImportConfig;
 use crate::ontology::{IRI, Ontology};
 use crate::parsers::rdf_to_owl::{self, RDF_TYPE};
 use crate::semantics::owl_rdf_mapping::ontology_to_triples;
@@ -99,8 +104,16 @@ impl JsonLdParser {
     /// default — a remote context reference fails with a clear
     /// `LoadingRemoteContextFailed` error instead of issuing a
     /// document-controlled HTTP request.  Requires the `http-imports`
-    /// feature to have any effect; size/time bounds on fetched contexts
-    /// still apply.
+    /// feature to have any effect.
+    ///
+    /// When enabled, the fetch is **not** a plain HTTP GET: it runs through
+    /// `ImportManager::fetch_url_guarded`, i.e. the full import guard set —
+    /// `http(s)` scheme allowlist, `localhost`/`*.local`/`*.internal`
+    /// hostname blocklist, blocked-IP filter on the target and on every
+    /// resolved address, DNS pinning (DNS-rebinding TOCTOU), manual redirect
+    /// revalidation with a hop cap, a 10 s timeout and a 5 MiB streaming byte
+    /// cap — so `127.0.0.1` / `169.254.169.254` contexts are rejected even
+    /// with the opt-in set.
     #[must_use]
     pub fn with_remote_contexts(mut self, enabled: bool) -> Self {
         self.remote_contexts = enabled;
@@ -138,7 +151,9 @@ impl JsonLdParser {
         // feature is enabled).  Otherwise no document loader is installed
         // and oxjsonld fails with `LoadingRemoteContextFailed: No
         // LoadDocumentCallback has been set to load remote contexts` — a
-        // clear error, never silence.
+        // clear error, never silence.  The installed loader is the guarded
+        // import fetch (scheme allowlist, hostname/IP blocklist, DNS pinning,
+        // per-hop redirect revalidation, timeout, 5 MiB byte cap).
         #[cfg(feature = "http-imports")]
         let reader = if self.remote_contexts {
             reader.with_document_loader(remote_context_loader())
@@ -178,7 +193,19 @@ impl JsonLdParser {
     }
 }
 
-/// oxjsonld `documentLoader` backed by the blocking reqwest client.
+/// oxjsonld `documentLoader` for remote `@context`/`@import` URLs, routed
+/// through the **same guarded fetch** as `owl:imports`
+/// ([`crate::import::ImportManager::fetch_url_guarded`]) instead of a default
+/// reqwest client.  Applied guards, per hop (including each redirect):
+/// scheme allowlist (`http`/`https` only), hostname blocklist
+/// (`localhost`/`*.local`/`*.internal`), IP-range filter on the target **and**
+/// on every resolved address, DNS pinning of those addresses
+/// (DNS-rebinding TOCTOU), manual redirect loop capped at
+/// `import_max_redirects`, connect/read timeout and the streaming byte cap
+/// ([`MAX_REMOTE_CONTEXT_BYTES`], enforced while reading).
+///
+/// The `remote_contexts` opt-in on [`JsonLdParser`] remains the gate that
+/// decides whether this loader is installed at all.
 #[cfg(feature = "http-imports")]
 fn remote_context_loader()
 -> impl Fn(&str) -> std::result::Result<LoadedDocument, Box<dyn std::error::Error + Send + Sync>>
@@ -188,40 +215,25 @@ fn remote_context_loader()
 + std::panic::RefUnwindSafe
 + 'static {
     |url| {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(format!(
-                "remote JSON-LD contexts are only fetched over http/https, got: {url}"
-            )
-            .into());
-        }
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .user_agent(concat!("oxidowl/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        let response = client
-            .get(url)
-            .header(
-                reqwest::header::ACCEPT,
-                "application/ld+json, application/json;q=0.9, */*;q=0.1",
-            )
-            .send()?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("HTTP {status} fetching remote JSON-LD context {url}").into());
-        }
-        // Stream with a hard cap: the size limit is enforced **while
-        // reading**, so an oversized body is cut off and rejected instead of
-        // being buffered into memory first (CR-011 / F-10).
-        let content = crate::parsers::read_capped_bytes(
-            response,
-            MAX_REMOTE_CONTEXT_BYTES,
-            "remote JSON-LD context",
-        )
-        .map_err(|e| {
-            format!(
-                "remote JSON-LD context {url} is larger than {MAX_REMOTE_CONTEXT_BYTES} bytes ({e})"
-            )
-        })?;
+        let parsed = url::Url::parse(url)
+            .map_err(|e| format!("invalid remote JSON-LD context URL '{url}': {e}"))?;
+        // Same convention as the other explicit opt-in fetchers
+        // (`load_from_url`, `UrlDocumentSource`): the caller has already
+        // approved remote fetching, so the policy below only carries the
+        // guard parameters.  The byte cap and the timeout keep the values the
+        // previous loader used (5 MiB / 10 s).
+        let policy = ImportConfig {
+            allow_remote_imports: true, // `with_remote_contexts(true)` = opt-in
+            import_timeout_secs: 10,
+            import_max_bytes: MAX_REMOTE_CONTEXT_BYTES,
+            ..ImportConfig::default()
+        };
+        let (_content_type, content) = crate::import::ImportManager::fetch_url_guarded(
+            &parsed,
+            &policy,
+            std::time::Duration::from_secs(policy.import_timeout_secs),
+            "application/ld+json, application/json;q=0.9, */*;q=0.1",
+        )?;
         Ok(LoadedDocument {
             url: url.to_string(),
             content,

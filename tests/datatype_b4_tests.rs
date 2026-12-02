@@ -20,10 +20,11 @@
 
 use oxidowl::{
     Reasoner, ReasonerConfig,
-    core::reasoner::datatype_validation::DatatypeValidator,
+    core::reasoner::datatype_validation::{DatatypeValidator, RangeValue},
     ontology::{DataRange, FacetRestriction, IRI, Literal},
     parsers::parse_functional,
 };
+use std::collections::HashSet;
 
 #[path = "helpers/mod.rs"]
 mod helpers;
@@ -37,6 +38,7 @@ const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const MIN_INCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#minInclusive";
 const MAX_INCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#maxInclusive";
 const MIN_EXCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#minExclusive";
+const MAX_EXCLUSIVE: &str = "http://www.w3.org/2001/XMLSchema#maxExclusive";
 const LANG_RANGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langRange";
 
 fn iri(ns: &str, local: &str) -> IRI {
@@ -874,9 +876,6 @@ fn literal_in_disjoint_intersection_is_not_a_member() {
 /// `1/2^^owl:rational`) cannot provide a second distinct value.
 #[test]
 fn data_one_of_witness_cycling_and_exhaustion() {
-    use oxidowl::core::reasoner::datatype_validation::RangeValue;
-    use std::collections::HashSet;
-
     let validator = DatatypeValidator::new();
     let two = DataRange::DataOneOf(vec![
         typed("0.5", xsd("decimal")),
@@ -915,6 +914,233 @@ fn data_one_of_witness_cycling_and_exhaustion() {
             RangeValue::Value(v) if v.value == "0.6"
         ),
         "the second member of the 0.5/0.6 enumeration must be mintable"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6. Range emptiness (F-25), ±0, and complement witnesses (W3C ownership set)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The `xsd:float` value space is discrete: `(0.0, 1.401298464324817e-45)`
+/// holds **no** value (the upper bound *is* the least positive subnormal), so
+/// the range must be reported empty — and the `∃`-rule over it must clash.
+#[test]
+fn float_range_holding_no_representable_value_is_empty() {
+    let restrictions = |max: &str| -> DataRange {
+        DataRange::DatatypeRestriction {
+            datatype: xsd("float"),
+            restrictions: vec![
+                FacetRestriction {
+                    facet: IRI::new(MIN_EXCLUSIVE),
+                    value: typed("0.0", xsd("float")),
+                },
+                FacetRestriction {
+                    facet: IRI::new(MAX_EXCLUSIVE),
+                    value: typed(max, xsd("float")),
+                },
+            ],
+        }
+    };
+    let empty = restrictions("1.401298464324817e-45");
+    assert!(
+        DatatypeValidator::new().data_range_is_empty(&empty),
+        "(0.0, least-positive-subnormal) contains no xsd:float"
+    );
+
+    // Non-empty twin: twice that bound contains exactly the least subnormal.
+    let non_empty = restrictions("2.802596928649634e-45");
+    assert!(
+        !DatatypeValidator::new().data_range_is_empty(&non_empty),
+        "the least positive subnormal lies in (0.0, 2.802…e-45)"
+    );
+    let witness = DatatypeValidator::new().generate_literal_for_range(&non_empty, 0);
+    assert!(
+        matches!(witness, RangeValue::Value(ref lit) if lit.value.parse::<f32>().is_ok_and(|v| v > 0.0)),
+        "a concrete float witness must be minted, got {witness:?}"
+    );
+}
+
+/// End-to-end: the W3C `Datatype-Float-Discrete-001` fixture (an `∃` over an
+/// empty float range) must be inconsistent.
+#[test]
+fn float_range_without_representable_value_is_inconsistent() {
+    let fs = r#"
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(ex:=<http://example.org/ontology/>)
+Ontology(<http://example.org/ontology>
+  Declaration(DataProperty(ex:dp))
+  ClassAssertion(DataSomeValuesFrom(ex:dp DatatypeRestriction(xsd:float
+    xsd:minExclusive "0.0"^^xsd:float
+    xsd:maxExclusive "1.401298464324817e-45"^^xsd:float)) ex:a)
+)
+"#;
+    let ontology = parse_functional(fs).expect("functional syntax must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        !reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "an ∃ over an empty xsd:float range makes the ontology inconsistent"
+    );
+}
+
+/// `Minus Infinity is not in owl:real`: `INF`/`-INF`/`NaN` are not real
+/// numbers, while signed zero is (and `-0` equals `0` across exact types).
+#[test]
+fn infinities_are_not_owl_reals_but_signed_zero_is() {
+    let real = DataRange::Datatype(iri(OWL, "real"));
+    let validator = DatatypeValidator::new();
+    for bad in ["INF", "-INF", "NaN"] {
+        assert!(
+            !member(&typed(bad, xsd("float")), &real).expect("membership must not error"),
+            "{bad}^^xsd:float ∉ owl:real"
+        );
+        assert!(
+            !validator
+                .validate_literal(&typed(bad, iri(OWL, "real")))
+                .expect("known datatype must not error"),
+            "{bad} is not an owl:real lexical form"
+        );
+    }
+    assert!(
+        member(&typed("-0", xsd("integer")), &real).expect("membership must not error"),
+        "-0^^xsd:integer ∈ owl:real"
+    );
+    assert!(
+        equal(
+            &typed("-0", xsd("integer")),
+            &typed("0", xsd("unsignedInt"))
+        ),
+        "-0^^xsd:integer and 0^^xsd:unsignedInt are one value"
+    );
+}
+
+/// `Plus and Minus Zero are Distinct`: for `xsd:float`/`xsd:double`, `+0.0`
+/// and `-0.0` are different values (HermiT agrees), while the exact numeric
+/// families still fold signed zero.
+#[test]
+fn plus_and_minus_zero_are_distinct_for_ieee_datatypes() {
+    let pos_f = typed("+0.0", xsd("float"));
+    let neg_f = typed("-0.0", xsd("float"));
+    assert!(
+        !equal(&pos_f, &neg_f),
+        "+0.0 and -0.0 are distinct xsd:float values"
+    );
+    assert!(equal(&pos_f, &pos_f), "+0.0 equals itself");
+
+    let pos_d = typed("0.0", xsd("double"));
+    let neg_d = typed("-0.0", xsd("double"));
+    assert!(
+        !equal(&pos_d, &neg_d),
+        "+0.0 and -0.0 are distinct xsd:double values"
+    );
+
+    // Polarity: the exact families keep one zero.
+    assert!(
+        equal(&typed("-0", xsd("integer")), &typed("0", xsd("integer"))),
+        "signed zero folds for xsd:integer"
+    );
+    assert!(
+        equal(
+            &typed("-0.0", xsd("decimal")),
+            &typed("0.0", xsd("decimal"))
+        ),
+        "signed zero folds for xsd:decimal"
+    );
+}
+
+/// End-to-end: two value-distinct float zeros violate `FunctionalDataProperty`.
+#[test]
+fn plus_and_minus_zero_clash_a_functional_data_property() {
+    let fs = r#"
+Prefix(:=<http://example.org/z#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/z>
+  Declaration(NamedIndividual(:Meg))
+  Declaration(DataProperty(:numberOfChildren))
+  DataPropertyAssertion(:numberOfChildren :Meg "+0.0"^^xsd:float)
+  DataPropertyAssertion(:numberOfChildren :Meg "-0.0"^^xsd:float)
+  FunctionalDataProperty(:numberOfChildren)
+)
+"#;
+    let ontology = parse_functional(fs).expect("functional syntax must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        !reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "+0.0 and -0.0 are distinct → functionality is violated"
+    );
+}
+
+/// `Inconsistent Byte Filler`: `6542145` is not an `xsd:byte` — the datatype
+/// layer rejects it from the byte value space (the tableau must apply the
+/// `∀`-constraint to the minted successor; see the handoff note).
+#[test]
+fn out_of_range_integer_is_not_a_byte_filler() {
+    let byte = datatype_range("byte");
+    assert!(
+        !member(&typed("6542145", xsd("integer")), &byte).expect("membership must not error"),
+        "6542145^^xsd:integer ∉ xsd:byte"
+    );
+    assert!(
+        member(&typed("5", xsd("integer")), &byte).expect("membership must not error"),
+        "5^^xsd:integer ∈ xsd:byte"
+    );
+    assert!(
+        member(&typed("-128", xsd("integer")), &byte).expect("membership must not error"),
+        "-128^^xsd:integer ∈ xsd:byte"
+    );
+}
+
+/// A `DataComplementOf` witness must be a *concrete* value outside the inner
+/// range (the tableau can only clash `∀`-constraints against concrete
+/// successors), and successive seeds must stay distinct.
+#[test]
+fn complement_witness_is_concrete_and_outside_the_inner_range() {
+    let validator = DatatypeValidator::new();
+    let inner = DataRange::DataOneOf(vec![typed("3", xsd("integer"))]);
+    let complement = DataRange::DataComplementOf(Box::new(inner.clone()));
+
+    let RangeValue::Value(first) = validator.generate_literal_for_range(&complement, 0) else {
+        panic!("a concrete complement witness must be minted for DataOneOf");
+    };
+    assert!(
+        !validator
+            .literal_satisfies_data_range(&first, &inner)
+            .expect("membership must not error"),
+        "the witness must be outside the inner range, got {first:?}"
+    );
+    assert!(
+        member(&first, &complement).expect("membership must not error"),
+        "the witness must be in the complement"
+    );
+    let RangeValue::Value(second) = validator.generate_literal_for_range(&complement, 1) else {
+        panic!("seed 1 must mint another concrete witness");
+    };
+    assert_ne!(
+        first.value, second.value,
+        "successive complement witnesses must be distinct"
+    );
+
+    // Numeric inner range: the string candidate is outside it.
+    let numeric_inner = DataRange::Datatype(xsd("integer"));
+    let numeric_complement = DataRange::DataComplementOf(Box::new(numeric_inner));
+    let RangeValue::Value(str_witness) =
+        validator.generate_literal_for_range(&numeric_complement, 0)
+    else {
+        panic!("a string witness must be minted for the complement of xsd:integer");
+    };
+    assert_eq!(
+        str_witness.datatype.as_ref().map(|d| d.as_str()),
+        Some("http://www.w3.org/2001/XMLSchema#string"),
+        "the complement of a numeric range mints a string"
     );
 }
 

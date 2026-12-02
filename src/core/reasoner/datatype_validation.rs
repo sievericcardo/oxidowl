@@ -1160,21 +1160,31 @@ impl DatatypeValidator {
                 RangeValue::Empty // Every branch is empty.
             }
             DataRange::DataComplementOf(inner) => {
-                // Mint a literal of a datatype provably disjoint from the inner range.
-                match inner.as_ref() {
-                    DataRange::Datatype(iri) => match OWL2Datatype::from_iri(iri) {
-                        Some(dt) if dt.is_numeric() => RangeValue::Value(Literal::with_datatype(
-                            "v".to_string(),
-                            OWL2Datatype::String.iri(),
-                        )),
-                        Some(_) => RangeValue::Value(Literal::with_datatype(
-                            "0".to_string(),
-                            OWL2Datatype::Int.iri(),
-                        )),
-                        None => RangeValue::Witness,
-                    },
-                    _ => RangeValue::Witness,
+                // Mint a *concrete* value that is provably outside `inner`:
+                // the tableau can only clash a `∀`-constraint against a
+                // successor that carries a value (an untyped witness marker
+                // can never be checked). Candidates are tried against the
+                // inner range itself, so the complement's semantics decide
+                // the witness — including `DataOneOf`, `DataIntersectionOf`
+                // and facet-restricted inner ranges. `seed` varies the
+                // integer candidate so repeated minting stays distinct.
+                let offset = i128::try_from(seed).unwrap_or(0);
+                let candidates = [
+                    Literal::with_datatype(offset.to_string(), OWL2Datatype::Int.iri()),
+                    Literal::with_datatype(format!("v{seed}"), OWL2Datatype::String.iri()),
+                ];
+                for candidate in candidates {
+                    match self.literal_satisfies_data_range(&candidate, inner) {
+                        Ok(false) => return RangeValue::Value(candidate),
+                        Ok(true) => continue,
+                        // Membership in the inner range is undecidable
+                        // (unknown datatype / facet): do not guess.
+                        Err(_) => return RangeValue::Witness,
+                    }
                 }
+                // Every candidate is a member of `inner`; no complement
+                // witness is available from the pool (keep a syntactic one).
+                RangeValue::Witness
             }
         }
     }
@@ -1348,6 +1358,105 @@ impl DatatypeValidator {
                         RangeValue::Witness
                     };
                 }
+            } else if lower_is_present
+                && matches!(base_dt, Some(OWL2Datatype::Float | OWL2Datatype::Double))
+            {
+                // IEEE-754 value spaces (`xsd:float`/`xsd:double`) are
+                // *discrete*: the smallest representable value satisfying the
+                // lower bound decides emptiness against the upper bound
+                // exactly — e.g. `(0.0, 1.401298464324817e-45)` over
+                // `xsd:float` holds no value at all (the bound is the least
+                // positive subnormal) and must report an empty range.
+                // Bounds that are not natively in the base's IEEE type fall
+                // back to the dense path below (no emptiness claim).
+                let f32_base = base_dt == Some(OWL2Datatype::Float);
+                let native = |n: Option<&Numeric>| -> Option<Numeric> {
+                    match (n?, f32_base) {
+                        (Numeric::Float(v), true) => Some(Numeric::Float(*v)),
+                        (Numeric::Double(v), false) => Some(Numeric::Double(*v)),
+                        _ => None,
+                    }
+                };
+                let native_min_inc = native(min_inc.as_ref());
+                let native_min_exc = native(min_exc.as_ref());
+                // Smallest representable value satisfying both lower bounds
+                // (`minExclusive` advances to the next representable value).
+                let mut lo: Numeric = if let (Some(a), Some(b)) = (native_min_inc, native_min_exc) {
+                    let b_next = Self::ieee_next_up(b, f32_base);
+                    if Self::ieee_cmp(&a, &b_next, f32_base) == Ordering::Greater {
+                        a
+                    } else {
+                        b_next
+                    }
+                } else if let Some(a) = native_min_inc {
+                    a
+                } else if let Some(b) = native_min_exc {
+                    Self::ieee_next_up(b, f32_base)
+                } else {
+                    // Non-native lower bounds: dense fallback (no emptiness
+                    // claim — an unrepresentable bound proves nothing).
+                    let lo = min_inc.as_ref().or(min_exc.as_ref()).expect("present");
+                    for extra in 0..4 {
+                        let candidate = Literal::with_datatype(
+                            lo.advanced(extra).to_lexical(),
+                            datatype.clone(),
+                        );
+                        if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                            return RangeValue::Value(candidate);
+                        }
+                    }
+                    return RangeValue::Witness;
+                };
+                let within_upper = |v: &Numeric| -> bool {
+                    if let Some(h) = native(max_inc.as_ref())
+                        && Self::ieee_cmp(v, &h, f32_base) == Ordering::Greater
+                    {
+                        return false;
+                    }
+                    if let Some(h) = native(max_exc.as_ref())
+                        && Self::ieee_cmp(v, &h, f32_base) != Ordering::Less
+                    {
+                        return false;
+                    }
+                    true
+                };
+                if !within_upper(&lo) {
+                    // `lo` is the *smallest* admissible value and it already
+                    // lies above the upper bound → no value fits: the range
+                    // is empty (unless an unrelated facet also constrains it,
+                    // in which case only a syntactic witness is safe).
+                    return if pattern.is_none()
+                        && length.is_none()
+                        && min_len.is_none()
+                        && max_len.is_none()
+                    {
+                        RangeValue::Empty
+                    } else {
+                        RangeValue::Witness
+                    };
+                }
+                // Distinct seeds step through the (finite) value space; once
+                // the upper bound is passed this seed cannot mint again.
+                for _ in 0..seed.min(4096) {
+                    lo = Self::ieee_next_up(lo, f32_base);
+                }
+                if !within_upper(&lo) {
+                    return RangeValue::Witness;
+                }
+                for extra in 0..4 {
+                    let mut candidate = lo;
+                    for _ in 0..extra {
+                        candidate = Self::ieee_next_up(candidate, f32_base);
+                    }
+                    if !within_upper(&candidate) {
+                        break;
+                    }
+                    let lit = Literal::with_datatype(candidate.to_lexical(), datatype.clone());
+                    if self.minted_witness_satisfies(&lit, restrictions, datatype) {
+                        return RangeValue::Value(lit);
+                    }
+                }
+                return RangeValue::Witness;
             } else if lower_is_present {
                 // Dense bases (decimal, rational, float, double): there is no
                 // "next" value, so candidates are minted from the lower bound
@@ -1425,6 +1534,73 @@ impl DatatypeValidator {
             && restrictions
                 .iter()
                 .all(|r| Self::evaluate_facet_restriction(candidate, r).unwrap_or(false))
+    }
+
+    /// The next representable IEEE-754 value above `v` in the base's
+    /// precision, saturating at infinity (`xsd:float` steps in `f32`
+    /// precision, `xsd:double` in `f64`).
+    fn ieee_next_up(v: Numeric, f32_base: bool) -> Numeric {
+        if f32_base {
+            let f = match v {
+                Numeric::Float(x) => x,
+                Numeric::Double(x) => x as f32,
+                other => return other,
+            };
+            Numeric::Float(f.next_up())
+        } else {
+            let f = match v {
+                Numeric::Double(x) => x,
+                Numeric::Float(x) => f64::from(x),
+                other => return other,
+            };
+            Numeric::Double(f.next_up())
+        }
+    }
+
+    /// Compare two IEEE-family numerics in the base's precision with a total
+    /// order (`NaN` last, `-0.0` before `+0.0`).
+    fn ieee_cmp(a: &Numeric, b: &Numeric, f32_base: bool) -> Ordering {
+        if f32_base {
+            let x = match a {
+                Numeric::Float(v) => *v,
+                Numeric::Double(v) => *v as f32,
+                _ => return Ordering::Equal,
+            };
+            let y = match b {
+                Numeric::Float(v) => *v,
+                Numeric::Double(v) => *v as f32,
+                _ => return Ordering::Equal,
+            };
+            x.total_cmp(&y)
+        } else {
+            let x = match a {
+                Numeric::Double(v) => *v,
+                Numeric::Float(v) => f64::from(*v),
+                _ => return Ordering::Equal,
+            };
+            let y = match b {
+                Numeric::Double(v) => *v,
+                Numeric::Float(v) => f64::from(*v),
+                _ => return Ordering::Equal,
+            };
+            x.total_cmp(&y)
+        }
+    }
+
+    /// Value equality inside one numeric family.
+    ///
+    /// IEEE values compare by **bit pattern**: `+0.0` and `-0.0` are distinct
+    /// values (W3C OWL 2 `Plus-and-Minus-Zero-are-Distinct`; HermiT agrees)
+    /// and `NaN` equals nothing. Exact values compare mathematically.
+    fn numeric_values_equal(x: &Numeric, y: &Numeric) -> bool {
+        if x.family() != y.family() {
+            return false;
+        }
+        match (x, y) {
+            (Numeric::Float(a), Numeric::Float(b)) => !a.is_nan() && a.to_bits() == b.to_bits(),
+            (Numeric::Double(a), Numeric::Double(b)) => !a.is_nan() && a.to_bits() == b.to_bits(),
+            _ => x.cmp(y) == Some(Ordering::Equal),
+        }
     }
 
     /// Evaluate a single facet restriction against a literal.
@@ -1645,7 +1821,7 @@ impl DatatypeValidator {
                                 Numeric::parse_for(&a.value, Some(&dt)),
                                 Numeric::parse_for(&b.value, Some(&dt)),
                             ) {
-                                (Some(x), Some(y)) => x.cmp(&y) == Some(Ordering::Equal),
+                                (Some(x), Some(y)) => Self::numeric_values_equal(&x, &y),
                                 // Overflow or an ill-formed numeric spelling:
                                 // compare lexically rather than diverge.
                                 _ => a.value == b.value,
@@ -1701,7 +1877,7 @@ impl DatatypeValidator {
                     // Compatible numeric datatypes across *different*
                     // primitives hold disjoint value spaces (`owl:real` with
                     // an exact lexical form never equals `xsd:double`).
-                    return x.family() == y.family() && x.cmp(&y) == Some(Ordering::Equal);
+                    return Self::numeric_values_equal(&x, &y);
                 }
                 // Temporal datatypes sharing one value space (dateTimeStamp ⊑
                 // dateTime; the duration subtypes ⊑ duration).

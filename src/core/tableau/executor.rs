@@ -475,6 +475,12 @@ impl TableauExecutor {
         // `Err("Tableau returned unknown result")` instead of a false answer.
         let mut timed_out = false;
 
+        // Seed the search-state memo with the initial state so a backtrack that
+        // unwinds to it is recognised as a cycle (see `search_state_hash`).
+        tableau
+            .visited_states
+            .insert(Self::search_state_hash(tableau));
+
         // Main expansion loop
         loop {
             if tableau.state != TableauState::Unknown {
@@ -849,6 +855,9 @@ impl TableauExecutor {
                         // reused nominal node is added by `get_or_create_nominal_node`.
                         let filler_label = ConceptLabel::Complex(filler.clone());
                         tableau.add_concept_to_node(new_node_id, filler_label)?;
+                        // `⊤ ⊑ φ` GCIs apply to existential witnesses too
+                        // (see `Tableau::thing_label`).
+                        tableau.add_concept_to_node(new_node_id, super::Tableau::thing_label())?;
 
                         // Propagate any ∀R.X concepts already on the source node to
                         // the new successor.  This handles the case where the ALL rule
@@ -1143,6 +1152,9 @@ impl TableauExecutor {
             let new_node_id = tableau.add_node(NodeType::Generated)?;
             tableau.add_edge(node_id, new_node_id, role_label.clone())?;
             tableau.add_concept_to_node(new_node_id, filler_label.clone())?;
+            // `⊤ ⊑ φ` GCIs apply to existential witnesses too
+            // (see `Tableau::thing_label`).
+            tableau.add_concept_to_node(new_node_id, super::Tableau::thing_label())?;
             created.push(new_node_id);
         }
 
@@ -1605,6 +1617,22 @@ impl TableauExecutor {
         // its labels are cleared below as before.
         Self::record_merged_node_clash(tableau, target, source);
 
+        // A merge changes the target's label *set* — and after a backtrack
+        // alternative merge the target's own pre-existing labels may be
+        // meeting newly-arrived ones whose constraints already ran (or whose
+        // queue entries were consumed while the node was merged away): the
+        // E34 scan only looks for clashes that are *already* expressible from
+        // the labels, it does not re-run the rules that mint the witnesses a
+        // `≥n`/`∃` label still owes. W3C `WebOnt-description-logic-612`:
+        // the alternative functional merge put `p` (≤0 P.1) onto the node that
+        // already carried `p.comp` (≥1 P.1); `≥1` never re-ran, no data
+        // successor was minted, and a genuinely inconsistent ontology came
+        // back "consistent". Re-queue every data-constraint rule on the
+        // target — they are all idempotent (reuse/exhaustion checks) or
+        // clash-producing, so re-running them can only restore derivations,
+        // never invent one.
+        Self::re_queue_data_constraints_at(tableau, target);
+
         // Redirect all edges pointing to source to point to target instead
         for (idx, edge) in tableau.edges.iter_mut().enumerate() {
             if edge.to == source || edge.from == source {
@@ -1821,6 +1849,50 @@ impl TableauExecutor {
     }
 
     /// Create a snapshot of the tableau state for a backtrack point.
+    /// Semantic search-state fingerprint for [`Tableau::visited_states`]:
+    /// node types + label sets, edges, inequality atoms and the identity map.
+    /// Queue order is deliberately excluded (it only affects enumeration order
+    /// of the same reachable states). Iteration order of the hash sets varies
+    /// per process — a mismatch only costs a missed prune (never a wrong one);
+    /// u64 collisions are negligible.
+    fn search_state_hash(tableau: &super::Tableau) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // XOR-folded per container: two states that differ only in *insertion
+        // order* of the same label/inequality/identity set must hash equal —
+        // `HashSet`/`HashMap` iteration order depends on insertion history, and
+        // the same semantic state is built along different decision orders
+        // (exactly the revisit pattern this memo exists to catch). Node index
+        // and container discriminants are mixed in to stop cross-node
+        // cancellation.
+        fn fold<T: Hash>(items: impl Iterator<Item = T>) -> u64 {
+            let mut acc = 0u64;
+            for item in items {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                item.hash(&mut h);
+                acc ^= h.finish();
+            }
+            acc
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (i, node) in tableau.nodes.iter().enumerate() {
+            let labels = fold(node.concepts.iter());
+            let mut node_h = std::collections::hash_map::DefaultHasher::new();
+            std::mem::discriminant(&node.node_type).hash(&mut node_h);
+            node_h.write_u64(labels);
+            h.write_u64((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ node_h.finish());
+        }
+        for edge in &tableau.edges {
+            edge.from.hash(&mut h);
+            edge.to.hash(&mut h);
+            edge.role.hash(&mut h);
+        }
+        h.write_u64(fold(tableau.inequalities.iter()));
+        h.write_u64(fold(
+            tableau.individual_map.iter().map(|(k, v)| (k.clone(), *v)),
+        ));
+        h.finish()
+    }
+
     fn snapshot_state(tableau: &super::Tableau) -> super::SavedState {
         super::SavedState {
             node_count: tableau.nodes.len(),
@@ -2011,6 +2083,20 @@ impl TableauExecutor {
             };
 
             if applied {
+                // Search-state memo: the nominal-merge DFS can reach the same
+                // semantic tableau state through different decision orders (W3C
+                // `WebOnt-description-logic-501/502` revisit identical states
+                // thousands of times). A re-entry is safe to prune: a state that
+                // is not on the current path has already had its subtree
+                // exhausted, and one that *is* on the path is a cycle — either
+                // way re-exploring it cannot change the verdict. `continue`
+                // restores the next choice point's snapshot, undoing this
+                // alternative.
+                let hash = Self::search_state_hash(tableau);
+                if !tableau.visited_states.insert(hash) {
+                    debug!("Backtrack alternative landed in an already-visited state — pruning");
+                    continue;
+                }
                 tableau.statistics.increment_backtracks();
                 return Ok(true);
             }
@@ -2938,42 +3024,84 @@ impl TableauExecutor {
             return Ok(());
         }
 
-        // Mint a concrete literal for the range.
-        match tableau
-            .datatype_validator
-            .generate_literal_for_range(filler, 0)
-        {
-            RangeValue::Empty => {
-                Self::add_datatype_clash(
-                    tableau,
-                    node_id,
-                    format!(
-                        "Data range {filler} is empty: no literal satisfies ∃{data_prop_name}.{filler}"
-                    ),
-                );
-            }
-            RangeValue::Value(lit) => {
-                let data_node_id = tableau.add_node(NodeType::Generated)?;
-                let data_role = RoleLabel::Atomic(data_prop_name);
-                tableau.add_edge(node_id, data_node_id, data_role)?;
-                tableau.add_concept_to_node(data_node_id, ConceptLabel::DataValue(lit))?;
-                // Keep the range-witness marker so the ≤-rule / DataAllValuesFrom counting
-                // still recognises this successor when value-space matching is partial.
-                Self::add_range_witness_marker(tableau, data_node_id, property, filler)?;
-                debug!(
-                    "Applied DATATYPE rule (some) at node {node_id}: minted data value node {data_node_id}"
-                );
-            }
-            RangeValue::Witness => {
-                let data_node_id = tableau.add_node(NodeType::Generated)?;
-                let data_role = RoleLabel::Atomic(data_prop_name);
-                tableau.add_edge(node_id, data_node_id, data_role)?;
-                Self::add_range_witness_marker(tableau, data_node_id, property, filler)?;
-                debug!(
-                    "Applied DATATYPE rule (some) at node {node_id}: created witness data value node {data_node_id}"
-                );
+        // Mint a concrete literal for the range. Handoff A: candidates are
+        // filtered against the node's own `∀` labels, because the ∀-rule may
+        // already have completed (or re-runs after this mint) and an
+        // arbitrary range member would be contradicted on ontologies where
+        // the ∃/∀ intersection is non-empty (W3C `Consistent owl:real range
+        // with DataOneOf` must mint `-0`, not `-INF`), while a range with no
+        // conforming value *is* the ∃/∀ disagreement (W3C
+        // `Inconsistent Byte Filler`). Without ∀ labels the first candidate
+        // passes vacuously — the pre-handoff behaviour.
+        let univs = Self::data_all_ranges_for_role(tableau, node_id, &data_prop_name);
+        let mut seed = 0usize;
+        let mut skipped = 0usize;
+        let mut mint: Option<crate::ontology::Literal> = None;
+        let mut exhausted = false;
+        let mut non_enumerable = false;
+        loop {
+            match tableau
+                .datatype_validator
+                .generate_literal_for_range(filler, seed)
+            {
+                RangeValue::Value(lit) => {
+                    if Self::data_value_ok_under_universals(tableau, &lit, &univs) {
+                        mint = Some(lit);
+                        break;
+                    }
+                    skipped += 1;
+                    seed += 1;
+                    // Non-enumerable ranges could loop forever; after a
+                    // bounded number of refusals the constraints disagree.
+                    if skipped > 32 {
+                        break;
+                    }
+                }
+                RangeValue::Empty => {
+                    exhausted = true;
+                    break;
+                }
+                RangeValue::Witness => {
+                    non_enumerable = true;
+                    break;
+                }
             }
         }
+        if let Some(lit) = mint {
+            let data_node_id = tableau.add_node(NodeType::Generated)?;
+            let data_role = RoleLabel::Atomic(data_prop_name.clone());
+            tableau.add_edge(node_id, data_node_id, data_role)?;
+            tableau.add_concept_to_node(data_node_id, ConceptLabel::DataValue(lit))?;
+            // Keep the range-witness marker so the ≤-rule / DataAllValuesFrom counting
+            // still recognises this successor when value-space matching is partial.
+            Self::add_range_witness_marker(tableau, data_node_id, property, filler)?;
+            debug!(
+                "Applied DATATYPE rule (some) at node {node_id}: minted data value node {data_node_id}"
+            );
+        } else if non_enumerable {
+            let data_node_id = tableau.add_node(NodeType::Generated)?;
+            let data_role = RoleLabel::Atomic(data_prop_name.clone());
+            tableau.add_edge(node_id, data_node_id, data_role)?;
+            Self::add_range_witness_marker(tableau, data_node_id, property, filler)?;
+            debug!(
+                "Applied DATATYPE rule (some) at node {node_id}: created witness data value node {data_node_id}"
+            );
+        } else {
+            let explanation = if skipped > 0 || exhausted && !univs.is_empty() {
+                format!(
+                    "no value of ∃{data_prop_name}.{filler} satisfies the ∀ constraints on {data_prop_name}"
+                )
+            } else {
+                format!(
+                    "Data range {filler} is empty: no literal satisfies ∃{data_prop_name}.{filler}"
+                )
+            };
+            let _ = exhausted;
+            Self::add_datatype_clash(tableau, node_id, explanation);
+        }
+        // A fresh data successor may violate a ∀ constraint that already
+        // completed (Handoff A) — re-queue it now that a successor exists.
+        Self::re_queue_data_all_rules_for_role(tableau, node_id, &data_prop_name)?;
         Ok(())
     }
 
@@ -3081,13 +3209,16 @@ impl TableauExecutor {
         }
 
         let data_node_id = tableau.add_node(NodeType::Generated)?;
-        let data_role = RoleLabel::Atomic(data_prop_name);
+        let data_role = RoleLabel::Atomic(data_prop_name.clone());
         tableau.add_edge(node_id, data_node_id, data_role)?;
         tableau.add_concept_to_node(data_node_id, ConceptLabel::DataValue(value.clone()))?;
 
         debug!(
             "Applied DATATYPE rule (has value) at node {node_id}: created data value node {data_node_id}"
         );
+        // The forced value may violate a ∀ constraint that already completed
+        // (Handoff A) — re-queue it now that a successor exists.
+        Self::re_queue_data_all_rules_for_role(tableau, node_id, &data_prop_name)?;
         Ok(())
     }
 
@@ -3126,12 +3257,43 @@ impl TableauExecutor {
             // E28: same periodic memory-budget check as the object ≥-rule.
             let mut memory_guard = Self::cardinality_loop_guard(tableau, cardinality);
 
+            // Handoff A + B: candidates are filtered against the node's own
+            // `∀` labels (A), and when the ≥n filler is the top datatype —
+            // whose value space cannot be enumerated — the mint source is the
+            // *first* `∀` range instead (B): its members are exactly what the
+            // ∀-rule accepts, and a finite range that cannot yield `needed`
+            // distinct values is the ≥n-vs-∀ contradiction (W3C
+            // `New-Feature-Rational-002`: `{0.5^^decimal, 1/2^^rational}` is
+            // ONE distinct value because the literals are value-equal, so ≥2
+            // must clash instead of minting value-less placeholders that no
+            // ∀-check can see). `univs` is Display-sorted (see
+            // `data_all_ranges_for_role`), so the source is deterministic.
+            let univs = Self::data_all_ranges_for_role(tableau, node_id, &role_name);
+            let guided = if Self::is_top_data_range(filler) {
+                univs.first().cloned()
+            } else {
+                None
+            };
+            let mut skipped = 0usize;
+
             let mut seed = 0usize;
             for iteration in 0..needed {
                 Self::check_cardinality_loop_budget(&mut memory_guard, iteration)?;
-                let value = tableau
+                let mut value = tableau
                     .datatype_validator
-                    .generate_distinct_literal_for_range(filler, seed, &minted);
+                    .generate_distinct_literal_for_range(
+                        guided.as_ref().unwrap_or(filler),
+                        seed,
+                        &minted,
+                    );
+                if guided.is_some() && matches!(value, RangeValue::Witness) {
+                    // The ∀-range itself is not enumerable: fall back to the
+                    // own-filler path (a top range yields a placeholder, as
+                    // before the handoff).
+                    value = tableau
+                        .datatype_validator
+                        .generate_distinct_literal_for_range(filler, seed, &minted);
+                }
                 match value {
                     RangeValue::Empty => {
                         // The range cannot provide another distinct value → ≥n P.D violated.
@@ -3145,6 +3307,23 @@ impl TableauExecutor {
                         return Ok(());
                     }
                     RangeValue::Value(lit) => {
+                        if !Self::data_value_ok_under_universals(tableau, &lit, &univs) {
+                            skipped += 1;
+                            seed += 1;
+                            // Bounded: a non-enumerable source could skip
+                            // forever; after the cap the constraints disagree.
+                            if skipped > 32 {
+                                Self::add_datatype_clash(
+                                    tableau,
+                                    node_id,
+                                    format!(
+                                        "≥{cardinality} {role_name}.{filler} needs {needed} distinct data values but none satisfies the ∀ constraints on {role_name}"
+                                    ),
+                                );
+                                return Ok(());
+                            }
+                            continue;
+                        }
                         let data_node_id = tableau.add_node(NodeType::Generated)?;
                         tableau.add_edge(node_id, data_node_id, role_label.clone())?;
                         tableau.add_concept_to_node(
@@ -3177,12 +3356,167 @@ impl TableauExecutor {
 
             // Fresh data successors may violate an existing ≤n P.D constraint.
             Self::re_queue_data_max_rules_for_role(tableau, node_id, &role_name)?;
+            // …and an existing ∀P.D that completed while the node had zero
+            // data successors (Handoff A).
+            Self::re_queue_data_all_rules_for_role(tableau, node_id, &role_name)?;
 
             debug!(
                 "Applied DATATYPE rule (min cardinality) at node {node_id}: created {needed} data value nodes for ≥{cardinality} {role_name}.{filler}"
             );
         }
         Ok(())
+    }
+
+    /// Re-queue the Datatype `∀` rules for every `DataAllValuesFrom` on
+    /// `role_name` at `node_id`. Called after a data successor is minted:
+    /// the ∀-rule may have completed while the predecessor had *zero* data
+    /// successors (`checked 0 data nodes`) and would otherwise never look at
+    /// the fresh value — the Handoff-A class of false-consistents (W3C
+    /// `Inconsistent Byte Filler`, `Contradicting datatype Restrictions`,
+    /// `inconsistent_datatypes`, …).
+    fn re_queue_data_all_rules_for_role(
+        tableau: &mut super::Tableau,
+        node_id: NodeId,
+        role_name: &str,
+    ) -> Result<()> {
+        use crate::core::completion::{CompletionRule, RuleApplication, RuleContext, RulePriority};
+        let concepts: Vec<ClassExpression> = tableau
+            .nodes
+            .get(node_id)
+            .map(|n| {
+                n.concepts
+                    .iter()
+                    .filter_map(|c| match c {
+                        ConceptLabel::Complex(expr) => match expr.as_ref() {
+                            ClassExpression::DataAllValuesFrom { property, .. }
+                                if Self::data_prop_matches_role(property, role_name) =>
+                            {
+                                Some((**expr).clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for concept in concepts {
+            let app = RuleApplication {
+                rule: CompletionRule::Datatype,
+                node: node_id.to_string(),
+                context: RuleContext::Concept {
+                    concept,
+                    dependencies: Arc::new(DependencySet::new()),
+                },
+                priority: RulePriority::Normal,
+                dependencies: Arc::new(DependencySet::new()),
+            };
+            Arc::make_mut(&mut tableau.pending_queue).push_back(app);
+        }
+        Ok(())
+    }
+
+    /// Re-queue every data-constraint rule carried by `node_id`'s labels
+    /// (`∃`/`∀`/`≥n`/`≤n`/`=n`/has-value). Used after a merge, when the
+    /// target's label set changed as a *whole* and a rule whose labels were
+    /// already present may have to run again against the new companions
+    /// (see the call site in [`Self::merge_nodes_inner`]).
+    fn re_queue_data_constraints_at(tableau: &mut super::Tableau, node_id: NodeId) {
+        use crate::core::completion::{CompletionRule, RuleApplication, RuleContext, RulePriority};
+        let concepts: Vec<ClassExpression> = tableau
+            .nodes
+            .get(node_id)
+            .map(|n| {
+                n.concepts
+                    .iter()
+                    .filter_map(|c| match c {
+                        ConceptLabel::Complex(expr)
+                            if matches!(
+                                expr.as_ref(),
+                                ClassExpression::DataSomeValuesFrom { .. }
+                                    | ClassExpression::DataAllValuesFrom { .. }
+                                    | ClassExpression::DataHasValue { .. }
+                                    | ClassExpression::DataMinCardinality { .. }
+                                    | ClassExpression::DataMaxCardinality { .. }
+                                    | ClassExpression::DataExactCardinality { .. }
+                            ) =>
+                        {
+                            Some((**expr).clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for concept in concepts {
+            let app = RuleApplication {
+                rule: CompletionRule::Datatype,
+                node: node_id.to_string(),
+                context: RuleContext::Concept {
+                    concept,
+                    dependencies: Arc::new(DependencySet::new()),
+                },
+                priority: RulePriority::Normal,
+                dependencies: Arc::new(DependencySet::new()),
+            };
+            Arc::make_mut(&mut tableau.pending_queue).push_back(app);
+        }
+    }
+
+    /// Every `∀role.D` filler currently labelled on `node_id`, sorted by
+    /// `Display` so multi-∀ nodes pick the same source deterministically
+    /// across runs (`node.concepts` is a hash set).
+    fn data_all_ranges_for_role(
+        tableau: &super::Tableau,
+        node_id: NodeId,
+        role_name: &str,
+    ) -> Vec<crate::ontology::DataRange> {
+        let mut ranges: Vec<crate::ontology::DataRange> = tableau
+            .nodes
+            .get(node_id)
+            .map(|n| {
+                n.concepts
+                    .iter()
+                    .filter_map(|c| {
+                        if let ConceptLabel::Complex(expr) = c
+                            && let ClassExpression::DataAllValuesFrom {
+                                property, filler, ..
+                            } = expr.as_ref()
+                            && Self::data_prop_matches_role(property, role_name)
+                        {
+                            Some(filler.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ranges.sort_by_key(|r| r.to_string());
+        ranges
+    }
+
+    /// Handoff A — may a fresh data successor carry `lit`? `true` iff `lit`
+    /// satisfies **every** `∀role.D` label on the node (an *indeterminate*
+    /// membership counts as satisfied: `apply_data_all_values_from` records a
+    /// range marker instead of clashing in that case, and the mint must never
+    /// be stricter than the ∀-rule itself). With no ∀ labels there is no
+    /// constraint to respect and every value passes, so behaviour without
+    /// ∀-labels is byte-for-byte the old one.
+    fn data_value_ok_under_universals(
+        tableau: &super::Tableau,
+        lit: &crate::ontology::Literal,
+        univs: &[crate::ontology::DataRange],
+    ) -> bool {
+        univs.iter().all(|range| {
+            matches!(
+                tableau
+                    .datatype_validator
+                    .literal_satisfies_data_range(lit, range),
+                Ok(true) | Err(_)
+            )
+        })
     }
 
     /// Data-property ≤-rule: `≤n P.D` merges excess data successors that lie in D.
@@ -3692,7 +4026,36 @@ impl TableauExecutor {
         // truncates nodes/edges.
         checker.update_blocking(&mut tableau.nodes)?;
 
+        // Blocker-candidacy filter: *root artifacts* are not legitimate witness
+        // mirrors. A node reachable from the TBox-encoding root was created by
+        // the root's clash-exempt label encoding (not by a real individual), so
+        // its successor set counts the root itself and its expansion does not
+        // mirror any genuine witness — letting it block a real node skips that
+        // node's `≤n` merges/clashes. W3C `WebOnt-description-logic-608`: the
+        // root's `∃invR.A.14` artifact blocked the nominal's identical-label
+        // `A.14` witness, skipping its `≤1 r` successor merge and losing the
+        // clash. Computed with the flags themselves on label-revision changes
+        // only (the Phase D edge-staleness policy applies to this set too).
         let node_count = tableau.nodes.len();
+        let mut root_artifacts = vec![false; node_count];
+        if node_count > 0 {
+            let mut stack: Vec<NodeId> = vec![0];
+            root_artifacts[0] = true;
+            while let Some(n) = stack.pop() {
+                let Some(node) = tableau.nodes.get(n) else {
+                    continue;
+                };
+                for succs in node.role_successors.values() {
+                    for &s in succs {
+                        if s < node_count && !root_artifacts[s] {
+                            root_artifacts[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
+        }
+
         for i in 0..node_count {
             // Never block the root or nominal nodes, and never block a node that carries
             // a nominal label `{a}` — such a node is a genuine individual witness whose
@@ -3713,15 +4076,76 @@ impl TableauExecutor {
             // also covers nominal blockers (the checkers already skip them).
             if let Some(blocker) = tableau.nodes[i].blocking_info.blocker
                 && blocker < node_count
-                && matches!(
+            {
+                if matches!(
                     tableau.nodes[blocker].node_type,
                     NodeType::Root | NodeType::Nominal
-                )
+                ) {
+                    tableau.nodes[i].blocking_info.is_blocked = false;
+                    tableau.nodes[i].blocking_info.blocker = None;
+                    tableau.nodes[i].status.fully_expanded = false;
+                    continue;
+                }
+                // A *root artifact* blocker (reachable from the TBox-encoding
+                // root, created by the root's clash-exempt label encoding) is
+                // not a legitimate mirror for a real node: its successor set
+                // counts the root itself, so its expansion does not cover the
+                // real node's nominal context. W3C
+                // `WebOnt-description-logic-608`: the root's `∃invR.A.14`
+                // artifact blocked the nominal's identical-label `A.14`
+                // witness, skipping its `≤1 r` successor merge and losing the
+                // clash. Instead of dropping blocking entirely (which lets the
+                // same-label witness chains of `…-626` grow without bound),
+                // fall back to the next legitimate subset blocker. This
+                // fallback only ever runs when the strategy *itself*
+                // proposed an artifact → the strategy is an anywhere-style
+                // one (an ancestor of a real node is never an artifact), so
+                // plain subset semantics match the strategy's own.
+                if root_artifacts[blocker] && !root_artifacts[i] {
+                    match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts) {
+                        Some(alternative) => {
+                            tableau.nodes[i].blocking_info.blocker = Some(alternative);
+                        }
+                        None => {
+                            tableau.nodes[i].blocking_info.is_blocked = false;
+                            tableau.nodes[i].blocking_info.blocker = None;
+                            tableau.nodes[i].status.fully_expanded = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Successor correspondence — the second standard condition of
+            // subset blocking, which the label-signature strategies do not
+            // evaluate: `i` may only stay blocked by `b` if every R-successor
+            // `s` of `i` is mirrored by an R-successor `t` of `b` with
+            // `s ≼ t` (`s` itself, or `s` transitively blocked by `t`).
+            // Label-subset alone lets a witness whose successor set differs
+            // block a node and skip its existential witnesses: in W3C
+            // `WebOnt-description-logic-626` the identical-label witness
+            // chain put node 8's `∃f.c.comp` behind a blocker whose own
+            // f-successor did not mirror it, the rule was skipped and the
+            // fixture stayed wrongly "consistent". On failure the next
+            // legitimate subset blocker must satisfy the same condition;
+            // with none left the node simply stays unblocked (soundness
+            // first — the termination guards live in the rule budget and
+            // the memo, not in an unsound skip).
+            if tableau.nodes[i].blocking_info.is_blocked
+                && let Some(blocker) = tableau.nodes[i].blocking_info.blocker
+                && !Self::blocker_is_valid(&tableau.nodes, i, blocker, &root_artifacts)
             {
-                tableau.nodes[i].blocking_info.is_blocked = false;
-                tableau.nodes[i].blocking_info.blocker = None;
-                tableau.nodes[i].status.fully_expanded = false;
-                continue;
+                match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts) {
+                    Some(alternative) => {
+                        tableau.nodes[i].blocking_info.blocker = Some(alternative);
+                    }
+                    None => {
+                        tableau.nodes[i].blocking_info.is_blocked = false;
+                        tableau.nodes[i].blocking_info.blocker = None;
+                        tableau.nodes[i].status.fully_expanded = false;
+                        continue;
+                    }
+                }
             }
 
             // A blocked node needs no further expansion.
@@ -3731,6 +4155,125 @@ impl TableauExecutor {
         }
 
         Ok(())
+    }
+
+    /// Whether `blocker` may legitimately keep `i` blocked — the one place
+    /// every strategy's proposal is re-validated (see the call site in
+    /// [`Self::update_blocking`]). Two conditions:
+    ///
+    /// 1. **Textbook subset direction** (Horrocks–Sattler): `i` is blocked by
+    ///    `b` only if every label of `i` is also on `b` (`i ⊆ b`) — the
+    ///    blocker must carry at least the blocked node's constraints, or its
+    ///    expansion does not cover them. The signature checkers propose the
+    ///    * converse* (`b ⊆ i`), which lets a merged-away husk (cleared to
+    ///    the empty label set) block any node: W3C
+    ///    `WebOnt-description-logic-612` — after a backtrack alternative
+    ///    functional merge the union node was blocked by the empty husk, its
+    ///    re-queued `≥1 P.1` rule was skipped and a genuinely inconsistent
+    ///    ontology came back "consistent". `blocking.rs` owns the checkers;
+    ///    this gate makes their proposals obey the textbook condition without
+    ///    touching them (equal-signature blockers — the common case — satisfy
+    ///    both directions and are unaffected).
+    /// 2. The successor correspondence ([`Self::blocker_mirrors_successors`]).
+    fn blocker_is_valid(
+        nodes: &[super::TableauNode],
+        i: NodeId,
+        blocker: NodeId,
+        root_artifacts: &[bool],
+    ) -> bool {
+        let (Some(node), Some(mirror)) = (nodes.get(i), nodes.get(blocker)) else {
+            return true;
+        };
+        if !node.concepts.is_subset(&mirror.concepts) {
+            return false;
+        }
+        Self::blocker_mirrors_successors(nodes, i, blocker, root_artifacts)
+    }
+
+    /// Whether every role-successor of `i` is mirrored by a role-successor of
+    /// `blocker` under the subset-blocking ordering `≼` (reflexive: the same
+    /// successor node; transitive: walking `blocking_info.blocker` links,
+    /// which strictly decrease in node id, so the walk terminates).
+    ///
+    /// Roles with no successor on the blocker only mirror an empty successor
+    /// set on `i`; a missing role key is therefore a failure exactly when `i`
+    /// still has successors in it.
+    ///
+    /// **Root artifacts are exempt from the obligation** (`root_artifacts[s]`,
+    /// the mask already computed for blocker candidacy): an edge to a node
+    /// reachable from the clash-exempt TBox-encoding root is an encoding
+    /// artifact, not a genuine domain individual, so no mirror can — or needs
+    /// to — correspond to it. Demanding correspondence for those edges left
+    /// every node created off the root's own witness rules permanently
+    /// unblocked and W3C `WebOnt-description-logic-908` grew 700+ witness
+    /// nodes instead of blocking (45 ms → timeout). Genuine ABox successors
+    /// (the `…-626` rejection) are never artifacts and stay covered.
+    fn blocker_mirrors_successors(
+        nodes: &[super::TableauNode],
+        i: NodeId,
+        blocker: NodeId,
+        root_artifacts: &[bool],
+    ) -> bool {
+        let (Some(node), Some(mirror)) = (nodes.get(i), nodes.get(blocker)) else {
+            return true;
+        };
+        for (role, successors) in &node.role_successors {
+            let real: Vec<NodeId> = successors
+                .iter()
+                .copied()
+                .filter(|&s| !root_artifacts.get(s).copied().unwrap_or(false))
+                .collect();
+            if real.is_empty() {
+                continue;
+            }
+            let Some(mirror_successors) = mirror.role_successors.get(role) else {
+                return false;
+            };
+            for s in real {
+                if mirror_successors.contains(&s) {
+                    continue;
+                }
+                let mut cur = nodes.get(s).and_then(|n| n.blocking_info.blocker);
+                while let Some(c) = cur {
+                    if mirror_successors.contains(&c) {
+                        break;
+                    }
+                    cur = nodes.get(c).and_then(|n| n.blocking_info.blocker);
+                }
+                if cur.is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Lowest-id legitimate subset blocker for `i` other than the strategy's
+    /// own (rejected) candidate: same criterion as anywhere-blocking — an
+    /// earlier non-root/non-nominal node whose label set is a superset of
+    /// `i`'s — excluding root artifacts from blocking real nodes and
+    /// requiring the successor correspondence
+    /// ([`Self::blocker_mirrors_successors`]) so the fallback never hands
+    /// back an equally unsound mirror.
+    fn fallback_subset_blocker(
+        nodes: &[super::TableauNode],
+        i: NodeId,
+        root_artifacts: &[bool],
+    ) -> Option<NodeId> {
+        for j in 0..i {
+            if matches!(nodes[j].node_type, NodeType::Root | NodeType::Nominal) {
+                continue;
+            }
+            if root_artifacts[j] && !root_artifacts[i] {
+                continue;
+            }
+            if nodes[i].concepts.is_subset(&nodes[j].concepts)
+                && Self::blocker_mirrors_successors(nodes, i, j, root_artifacts)
+            {
+                return Some(j);
+            }
+        }
+        None
     }
 
     /// Phase 2: Check for DL clause violations after tableau expansion
@@ -5218,7 +5761,18 @@ impl TableauExecutor {
             if !dirty.contains(&i) {
                 continue;
             }
-            let check_disjointness = node.node_type == NodeType::Nominal;
+            // Disjointness applies to every non-Root node. A Generated witness
+            // carrying both `C` and `D` (`DisjointClasses(C,D)`) is exactly as
+            // impossible as a nominal doing so — reached by unfolding
+            // `B ≡ C ⊓ D` on an existential successor or by merging two
+            // successors whose fillers are disjoint. The clause-checker path
+            // only sees `Atomic` labels, so this sweep is the sole guard for
+            // `Complex(Class(_))` labels on Generated nodes; excluding them
+            // left such ontologies wrongly "consistent" (W3C
+            // WebOnt-description-logic-626). `are_disjoint` is a pure map
+            // lookup, so labels absent from the map never clash here. Root is
+            // skipped below (TBox encoding artifacts).
+            let check_disjointness = node.node_type != NodeType::Root;
             if node.node_type == NodeType::Root {
                 continue; // Skip root – TBox encoding artifacts would produce false positives
             }
@@ -5342,9 +5896,8 @@ impl TableauExecutor {
                 }
             }
 
-            // Check for disjointness clashes using the DisjointnessMap.
-            // Only applicable to Nominal nodes (named individuals) because Generated nodes
-            // contain role-filler concepts whose labels are not registered in the disjointness map.
+            // Check for disjointness clashes using the DisjointnessMap on all
+            // non-Root nodes (see the `check_disjointness` rationale above).
             if check_disjointness && let Some(checker) = &mut tableau.clause_checker {
                 let node_concepts: Vec<ConceptId> = node
                     .concepts

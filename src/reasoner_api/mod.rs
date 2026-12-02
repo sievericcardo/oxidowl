@@ -3030,20 +3030,23 @@ impl OWLReasoner for TableauOWLReasoner {
         axiom_type: &crate::ontology::axioms::AxiomType,
     ) -> bool {
         use crate::ontology::axioms::AxiomType;
-        // Workstream A7: every logical axiom type is answered semantically by
-        // `ReasoningTaskService::check_entailment_semantic`. The non-logical
-        // types listed below are answered **presence-only**: `is_entailed`
-        // returns true iff an axiom with the same content (ignoring the
-        // parser-minted id) is asserted — `Axiom::content_key` — which is the
-        // only sound answer for declarations, annotation assertions and SWRL
-        // rules (their consequences are already materialised by the SWRL
-        // forward-chainer, so an equal rule being present *is* the entailment
-        // question). `HasKey` / `DatatypeDefinition` are also answered by
-        // presence in `is_entailed` but remain unadvertised here.
+        // Workstream A7 + B5-wave-2: every logical axiom type is answered
+        // semantically by `ReasoningTaskService::check_entailment_semantic`.
+        // The non-logical types listed below are answered without a tableau:
+        // a `Declaration` of OWL 2 built-in vocabulary (and any annotation
+        // axiom — OWL 2 gives annotations no formal semantics, so they are
+        // vacuously entailed, matching HermiT's `--checkEntailment`) is
+        // always entailed; a `Declaration` of a user IRI and an SWRL `Rule`
+        // are answered by `Axiom::content_key` presence (the parser mints
+        // fresh ids, so identity would miss every re-parse). `HasKey` and
+        // `DatatypeDefinition` are answered too but remain unadvertised.
         matches!(
             axiom_type,
             AxiomType::Declaration
                 | AxiomType::AnnotationAssertion
+                | AxiomType::SubAnnotationPropertyOf
+                | AxiomType::AnnotationPropertyDomain
+                | AxiomType::AnnotationPropertyRange
                 | AxiomType::Rule
                 | AxiomType::SubClassOf
                 | AxiomType::EquivalentClasses

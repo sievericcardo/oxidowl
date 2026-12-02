@@ -59,6 +59,7 @@ impl OntologyLoader {
     /// `read_to_string` (B5 format registry).
     pub fn load_file<P: AsRef<Path>>(&self, path: P) -> Result<OntologyRef> {
         let path = path.as_ref();
+        self.confine_local(path)?;
         let bytes = std::fs::read(path)
             .map_err(|e| crate::Error::io(format!("Failed to read {}: {e}", path.display())))?;
         let format =
@@ -76,6 +77,7 @@ impl OntologyLoader {
         format: OntologyFormat,
     ) -> Result<OntologyRef> {
         let path = path.as_ref();
+        self.confine_local(path)?;
         let bytes = std::fs::read(path)
             .map_err(|e| crate::Error::io(format!("Failed to read {}: {e}", path.display())))?;
         let ontology = parse_bytes_with_format(&bytes, format)?;
@@ -108,6 +110,7 @@ impl OntologyLoader {
     /// of exhausting memory.
     pub fn load_gzip<P: AsRef<Path>>(&self, path: P) -> Result<OntologyRef> {
         let path = path.as_ref().to_path_buf();
+        self.confine_local(&path)?;
         let compressed = std::fs::read(&path)
             .map_err(|e| crate::Error::io(format!("Failed to read gzip: {e}")))?;
         let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
@@ -139,6 +142,7 @@ impl OntologyLoader {
     /// Load from an xz-compressed file, auto-detecting the format.
     pub fn load_xz<P: AsRef<Path>>(&self, path: P) -> Result<OntologyRef> {
         let path = path.as_ref().to_path_buf();
+        self.confine_local(&path)?;
         let content = parsers::load_xz_to_string(&path)?;
 
         let format = parsers::detect_format_from_content_public(&path, &content)
@@ -190,6 +194,19 @@ impl OntologyLoader {
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────
+
+    /// Confine a local path to the configured `import.local_root` (F-08).
+    ///
+    /// No-op under the default **local-CLI trust** posture (`local_root` is
+    /// `None`); with a root configured (service posture) the path must
+    /// canonicalize — resolving `..` components and symlinks — under the
+    /// canonicalized root, otherwise the load fails with a clear error
+    /// **before** the file is opened.  See
+    /// [`crate::import::confine_local_path`].
+    fn confine_local(&self, path: &Path) -> Result<()> {
+        crate::import::confine_local_path(path, self.config.local_root())
+            .map_err(crate::Error::import_error)
+    }
 
     /// Register an ontology with the manager and, when import resolution is
     /// enabled, recursively pull in its `owl:imports` closure.
@@ -354,11 +371,16 @@ impl OntologyLoader {
     }
 
     /// Read and parse a local document for an import.
+    ///
+    /// This is the single funnel for every **document-controlled** local
+    /// import read (`file://` IRIs, bare absolute paths, base-directory
+    /// joins), so it is confined to `import.local_root` first (F-08).
     fn read_document(
         &self,
         path: &Path,
         label: &str,
     ) -> Result<Option<(String, OntologyFormat, String)>> {
+        self.confine_local(path)?;
         let content = std::fs::read_to_string(path)
             .map_err(|e| crate::Error::io(format!("Failed to read {}: {e}", path.display())))?;
         let format = parsers::detect_format_from_content_public(path, &content)

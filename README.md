@@ -174,6 +174,23 @@ Other subcommands: `load`, `satisfiability`, `subclasses`, `superclasses`, `equi
 
 The memory cap is enforced in-process by an RSS guard inside the tableau expansion loop, the classification/saturation loops and the EL worklist, so a pathological ontology fails gracefully instead of being OOM-killed.
 
+### Import & local-path posture
+
+`owl:imports` resolution is governed by the `[import]` section (see `ImportConfig`):
+
+```toml
+[import]
+allow_remote_imports = false   # default: http(s) imports are denied until opted into
+local_root = "/srv/ontologies" # optional: confine local imports (service posture)
+```
+
+| Key | Default | Semantics |
+|---|---|---|
+| `allow_remote_imports` | `false` | **Default-deny for remote imports.** Set `true` to opt in; the full guard set still applies on every hop (scheme allowlist, hostname/IP blocklist, DNS pinning against rebinding, manual redirect revalidation, timeout, streaming response-size cap). |
+| `local_root` | *(unset)* | **Local-path confinement.** **Unset = local-CLI trust**: any `file://`, absolute or relative path a document declares in `owl:imports` is read as-is — the historical behaviour, right for an operator-driven CLI. **Set it for service deployments**: every local path is canonicalized (resolving `..` components *and* symlinks) and must live *under* the canonicalized root, otherwise the import is rejected with a clear error **before** the file is opened; a root that cannot be canonicalized refuses local imports (fail-closed). |
+
+The confinement applies to every local read performed by the import stack: `ImportManager` file resolution, the async `ImportResolver`, `OntologyLoader` (both the `owl:imports` closure and its explicit `load_file`/`load_gzip`/`load_xz` calls) and `FileDocumentSource`/`GzipDocumentSource` when a root is attached with `with_local_root`.
+
 ## Library Usage
 
 ```rust

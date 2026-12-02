@@ -312,12 +312,146 @@ impl TableauBuilder {
         sub: &ClassExpression,
         super_: &ClassExpression,
     ) -> Result<super::Tableau> {
-        let probe = ConceptLabel::Complex(Box::new(ClassExpression::ObjectIntersectionOf(vec![
-            sub.clone(),
-            ClassExpression::ObjectComplementOf(Box::new(super_.clone())),
-        ])));
+        let probe = ConceptLabel::Complex(Box::new(Self::normalise_probe(
+            ontology,
+            &ClassExpression::ObjectIntersectionOf(vec![
+                sub.clone(),
+                ClassExpression::ObjectComplementOf(Box::new(super_.clone())),
+            ]),
+        )));
 
         self.build_probe_tableau(ontology, probe)
+    }
+
+    /// Depth cap for [`Self::unfold_equivalences`]. Definitions are only
+    /// followed this far, which bounds even a cyclic
+    /// `EquivalentClasses(A, B)` / `(B, A)` pair.
+    const MAX_UNFOLD_DEPTH: u8 = 8;
+
+    /// Shape a subsumption probe before it becomes the witness label.
+    ///
+    /// Two rewrites, each an equivalence *relative to `O`* and therefore
+    /// verdict-preserving:
+    ///
+    /// 1. **Unfold** every named class that `O` defines through
+    ///    [`Axiom::EquivalentClasses`]. The completion rules only fire a GCI
+    ///    from a label that is *present*, so a probe carrying `¬notA` never
+    ///    triggers `notA ≡ ∀q.N` — the definition has to sit inside the probe
+    ///    for `¬notA` to become `¬∀q.N` (W3C `WebOnt-I5.2-004`, the
+    ///    `¬A ⊑ notA` direction).
+    /// 2. **Negation normal form**: push every negation down to the leaves.
+    ///    That discharges `¬¬A → A` and rewrites `¬∀q.N` as `∃q.¬N` — the two
+    ///    decompositions the label expansion cannot perform on its own (W3C
+    ///    `WebOnt-I5.2-004`, the `notA ⊑ ¬A` direction).
+    ///
+    /// `O ⊨ C ≡ E` makes `C` and `E` interchangeable in any formula read over
+    /// `O`, and NNF is a purely syntactic equivalence, so the probe keeps
+    /// exactly the same models of `O`: its satisfiability — and with it the
+    /// subsumption verdict — is unchanged.
+    fn normalise_probe(ontology: &Ontology, probe: &ClassExpression) -> ClassExpression {
+        Self::unfold_equivalences(ontology, probe, 0).to_nnf()
+    }
+
+    /// Replace each named class that `ontology` defines through an
+    /// `EquivalentClasses` axiom by that definition, recursively.
+    ///
+    /// Only a *name → complex expression* rewrite is taken: substituting one
+    /// name for another makes no progress and would ping-pong until
+    /// [`Self::MAX_UNFOLD_DEPTH`]. Every other constructor is walked so the
+    /// definition is reachable wherever the name sits in the probe; unknown
+    /// shapes are returned unchanged, which is sound (just un-normalised).
+    fn unfold_equivalences(
+        ontology: &Ontology,
+        expr: &ClassExpression,
+        depth: u8,
+    ) -> ClassExpression {
+        if depth >= Self::MAX_UNFOLD_DEPTH {
+            return expr.clone();
+        }
+        let next = depth + 1;
+        let recurse = |e: &ClassExpression| Self::unfold_equivalences(ontology, e, next);
+        match expr {
+            ClassExpression::Class(c) => match Self::defined_equivalent(ontology, &c.iri) {
+                Some(other) => recurse(&other),
+                None => expr.clone(),
+            },
+            ClassExpression::ObjectIntersectionOf(items) => {
+                ClassExpression::ObjectIntersectionOf(items.iter().map(recurse).collect())
+            }
+            ClassExpression::ObjectUnionOf(items) => {
+                ClassExpression::ObjectUnionOf(items.iter().map(recurse).collect())
+            }
+            ClassExpression::ObjectComplementOf(inner) => {
+                ClassExpression::ObjectComplementOf(Box::new(recurse(inner)))
+            }
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                ClassExpression::ObjectSomeValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(recurse(filler)),
+                }
+            }
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                ClassExpression::ObjectAllValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(recurse(filler)),
+                }
+            }
+            ClassExpression::ObjectMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectMinCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(recurse(filler)),
+            },
+            ClassExpression::ObjectMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectMaxCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(recurse(filler)),
+            },
+            ClassExpression::ObjectExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => ClassExpression::ObjectExactCardinality {
+                property: property.clone(),
+                cardinality: *cardinality,
+                filler: Box::new(recurse(filler)),
+            },
+            _ => expr.clone(),
+        }
+    }
+
+    /// The defining expression `ontology` gives `iri` through an
+    /// `EquivalentClasses` axiom, or `None` when the name is undefined or only
+    /// related to other *names* (those carry no new structure to unfold).
+    fn defined_equivalent(ontology: &Ontology, iri: &crate::ontology::IRI) -> Option<ClassExpression> {
+        for axiom in ontology.axioms() {
+            let crate::ontology::Axiom::EquivalentClasses(equivalence) = axiom else {
+                continue;
+            };
+            let is_subject = equivalence.classes.iter().any(|c| {
+                matches!(c, ClassExpression::Class(x) if &x.iri == iri)
+            });
+            if !is_subject {
+                continue;
+            }
+            // Prefer a complex operand: unfolding a name into another name
+            // adds nothing and would only consume the depth budget.
+            if let Some(def) = equivalence
+                .classes
+                .iter()
+                .find(|c| !matches!(c, ClassExpression::Class(_)))
+            {
+                return Some(def.clone());
+            }
+        }
+        None
     }
 
     /// Build a tableau for subsumption checking.

@@ -1179,3 +1179,426 @@ fn datatype_definition_contradiction_detected() -> oxidowl::Result<()> {
     );
     Ok(())
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// ⊤-GCI application — `SubClassOf(owl:Thing, φ)` must reach ABox nodes
+// (W3C WebOnt-description-logic-617/626/630)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// No individual node used to carry `owl:Thing`, so the registered forward
+// rule `owl:Thing → φ` never fired and every `⊤ ⊑ φ` GCI was invisible to
+// the traditional tableau (fixtures built on `⊤ ⊑ ≤1 R.⊤` stayed wrongly
+// "consistent"). `Tableau::thing_label` now stamps nominals and existential
+// witnesses at creation; root stays exempt (TBox encoding) and data-value
+// nodes are literals, not individuals.
+
+/// Consistency on the **traditional** tableau, pinned past the factory's
+/// `OXIDOWL_HYPER` dispatch: `TableauBuilder::build_for_consistency` is
+/// exactly the builder the factory's traditional branch runs, so the verdict
+/// cannot flip with the ambient engine env (F30 ruling: default traditional).
+fn traditional_consistent(onto: &Ontology) -> oxidowl::Result<bool> {
+    let factory = TableauFactory::new(timeout_config())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(onto)?;
+    Ok(tableau.run()? != oxidowl::core::tableau::TableauState::Unsatisfiable)
+}
+
+/// `⊤ ⊑ ≤1 R.⊤` must reach a **nominal**: two R-successors known distinct
+/// (`DifferentIndividuals`) cannot merge, so the bound is violated and the
+/// ontology is inconsistent. Without the `owl:Thing` stamp the GCI's forward
+/// rule never fires here and this stayed "consistent".
+#[test]
+fn top_gci_max_cardinality_reaches_nominal_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.owl_thing(),
+            df.max_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.object_property_assertion(r.clone(), i.clone(), x.clone()),
+        df.object_property_assertion(r, i, y.clone()),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "⊤ ⊑ ≤1 R.⊤ must reach the nominal: two distinct R-successors violate the bound \
+         (W3C WebOnt-description-logic-617/630 shape)"
+    );
+    Ok(())
+}
+
+/// Control: the same GCI with a *single* successor is satisfied — the bound
+/// alone must not make the ontology inconsistent.
+#[test]
+fn top_gci_max_cardinality_single_successor_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.owl_thing(),
+            df.max_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.object_property_assertion(r, i, x),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "⊤ ⊑ ≤1 R.⊤ with a single R-successor is satisfied (control)"
+    );
+    Ok(())
+}
+
+/// Control: two known-distinct successors *without* the GCI carry no bound
+/// to violate — proves the verdict above is driven by the GCI, not by the
+/// successor set alone.
+#[test]
+fn distinct_successors_without_top_gci_stay_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let i = df.named(format!("{EX}i"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.object_property_assertion(r.clone(), i.clone(), x.clone()),
+        df.object_property_assertion(r, i, y.clone()),
+        df.different_individuals(vec![x, y]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "distinct successors without ⊤ ⊑ ≤1 R.⊤ must stay consistent (control)"
+    );
+    Ok(())
+}
+
+/// The GCI must reach **existential witnesses** too: `A ≡ ∃R.B` puts the
+/// witness `w1` on the tableau through the SOME rule, `B ≡ ∃R.C ⊓ ∃R.D`
+/// with `C, D` disjoint gives `w1` two non-mergeable R-successors, and only
+/// if `w1` carries `owl:Thing` does `⊤ ⊑ ≤1 R.⊤` apply *at `w1`* and clash.
+#[test]
+fn top_gci_max_cardinality_reaches_witness_is_inconsistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let d = df.class_ce(format!("{EX}D"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.owl_thing(),
+            df.max_cardinality(1, r.clone(), df.owl_thing()),
+        ),
+        df.equivalent_classes(vec![a.clone(), df.some_values_from(r.clone(), b.clone())]),
+        df.equivalent_classes(vec![
+            b,
+            df.intersection_of(vec![
+                df.some_values_from(r.clone(), c.clone()),
+                df.some_values_from(r, d.clone()),
+            ]),
+        ]),
+        df.disjoint_classes(vec![c, d]),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "⊤ ⊑ ≤1 R.⊤ must reach the SOME-created witness, whose two fillers \
+         cannot merge (disjoint C/D) — the bound is violated at the witness"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Equivalence operands must not be seeded on the Root node (W3C WebOnt-I5.2-003/005)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// Root labels are clash- and clause-exempt TBox encodings; seeding `C1 ≡ C2`
+// operands there queued the operands' rules *at the root*, so SOME created
+// real successors of the root and the inline ALL-propagation copied the root's
+// `∀R.C` fillers onto them — a genuine witness then carried constraints no
+// individual asserted. With an empty ABox that turned a HermiT-consistent
+// ontology inconsistent. Equivalence consequences must flow only through the
+// global forward rules at nodes that actually carry an operand.
+
+/// The I5.2-003 shape: an unsatisfiable *local* class `N` (`≥1p ⊓ ≤0p`),
+/// `A ≡ ∃q.⊤`, `notA ≡ ∀q.N` — **no ABox**, so nothing forces any q-successor
+/// into `N`: the ontology must stay consistent.
+#[test]
+fn equivalence_root_seeding_empty_abox_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let not_a = df.class_ce(format!("{EX}notA"));
+    let n = df.class_ce(format!("{EX}N"));
+    let q = df.obj_prop(format!("{EX}Q"));
+    let p = df.obj_prop(format!("{EX}P"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(n.clone(), df.min_cardinality(1, p.clone(), df.owl_thing())),
+        df.sub_class_of(n.clone(), df.max_cardinality(0, p, df.owl_thing())),
+        df.equivalent_classes(vec![a, df.some_values_from(q.clone(), df.owl_thing())]),
+        df.equivalent_classes(vec![not_a, df.all_values_from(q, n)]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "an empty-ABox ontology must not become inconsistent through root-seeded \
+         equivalence rules (W3C WebOnt-I5.2-003/005 shape)"
+    );
+    Ok(())
+}
+
+/// The same TBox with an individual asserted in **both** operands: the real
+/// node's q-successor must land in `N` through the *global* forward rules and
+/// clash — proving the root-seeding removal did not weaken equivalence
+/// reasoning where it belongs.
+#[test]
+fn equivalence_consequences_still_reach_real_nodes() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let not_a = df.class_ce(format!("{EX}notA"));
+    let n = df.class_ce(format!("{EX}N"));
+    let q = df.obj_prop(format!("{EX}Q"));
+    let p = df.obj_prop(format!("{EX}P"));
+    let i = df.named(format!("{EX}i"));
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(n.clone(), df.min_cardinality(1, p.clone(), df.owl_thing())),
+        df.sub_class_of(n.clone(), df.max_cardinality(0, p, df.owl_thing())),
+        df.equivalent_classes(vec![
+            a.clone(),
+            df.some_values_from(q.clone(), df.owl_thing()),
+        ]),
+        df.equivalent_classes(vec![not_a.clone(), df.all_values_from(q, n)]),
+        df.class_assertion(a, i.clone()),
+        df.class_assertion(not_a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "an individual in A and notA must put its q-successor into the \
+         unsatisfiable class N through the global forward rules"
+    );
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Handoff A/B/C — data-rule gaps (W3C fixtures, B4a repros)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// A: a ∀-rule that completed while the predecessor had *zero* data
+//    successors must be re-queued when a successor is later minted, and the
+//    mint itself must respect the node's ∀ labels (`Consistent owl:real
+//    range with DataOneOf` must mint `-0`, not `-INF`).
+// B: for a top `≥n` filler the mint source is the node's own ∀-range, so
+//    `≥2` against a one-distinct-value range clashes instead of minting
+//    value-less placeholders no ∀-check can see.
+// C: `DataHasValue(P, v)` must build a label-match forward rule.
+
+const BYTE: &str = "http://www.w3.org/2001/XMLSchema#byte";
+
+/// Handoff A — `Inconsistent Byte Filler`: the ∃ mints `6542145`, which is
+/// outside `xsd:byte`; the ∀-rule must be re-checked against the fresh
+/// successor (it completed earlier with zero successors).
+#[test]
+fn data_forall_rechecked_after_some_mint_out_of_range() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let dp = df.data_prop(format!("{EX}dp"));
+    let big = df.typed_literal("6542145", "http://www.w3.org/2001/XMLSchema#integer");
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            df.data_all_values_from(dp.clone(), df.data_range_dt(BYTE)),
+        ),
+        df.class_assertion(a.clone(), i.clone()),
+        df.class_assertion(
+            df.data_some_values_from(dp, df.data_range_one_of(vec![big])),
+            i,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "an ∃-minted value outside the node's completed ∀range must clash \
+         (W3C Inconsistent Byte Filler)"
+    );
+    Ok(())
+}
+
+/// Control: an in-range mint satisfies both constraints.
+#[test]
+fn data_forall_satisfied_by_in_range_mint() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let dp = df.data_prop(format!("{EX}dp"));
+    let small = df.typed_literal("7", BYTE);
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            df.data_all_values_from(dp.clone(), df.data_range_dt(BYTE)),
+        ),
+        df.class_assertion(a.clone(), i.clone()),
+        df.class_assertion(
+            df.data_some_values_from(dp, df.data_range_one_of(vec![small])),
+            i,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "an in-range ∃-mint under a ∀byte constraint must stay consistent (control)"
+    );
+    Ok(())
+}
+
+/// Handoff A (mint filter) — the passing twin of `Minus Infinity`: of the
+/// two ∃-candidates `-INF` violates `∀owl:real` and `-0` satisfies it, so
+/// the mint must pick `-0` and the ontology stays consistent.
+#[test]
+fn data_some_mint_skips_candidates_violating_universals() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let dp = df.data_prop(format!("{EX}dp"));
+    let minus_inf = df.typed_literal("-INF", "http://www.w3.org/2001/XMLSchema#float");
+    let minus_zero = df.typed_literal("-0", "http://www.w3.org/2001/XMLSchema#integer");
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            a.clone(),
+            df.data_all_values_from(
+                dp.clone(),
+                df.data_range_dt("http://www.w3.org/2002/07/owl#real"),
+            ),
+        ),
+        df.sub_class_of(
+            a.clone(),
+            df.data_some_values_from(
+                dp.clone(),
+                df.data_range_one_of(vec![minus_inf, minus_zero]),
+            ),
+        ),
+        df.class_assertion(a, i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "the ∃-mint must skip -INF (violates ∀owl:real) and pick -0 \
+         (W3C Consistent owl:real range with DataOneOf)"
+    );
+    Ok(())
+}
+
+/// Handoff B — `New-Feature-Rational-002`: `≥2 dp.⊤` against
+/// `∀dp.{0.5^^decimal, 1/2^^rational}` — the two literals are value-equal,
+/// so the range holds ONE distinct value and ≥2 must clash (the old code
+/// minted value-less placeholders that the ∀-rule treats as wildcards).
+#[test]
+fn data_at_least_two_clashes_against_one_distinct_universal_value() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let i = df.named(format!("{EX}i"));
+    let dp = df.data_prop(format!("{EX}dp"));
+    let half = df.typed_literal("0.5", "http://www.w3.org/2001/XMLSchema#decimal");
+    let rational_half = df.typed_literal("1/2", "http://www.w3.org/2002/07/owl#rational");
+    let at_least_two = oxidowl::ontology::ClassExpression::DataMinCardinality {
+        property: dp.clone(),
+        cardinality: 2,
+        filler: df.data_range_dt("http://www.w3.org/2000/01/rdf-schema#Literal"),
+    };
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(at_least_two, i.clone()),
+        df.class_assertion(
+            df.data_all_values_from(dp, df.data_range_one_of(vec![half, rational_half])),
+            i,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "≥2 against a one-distinct-value ∀range must clash \
+         (W3C New-Feature-Rational-002)"
+    );
+    Ok(())
+}
+
+/// Control for B: a ∀-range with two genuinely distinct values satisfies ≥2.
+#[test]
+fn data_at_least_two_ok_with_two_distinct_universal_values() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let i = df.named(format!("{EX}i"));
+    let dp = df.data_prop(format!("{EX}dp"));
+    let seven = df.int_literal(7);
+    let eight = df.int_literal(8);
+    let at_least_two = oxidowl::ontology::ClassExpression::DataMinCardinality {
+        property: dp.clone(),
+        cardinality: 2,
+        filler: df.data_range_dt("http://www.w3.org/2000/01/rdf-schema#Literal"),
+    };
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(at_least_two, i.clone()),
+        df.class_assertion(
+            df.data_all_values_from(dp, df.data_range_one_of(vec![seven, eight])),
+            i,
+        ),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "≥2 with two distinct values in the ∀range must stay consistent (control)"
+    );
+    Ok(())
+}
+
+/// Handoff C — `inconsistent-integer-filler`: the `DataHasValue` antecedent
+/// must build a forward rule so `Eighteen(a)` is derived against the
+/// asserted `¬Eighteen(a)`.
+#[test]
+fn data_has_value_antecedent_builds_forward_rule() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let eighteen = df.class_ce(format!("{EX}Eighteen"));
+    let has_age = df.data_prop(format!("{EX}hasAge"));
+    let i = df.named(format!("{EX}i"));
+    let eighteen_literal = df.typed_literal("18", "http://www.w3.org/2001/XMLSchema#integer");
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(
+            df.data_has_value(has_age.clone(), eighteen_literal.clone()),
+            eighteen.clone(),
+        ),
+        df.class_assertion(df.data_has_value(has_age, eighteen_literal), i.clone()),
+        df.class_assertion(df.complement_of(eighteen), i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "DataHasValue(hasAge, 18) must derive Eighteen against ¬Eighteen \
+         (W3C inconsistent-integer-filler)"
+    );
+    Ok(())
+}
+
+/// Control for C: without the `SubClassOf` the two assertions do not clash.
+#[test]
+fn data_has_value_without_subclass_antecedent_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let eighteen = df.class_ce(format!("{EX}Eighteen"));
+    let has_age = df.data_prop(format!("{EX}hasAge"));
+    let i = df.named(format!("{EX}i"));
+    let eighteen_literal = df.typed_literal("18", "http://www.w3.org/2001/XMLSchema#integer");
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(df.data_has_value(has_age, eighteen_literal), i.clone()),
+        df.class_assertion(df.complement_of(eighteen), i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "DataHasValue without the SubClassOf derives nothing (control)"
+    );
+    Ok(())
+}

@@ -30,7 +30,22 @@ pub struct LoaderConfig {
     /// [`ImportConfig`].  The explicit `load_from_url` / `UrlDocumentSource`
     /// APIs count as an opt-in by construction and use this policy for the
     /// guards only.
+    ///
+    /// The same struct carries the **local-path confinement root**
+    /// [`ImportConfig::local_root`] (F-08): `None` (default) = local-CLI
+    /// trust, a path = every local read performed by `OntologyLoader`
+    /// must canonicalize under it.  Single source of truth — read it through
+    /// [`LoaderConfig::local_root`].
     pub import_policy: ImportConfig,
+}
+
+impl LoaderConfig {
+    /// The configured local-import confinement root (single source of truth:
+    /// [`ImportConfig::local_root`], `None` = local-CLI trust posture).
+    #[must_use]
+    pub fn local_root(&self) -> Option<&std::path::Path> {
+        self.import_policy.local_root.as_deref()
+    }
 }
 
 impl Default for LoaderConfig {
