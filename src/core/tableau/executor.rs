@@ -699,10 +699,7 @@ impl TableauExecutor {
                 // disjunctions, which are never re-pushed here (a fresh
                 // choice point per skip grows the choice stack without
                 // bound — W3C `Consistent-but-all-unsat`).
-                let keep = matches!(
-                    rule_app.rule,
-                    crate::core::completion::CompletionRule::Or
-                );
+                let keep = matches!(rule_app.rule, crate::core::completion::CompletionRule::Or);
                 tableau.touch_label_revision();
                 Self::update_blocking(tableau, &mut blocking_checker)?;
                 if !keep && tableau.nodes.get(node_id).is_some_and(|n| !n.is_blocked()) {
@@ -2179,7 +2176,6 @@ impl TableauExecutor {
                 tableau.touch_label_revision();
             }
 
-
             // Reset clash detection *before* applying the alternative: the previous branch's
             // clashes belong to the abandoned state. dirty_nodes is intentionally preserved so
             // clashes introduced by the alternative (e.g. a merge combining C and ¬C) are
@@ -3461,7 +3457,10 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
-        log::debug!("TEMP-MIN node {node_id} cardinality={cardinality} blocked={}", tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked()));
+        log::debug!(
+            "TEMP-MIN node {node_id} cardinality={cardinality} blocked={}",
+            tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked())
+        );
         use crate::core::reasoner::datatype_validation::RangeValue;
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
@@ -3758,7 +3757,10 @@ impl TableauExecutor {
         {
             let key = property.to_string();
             let collected = Self::collect_data_successors(tableau, node_id, &key, filler);
-            log::debug!("TEMP-MAX node {node_id} collected={collected:?} blocked={}", tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked()));
+            log::debug!(
+                "TEMP-MAX node {node_id} collected={collected:?} blocked={}",
+                tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked())
+            );
         }
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();

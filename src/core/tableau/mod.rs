@@ -888,11 +888,17 @@ impl Tableau {
             }
         }
         if !out.is_empty() && std::env::var_os("OXIDOWL_AB_TRACECOMP").is_some() {
-            log::debug!("TEMP-COMP node {node_id} n={} arms={:?}", out.len(),
-                out.iter().map(|l| match l {
-                    ConceptLabel::Complex(e) => format!("{e:?}").chars().take(48).collect::<String>(),
-                    other => format!("{other:?}").chars().take(48).collect(),
-                }).collect::<Vec<_>>());
+            log::debug!(
+                "TEMP-COMP node {node_id} n={} arms={:?}",
+                out.len(),
+                out.iter()
+                    .map(|l| match l {
+                        ConceptLabel::Complex(e) =>
+                            format!("{e:?}").chars().take(48).collect::<String>(),
+                        other => format!("{other:?}").chars().take(48).collect(),
+                    })
+                    .collect::<Vec<_>>()
+            );
         }
         out
     }
@@ -2339,8 +2345,6 @@ impl Tableau {
                     }
                 }
             }
-
-
 
             // Data property assertions (workstream A4).
             Axiom::DataPropertyAssertion(assertion) => {

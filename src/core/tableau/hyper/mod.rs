@@ -9,10 +9,12 @@
 //!
 //! Non-Horn input (disjunctive clauses), unsupported head shapes and budget
 //! overruns yield [`HyperResult::Unknown`], which the factory falls back from
-//! to the traditional engine (soundness first). The engine is the **factory
-//! default** since 2026-11-30 (`OXIDOWL_HYPER=0` opts out to the traditional
-//! engine; [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]
-//! selects it explicitly).
+//! to the traditional engine (soundness first). The engine is **opt-in**:
+//! `OXIDOWL_HYPER=1` (or `true`) selects it, and the product default is the
+//! traditional engine (owner ruling 2026-12-01 — on the W3C OWL 2 DL corpus
+//! the traditional engine is the more correct of the two). The explicit
+//! [`crate::core::reasoner::TableauFactory::create_for_consistency_hyper`]
+//! constructor bypasses the env predicate and always builds hyper.
 //!
 //! M2a ships disjunctive branching with undo (E24 Phase C uses trail marks;
 //! a `debug_assertions`-only `BranchSnapshot` dual-run verifies every

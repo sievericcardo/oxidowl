@@ -6,6 +6,10 @@
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
 # default GITHUB_TOKEN is used.
+#
+# Supply chain (F14): third-party actions are pinned to full commit SHAs
+# with a trailing human-readable version comment. dtolnay/rust-toolchain
+# keeps a version ref on purpose — the ref IS the toolchain selector.
 
 name: CI
 
@@ -32,8 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
         with:
           components: rustfmt
       - name: cargo fmt --check
@@ -45,15 +49,15 @@ jobs:
     # Cold cache must compile RocksDB (via Oxigraph), so allow more than 30m.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: clippy (lib + bins, warnings are errors)
         run: cargo clippy --lib --bins -- -D warnings
       # Debug-only clippy hid an unused-in-release tripwire (`seed_count`/`pops`), so release clippy was red while CI stayed green.
@@ -71,7 +75,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -81,8 +85,8 @@ jobs:
         if: runner.os == 'macOS'
         # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
         run: brew install cmake
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Run workspace tests
         env:
           RUST_BACKTRACE: "1"
@@ -104,10 +108,10 @@ jobs:
     # slow or flaky on hosted runners. Keep the job visible but non-blocking.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       # VS Build Tools (MSVC) and CMake are preinstalled on windows-latest.
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: cargo check (workspace)
         run: cargo check --workspace
 
@@ -116,13 +120,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Run conformance / parity / imports / SWRL suites
         run: >
           cargo test
@@ -139,13 +143,13 @@ jobs:
     # Six check invocations + docs on a cold cache; allow extra headroom.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       # NOTE: `--no-default-features` is known-broken and intentionally absent.
       - name: check (default features)
         run: cargo check --workspace
@@ -166,13 +170,13 @@ jobs:
     # Cold cache must compile RocksDB, so allow more than 30m.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@1.88  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: cargo check (workspace) on MSRV
         run: cargo check --workspace
       # server+sparql also compile on the 1.88 MSRV (verified 2026-11-15).
@@ -190,8 +194,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
       # Exact version pin (no mutable action tag, no `latest`): deny.toml
       # validates against the 0.20.x config schema — bump deliberately and
       # re-run `cargo deny check` locally before changing this line.

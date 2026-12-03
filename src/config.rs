@@ -244,23 +244,36 @@ impl ReasoningConfig {
     }
 }
 
-/// Tableau algorithm types
+/// Tableau algorithm options stored in `ReasoningConfig::tableau_algorithm`.
+///
+/// **Inert for engine selection** (owner ruling 2026-12-01): this field never
+/// chooses an engine. The traditional-vs-hypertableau decision is made
+/// exclusively by the `OXIDOWL_HYPER` predicate (`1`/`true` opts into hyper,
+/// unset/`0`/`false` keeps the default) implemented in
+/// `src/core/reasoner/tableau.rs` (`TableauFactory::hyper_enabled`), so
+/// setting [`Self::Hypertableau`] here does **not** run the hypertableau
+/// engine.
 ///
 /// All three options are currently served by the **traditional tableau
 /// engine**: [`crate::core::reasoner::TableauFactory`] builds a
 /// `TraditionalTableauRunner` for consistency, subsumption and
-/// satisfiability checks regardless of this setting. The hypertableau
-/// adapter is experimental (it seeds only concept names, so it cannot
-/// detect ABox inconsistency) and is retained for future work; selecting it
-/// logs a one-time warning and delegates to the traditional engine so the
-/// answers stay sound.
+/// satisfiability checks regardless of this setting. [`Self::Traditional`] is
+/// the default algorithm (the value `ReasoningConfig::default()` sets);
+/// [`Self::Hypertableau`] only affects the one-time delegation warning and
+/// otherwise changes nothing — the experimental hypertableau adapter (which
+/// seeds only concept names, so it cannot detect ABox inconsistency) is
+/// retained for future work and delegates to the traditional engine so the
+/// answers stay sound; [`Self::ProfileOptimised`] is likewise served by the
+/// traditional engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableauAlgorithm {
-    /// Traditional tableau algorithm
+    /// Traditional tableau algorithm — the default value of this field (the
+    /// field is inert for engine selection; see the enum docs).
     Traditional,
-    /// Experimental hypertableau option — currently **delegates to the
-    /// traditional engine** (the adapter is retained but not used for
-    /// reasoning; see the enum docs).
+    /// Experimental hypertableau option — **does not switch engines**: it
+    /// only affects the one-time delegation warning, and every check is
+    /// still served by the traditional engine (see the enum docs). The real
+    /// hypertableau engine is selected with `OXIDOWL_HYPER=1`.
     Hypertableau,
     /// Profile-optimized option — currently also served by the traditional
     /// engine.
