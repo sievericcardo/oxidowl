@@ -455,6 +455,15 @@ pub struct Tableau {
     /// stale entry costs one no-op pass, never a missed merge.
     pub multi_successor_roles: HashSet<String, FastBuildHasher>,
 
+    /// Nodes that already used their *one* post-blocking rule drain
+    /// (`update_blocking`'s pending-gate unblocks a blocked node exactly once,
+    /// so its pre-block queue runs — W3C `dl-035`/`dl-613` — while a cyclic
+    /// TBox's chained work stays blocked and the search keeps its termination
+    /// guarantee — W3C `Consistent-but-all-unsat`/`dl-905` never settled with
+    /// an unconditional unblock). Entries are pruned when nodes are truncated
+    /// (recycled ids) in `attempt_backtrack`.
+    pub block_drain_used: HashSet<NodeId, FastBuildHasher>,
+
     /// `(target node, role)` → number of incoming edges, backing the
     /// predecessor half of [`Tableau::multi_successor_roles`]. Maintained in
     /// [`Tableau::add_edge`] and rebuilt from the edge list by
@@ -657,6 +666,7 @@ impl Tableau {
             visited_states: std::collections::HashSet::new(),
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
+            block_drain_used: HashSet::default(),
             role_predecessor_counts: HashMap::default(),
         }
     }
@@ -694,9 +704,197 @@ impl Tableau {
             // tableau completed "Satisfiable" with a contradiction already on
             // the node (W3C `Consistent-but-all-unsat`: the `b ⊓ c` probe
             // witness on disjoint `b`/`c` never clashed).
-            self.dirty_nodes.push(node_id);
+            if std::env::var_os("OXIDOWL_AB_NODIRTY").is_none() {
+                self.dirty_nodes.push(node_id);
+            }
             self.touch_label_revision();
         }
+    }
+
+    /// Companion labels that are semantically entailed by `label` and that
+    /// the expansion machinery cannot derive on its own — one entry per
+    /// *conjunct* the label implies (all of them must be seeded):
+    ///
+    /// * `¬(C₁⊔…⊔Cₙ)  ⇒  ¬C₁, …, ¬Cₙ` — without these an opaque
+    ///   complement-of-union label never clashes with its members: W3C
+    ///   `WebOnt-description-logic-001` (`a ⊑ ¬(b⊔c)` on the `a ⊓ b` OR-branch
+    ///   completed "Satisfiable" with `b` right there);
+    /// * `¬(C₁⊓…⊓Cₙ)  ⇒  ¬C₁⊔…⊔¬Cₙ` — one disjunctive label, expanded by the
+    ///   OR rule with its existing backtracking;
+    /// * `¬¬C          ⇒  C` (double negation);
+    /// * numeric complements: `¬≥n ⇒ ≤(n−1)` (`¬≥0 ⇒ ⊥`), `¬≤n ⇒ ≥(n+1)`,
+    ///   `¬=n ⇒ ≤(n−1)⊔≥(n+1)` (`¬=0 ⇒ ≥1`) — the tableau only expands
+    ///   *positive* cardinalities, so a probe witness like `=1 R.⊤ ⊓ ¬≤1 R.⊤`
+    ///   (the `=1p ⊑ ≤1p` subsumption) needs the translation to clash
+    ///   (W3C `WebOnt-cardinality-001..004`).
+    ///
+    /// Output is transitive: a translated label that is itself negated is
+    /// expanded again (bounded by the expression depth), so the *seed* paths
+    /// — which do not route additions back through the wrapper — are complete
+    /// on their own. The original opaque label is never removed.
+    fn label_translations(label: &ConceptLabel, node_id: NodeId) -> Vec<ConceptLabel> {
+        if std::env::var_os("OXIDOWL_AB_NOTRANS").is_some() {
+            return Vec::new();
+        }
+        // Root labels are clash- and clause-exempt TBox encodings; companion
+        // labels there never participate in a clash and only make the root's
+        // (fictional) expansion churn through ∀/∃ companions — W3C
+        // `Consistent-but-all-unsat`'s entailment probes ran away for ever
+        // with companions seeded on the root's GCI conjunctions. The real
+        // derivations happen on ABox/witness nodes, which are unaffected.
+        if node_id == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<ConceptLabel> = Vec::new();
+        let mut stack: Vec<ConceptLabel> = vec![label.clone()];
+        while let Some(current) = stack.pop() {
+            let ConceptLabel::Complex(expr) = &current else {
+                continue;
+            };
+            let ClassExpression::ObjectComplementOf(inner) = expr.as_ref() else {
+                continue;
+            };
+            match inner.as_ref() {
+                ClassExpression::ObjectUnionOf(operands) => {
+                    for op in operands {
+                        let negated = ConceptLabel::Complex(Box::new(
+                            ClassExpression::ObjectComplementOf(Box::new(op.clone())),
+                        ));
+                        // Record AND continue: `¬b`/`¬c` are final companions
+                        // of `¬(b⊔c)` (recorded), while a nested member like
+                        // `¬(x⊔y)` still has to expand further (stacked).
+                        out.push(negated.clone());
+                        stack.push(negated);
+                    }
+                }
+                ClassExpression::ObjectIntersectionOf(operands) => {
+                    out.push(ConceptLabel::Complex(Box::new(
+                        ClassExpression::ObjectUnionOf(
+                            operands
+                                .iter()
+                                .map(|op| ClassExpression::ObjectComplementOf(Box::new(op.clone())))
+                                .collect(),
+                        ),
+                    )));
+                }
+                ClassExpression::ObjectComplementOf(deep) => {
+                    let unnegated = ConceptLabel::Complex(Box::new((**deep).clone()));
+                    out.push(unnegated.clone());
+                    stack.push(unnegated);
+                }
+                // Quantifier duality, one direction only: `¬∃R.C ⇒ ∀R.¬C`
+                // — the negated existential must reach the *existing*
+                // successors, or a witness carrying `C` never clashes with it
+                // (W3C `WebOnt-description-logic-004`: `Unsatisfiable ≡
+                // ¬∃rx3.(c1⊓c2) ⊓ ∃rx3.c1 ⊓ ∃rx4.c2` needed
+                // `∀rx3.¬(c1⊓c2)` on the node before the merged functional
+                // witness could clash). The dual `¬∀R.C ⇒ ∃R.¬C` is
+                // deliberately NOT translated: minting a counter-witness from
+                // a negated universal re-derives itself through the
+                // unfold/propagation cycle on equivalence-heavy inputs (W3C
+                // `WebOnt-miscellaneous-001` grew fresh nodes for ever) and no
+                // corpus fixture needs it — recorded as a residual. Data twin
+                // included; the inner `¬C` resolves through the wrapper when
+                // the produced label is added.
+                ClassExpression::ObjectSomeValuesFrom { property, filler } => out.push(
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectAllValuesFrom {
+                        property: property.clone(),
+                        filler: Box::new(ClassExpression::ObjectComplementOf(Box::new(
+                            (**filler).clone(),
+                        ))),
+                    })),
+                ),
+                ClassExpression::DataSomeValuesFrom { property, filler } => out.push(
+                    ConceptLabel::Complex(Box::new(ClassExpression::DataAllValuesFrom {
+                        property: property.clone(),
+                        filler: crate::ontology::DataRange::DataComplementOf(Box::new(
+                            filler.clone(),
+                        )),
+                    })),
+                ),
+                ClassExpression::ObjectMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    Self::bottom_label()
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectMaxCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality - 1,
+                        filler: filler.clone(),
+                    }))
+                }),
+                ClassExpression::ObjectMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(ConceptLabel::Complex(Box::new(
+                    ClassExpression::ObjectMinCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality + 1,
+                        filler: filler.clone(),
+                    },
+                ))),
+                ClassExpression::DataMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    Self::bottom_label()
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::DataMaxCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality - 1,
+                        filler: filler.clone(),
+                    }))
+                }),
+                ClassExpression::DataMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(ConceptLabel::Complex(Box::new(
+                    ClassExpression::DataMinCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality + 1,
+                        filler: filler.clone(),
+                    },
+                ))),
+                ClassExpression::ObjectExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectMinCardinality {
+                        property: property.clone(),
+                        cardinality: 1,
+                        filler: filler.clone(),
+                    }))
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectUnionOf(vec![
+                        ClassExpression::ObjectMaxCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality - 1,
+                            filler: filler.clone(),
+                        },
+                        ClassExpression::ObjectMinCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality + 1,
+                            filler: filler.clone(),
+                        },
+                    ])))
+                }),
+                _ => {}
+            }
+        }
+        if !out.is_empty() && std::env::var_os("OXIDOWL_AB_TRACECOMP").is_some() {
+            log::debug!("TEMP-COMP node {node_id} n={} arms={:?}", out.len(),
+                out.iter().map(|l| match l {
+                    ConceptLabel::Complex(e) => format!("{e:?}").chars().take(48).collect::<String>(),
+                    other => format!("{other:?}").chars().take(48).collect(),
+                }).collect::<Vec<_>>());
+        }
+        out
     }
 
     /// The `owl:Nothing` label — the bottom clash marker for a non-Root node
@@ -805,6 +1003,27 @@ impl Tableau {
                     let complex_label = ConceptLabel::Complex(Box::new(expr.clone()));
                     self.seed_concept(node_id, complex_label.clone());
                     self.queue_rule_for_concept(node_id, &expr)?;
+                    // `seed_concept` bypasses the wrapper that normally seeds
+                    // the label's semantically-entailed companions (De Morgan
+                    // `¬(b⊔c) ⇒ ¬b, ¬c`, numeric complements, …), so the walk
+                    // must expand them itself — otherwise an opaque
+                    // complement-of-connective target never clashes with the
+                    // members already on the node (W3C
+                    // `WebOnt-description-logic-001`: the `a ⊓ b` branch of
+                    // `Unsatisfiable ≡ (a⊓b)⊔…` completed "Satisfiable").
+                    let companions = Self::label_translations(&complex_label, node_id);
+                    log::debug!(
+                        "TEMP-COMPANIONS node {node_id} target={expr:?} n={}",
+                        companions.len()
+                    );
+                    for companion in companions {
+                        let ConceptLabel::Complex(cexpr) = &companion else {
+                            continue;
+                        };
+                        self.seed_concept(node_id, companion.clone());
+                        self.queue_rule_for_concept(node_id, cexpr)?;
+                        seeded_complex.push(companion);
+                    }
                     seeded_complex.push(complex_label);
                     log::debug!(
                         "Unfolded concept {:?} to {:?} at node {}",
@@ -1765,7 +1984,36 @@ impl Tableau {
 
         match axiom {
             // Handle EquivalentClasses axioms
-            Axiom::EquivalentClasses(_equiv) => {
+            Axiom::EquivalentClasses(equiv) => {
+                // `C ≡ {i1,…,in}` forces the members *into* `C` (the
+                // enumeration is exactly C's extent, so each member belongs
+                // to C). The expression index marks `ObjectOneOf`
+                // antecedents unsupported (§12.4) and root seeding is gone,
+                // so without this direct seeding the members never receive a
+                // class label, the surrounding GCIs never fire on them, and
+                // W3C `one=two` completed "Satisfiable" — its AllDifferent
+                // never met a forced merge. The converse direction
+                // (`C`-members ⊆ the enumeration) needs equality reasoning
+                // over every C-instance and is not seeded here.
+                if std::env::var_os("OXIDOWL_AB_NOONEOF").is_none() {
+                    for (oi, operand) in equiv.classes.iter().enumerate() {
+                        let ClassExpression::ObjectOneOf(members) = operand else {
+                            continue;
+                        };
+                        for (oj, other) in equiv.classes.iter().enumerate() {
+                            if oj == oi || matches!(other, ClassExpression::ObjectOneOf(_)) {
+                                continue;
+                            }
+                            for member in members {
+                                let member_id = self.get_or_create_nominal_node(member)?;
+                                self.add_concept_to_node(
+                                    member_id,
+                                    ConceptLabel::Complex(Box::new(other.clone())),
+                                )?;
+                            }
+                        }
+                    }
+                }
                 // A/B temporarily OFF
                 // Equivalence operands are deliberately **not** seeded on the
                 // Root node, and their expansion rules are not queued there.
@@ -2091,6 +2339,8 @@ impl Tableau {
                     }
                 }
             }
+
+
 
             // Data property assertions (workstream A4).
             Axiom::DataPropertyAssertion(assertion) => {
@@ -2685,96 +2935,12 @@ impl Tableau {
         // `WebOnt-cardinality-001..004`, `WebOnt-description-logic-901`.
         // `¬≥0` is unsatisfiable outright (⊥). The translated label is a
         // *positive* cardinality, so the recursion depth is exactly one.
-        let cardinality_translation: Option<ConceptLabel> = match &concept {
-            ConceptLabel::Complex(expr) => match expr.as_ref() {
-                ClassExpression::ObjectComplementOf(inner) => match inner.as_ref() {
-                    ClassExpression::ObjectMinCardinality {
-                        property,
-                        cardinality,
-                        filler,
-                    } => Some(if *cardinality == 0 {
-                        Self::bottom_label()
-                    } else {
-                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectMaxCardinality {
-                            property: property.clone(),
-                            cardinality: *cardinality - 1,
-                            filler: filler.clone(),
-                        }))
-                    }),
-                    ClassExpression::ObjectMaxCardinality {
-                        property,
-                        cardinality,
-                        filler,
-                    } => Some(ConceptLabel::Complex(Box::new(
-                        ClassExpression::ObjectMinCardinality {
-                            property: property.clone(),
-                            cardinality: *cardinality + 1,
-                            filler: filler.clone(),
-                        },
-                    ))),
-                    ClassExpression::DataMinCardinality {
-                        property,
-                        cardinality,
-                        filler,
-                    } => Some(if *cardinality == 0 {
-                        Self::bottom_label()
-                    } else {
-                        ConceptLabel::Complex(Box::new(ClassExpression::DataMaxCardinality {
-                            property: property.clone(),
-                            cardinality: *cardinality - 1,
-                            filler: filler.clone(),
-                        }))
-                    }),
-                    ClassExpression::DataMaxCardinality {
-                        property,
-                        cardinality,
-                        filler,
-                    } => Some(ConceptLabel::Complex(Box::new(
-                        ClassExpression::DataMinCardinality {
-                            property: property.clone(),
-                            cardinality: *cardinality + 1,
-                            filler: filler.clone(),
-                        },
-                    ))),
-                    // `¬(=n R.C)` ⇔ `≤(n−1) R.C ⊔ ≥(n+1) R.C` — disjunctive,
-                    // so it is seeded as a union and the OR rule branches
-                    // (both branches clash against the premise's `=n`: W3C
-                    // `WebOnt-cardinality-002/004`, `c ⊑ =1p` / `c ⊑ =2p`).
-                    // `¬(=0 …)` is just `≥1`.
-                    ClassExpression::ObjectExactCardinality {
-                        property,
-                        cardinality,
-                        filler,
-                    } => Some(if *cardinality == 0 {
-                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectMinCardinality {
-                            property: property.clone(),
-                            cardinality: 1,
-                            filler: filler.clone(),
-                        }))
-                    } else {
-                        ConceptLabel::Complex(Box::new(ClassExpression::ObjectUnionOf(vec![
-                            ClassExpression::ObjectMaxCardinality {
-                                property: property.clone(),
-                                cardinality: *cardinality - 1,
-                                filler: filler.clone(),
-                            },
-                            ClassExpression::ObjectMinCardinality {
-                                property: property.clone(),
-                                cardinality: *cardinality + 1,
-                                filler: filler.clone(),
-                            },
-                        ])))
-                    }),
-                    // `¬DataExact` would need a *union of data
-                    // cardinalities, which `ClassExpression` cannot express
-                    // (no `DataUnionOf` variant) — left to the datatype
-                    // machinery; no corpus fixture needs it.
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
+        // Semantically-entailed companion labels for negated shapes — see
+        // `Self::label_translations` for the full table (De Morgan, double
+        // negation, numeric complement). Computed for *this* label; each
+        // translated label recurses through the wrapper, so nesting resolves
+        // at runtime, and the seed paths call the same helper directly.
+        let companion_labels = Self::label_translations(&concept, node_id);
 
         let was_new = self.add_concept_to_node_inner(node_id, concept.clone(), true)?;
 
@@ -2787,7 +2953,7 @@ impl Tableau {
         let mut seeds: Vec<ConceptLabel> = Vec::new();
         if was_new {
             seeds.push(concept);
-            if let Some(translated) = cardinality_translation {
+            for translated in companion_labels {
                 // Wrapper recursion: queues the translated label's own rule.
                 self.add_concept_to_node(node_id, translated)?;
             }
@@ -3002,6 +3168,17 @@ impl Tableau {
                 }
             }
         }
+        // Outgoing half: distinct successors per `(from, role)` straight
+        // from the edge list. The `role_successors` pass above misses a merge
+        // survivor whose index never inherited the merged-away node's
+        // outgoing entries — the functional sweep's gate then stayed shut for
+        // a survivor that genuinely has two successors (W3C
+        // `owl2-rl-rules-fp-differentFrom`). The edge list is redirected by
+        // every merge, so it is the always-correct source.
+        let mut outgoing: std::collections::HashMap<
+            (NodeId, Arc<str>),
+            std::collections::HashSet<NodeId>,
+        > = std::collections::HashMap::new();
         for edge in &self.edges {
             if edge.from >= self.nodes.len() || edge.to >= self.nodes.len() {
                 continue;
@@ -3013,7 +3190,16 @@ impl Tableau {
                 .or_insert(0);
             *count = count.saturating_add(1);
             if *count == 2 {
-                self.multi_successor_roles.insert(role_str);
+                self.multi_successor_roles.insert(role_str.clone());
+            }
+            outgoing
+                .entry((edge.from, Arc::<str>::from(role_str.as_str())))
+                .or_default()
+                .insert(edge.to);
+        }
+        for ((_, role), successors) in &outgoing {
+            if successors.len() >= 2 {
+                self.multi_successor_roles.insert(role.to_string());
             }
         }
     }

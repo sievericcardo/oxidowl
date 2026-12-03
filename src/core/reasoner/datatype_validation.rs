@@ -424,6 +424,100 @@ impl DatatypeValidator {
         roxmltree::Document::parse(&wrapped).is_ok()
     }
 
+    /// Value equality for `rdf:XMLLiteral` literals.
+    ///
+    /// Two fragments denote the same value when their canonical XML forms
+    /// coincide: element/attribute names (with namespace URIs), attribute
+    /// values (already normalised by the XML parser) with the **attributes
+    /// sorted**, and text with **whitespace runs collapsed to a single
+    /// space** — exactly the granularity that separates the W3C pair
+    /// `WebOnt-miscellaneous-202` (attribute order + whitespace placement ⇒
+    /// equal) from `WebOnt-miscellaneous-203` (one fragment carries
+    /// leading/trailing whitespace *text* nodes the other lacks ⇒ distinct).
+    /// Whitespace is deliberately **not** trimmed. Unparsable fragments fall
+    /// back to lexical comparison.
+    fn xml_literals_equal(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        match (
+            Self::canonical_xml_fragment(a),
+            Self::canonical_xml_fragment(b),
+        ) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        }
+    }
+
+    /// Canonical serialisation of an XML fragment: sorted attributes,
+    /// whitespace-collapsed text, explicit end tags, names rendered with
+    /// their namespace URI. `None` when the fragment is not well-formed.
+    fn canonical_xml_fragment(lexical: &str) -> Option<String> {
+        let wrapped = format!("<oxidowl-fragment>{lexical}</oxidowl-fragment>");
+        let doc = roxmltree::Document::parse(&wrapped).ok()?;
+        let mut out = String::new();
+        Self::write_canonical_xml(doc.root_element(), &mut out);
+        Some(out)
+    }
+
+    fn write_canonical_xml(node: roxmltree::Node<'_, '_>, out: &mut String) {
+        if node.is_text() {
+            // Collapse whitespace runs to one space; keep the edges (no trim).
+            let mut prev_ws = false;
+            for c in node.text().unwrap_or("").chars() {
+                if c.is_whitespace() {
+                    if !prev_ws {
+                        out.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    out.push(c);
+                    prev_ws = false;
+                }
+            }
+            return;
+        }
+        if node.is_comment() {
+            out.push_str("<!--");
+            out.push_str(node.text().unwrap_or(""));
+            out.push_str("-->");
+            return;
+        }
+        if !node.is_element() {
+            return; // processing instructions and the like: not value-relevant here
+        }
+        let name = node.tag_name();
+        out.push('<');
+        if let Some(ns) = name.namespace() {
+            out.push_str(&format!("{{{ns}}}"));
+        }
+        out.push_str(name.name());
+        let mut attrs: Vec<roxmltree::Attribute> = node.attributes().collect();
+        attrs.sort_by(|x, y| {
+            (x.namespace().unwrap_or(""), x.name()).cmp(&(y.namespace().unwrap_or(""), y.name()))
+        });
+        for attr in attrs {
+            out.push(' ');
+            if let Some(ns) = attr.namespace() {
+                out.push_str(&format!("{{{ns}}}"));
+            }
+            out.push_str(attr.name());
+            out.push_str("=\"");
+            out.push_str(attr.value());
+            out.push('"');
+        }
+        out.push('>');
+        for child in node.children() {
+            Self::write_canonical_xml(child, out);
+        }
+        out.push_str("</");
+        if let Some(ns) = name.namespace() {
+            out.push_str(&format!("{{{ns}}}"));
+        }
+        out.push_str(name.name());
+        out.push('>');
+    }
+
     /// Check if type1 is derived from type2
     fn is_derived_type(type1: &IRI, type2: &IRI) -> bool {
         let t1_str = type1.as_str();
@@ -1852,6 +1946,18 @@ impl DatatypeValidator {
                             },
                             None => a.value == b.value,
                         },
+                        // `rdf:XMLLiteral` compares through a canonical XML
+                        // form (attribute order and whitespace placement are
+                        // not part of the value), falling back to lexical
+                        // comparison when a fragment is not well-formed XML.
+                        DatatypeCategory::RdfSpecial
+                            if matches!(
+                                dt,
+                                OWL2Datatype::XMLLiteral | OWL2Datatype::RdfXMLLiteral
+                            ) =>
+                        {
+                            Self::xml_literals_equal(&a.value, &b.value)
+                        }
                         // Strings and everything else: lexical comparison.
                         _ => a.value == b.value,
                     };

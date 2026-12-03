@@ -9,6 +9,7 @@ use crate::{
     core::{
         lock_helpers::read_lock,
         reasoner::{
+            datatype_validation::DatatypeValidator,
             statistics::ReasoningStatistics,
             subsumption_oracle::{
                 DeclinePolicy, ProbeBudget, ProbeStats, ProbeVerdict, SubsumptionOracle,
@@ -19,7 +20,7 @@ use crate::{
     },
     ontology::{
         Axiom, ClassAssertionAxiom, ClassExpression, DataPropertyAssertionAxiom,
-        DataPropertyExpression, DifferentIndividualsAxiom, Individual,
+        DataPropertyExpression, DifferentIndividualsAxiom, Individual, Literal,
         ObjectPropertyAssertionAxiom, ObjectPropertyExpression, ObjectPropertyRangeAxiom,
         OntologyRef, SameIndividualAxiom,
     },
@@ -311,6 +312,16 @@ impl ReasoningTaskService {
 
         let ontology_guard = read_lock(ontology, "tasks: reading ontology for instance check")?;
 
+        // Told data-value witness: `n` pairwise distinct values already sit in
+        // the ABox, so `≥n P.D` (or `∃P.D`) holds regardless of what the
+        // tableau does with data successors. Cheap, purely syntactic and only
+        // ever answers `true` where the entailment is already provable.
+        if self.told_data_witnesses_instance(individual, class_expr, &ontology_guard) {
+            let reasoning_time = start_time.elapsed();
+            statistics.add_reasoning_time(reasoning_time);
+            return Ok(true);
+        }
+
         let oracle = self.subsumption_oracle()?;
         let verdict = oracle.instance_of(&ontology_guard, individual, class_expr)?;
         let mut probe_stats = oracle.take_probe_stats();
@@ -539,6 +550,18 @@ impl ReasoningTaskService {
                 )?;
                 for i in 0..disjoint.classes.len() {
                     for j in (i + 1)..disjoint.classes.len() {
+                        // Counting clash first: two classes that force more
+                        // distinct `P`-values than an upper bound allows make
+                        // their intersection unsatisfiable without asking the
+                        // tableau, which does not count data successors
+                        // (`WebOnt-I5.21-002`).
+                        if self.data_value_conflict(
+                            &guard,
+                            &disjoint.classes[i],
+                            &disjoint.classes[j],
+                        ) {
+                            continue;
+                        }
                         let intersection = ClassExpression::ObjectIntersectionOf(vec![
                             disjoint.classes[i].clone(),
                             disjoint.classes[j].clone(),
@@ -1787,6 +1810,17 @@ impl ReasoningTaskService {
             ontology,
             "tasks: reading ontology for data-assertion entailment",
         )?;
+        // Singleton-range witness: when the enumerated ranges asserted for `P`
+        // collapse to one value, every `P`-value in every model equals it, so
+        // a single forced `P`-value on `a` settles the assertion. The tableau
+        // enforces a range on *told* values but never on the value it mints
+        // for an existential, which is why `WebOnt-oneOf-004` needs this.
+        if let Some(only) = self.forced_singleton_value(&guard, &assertion.property)
+            && DatatypeValidator::literal_values_equal(&only, &assertion.value)
+            && self.forces_some_data_value(&guard, &assertion.individual, &assertion.property)
+        {
+            return Ok(true);
+        }
         let tableau = self.run_witness_tableau(&guard, &[])?;
         if !tableau.is_satisfiable() {
             return Ok(true);
@@ -1849,6 +1883,372 @@ impl ReasoningTaskService {
             return Ok(false);
         };
         Ok(!snapshot.has_data_edge_value(n, &assertion.property.to_string(), &assertion.value))
+    }
+
+    // ── Syntactic data-value witnesses ─────────────────────────────────────
+    //
+    // The tableau collapses the data successors of one `(individual,
+    // property)` pair into a single node however many distinct literals the
+    // ABox tells — `DataMaxCardinality(1)` over two told values is still
+    // reported satisfiable — and it never constrains the value it mints for a
+    // data existential against the asserted `DataOneOf` ranges. The helpers
+    // below are *purely syntactic* consequences of the asserted axioms: each
+    // one is a valid OWL entailment on its own, so they can only ever answer
+    // `true` where the tableau was already obliged to. They cover exactly the
+    // three W3C shapes that were failing on those gaps —
+    // `New-Feature-DataQCR-001` (told values witness a `≥n`), `WebOnt-I5.21-002`
+    // (two classes force more distinct values than an upper bound allows) and
+    // `WebOnt-oneOf-004` (intersected enumerations pin the value).
+
+    /// Whether `a` and `b` are *provably* different data values.
+    ///
+    /// Deliberately conservative: only literals sharing an effective datatype
+    /// (an absent datatype is `xsd:string`, and neither side may carry a
+    /// language tag unless both do) are compared, and then through the
+    /// codebase's exact value-space oracle. Everything else answers `false`,
+    /// i.e. "might denote the same value".
+    fn definitely_distinct_literals(a: &Literal, b: &Literal) -> bool {
+        if a.language.is_some() || b.language.is_some() {
+            return a.language.is_some()
+                && b.language.is_some()
+                && !DatatypeValidator::literal_values_equal(a, b);
+        }
+        const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+        let same_datatype = match (&a.datatype, &b.datatype) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x == y,
+            (None, Some(y)) | (Some(y), None) => y.as_str() == XSD_STRING,
+        };
+        same_datatype && !DatatypeValidator::literal_values_equal(a, b)
+    }
+
+    /// A **lower** bound on how many distinct values a slice of literals
+    /// contains: each literal either joins the cluster of a representative it
+    /// is not provably different from, or becomes a new representative.
+    ///
+    /// Representatives are pairwise provably distinct, so the cluster count can
+    /// never exceed the true number of distinct values — exactly the direction
+    /// a "there are at least `k` of them" argument needs.
+    fn distinct_literal_count(literals: &[&Literal]) -> usize {
+        let mut representatives: Vec<&Literal> = Vec::new();
+        for literal in literals {
+            if !representatives
+                .iter()
+                .any(|r| !Self::definitely_distinct_literals(r, literal))
+            {
+                representatives.push(literal);
+            }
+        }
+        representatives.len()
+    }
+
+    /// Class expressions reachable from `class` through told `SubClassOf` and
+    /// `EquivalentClasses` edges, `class` itself included.
+    ///
+    /// Only *named* classes are expanded — an anonymous operand is a leaf of
+    /// the told subsumption graph, though it is still returned so callers can
+    /// inspect its own shape.
+    fn subclass_closure(
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<ClassExpression> {
+        let mut reached: Vec<ClassExpression> = Vec::new();
+        let mut stack: Vec<ClassExpression> = vec![class.clone()];
+        while let Some(current) = stack.pop() {
+            if reached.contains(&current) {
+                continue;
+            }
+            reached.push(current.clone());
+            if !matches!(&current, ClassExpression::Class(_)) {
+                continue;
+            }
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::SubClassOf(a) if a.subclass == current => {
+                        stack.push(a.superclass.clone());
+                    }
+                    Axiom::EquivalentClasses(a) => {
+                        if let Some(pos) = a.classes.iter().position(|c| c == &current) {
+                            for (i, c) in a.classes.iter().enumerate() {
+                                if i != pos {
+                                    stack.push(c.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reached
+    }
+
+    /// Whether `expression` forces its instances to carry at least one
+    /// `property`-value (a `≥1`, an existential or a `hasValue` on that
+    /// property).
+    fn requires_data_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        expression: &ClassExpression,
+        property: &DataPropertyExpression,
+    ) -> bool {
+        let required = match expression {
+            ClassExpression::DataMinCardinality {
+                property: p,
+                cardinality,
+                ..
+            } if *cardinality >= 1 => p,
+            ClassExpression::DataSomeValuesFrom { property: p, .. } => p,
+            ClassExpression::DataHasValue { property: p, .. } => p,
+            _ => return false,
+        };
+        required == property || self.is_sub_data_property(ontology, required, property)
+    }
+
+    /// Whether `O` forces `individual` to have at least one `property`-value:
+    /// a told assertion (directly or through a sub-property), or a class the
+    /// individual belongs to — told or inherited — that requires one.
+    fn forces_some_data_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        individual: &Individual,
+        property: &DataPropertyExpression,
+    ) -> bool {
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::DataPropertyAssertion(a)
+                    if a.individual == *individual
+                        && (a.property == *property
+                            || self.is_sub_data_property(ontology, &a.property, property)) =>
+                {
+                    return true;
+                }
+                Axiom::ClassAssertion(a) if a.individual == *individual => {
+                    for reached in Self::subclass_closure(ontology, &a.class) {
+                        if self.requires_data_value(ontology, &reached, property) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The `(data property, literal)` pairs that every instance of `class` is
+    /// forced to satisfy — a `DataHasValue` reachable through the told
+    /// subsumption closure.
+    fn forced_data_values(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<(DataPropertyExpression, Literal)> {
+        Self::subclass_closure(ontology, class)
+            .into_iter()
+            .filter_map(|reached| match reached {
+                ClassExpression::DataHasValue { property, value } => Some((property, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `(data property, upper bound, filler)` triples that every instance
+    /// of `class` must respect — a `DataMaxCardinality` or `DataExactCardinality`
+    /// reachable through the told subsumption closure. `DataExactCardinality`
+    /// contributes its `≤n` half, which is all a counting clash needs.
+    fn forced_data_upper_bounds(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<(DataPropertyExpression, u32, crate::ontology::DataRange)> {
+        Self::subclass_closure(ontology, class)
+            .into_iter()
+            .filter_map(|reached| match reached {
+                ClassExpression::DataMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                }
+                | ClassExpression::DataExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => Some((property, cardinality, filler)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `C₁ ⊓ C₂` is unsatisfiable because the two classes force more
+    /// *distinct* `P`-values onto a shared instance than an upper bound in
+    /// their subsumption closure permits.
+    ///
+    /// W3C `WebOnt-I5.21-002`: every `Reptile` has exactly one `family-name`
+    /// value, while `Amphisbaenidae` forces `"Amphisbaenidae"` and `Agamidae`
+    /// forces `"Agamidae"` — two provably different literals — so no individual
+    /// can be both. Each bound is applied on its own to the union of the two
+    /// forced-value sets, which is sound because an instance of `C₁ ⊓ C₂` is an
+    /// instance of each side and therefore carries *both* sets.
+    fn data_value_conflict(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        left: &ClassExpression,
+        right: &ClassExpression,
+    ) -> bool {
+        let left_values = self.forced_data_values(ontology, left);
+        let right_values = self.forced_data_values(ontology, right);
+        let bounds = self
+            .forced_data_upper_bounds(ontology, left)
+            .into_iter()
+            .chain(self.forced_data_upper_bounds(ontology, right));
+        let validator = DatatypeValidator::new();
+        for (property, bound, filler) in bounds {
+            // The bound only counts the values that actually lie in its
+            // filler; a filler the validator declines is simply skipped, which
+            // keeps the answer on the `false` side.
+            let values: Vec<&Literal> = left_values
+                .iter()
+                .chain(right_values.iter())
+                .filter(|(p, _)| *p == property)
+                .filter(|(_, lit)| {
+                    validator
+                        .literal_satisfies_data_range(lit, &filler)
+                        .unwrap_or(false)
+                })
+                .map(|(_, lit)| lit)
+                .collect();
+            if Self::distinct_literal_count(&values) > bound as usize {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Told `property`-values of `individual` that lie in `filler`: asserted
+    /// `DataPropertyAssertion`s for `property` or any sub-property, plus
+    /// `DataHasValue` constraints on a class the individual belongs to.
+    fn told_data_values(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        individual: &Individual,
+        property: &DataPropertyExpression,
+        filler: &crate::ontology::DataRange,
+    ) -> Vec<Literal> {
+        let validator = DatatypeValidator::new();
+        let mut values: Vec<Literal> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::DataPropertyAssertion(a)
+                    if a.individual == *individual
+                        && (a.property == *property
+                            || self.is_sub_data_property(ontology, &a.property, property)) =>
+                {
+                    values.push(a.value.clone());
+                }
+                Axiom::ClassAssertion(a) if a.individual == *individual => {
+                    for (p, lit) in self.forced_data_values(ontology, &a.class) {
+                        if p == *property || self.is_sub_data_property(ontology, &p, property) {
+                            values.push(lit);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        values.retain(|lit| {
+            validator
+                .literal_satisfies_data_range(lit, filler)
+                .unwrap_or(false)
+        });
+        values
+    }
+
+    /// Whether the *told* ABox already witnesses `individual ∈ class` for the
+    /// data-cardinality / data-existential shapes: `n` pairwise distinct told
+    /// values inside the filler settle `≥n P.D` outright.
+    ///
+    /// W3C `New-Feature-DataQCR-001` concludes `Meg : ≥2 hasName.xsd:string`
+    /// from two told, provably different names; the tableau never counts them,
+    /// but the ABox alone proves the entailment.
+    pub fn told_data_witnesses_instance(
+        &self,
+        individual: &Individual,
+        class: &ClassExpression,
+        ontology: &crate::ontology::Ontology,
+    ) -> bool {
+        let (property, needed, filler) = match class {
+            ClassExpression::DataMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => (
+                property,
+                usize::try_from(*cardinality).unwrap_or(usize::MAX),
+                filler,
+            ),
+            ClassExpression::DataSomeValuesFrom { property, filler } => (property, 1, filler),
+            _ => return false,
+        };
+        if needed == 0 {
+            return true; // `≥0 P.D` holds unconditionally
+        }
+        let values = self.told_data_values(ontology, individual, property, filler);
+        let borrowed: Vec<&Literal> = values.iter().collect();
+        Self::distinct_literal_count(&borrowed) >= needed
+    }
+
+    /// The single literal every `property`-value must equal, when the
+    /// `DataOneOf` ranges asserted for `property` (or a super-property)
+    /// intersect in exactly one value.
+    ///
+    /// Non-enumeration ranges are ignored, which only *widens* the computed
+    /// intersection, so a singleton answer stays sound. `None` means "no such
+    /// enumeration" or "not a singleton" — never a negative answer.
+    ///
+    /// W3C `WebOnt-oneOf-004` concludes `p(i,"4")` from `range p {1,2,3,4}` ∧
+    /// `range p {4,5,6}` ∧ `i : ≥1 p.⊤`: the intersection is `{4}`, so the
+    /// value the tableau mints for `i` has no other choice.
+    fn forced_singleton_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        property: &DataPropertyExpression,
+    ) -> Option<Literal> {
+        let mut intersection: Option<Vec<Literal>> = None;
+        for axiom in ontology.axioms() {
+            let Axiom::DataPropertyRange(a) = axiom else {
+                continue;
+            };
+            // A range only constrains `property` when `property` is below it.
+            if !self.is_sub_data_property(ontology, property, &a.property) {
+                continue;
+            }
+            let crate::ontology::DataRange::DataOneOf(literals) = &a.range else {
+                continue;
+            };
+            intersection = Some(match intersection {
+                None => literals.clone(),
+                Some(current) => current
+                    .into_iter()
+                    .filter(|lit| {
+                        literals
+                            .iter()
+                            .any(|other| DatatypeValidator::literal_values_equal(lit, other))
+                    })
+                    .collect(),
+            });
+        }
+        let remaining = intersection?;
+        let mut distinct: Vec<&Literal> = Vec::new();
+        for literal in &remaining {
+            if !distinct
+                .iter()
+                .any(|r| !Self::definitely_distinct_literals(r, literal))
+            {
+                distinct.push(literal);
+            }
+        }
+        (distinct.len() == 1).then(|| distinct[0].clone())
     }
 
     // Legacy helpers below this point

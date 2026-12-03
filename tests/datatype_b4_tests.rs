@@ -1144,6 +1144,164 @@ fn complement_witness_is_concrete_and_outside_the_inner_range() {
     );
 }
 
+/// `WebOnt-miscellaneous-202`: two `rdf:XMLLiteral`s that differ only in
+/// attribute order and whitespace placement denote **one** value — canonical
+/// XML (sorted attributes, whitespace runs collapsed) decides, not the
+/// lexical form.
+#[test]
+fn xml_literals_differing_only_in_attribute_order_and_whitespace_are_equal() {
+    let a = typed(
+        "<br />\n<img src=\"vn.png\" alt=\"Venn diagram\" longdesc=\"vn.html\" title=\"Venn\"></img>",
+        iri(RDF, "XMLLiteral"),
+    );
+    let b = typed(
+        "<br \n></br>\n<img \nsrc=\"vn.png\" title=\n\"Venn\" alt\n=\"Venn diagram\" longdesc=\n\"vn.html\" />",
+        iri(RDF, "XMLLiteral"),
+    );
+    assert!(
+        equal(&a, &b),
+        "attribute order and whitespace placement must not distinguish XMLLiterals"
+    );
+    // …and the canonical form still separates real content differences.
+    let different_text = typed("<img src=\"other.png\" />", iri(RDF, "XMLLiteral"));
+    assert!(
+        !equal(&a, &different_text),
+        "different attribute values are different XMLLiteral values"
+    );
+    let text_a = typed("<p>hello</p>", iri(RDF, "XMLLiteral"));
+    let text_b = typed("<p>goodbye</p>", iri(RDF, "XMLLiteral"));
+    assert!(
+        !equal(&text_a, &text_b),
+        "differing text content keeps XMLLiterals distinct"
+    );
+    let spaced = typed("<p>x y</p>", iri(RDF, "XMLLiteral"));
+    let joined = typed("<p>xy</p>", iri(RDF, "XMLLiteral"));
+    assert!(
+        !equal(&spaced, &joined),
+        "whitespace collapse must not swallow meaningful spaces"
+    );
+}
+
+/// `WebOnt-miscellaneous-203`: the same pair *with* leading/trailing
+/// whitespace text nodes on one side must stay **distinct** (whitespace runs
+/// are collapsed but never trimmed — that is exactly the granularity at which
+/// the 202 and 203 pairs separate).
+#[test]
+fn xml_literals_with_leading_trailing_whitespace_text_stay_distinct() {
+    let a = typed(
+        "\n<br />\n<img src=\"vn.png\" alt=\"Venn diagram\" longdesc=\"vn.html\" title=\"Venn\"></img>\n\n",
+        iri(RDF, "XMLLiteral"),
+    );
+    let b = typed(
+        "<br \n></br>\n<img \nsrc=\"vn.png\" title=\n\"Venn\" alt\n=\"Venn diagram\" longdesc=\n\"vn.html\" />\n",
+        iri(RDF, "XMLLiteral"),
+    );
+    assert!(
+        !equal(&a, &b),
+        "the 203 pair differs in its whitespace text nodes and must stay distinct"
+    );
+}
+
+/// Unparsable fragments fall back to lexical comparison (never a guess).
+#[test]
+fn unparsable_xml_literals_compare_lexically() {
+    let malformed_1 = typed("<a><b></a", iri(RDF, "XMLLiteral"));
+    let malformed_2 = typed("<a><b></a", iri(RDF, "XMLLiteral"));
+    let malformed_3 = typed("<a><b></c", iri(RDF, "XMLLiteral"));
+    assert!(
+        equal(&malformed_1, &malformed_2),
+        "identical lexicals match"
+    );
+    assert!(
+        !equal(&malformed_1, &malformed_3),
+        "different unparsable lexicals stay distinct"
+    );
+}
+
+/// End-to-end W3C pair: 202 (attribute order/whitespace only) is
+/// **consistent**, 203 (whitespace text nodes differ) stays **inconsistent**.
+#[test]
+fn w3c_miscellaneous_202_consistent_and_203_inconsistent() {
+    let fixture_202 = r##"<rdf:RDF
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+    xmlns:owl="http://www.w3.org/2002/07/owl#"
+    xmlns="http://www.w3.org/1999/xhtml"
+    xmlns:first="http://www.w3.org/2002/03owlt/miscellaneous/consistent202#"
+    xml:base="http://www.w3.org/2002/03owlt/miscellaneous/consistent202" >
+
+  <owl:Ontology/>
+
+  <owl:DatatypeProperty rdf:ID="fp" />
+  <owl:FunctionalProperty
+           rdf:about="#fp" />
+  <owl:Thing>
+     <first:fp rdf:parseType="Literal"><br />
+<img src="vn.png" alt="Venn diagram" longdesc="vn.html" title="Venn"></img></first:fp>
+     <first:fp rdf:parseType="Literal"><br 
+></br>
+<img 
+src="vn.png" title=
+"Venn" alt
+="Venn diagram" longdesc=
+"vn.html" /></first:fp>
+   </owl:Thing>
+</rdf:RDF>"##;
+    let fixture_203 = r##"<rdf:RDF
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    xmlns:owl="http://www.w3.org/2002/07/owl#"
+    xmlns="http://www.w3.org/1999/xhtml"
+    xmlns:first="http://www.w3.org/2002/03owlt/miscellaneous/inconsistent203#"
+    xml:base="http://www.w3.org/2002/03owlt/miscellaneous/inconsistent203" >
+
+  <owl:Ontology/>
+
+  <owl:DatatypeProperty
+           rdf:ID="fp" />
+  <owl:FunctionalProperty
+           rdf:about="#fp" />
+  <owl:Thing>
+     <first:fp rdf:parseType="Literal">
+<br />
+<img src="vn.png" alt="Venn diagram" longdesc="vn.html" title="Venn"></img>
+
+</first:fp>
+     <first:fp rdf:parseType="Literal"><br 
+></br>
+<img 
+src="vn.png" title=
+"Venn" alt
+="Venn diagram" longdesc=
+"vn.html" />
+</first:fp>
+   </owl:Thing>
+</rdf:RDF>"##;
+
+    let ontology_202 = oxidowl::parsers::parse_rdf_xml(fixture_202).expect("202 must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology_202)
+        .expect("ontology must load");
+    assert!(
+        reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "W3C WebOnt-miscellaneous-202 (attribute order/whitespace only) is consistent"
+    );
+
+    let ontology_203 = oxidowl::parsers::parse_rdf_xml(fixture_203).expect("203 must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology_203)
+        .expect("ontology must load");
+    assert!(
+        !reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "W3C WebOnt-miscellaneous-203 (whitespace text differs) stays inconsistent"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Guardrails: no existing behaviour may weaken
 // ═══════════════════════════════════════════════════════════════════════════

@@ -665,6 +665,49 @@ impl TableauExecutor {
                     "Skipping rule {:?} for blocked node {}",
                     rule_app.rule, node_id
                 );
+                // Re-queue instead of dropping the entry. Popping-and-skipping
+                // loses the rule forever: the label stays on the node while its
+                // expansion never applies (the entry is gone before this
+                // iteration's `update_blocking` — whose pending-gate would
+                // unblock a node that still carries work — gets to run). W3C
+                // `WebOnt-description-logic-613`: `A.2`'s conjuncts were
+                // skipped-and-dropped, `p.comp → ≥1 P.1` never minted, the
+                // `≤0` clash never met a successor and the fixture completed
+                // "Satisfiable" after every alternative merge. Force the
+                // blocking recompute now: the pending-gate unblocks this node,
+                // the rule applies on the next pass, and termination is
+                // preserved (one update per skip; a node with no pending work
+                // never reaches this arm).
+                if std::env::var_os("OXIDOWL_AB_NOSKIPRE").is_some() {
+                    continue;
+                }
+                // Deterministic rules only: re-pushing a *disjunction* here
+                // would mint a fresh choice point on every skip — the
+                // clash→restore→re-choose cycle of W3C
+                // `Consistent-but-all-unsat`/`description-logic-905` grows an
+                // unbounded choice stack (the visited-state memo cannot prune
+                // a state whose pending choices differ). A dropped Or-entry
+                // matches the pre-existing behaviour for blocked nodes; the
+                // label itself survives and any later unblock re-queues it
+                // through the normal label-add path.
+                // Give the node its one drain chance first: the pending-gate
+                // inside `update_blocking` unblocks a node whose pending
+                // rules predate its first blocking episode. Re-queue the
+                // entry only when that happened (otherwise we would spin);
+                // a node that has already used its drain keeps the block and
+                // the entry is dropped exactly as before — except for
+                // disjunctions, which are never re-pushed here (a fresh
+                // choice point per skip grows the choice stack without
+                // bound — W3C `Consistent-but-all-unsat`).
+                let keep = matches!(
+                    rule_app.rule,
+                    crate::core::completion::CompletionRule::Or
+                );
+                tableau.touch_label_revision();
+                Self::update_blocking(tableau, &mut blocking_checker)?;
+                if !keep && tableau.nodes.get(node_id).is_some_and(|n| !n.is_blocked()) {
+                    Arc::make_mut(&mut tableau.pending_queue).push_back(rule_app);
+                }
                 continue;
             }
 
@@ -1786,13 +1829,41 @@ impl TableauExecutor {
                 // `New-Feature-DisjointDataProperties-002`. The undo path
                 // re-derives the whole index from the restored edge list
                 // (`attempt_backtrack`), so no journal entry is needed here.
+                // Data successors only (Handoff-A scope): the value nodes a
+                // merged-away individual carried must reach the survivor or
+                // the §8b/§8c sweeps never see the values (W3C
+                // `New-Feature-DisjointDataProperties-002`). Inheriting
+                // *object* successors too rewires every downstream rule
+                // application (the `All`-rules start reaching nodes the
+                // stale index hid), reorders the queue, and dropped the
+                // `p → ≤0` derivation at the nominal in W3C
+                // `WebOnt-description-logic-010/014/610/614` — false
+                // "consistent". Object-side inheritance needs its own
+                // coordinated change (hand-off note).
                 let inherited: Vec<(std::sync::Arc<str>, Vec<NodeId>)> = tableau
                     .nodes
                     .get(source)
                     .map(|n| {
                         n.role_successors
                             .iter()
-                            .map(|(role, succs)| (role.clone(), succs.iter().copied().collect()))
+                            .filter_map(|(role, succs)| {
+                                let data: Vec<NodeId> = succs
+                                    .iter()
+                                    .copied()
+                                    .filter(|&s| {
+                                        tableau.nodes.get(s).is_some_and(|sn| {
+                                            sn.concepts
+                                                .iter()
+                                                .any(|c| matches!(c, ConceptLabel::DataValue(_)))
+                                        })
+                                    })
+                                    .collect();
+                                if data.is_empty() {
+                                    None
+                                } else {
+                                    Some((role.clone(), data))
+                                }
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -2068,6 +2139,9 @@ impl TableauExecutor {
             tableau
                 .nodes
                 .truncate(backtrack_point.saved_state.node_count);
+            // Recycled node ids must not inherit another node's drain credit.
+            let n_nodes = tableau.nodes.len();
+            tableau.block_drain_used.retain(|&id| id < n_nodes);
             tableau
                 .edges
                 .truncate(backtrack_point.saved_state.edge_count);
@@ -2104,6 +2178,7 @@ impl TableauExecutor {
                 // Phase D: restored labels are a new blocking input.
                 tableau.touch_label_revision();
             }
+
 
             // Reset clash detection *before* applying the alternative: the previous branch's
             // clashes belong to the abandoned state. dirty_nodes is intentionally preserved so
@@ -3386,6 +3461,7 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
+        log::debug!("TEMP-MIN node {node_id} cardinality={cardinality} blocked={}", tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked()));
         use crate::core::reasoner::datatype_validation::RangeValue;
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
@@ -3679,6 +3755,11 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
+        {
+            let key = property.to_string();
+            let collected = Self::collect_data_successors(tableau, node_id, &key, filler);
+            log::debug!("TEMP-MAX node {node_id} collected={collected:?} blocked={}", tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked()));
+        }
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
 
@@ -4300,6 +4381,42 @@ impl TableauExecutor {
                 }
             }
 
+            // A node with *pending rules* must never stay blocked: those
+            // rules were queued before blocking and would be skipped at apply
+            // time, so the node's own obligations vanish — while the successor
+            // correspondence check is still vacuous, because the node has no
+            // successors *yet*. W3C `WebOnt-description-logic-035`: the ≥3
+            // `r`-witnesses were subset-blocked with their `∃p.{spy}` rules
+            // still queued, no `p`-edge was ever materialised, `spy`'s `≤2
+            // invP` clash against the forced distinctness never fired and the
+            // fixture came back "consistent". Blocking resumes on the next
+            // label revision once the queue drained, so termination is
+            // unaffected.
+            if tableau.nodes[i].blocking_info.is_blocked {
+                let pending_here = std::env::var_os("OXIDOWL_AB_NOGATE").is_none()
+                    && tableau
+                        .pending_queue
+                        .iter()
+                        .any(|rule| rule.node.parse::<NodeId>() == Ok(i));
+                if pending_here {
+                    if tableau.block_drain_used.contains(&i) {
+                        // Second (or later) blocked-with-pending episode: the
+                        // pending work is *chained* consequence of labels the
+                        // blocker already covers (textbook subset blocking
+                        // skips it) — keep the block and let the skip path
+                        // drop the entries, exactly like pre-drain behaviour.
+                        // This is what keeps cyclic TBoxes finite: every node
+                        // drains at most once after its first blocking.
+                    } else {
+                        tableau.block_drain_used.insert(i);
+                        tableau.nodes[i].blocking_info.is_blocked = false;
+                        tableau.nodes[i].blocking_info.blocker = None;
+                        tableau.nodes[i].status.fully_expanded = false;
+                        continue;
+                    }
+                }
+            }
+
             // A blocked node needs no further expansion.
             if tableau.nodes[i].blocking_info.is_blocked {
                 tableau.nodes[i].status.fully_expanded = true;
@@ -4712,6 +4829,17 @@ impl TableauExecutor {
                 .collect();
             for (x, y) in p_edges {
                 if Self::ensure_edge(tableau, y, x, q)? {
+                    // Node `y` gained the `q`-successor `x`: any `≤k q`
+                    // constraint on `y` must re-run — the constraint may have
+                    // completed while the inverse set was smaller (W3C
+                    // `WebOnt-description-logic-035`: every witness's
+                    // `p(w, spy)` materialises `invP(spy, w)`; `spy`'s
+                    // `≤2 invP` never re-checked against the ≥3 fresh
+                    // r-witnesses, so their forced distinctness clash never
+                    // fired).
+                    if std::env::var_os("OXIDOWL_AB_NOINVRE").is_none() {
+                        Self::re_queue_max_rules_for_role(tableau, y, &q)?;
+                    }
                     changed = true;
                 }
             }
@@ -4723,6 +4851,10 @@ impl TableauExecutor {
                 .collect();
             for (x, y) in q_edges {
                 if Self::ensure_edge(tableau, y, x, p)? {
+                    // Symmetric: `y` gained the `p`-successor `x`.
+                    if std::env::var_os("OXIDOWL_AB_NOINVRE").is_none() {
+                        Self::re_queue_max_rules_for_role(tableau, y, &p)?;
+                    }
                     changed = true;
                 }
             }
@@ -5507,26 +5639,26 @@ impl TableauExecutor {
                 continue;
             }
             loop {
-                let live: Vec<NodeId> = tableau
-                    .nodes
-                    .get(n)
-                    .map(|node| {
-                        node.role_successors
-                            .get(role)
-                            .map(|s| {
-                                s.iter()
-                                    .copied()
-                                    .filter(|&g| {
-                                        tableau.nodes.get(g).is_some_and(|x| !x.status.clashed)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-                // `role_successors` is a set, but merge redirects may have left duplicate
-                // *edges* behind; a duplicate entry must not count as a second successor.
-                let mut live = live;
+                // Edge scan, not the `role_successors` index: a merge
+                // redirects the *edge list* immediately but the survivor's
+                // successor index never inherited the merged-away node's
+                // outgoing entries (see the data-only inheritance note in
+                // `merge_nodes_inner`). Reading the index here made the
+                // functional sweep blind to a survivor's second successor —
+                // W3C `owl2-rl-rules-fp-differentFrom`: after
+                // `SameIndividual(Y1,Y2)` the survivor's two fp-edges were
+                // invisible, the forced-equality never fired and an absent
+                // conclusion came back "entailed". The edge list is the
+                // always-correct source.
+                let mut live: Vec<NodeId> = tableau
+                    .edges
+                    .iter()
+                    .filter(|e| e.from == n && e.role.is_role(role))
+                    .map(|e| e.to)
+                    .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
+                    .collect();
+                // Duplicate *edges* behind a merge must not count as a
+                // second successor.
                 live.sort_unstable();
                 live.dedup();
                 if live.len() <= 1 {

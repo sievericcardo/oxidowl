@@ -1347,6 +1347,17 @@ impl Reasoner {
         // two works; both are one-line repros in `tests/`.
         {
             let ontology = read_lock(ontology_ref, "core: reading ontology for is_instance_of")?;
+            // Told data-value witness: `n` pairwise distinct values already
+            // in the ABox settle `≥n P.D` / `∃P.D` outright. The tableau
+            // collapses data successors of one property into a single node, so
+            // `New-Feature-DataQCR-001` (`Meg : ≥2 hasName.xsd:string` with two
+            // told names) is only provable from the assertions themselves.
+            if self
+                .task_service
+                .told_data_witnesses_instance(individual, class, &ontology)
+            {
+                return Ok(true);
+            }
             if self
                 .classification_service
                 .check_instance_with_datatype_reasoning(individual, class, &ontology)?
