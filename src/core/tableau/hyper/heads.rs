@@ -458,6 +458,15 @@ fn instantiate_universals(
     predicate: &str,
     to: NodeId,
 ) -> Result<()> {
+    // Fast path: the overwhelming majority of nodes carry no `∀` label at all
+    // — one label-set scan, no allocation, no store lookup.
+    if !engine
+        .store
+        .node_classes(from)
+        .any(|label| label.starts_with('∀'))
+    {
+        return Ok(());
+    }
     // Collected first: `add_class` needs `&mut engine`, so the label borrow
     // must not live across the call.
     let labels: Vec<String> = engine
@@ -466,6 +475,20 @@ fn instantiate_universals(
         .filter(|label| label.starts_with('∀'))
         .map(str::to_string)
         .collect();
+    apply_universals(engine, &labels, predicate, to)
+}
+
+/// The instantiation half of [`instantiate_universals`]: push the fillers of
+/// `labels` that match `predicate` onto `target`, skipping fillers the target
+/// already carries (`add_class` ran its expansion and clash checks when the
+/// fact was first derived, so re-running it would only repeat that work —
+/// this is the common case on a re-derived edge).
+fn apply_universals(
+    engine: &mut HyperTableauEngine,
+    labels: &[String],
+    predicate: &str,
+    target: NodeId,
+) -> Result<()> {
     for label in labels {
         let Some(rest) = label.strip_prefix('∀') else {
             continue;
@@ -474,7 +497,10 @@ fn instantiate_universals(
         if role != predicate || filler.is_empty() {
             continue;
         }
-        if let Some(clash) = add_class(engine, to, filler)? {
+        if engine.store.node_has_class(target, filler) {
+            continue;
+        }
+        if let Some(clash) = add_class(engine, target, filler)? {
             engine.pending_clash = Some(clash);
             break;
         }
@@ -704,6 +730,17 @@ fn instantiate_merged_universals(
     engine: &mut HyperTableauEngine,
     node: NodeId,
 ) -> Result<Option<String>> {
+    // Labels first: a merged node without `∀` (the common case) is free —
+    // neither the edge list nor the cross product is built.
+    let labels: Vec<String> = engine
+        .store
+        .node_classes(node)
+        .filter(|label| label.starts_with('∀'))
+        .map(str::to_string)
+        .collect();
+    if labels.is_empty() {
+        return Ok(None);
+    }
     let edges: Vec<(String, NodeId)> = engine
         .tableau
         .nodes
@@ -722,7 +759,7 @@ fn instantiate_merged_universals(
         if clash.is_some() {
             break;
         }
-        instantiate_universals(engine, node, &role, target)?;
+        apply_universals(engine, &labels, &role, target)?;
         if let Some(pending) = engine.pending_clash.take() {
             clash = Some(pending);
         }

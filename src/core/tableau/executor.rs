@@ -678,9 +678,6 @@ impl TableauExecutor {
                 // the rule applies on the next pass, and termination is
                 // preserved (one update per skip; a node with no pending work
                 // never reaches this arm).
-                if std::env::var_os("OXIDOWL_AB_NOSKIPRE").is_some() {
-                    continue;
-                }
                 // Deterministic rules only: re-pushing a *disjunction* here
                 // would mint a fresh choice point on every skip — the
                 // clash→restore→re-choose cycle of W3C
@@ -1880,7 +1877,7 @@ impl TableauExecutor {
                     let set = tableau.nodes[target]
                         .role_successors
                         .entry(role)
-                        .or_insert_with(std::collections::HashSet::new);
+                        .or_default();
                     for s in successors {
                         set.insert(s);
                     }
@@ -3469,10 +3466,6 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
-        log::debug!(
-            "TEMP-MIN node {node_id} cardinality={cardinality} blocked={}",
-            tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked())
-        );
         use crate::core::reasoner::datatype_validation::RangeValue;
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
@@ -3766,14 +3759,6 @@ impl TableauExecutor {
         cardinality: u32,
         filler: &crate::ontology::DataRange,
     ) -> Result<()> {
-        {
-            let key = property.to_string();
-            let collected = Self::collect_data_successors(tableau, node_id, &key, filler);
-            log::debug!(
-                "TEMP-MAX node {node_id} collected={collected:?} blocked={}",
-                tableau.nodes.get(node_id).map_or(true, |n| n.is_blocked())
-            );
-        }
         Self::ensure_supported_cardinality_bound(cardinality)?;
         let role_name = property.to_string();
 
@@ -4407,11 +4392,10 @@ impl TableauExecutor {
             // label revision once the queue drained, so termination is
             // unaffected.
             if tableau.nodes[i].blocking_info.is_blocked {
-                let pending_here = std::env::var_os("OXIDOWL_AB_NOGATE").is_none()
-                    && tableau
-                        .pending_queue
-                        .iter()
-                        .any(|rule| rule.node.parse::<NodeId>() == Ok(i));
+                let pending_here = tableau
+                    .pending_queue
+                    .iter()
+                    .any(|rule| rule.node.parse::<NodeId>() == Ok(i));
                 if pending_here {
                     if tableau.block_drain_used.contains(&i) {
                         // Second (or later) blocked-with-pending episode: the
@@ -4448,7 +4432,7 @@ impl TableauExecutor {
     ///    `b` only if every label of `i` is also on `b` (`i ⊆ b`) — the
     ///    blocker must carry at least the blocked node's constraints, or its
     ///    expansion does not cover them. The signature checkers propose the
-    ///    * converse* (`b ⊆ i`), which lets a merged-away husk (cleared to
+    ///    *converse* (`b ⊆ i`), which lets a merged-away husk (cleared to
     ///    the empty label set) block any node: W3C
     ///    `WebOnt-description-logic-612` — after a backtrack alternative
     ///    functional merge the union node was blocked by the empty husk, its
@@ -4523,7 +4507,91 @@ impl TableauExecutor {
                     }
                     cur = nodes.get(c).and_then(|n| n.blocking_info.blocker);
                 }
-                if cur.is_none() {
+                if cur.is_some() {
+                    continue;
+                }
+                // Fast path failed — try the co-inductive structural match.
+                // Anywhere-blocking picks the *earliest* subset node, so on an
+                // identical cyclic chain (`A ⊑ ∃R.A`) every node is blocked by
+                // the chain's head, skipping `mirror`'s immediate successor;
+                // the blocker-chain walk can then never reach a mirror-successor
+                // and the node stays unblocked, letting the chain grow without
+                // bound (W3C-suite cyclic fixtures + `tableau_blocking_tests`
+                // returned `Unknown`/timed out). Textbook blocking still holds if
+                // some mirror-successor `t` *covers* `s`: label `s ⊆ t` with `s`'s
+                // successor structure recursing to match `t`'s — an identical
+                // chain bisimulates itself (co-induction on a revisited `(s,t)`
+                // pair). Every case the fast path accepted is unchanged, so this
+                // only ever turns a rejection into an acceptance where the
+                // textbook condition genuinely holds.
+                let mut matched = false;
+                for &t in mirror_successors {
+                    let mut path = std::collections::HashSet::new();
+                    if Self::mirrors_pair(nodes, s, t, root_artifacts, &mut path) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// `s` is structurally mirrored by `t` — the textbook successor-correspondence
+    /// primitive: `s ⊆ t` (label) and every R-successor of `s` is mirrored by some
+    /// R-successor of `t` (recursive). `path` holds the `(s,t)` pairs currently
+    /// under evaluation; a revisited pair is taken to hold (co-induction), which is
+    /// what makes an identical cyclic chain match itself and terminate. This is the
+    /// textbook SHIQ blocking condition — `t`'s expansion covers `s` — so a
+    /// structural mismatch (W3C `WebOnt-description-logic-626`: a witness whose
+    /// blocker's own successor did not mirror it) still returns `false`.
+    fn mirrors_pair(
+        nodes: &[super::TableauNode],
+        s: NodeId,
+        t: NodeId,
+        root_artifacts: &[bool],
+        path: &mut std::collections::HashSet<(NodeId, NodeId)>,
+    ) -> bool {
+        if s == t {
+            return true;
+        }
+        if !path.insert((s, t)) {
+            // `(s,t)` already under evaluation: a cycle, taken to hold.
+            return true;
+        }
+        let (Some(sn), Some(tn)) = (nodes.get(s), nodes.get(t)) else {
+            return true;
+        };
+        if !sn.concepts.is_subset(&tn.concepts) {
+            path.remove(&(s, t));
+            return false;
+        }
+        for (role, succs) in &sn.role_successors {
+            let real: Vec<NodeId> = succs
+                .iter()
+                .copied()
+                .filter(|&x| !root_artifacts.get(x).copied().unwrap_or(false))
+                .collect();
+            if real.is_empty() {
+                continue;
+            }
+            let Some(t_succs) = tn.role_successors.get(role) else {
+                path.remove(&(s, t));
+                return false;
+            };
+            for sr in real {
+                let mut ok = false;
+                for &tr in t_succs {
+                    if Self::mirrors_pair(nodes, sr, tr, root_artifacts, path) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if !ok {
+                    path.remove(&(s, t));
                     return false;
                 }
             }
@@ -4851,9 +4919,7 @@ impl TableauExecutor {
                     // `≤2 invP` never re-checked against the ≥3 fresh
                     // r-witnesses, so their forced distinctness clash never
                     // fired).
-                    if std::env::var_os("OXIDOWL_AB_NOINVRE").is_none() {
-                        Self::re_queue_max_rules_for_role(tableau, y, &q)?;
-                    }
+                    Self::re_queue_max_rules_for_role(tableau, y, q)?;
                     changed = true;
                 }
             }
@@ -4866,9 +4932,7 @@ impl TableauExecutor {
             for (x, y) in q_edges {
                 if Self::ensure_edge(tableau, y, x, p)? {
                     // Symmetric: `y` gained the `p`-successor `x`.
-                    if std::env::var_os("OXIDOWL_AB_NOINVRE").is_none() {
-                        Self::re_queue_max_rules_for_role(tableau, y, &p)?;
-                    }
+                    Self::re_queue_max_rules_for_role(tableau, y, p)?;
                     changed = true;
                 }
             }

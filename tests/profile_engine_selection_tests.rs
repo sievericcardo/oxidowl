@@ -420,13 +420,6 @@ fn coverage_guards_are_default_deny() {
 // 2. Correctness: parity with the general engine on the fragment
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Classify under `ProfileOptimised` (`Auto` target) and return the raw result.
-fn profile_result(ontology: &Ontology) -> Result<ClassificationResult> {
-    let mut profile = reasoner(TableauAlgorithm::ProfileOptimised, OWLProfile::Auto);
-    profile.load_ontology(ontology.clone())?;
-    profile.classify()
-}
-
 #[test]
 fn el_profile_classification_equals_the_general_engine() -> Result<()> {
     for (label, ontology) in [
@@ -579,6 +572,194 @@ fn the_model_guard_is_a_one_way_proof() {
         admits_trivial_model(&el_chain()),
         "a clash-free ontology is certified"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3b. Representative generated fixtures (scale + latency)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// EL at scale: `Aᵢ ⊑ ∃R.Bᵢ`, `∃R.Bᵢ ⊑ Cᵢ` — derivations the general engine
+/// probes for and the EL completion derives directly.
+fn generated_el(n: usize) -> Ontology {
+    let df = DF::new();
+    let mut axioms = Vec::new();
+    for i in 0..n {
+        let a = df.class_ce(format!("http://ex.org/A{i}"));
+        let b = df.class_ce(format!("http://ex.org/B{i}"));
+        let c = df.class_ce(format!("http://ex.org/C{i}"));
+        let r = df.obj_prop("http://ex.org/R");
+        axioms.push(df.sub_class_of(a, df.some_values_from(r.clone(), b.clone())));
+        axioms.push(df.sub_class_of(df.some_values_from(r, b), c));
+    }
+    build(axioms)
+}
+
+/// RL at scale: equivalences over conjunctions with complex-LHS GCIs.
+fn generated_rl(n: usize) -> Ontology {
+    let df = DF::new();
+    let mut axioms = Vec::new();
+    for i in 0..n {
+        let a = df.class_ce(format!("http://ex.org/A{i}"));
+        let b = df.class_ce(format!("http://ex.org/B{i}"));
+        let c = df.class_ce(format!("http://ex.org/C{i}"));
+        let d = df.class_ce(format!("http://ex.org/D{i}"));
+        let e = df.class_ce(format!("http://ex.org/E{i}"));
+        axioms.push(df.sub_class_of(a.clone(), b.clone()));
+        axioms.push(df.sub_class_of(b.clone(), c.clone()));
+        axioms.push(df.equivalent_classes(vec![d, df.intersection_of(vec![a.clone(), c.clone()])]));
+        axioms.push(df.sub_class_of(df.intersection_of(vec![a, c]), e));
+    }
+    build(axioms)
+}
+
+#[test]
+fn generated_el_fixture_equals_the_general_engine() -> Result<()> {
+    let ontology = generated_el(100);
+    let (engine, profile) = classify_profile(OWLProfile::Auto, &ontology)?;
+    assert_eq!(engine, "el-profile");
+    let general = classify_general(&ontology)?;
+    assert_parity(&general, &profile, "generated EL");
+    Ok(())
+}
+
+#[test]
+fn role_hierarchy_plus_domain_derives_the_entailed_subsumption() -> Result<()> {
+    // `A ⊑ ∃R.⊤`, `R ⊑ S`, `Domain(S, D)` entails `A ⊑ D`.  The EL profile
+    // path derives it (role propagation + the `∃S.⊤ ⊑ D` translation); the
+    // general engine currently misses this combination (pre-existing gap,
+    // see the wiki notes) — assert the *entailment*, which stays correct
+    // even once the general engine catches up.
+    let df = DF::new();
+    let ontology = build(vec![
+        df.sub_class_of(
+            df.class_ce("http://ex.org/A"),
+            df.some_values_from(df.obj_prop("http://ex.org/R"), df.owl_thing()),
+        ),
+        df.sub_object_property_of(
+            df.obj_prop("http://ex.org/R"),
+            df.obj_prop("http://ex.org/S"),
+        ),
+        df.object_property_domain(
+            df.obj_prop("http://ex.org/S"),
+            df.class_ce("http://ex.org/D"),
+        ),
+    ]);
+    let (engine, profile) = classify_profile(OWLProfile::Auto, &ontology)?;
+    assert_eq!(engine, "el-profile");
+    let expected = format!(
+        "{:?} <= {:?}",
+        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
+            "http://ex.org/A"
+        ))),
+        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
+            "http://ex.org/D"
+        )))
+    );
+    assert!(
+        profile.0.contains(&expected),
+        "A ⊑ D must be derived by the profile engine"
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_rl_fixture_covers_the_general_answer() -> Result<()> {
+    let ontology = generated_rl(100);
+    let mut rl = reasoner(TableauAlgorithm::ProfileOptimised, OWLProfile::RL);
+    rl.load_ontology(ontology.clone())?;
+    let profile = rl.classify()?;
+    assert_eq!(rl.get_statistics().last_engine, "rl-profile");
+    let general = classify_general(&ontology)?;
+
+    let expected = canonical(&general);
+    let actual = canonical(&profile);
+    // The profile engine must never *miss* what the general engine derives.
+    for subsumption in &expected.0 {
+        assert!(
+            actual.0.contains(subsumption),
+            "profile engine must cover the general answer: missing {subsumption}"
+        );
+    }
+    assert_eq!(expected.1, actual.1, "key coverage must match");
+    assert_eq!(expected.2, actual.2, "unsat set must match");
+    // `Dᵢ ≡ Aᵢ ⊓ Cᵢ`, `Aᵢ ⊓ Cᵢ ⊑ Eᵢ` ⇒ `Dᵢ ⊑ Eᵢ` is entailed; the general
+    // engine's told-subsumer phase does not chain through the complex
+    // intersection node and its probe phase misses it, while the RL closure
+    // derives it (a pre-existing general-engine gap — profile ⊇ general here).
+    let expected_extra = format!(
+        "{:?} <= {:?}",
+        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
+            "http://ex.org/D0"
+        ))),
+        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
+            "http://ex.org/E0"
+        )))
+    );
+    assert!(
+        actual.0.contains(&expected_extra),
+        "the entailed D0 ⊑ E0 must be published"
+    );
+    Ok(())
+}
+
+/// Latency evidence (run manually, not part of the gate):
+/// `cargo test --release --test profile_engine_selection_tests -- --ignored --nocapture`
+#[test]
+#[ignore = "latency benchmark — run with --ignored in release mode"]
+fn benchmark_profile_vs_general() -> Result<()> {
+    let mut rows: Vec<String> = Vec::new();
+    for (label, ontology, target) in [
+        ("EL n=300", generated_el(300), OWLProfile::Auto),
+        ("RL n=300", generated_rl(300), OWLProfile::RL),
+    ] {
+        // Warm-up both engines once (first runs pay one-off initialisation).
+        let mut warm_t = reasoner(TableauAlgorithm::Traditional, OWLProfile::DL);
+        warm_t.load_ontology(ontology.clone())?;
+        let _ = warm_t.classify()?;
+        let mut warm_p = reasoner(TableauAlgorithm::ProfileOptimised, target);
+        warm_p.load_ontology(ontology.clone())?;
+        let _ = warm_p.classify()?;
+
+        // Timed run, general first.
+        let mut t = reasoner(TableauAlgorithm::Traditional, OWLProfile::DL);
+        t.load_ontology(ontology.clone())?;
+        let t0 = std::time::Instant::now();
+        let t_res = t.classify()?;
+        let t_classify = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let t_cons = t.is_consistent()?;
+        let t_cons_time = t1.elapsed();
+
+        // Timed run, profile first (counters order bias).
+        let mut p = reasoner(TableauAlgorithm::ProfileOptimised, target);
+        p.load_ontology(ontology.clone())?;
+        let p0 = std::time::Instant::now();
+        let p_res = p.classify()?;
+        let p_classify = p0.elapsed();
+        let p1 = std::time::Instant::now();
+        let p_cons = p.is_consistent()?;
+        let p_cons_time = p1.elapsed();
+
+        let engine = p.get_statistics().last_engine;
+        assert_eq!(expected_parity_subset(&t_res, &p_res), true, "{label}");
+        rows.push(format!(
+            "{label}: engine={engine} classify general={t_classify:?} profile={p_classify:?} \
+             ({:.1}x) | consistency general={t_cons:?} in {t_cons_time:?} profile={p_cons:?} in \
+             {p_cons_time:?}",
+            t_classify.as_secs_f64() / p_classify.as_secs_f64().max(1e-9),
+        ));
+    }
+    for row in rows {
+        println!("{row}");
+    }
+    Ok(())
+}
+
+/// `true` when every named subsumption of `general` is also in `profile`.
+fn expected_parity_subset(general: &ClassificationResult, profile: &ClassificationResult) -> bool {
+    let general = canonical(general).0;
+    let profile = canonical(profile).0;
+    general.iter().all(|s| profile.contains(s))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

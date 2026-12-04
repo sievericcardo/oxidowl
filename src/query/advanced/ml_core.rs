@@ -881,45 +881,26 @@ impl QueryFeatureExtractor {
         }
     }
 
+    /// Available system memory in MB, through the crate's shared sampler
+    /// `performance::MemoryTracker::query_system_available_memory` — one
+    /// *direct* read/syscall per call on every OS:
+    /// Linux `/proc/meminfo` `MemAvailable`, macOS `host_statistics64`
+    /// (free + inactive pages), Windows `GlobalMemoryStatusEx`
+    /// (`ullAvailPhys`). The previous implementation forked `sysctl hw.memsize`
+    /// on macOS (a subprocess per feature extraction) and used a constant on
+    /// Windows — both gone. Returns the historical 4 GB estimate only when the
+    /// platform reports nothing (unsupported / failed sample).
     fn get_available_memory(&self) -> f32 {
-        #[cfg(target_os = "linux")]
-        {
-            use std::fs;
-            if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
-                for line in meminfo.lines() {
-                    if line.starts_with("MemAvailable:")
-                        && let Some(value) = line.split_whitespace().nth(1)
-                        && let Ok(kb) = value.parse::<f32>()
-                    {
-                        return kb / 1024.0; // Convert KB to MB
-                    }
-                }
-            }
+        let bytes = crate::performance::MemoryTracker::query_system_available_memory();
+        if bytes > 0 {
+            bytes as f32 / (1024.0 * 1024.0) // bytes -> MB
+        } else {
+            4096.0 // fallback: conservative estimate (4 GB in MB)
         }
-
-        #[cfg(target_os = "macos")]
-        {
-            use std::process::Command;
-            if let Ok(output) = Command::new("sysctl").arg("-n").arg("hw.memsize").output()
-                && let Ok(size_str) = String::from_utf8(output.stdout)
-                && let Ok(bytes) = size_str.trim().parse::<f64>()
-            {
-                // Get free memory percentage (rough estimate)
-                return (bytes / 1024.0 / 1024.0 * 0.5) as f32; // Assume 50% available
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            // On Windows, we'd use GlobalMemoryStatusEx via winapi
-            // For now, use a reasonable default
-        }
-
-        // Fallback: conservative estimate
-        4096.0 // 4GB in MB
     }
 
     fn get_cpu_utilization(&self) -> f32 {
+        // Linux: direct `/proc` reads (unchanged — already subprocess-free).
         #[cfg(target_os = "linux")]
         {
             use std::fs;
@@ -941,34 +922,35 @@ impl QueryFeatureExtractor {
             }
         }
 
+        // macOS: direct libSystem calls — the previous implementation forked
+        // `sysctl` up to **twice per query-feature extraction** (subprocess
+        // cost on macOS only). `getloadavg(3)` returns load1 as f64 straight
+        // from the kernel; libc does not bind it, so the stable libSystem
+        // symbol is declared here. `num_cpus::get()` is a direct sysctl.
+        // Same formula as the Linux arm: load1 / cpu_count.
         #[cfg(target_os = "macos")]
         {
-            use std::process::Command;
-            // Get load average on macOS
-            if let Ok(output) = Command::new("sysctl").arg("-n").arg("vm.loadavg").output()
-                && let Ok(load_str) = String::from_utf8(output.stdout)
-            {
-                // Parse "{  1.5 2.0 2.5 }" format
-                let parts: Vec<&str> = load_str
-                    .trim_matches(|c| c == '{' || c == '}')
-                    .split_whitespace()
-                    .collect();
-                if !parts.is_empty()
-                    && let Ok(load) = parts[0].parse::<f32>()
-                {
-                    // Normalize by CPU count
-                    if let Ok(cpu_output) = Command::new("sysctl").arg("-n").arg("hw.ncpu").output()
-                        && let Ok(cpu_str) = String::from_utf8(cpu_output.stdout)
-                        && let Ok(cpu_count) = cpu_str.trim().parse::<f32>()
-                    {
-                        return (load / cpu_count).min(1.0);
-                    }
-                    return load.min(1.0);
-                }
+            use std::os::raw::c_int;
+
+            unsafe extern "C" {
+                fn getloadavg(loadavg: *mut f64, nelem: c_int) -> c_int;
             }
+
+            let mut load1 = [0.0_f64; 1];
+            let sampled = unsafe { getloadavg(load1.as_mut_ptr(), 1) } == 1;
+            if sampled && load1[0].is_finite() && load1[0] >= 0.0 {
+                let cpu_count = num_cpus::get().max(1) as f32;
+                return (load1[0] as f32 / cpu_count).min(1.0);
+            }
+            // Sampling failed: fall through to the shared approximation below.
         }
 
-        // Fallback: moderate utilization
+        // Windows / fallback: documented approximation — there is no cheap
+        // instantaneous load average on Windows (PDH counters are heavyweight
+        // and `GetSystemTimes` needs cross-call state for a heuristic
+        // feature). Semantics therefore differ per OS here: Linux and macOS
+        // return load1 / cpu_count, Windows the constant 0.4 — residual
+        // recorded in docs/PERF-PROFILE.md §10.2.
         0.4 // 40% utilization
     }
 
@@ -2857,5 +2839,53 @@ mod tests {
         assert_eq!(recommendation.strategy.as_str(), "default");
         assert_eq!(recommendation.confidence, 0.5);
         assert!(recommendation.reasoning.contains("No model loaded"));
+    }
+
+    // ── Platform resource probes (perf-parity gate, docs/PERF-PROFILE.md §10) ─
+
+    #[test]
+    fn available_memory_probe_is_sane_on_every_platform() {
+        // Direct API on every OS (`/proc/meminfo` / `host_statistics64` /
+        // `GlobalMemoryStatusEx`): a positive, bounded MB figure — never the
+        // old "0 because the fork failed" and never absurd.
+        let extractor = QueryFeatureExtractor::default();
+        let mb = extractor.get_available_memory();
+        assert!(
+            mb > 0.0 && mb < 1_048_576.0, // (0, 1 TB] expressed in MB
+            "available memory must be a sane positive MB value, got {mb}"
+        );
+    }
+
+    #[test]
+    fn cpu_utilization_probe_is_sane_on_every_platform() {
+        // Linux/macOS: load1 / cpu_count clamped to ≤ 1; Windows: the
+        // documented 0.4 approximation. All within [0, 1].
+        let extractor = QueryFeatureExtractor::default();
+        let v = extractor.get_cpu_utilization();
+        assert!(
+            (0.0..=1.0).contains(&v),
+            "cpu utilization must be within [0, 1], got {v}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ml_resource_probes_spawn_no_subprocess() {
+        // Regression guard for the parity audit: the macOS arms used to fork
+        // `sysctl` (1–2 subprocesses per call, ≈ 3–6 ms) — 500 calls of each
+        // would take seconds. Direct libSystem calls (`getloadavg`,
+        // `host_statistics64` via the shared sampler, `num_cpus`) are µs, so
+        // 1000 probe calls must finish far below 100 ms (>100× headroom).
+        let extractor = QueryFeatureExtractor::default();
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            let _ = extractor.get_available_memory();
+            let _ = extractor.get_cpu_utilization();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "1000 resource-probe calls took {elapsed:?} — probes must not spawn subprocesses"
+        );
     }
 }

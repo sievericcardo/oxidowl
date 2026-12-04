@@ -18,8 +18,10 @@ const BYTES_PER_MB: usize = 1024 * 1024;
 ///
 /// Best-effort, cheap sampler shared by [`MemoryTracker`] and [`MemoryGuard`]:
 /// - Linux: `VmRSS` from `/proc/self/status` (one small file read)
-/// - macOS: `ps -o rss=<pid>` (one short-lived process; gated by
-///   [`MemoryGuard`]'s check interval so it never runs per iteration)
+/// - macOS: `proc_pid_rusage(getpid(), RUSAGE_INFO_V2, …)` → `ri_resident_size`
+///   — one libproc syscall, **no fork/exec** (the previous `ps -o rss=<pid>`
+///   implementation cost ≈ 10–15 ms per sample and measured ≈ 5–6.5 % of every
+///   reasoning run)
 /// - Windows: `GetProcessMemoryInfo` working set
 /// - other platforms: `None` (caller cannot enforce a limit)
 ///
@@ -42,16 +44,26 @@ pub(crate) fn current_rss_bytes() -> Option<usize> {
 
     #[cfg(target_os = "macos")]
     {
-        use std::process::Command;
-
-        let output = Command::new("ps")
-            .args(["-o", "rss=", "-p"])
-            .arg(std::process::id().to_string())
-            .output()
-            .ok()?;
-        let output_str = String::from_utf8(output.stdout).ok()?;
-        let kb = output_str.trim().parse::<usize>().ok()?;
-        Some(kb * 1024) // KB -> bytes
+        // Direct libproc API: one syscall, no subprocess (the old `ps -o rss=`
+        // fork/exec measured ≈ 5–6.5 % of a reasoning run — see
+        // docs/PERF-PROFILE.md §5.3). `ri_resident_size` is the same RSS
+        // figure `ps` reports. (`proc_pid_rusage` is the non-deprecated libc
+        // entry point; `mach_task_self`/`task_info` are deprecated upstream in
+        // favour of the `mach2` crate.)
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if ret == 0 && info.ri_resident_size > 0 {
+            return Some(info.ri_resident_size as usize);
+        }
+        // Failed (or reported 0): treat as "unknown", not as 0, so callers
+        // keep the documented "cannot enforce" behaviour.
+        None
     }
 
     #[cfg(target_os = "windows")]
@@ -85,6 +97,14 @@ pub(crate) fn current_rss_bytes() -> Option<usize> {
     }
 }
 
+/// Default minimum time between RSS samples ([`MemoryGuard::new`]).
+///
+/// Cheap enough to keep at 300 ms now that every platform samples via a
+/// direct API (file read / libproc syscall / Win32 call — no subprocesses), so
+/// an over-cap abort still lands within one interval of the overrun.
+/// Callers that want a different cadence use [`MemoryGuard::with_interval`].
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+
 /// In-process memory guard backed by the [`current_rss_bytes`] sampler.
 ///
 /// Enforces `reasoning.max_memory_mb` from *inside* the hot reasoning loops so
@@ -95,8 +115,9 @@ pub(crate) fn current_rss_bytes() -> Option<usize> {
 /// - `limit_bytes = None` or `Some(0)` → **unlimited**: `check()` returns
 ///   `Ok(())` immediately and never samples.
 /// - otherwise RSS is sampled at most once per `check_interval` (default
-///   300 ms); between samples `check()` is a single `Instant::elapsed()` call,
-///   so calling it every loop iteration is cheap.
+///   [`DEFAULT_CHECK_INTERVAL`] = 300 ms; override via
+///   [`MemoryGuard::with_interval`]); between samples `check()` is a single
+///   `Instant::elapsed()` call, so calling it every loop iteration is cheap.
 /// - when a sample shows `rss > limit_bytes`, `check()` returns
 ///   `Error::reasoning("Memory limit exceeded: …")`.
 /// - when the platform cannot report RSS (`current_rss_bytes() == None`) the
@@ -118,10 +139,10 @@ pub struct MemoryGuard {
 }
 
 impl MemoryGuard {
-    /// Guard with the default check interval (300 ms).
+    /// Guard with the default check interval ([`DEFAULT_CHECK_INTERVAL`]).
     #[must_use]
     pub fn new(limit_bytes: Option<usize>) -> Self {
-        Self::with_interval(limit_bytes, Duration::from_millis(300))
+        Self::with_interval(limit_bytes, DEFAULT_CHECK_INTERVAL)
     }
 
     /// Guard with an explicit check interval (used by tests).
@@ -305,34 +326,41 @@ impl MemoryTracker {
 
     #[cfg(target_os = "macos")]
     fn get_system_available_memory() -> usize {
-        use std::process::Command;
+        use std::sync::LazyLock;
 
-        // Use vm_stat to get memory statistics
-        if let Ok(output) = Command::new("vm_stat").output()
-            && let Ok(output_str) = String::from_utf8(output.stdout)
-        {
-            let mut free_pages = 0usize;
-            let mut inactive_pages = 0usize;
+        // Direct `host_statistics64` syscall — the previous implementation
+        // forked `vm_stat` per snapshot (a subprocess + text parsing, a cost
+        // paid on macOS only: exactly the platform-parity hazard this crate
+        // no longer allows). The host port is a process-lifetime resource:
+        // resolve it once so no mach send right leaks per call.
+        static HOST_PORT: LazyLock<libc::mach_port_t> = LazyLock::new(|| unsafe {
+            // libc deprecates `mach_host_self` in favour of the `mach2`
+            // crate, but mach2 (≤ 0.8) does not bind the `HOST_VM_INFO64`
+            // flavour constant — so the whole query stays on libc: one cached
+            // call at first use, never in a hot loop.
+            #[allow(deprecated)]
+            libc::mach_host_self()
+        });
 
-            for line in output_str.lines() {
-                if line.contains("Pages free:") {
-                    if let Some(value) = line.split(':').nth(1)
-                        && let Ok(pages) = value.trim().trim_end_matches('.').parse::<usize>()
-                    {
-                        free_pages = pages;
-                    }
-                } else if line.contains("Pages inactive:")
-                    && let Some(value) = line.split(':').nth(1)
-                    && let Ok(pages) = value.trim().trim_end_matches('.').parse::<usize>()
-                {
-                    inactive_pages = pages;
-                }
-            }
-
-            // Page size is typically 4096 bytes on macOS
-            return (free_pages + inactive_pages) * 4096;
+        let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count: libc::mach_msg_type_number_t = libc::HOST_VM_INFO64_COUNT;
+        let kr = unsafe {
+            libc::host_statistics64(
+                *HOST_PORT,
+                libc::HOST_VM_INFO64,
+                std::ptr::from_mut(&mut stats).cast::<libc::integer_t>(),
+                &mut count,
+            )
+        };
+        if kr != libc::KERN_SUCCESS {
+            return 0;
         }
-        0
+
+        // Same formula as the old `vm_stat` parsing: (free + inactive) pages —
+        // but multiplied by the *real* host page size (16 KB on Apple Silicon;
+        // the old hardcoded 4096 under-reported available memory 4x there).
+        let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count);
+        (pages as usize).saturating_mul(unsafe { libc::vm_page_size })
     }
 
     #[cfg(target_os = "windows")]
@@ -1037,6 +1065,77 @@ mod tests {
                 "a running Rust test process must use > 1 MB, got {rss} bytes"
             );
         }
+    }
+
+    #[test]
+    fn current_rss_bytes_is_sane_and_stable() {
+        // Sane upper bound: no plausible test process reaches 1 TB of RSS.
+        // (Skipped on platforms where the sampler is documented to return None.)
+        let Some(first) = current_rss_bytes() else {
+            return;
+        };
+        assert!(
+            first < 1024 * 1024 * 1024 * 1024,
+            "RSS must stay below 1 TB, got {first} bytes"
+        );
+        // Two back-to-back samples of the same process must agree within a
+        // factor of 2 (microseconds apart — a parser/FFI mix-up would be off
+        // by orders of magnitude, e.g. KB vs bytes).
+        let second = current_rss_bytes().expect("second sample must not fail");
+        let (lo, hi) = (first.min(second), first.max(second));
+        assert!(
+            hi <= lo.saturating_mul(2),
+            "consecutive RSS samples must be within 2x, got {first} vs {second}"
+        );
+    }
+
+    /// Cross-platform regression guard for the F4 profile finding: the macOS
+    /// sampler used to fork `ps -o rss=` per sample (≈ 1–3 ms each ⇒ ≥ 200 ms
+    /// for 200 samples) while Linux/Windows sample via direct APIs. Whatever
+    /// the platform, 200 samples must finish far below that; 100 ms leaves
+    /// over 500× headroom for a direct path (file read / syscall) while still
+    /// failing loudly if a subprocess ever comes back. Platforms where the
+    /// sampler is documented to return `None` skip the timing.
+    #[test]
+    fn current_rss_bytes_is_direct_api_not_ps_subprocess() {
+        if current_rss_bytes().is_none() {
+            return; // unsupported platform: nothing to time
+        }
+        let start = Instant::now();
+        for _ in 0..200 {
+            let rss = current_rss_bytes().expect("RSS sample must succeed");
+            assert!(rss > 1024 * 1024, "sample must be > 1 MB, got {rss}");
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "200 RSS samples took {elapsed:?} — sampler must not spawn subprocesses"
+        );
+    }
+
+    #[test]
+    fn default_check_interval_is_300ms() {
+        // The documented cadence: an over-cap abort lands within 300 ms of the
+        // overrun (cheap now that every sampler is a direct API call).
+        assert_eq!(DEFAULT_CHECK_INTERVAL, Duration::from_millis(300));
+        let guard = MemoryGuard::new(Some(1));
+        assert_eq!(guard.check_interval, DEFAULT_CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn system_available_memory_query_is_subprocess_free() {
+        // 100 direct queries (procfs read / `host_statistics64` / Win32 call
+        // are µs each). The historical macOS path forked `vm_stat` per query
+        // (≈ 3–5 ms ⇒ ≥ 300 ms for 100) — that must never come back.
+        let start = Instant::now();
+        for _ in 0..100 {
+            let _ = MemoryTracker::query_system_available_memory();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "100 system-available queries took {elapsed:?} — sampler must not spawn subprocesses"
+        );
     }
 
     #[test]

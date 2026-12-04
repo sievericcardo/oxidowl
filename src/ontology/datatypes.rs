@@ -678,8 +678,8 @@ impl Numeric {
     /// Render back to a lexical form that is valid for the datatype the value
     /// was parsed for (exact decimal rendering keeps its scale).
     #[must_use]
-    pub(crate) fn to_lexical(&self) -> String {
-        match *self {
+    pub(crate) fn to_lexical(self) -> String {
+        match self {
             Numeric::Int(v) => v.to_string(),
             Numeric::Dec { coeff, scale } => {
                 let sign = if coeff < 0 { "-" } else { "" };
@@ -1061,9 +1061,7 @@ impl Temporal {
                 };
                 let day = match kind {
                     TemporalKind::GDay => {
-                        let Some(d) = day_opt else {
-                            return None;
-                        };
+                        let d = day_opt?;
                         if d == 0 || d > 31 {
                             return None;
                         }
@@ -1077,9 +1075,7 @@ impl Temporal {
                     }
                     TemporalKind::GMonthDay => {
                         // 2000 is a leap year, so `--02-29` is admitted.
-                        let Some(d) = day_opt else {
-                            return None;
-                        };
+                        let d = day_opt?;
                         if month == 0 || month > 12 || d == 0 || d > days_in_month(2000, month) {
                             return None;
                         }

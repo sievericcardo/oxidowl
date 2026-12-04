@@ -394,6 +394,25 @@ Both fixtures are **consistent**, so the 2.1.1 query-time consistency gate never
 
 Techniques used: single-tableau `get_instances` + snapshot cache; blocking signature cache / label-version skip / root+nominal blocker exclusion; FNV-1a hashing + two-pointer subset checks; changed-node clause checks; functional-merge gating; fast clause LRU; fixed-pattern datatype regex cache; lazy consumer reasoner init.
 
+**Cross-platform performance parity (2026-12-04)**: the performance model is
+identical on **macOS, Linux and Windows** — one algorithmic path per operation
+and memory sampling through *direct* OS APIs only (libproc `proc_pid_rusage`
+and `host_statistics64` on macOS behind a target-gated `libc`, `/proc` reads on
+Linux, `GetProcessMemoryInfo`/`GlobalMemoryStatusEx` on Windows); the
+platform-specific `ps -o rss=`, `vm_stat` and query-probe `sysctl` subprocess
+forks were removed after profiling measured them at **5–6.5 % of every
+reasoning run** on macOS (`docs/PERF-PROFILE.md` §5.3/§10) — the query-cost
+probes now use `getloadavg(3)`/`num_cpus` and the shared
+`/proc`/`host_statistics64`/`GlobalMemoryStatusEx` sampler. A CI **`perf-smoke`** job matrix
+(ubuntu / macos-15 / windows-latest, release, single-threaded) runs deterministic
+workloads — `ore_ont_10009` consistency, `ore_ont_10004` classification and
+consistency — under generous ceilings **with the correctness verdict asserted**,
+so a ceiling breach or a wrong answer fails the job on that OS
+(`tests/platform_perf_smoke_tests.rs`). Absolute wall times differ by hardware;
+what is enforced is the complexity path, the absence of subprocess overhead,
+and correctness — see `docs/PERF-PROFILE.md` §10 for the audit table and
+ceilings.
+
 ## Supported Formats
 
 **20 concrete formats + `Auto`** (extension table + content sniffing through the shared parser):

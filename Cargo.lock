@@ -2737,6 +2737,7 @@ dependencies = [
  "im",
  "iso8601-duration",
  "lazy_static",
+ "libc",
  "log",
  "lru",
  "markup5ever",

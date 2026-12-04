@@ -2001,8 +2001,20 @@ impl HyperTableauEngine {
     ) -> Result<FixpointCheck> {
         let fingerprint = format!("card-not-eq:{predicate}@n{node}:k{n}");
         if self.fired.contains(&fingerprint) {
-            return Ok(FixpointCheck::Unknown(format!(
-                "unsupported fragment: cardinality {predicate} at node {node} — the ¬=n choice was already applied on this branch but the count did not change"
+            // The `¬=n` choice for this node was already made **on this
+            // branch** and the live count is back at `n` — the constraint is
+            // violated here, so the branch dies (exactly what the data variant
+            // does in `branch_not_exact_data`). Declining instead used to hand
+            // a decidable fixture to the fallback: `A ⊑ ¬(=1R.C)` with one
+            // told successor must decide `consistent` by taking the `≥2`
+            // alternative (`hypertableau_fragment_tests::
+            // card_negated_exact_one_branches_and_stays_consistent`). A count
+            // that returns to `n` *after* the choice means a later merge (the
+            // dual `≤0` label, a functionality collapse) invalidated the
+            // alternative — a real clash, not an unknown shape.
+            return Ok(FixpointCheck::Clash(format!(
+                "cardinality {predicate} at node {node} violated: the ¬=n choice was already \
+                 applied on this branch but the count is back at {n}"
             )));
         }
         let mut alternatives: Vec<Vec<crate::dl_clauses::DLAtom>> = Vec::new();

@@ -152,26 +152,28 @@ pub fn select(config: &ReasoningConfig, ontology: &Ontology) -> Selection {
             // Most specialised first (EL completion is the cheapest engine),
             // then RL; QL has no reasoner, so an ontology that only conforms
             // to QL falls back with an explicit reason.
-            if let Ok(selection) = select_el(ontology) {
-                return selection;
+            let el = select_el(ontology);
+            if let Ok(selection) = &el {
+                return selection.clone();
             }
-            if let Ok(selection) = select_rl(ontology) {
-                return selection;
+            let rl = select_rl(ontology);
+            if let Ok(selection) = &rl {
+                return selection.clone();
             }
             let ql_conforms = crate::profiles::ql::QLValidator::new()
                 .validate(ontology)
                 .is_ok_and(|r| r.conforms);
             Selection::Fallback {
-                reason: if ql_conforms {
-                    "ontology conforms to OWL 2 QL only and no OWL 2 QL reasoner is \
-                     implemented; the general engine classifies it"
-                        .to_string()
-                } else {
-                    "ontology conforms to neither OWL 2 EL nor OWL 2 RL (or contains axioms \
-                     the specialised reasoners do not translate); the general engine \
-                     classifies it"
-                        .to_string()
-                },
+                reason: format!(
+                    "no specialised engine applies (EL: {}; RL: {}{})",
+                    el.err().unwrap_or_default(),
+                    rl.err().unwrap_or_default(),
+                    if ql_conforms {
+                        "; the ontology also conforms to OWL 2 QL, which has no reasoner"
+                    } else {
+                        ""
+                    }
+                ),
             }
         }
     }

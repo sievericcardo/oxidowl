@@ -3073,7 +3073,7 @@ pub fn validate_global_role_restrictions(ontology: &Ontology) -> Vec<ValidationE
     // Forced `A < B` pairs from every chain (spec's five position cases).
     let mut required: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> = Vec::new();
     for (body, super_expr) in &chains {
-        if body.len() < 2 || is_chain(super_expr) || body.iter().any(|e| is_chain(e)) {
+        if body.len() < 2 || is_chain(super_expr) || body.iter().any(&is_chain) {
             continue;
         }
         if let ObjectPropertyExpression::ObjectProperty(p) = super_expr

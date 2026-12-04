@@ -8,6 +8,7 @@ use oxidowl::core::reasoner::{ClassificationResult, Reasoner};
 use oxidowl::error::Result;
 use oxidowl::ontology::axioms::Axiom;
 use oxidowl::ontology::{ClassExpression, Ontology};
+use oxidowl::profiles::ProfileValidator;
 use oxidowl::profiles::el_reasoner::ELReasoner;
 use oxidowl::profiles::rl_reasoner::RLReasoner;
 
@@ -439,10 +440,7 @@ fn probe_files() -> Result<()> {
     let files = [
         "ontologies-test/greenhouse.ofn",
         "ontologies-test/ore_ont_10004.owl",
-        "ontologies-test/ore_ont_10006.owl",
-        "ontologies-test/ore_ont_10008.owl",
         "ontologies-test/ore_ont_10009.owl",
-        "ontologies-test/ore_ont_14543.owl",
         "ontologies-test/simple_test.owl",
     ];
     for path in files {
@@ -509,6 +507,158 @@ fn probe_files() -> Result<()> {
         }
         if tc.2 != pc.2 {
             println!("  unsat trad {:?} vs prof {:?}", tc.2, pc.2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_selection_reasons() -> Result<()> {
+    let files = [
+        "ontologies-test/greenhouse.ofn",
+        "ontologies-test/ore_ont_10004.owl",
+        "ontologies-test/ore_ont_10009.owl",
+        "ontologies-test/simple_test.owl",
+    ];
+    for path in files {
+        let mut r = profile_reasoner_with(
+            OWLProfile::Auto,
+            oxidowl::TableauAlgorithm::ProfileOptimised,
+        );
+        r.load_ontology_from_file(path, oxidowl::OntologyFormat::Auto)?;
+        let onto = r.get_ontology().expect("ontology").clone();
+        let guard = onto.read().unwrap();
+        let mut cfg = ReasonerConfig::default();
+        cfg.reasoning.tableau_algorithm = oxidowl::TableauAlgorithm::ProfileOptimised;
+        cfg.reasoning.target_profile = OWLProfile::Auto;
+        let selection = oxidowl::profiles::selection::select(&cfg.reasoning, &guard);
+        // Also break down which validator/guard refuses it.
+        let el = oxidowl::profiles::el::ELValidator::new().validate(&guard);
+        let rl = oxidowl::profiles::rl::RLValidator::new().validate(&guard);
+        println!(
+            "{path}\n  select = {selection:?}\n  EL conforms = {:?}, el_classifiable = {}\n  RL conforms = {:?}, rl_classifiable = {}",
+            el.map(|r| r.conforms),
+            oxidowl::profiles::selection::el_classifiable(&guard),
+            rl.map(|r| r.conforms),
+            oxidowl::profiles::selection::rl_classifiable(&guard),
+        );
+        drop(guard);
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_axiom_kinds() -> Result<()> {
+    for path in [
+        "ontologies-test/ore_ont_10004.owl",
+        "ontologies-test/simple_test.owl",
+        "ontologies-test/greenhouse.ofn",
+        "ontologies-test/ore_ont_10009.owl",
+    ] {
+        let mut r = profile_reasoner_with(
+            OWLProfile::Auto,
+            oxidowl::TableauAlgorithm::ProfileOptimised,
+        );
+        r.load_ontology_from_file(path, oxidowl::OntologyFormat::Auto)?;
+        let onto = r.get_ontology().expect("ontology").clone();
+        let guard = onto.read().unwrap();
+        use oxidowl::ontology::axioms::AxiomTrait;
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for ax in guard.axioms() {
+            *counts.entry(format!("{:?}", ax.axiom_type())).or_default() += 1;
+        }
+        println!("{path}: {counts:?}");
+        drop(guard);
+    }
+    Ok(())
+}
+
+// ── Representative latency fixtures ──────────────────────────────────────────
+
+/// EL: `Aᵢ ⊑ ∃R.Bᵢ`, `∃R.Bᵢ ⊑ Cᵢ` for i in 0..n — derivations the general
+/// engine has to probe for, closure work the EL completion does directly.
+fn gen_el(n: usize) -> Ontology {
+    let df = DF::new();
+    let mut axioms = Vec::new();
+    for i in 0..n {
+        let a = df.class_ce(format!("http://ex.org/A{i}"));
+        let b = df.class_ce(format!("http://ex.org/B{i}"));
+        let c = df.class_ce(format!("http://ex.org/C{i}"));
+        let r = df.obj_prop("http://ex.org/R");
+        axioms.push(df.sub_class_of(a.clone(), df.some_values_from(r.clone(), b.clone())));
+        axioms.push(df.sub_class_of(df.some_values_from(r, b), c));
+    }
+    build(axioms)
+}
+
+/// RL: named-class equivalences over conjunctions — the general engine probes
+/// each class, the RL closure derives them from told inclusions.
+fn gen_rl(n: usize) -> Ontology {
+    let df = DF::new();
+    let mut axioms = Vec::new();
+    for i in 0..n {
+        let a = df.class_ce(format!("http://ex.org/A{i}"));
+        let b = df.class_ce(format!("http://ex.org/B{i}"));
+        let c = df.class_ce(format!("http://ex.org/C{i}"));
+        let d = df.class_ce(format!("http://ex.org/D{i}"));
+        axioms.push(df.sub_class_of(a.clone(), b.clone()));
+        axioms.push(df.sub_class_of(b.clone(), c.clone()));
+        axioms.push(df.equivalent_classes(vec![
+            d.clone(),
+            df.intersection_of(vec![a.clone(), c.clone()]),
+        ]));
+        axioms.push(df.sub_class_of(
+            df.intersection_of(vec![a, c]),
+            df.class_ce(format!("http://ex.org/E{i}")),
+        ));
+    }
+    build(axioms)
+}
+
+#[test]
+fn probe_latency() -> Result<()> {
+    for (label, ontology, target) in [
+        ("EL n=300", gen_el(300), OWLProfile::Auto),
+        ("RL n=300", gen_rl(300), OWLProfile::RL),
+    ] {
+        // General engine (DL target, no EL fast path).
+        let mut t = profile_reasoner_with(OWLProfile::DL, oxidowl::TableauAlgorithm::Traditional);
+        t.load_ontology(ontology.clone())?;
+        let t0 = std::time::Instant::now();
+        let t_res = t.classify()?;
+        let t_classify = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let t_cons = t.is_consistent()?;
+        let t_cons_time = t1.elapsed();
+
+        // Profile-optimised.
+        let mut p = profile_reasoner_with(target, oxidowl::TableauAlgorithm::ProfileOptimised);
+        p.load_ontology(ontology.clone())?;
+        let p0 = std::time::Instant::now();
+        let p_res = p.classify()?;
+        let p_classify = p0.elapsed();
+        let p1 = std::time::Instant::now();
+        let p_cons = p.is_consistent()?;
+        let p_cons_time = p1.elapsed();
+
+        let tc = canonical(&t_res);
+        let pc = canonical(&p_res);
+        println!(
+            "{label}: engine = {:?} | classify trad {:?} vs profile {:?} ({:.1}x) | consistent trad {:?} ({:?}) vs profile {:?} ({:?}) | parity {}",
+            p.get_statistics().last_engine,
+            t_classify,
+            p_classify,
+            t_classify.as_secs_f64() / p_classify.as_secs_f64().max(1e-9),
+            t_cons,
+            t_cons_time,
+            p_cons,
+            p_cons_time,
+            tc == pc
+        );
+        if tc != pc {
+            let trad_only: Vec<_> = tc.0.iter().filter(|x| !pc.0.contains(x)).take(3).collect();
+            let prof_only: Vec<_> = pc.0.iter().filter(|x| !tc.0.contains(x)).take(3).collect();
+            println!("  trad-only {trad_only:?} / prof-only {prof_only:?}");
         }
     }
     Ok(())

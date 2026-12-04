@@ -63,6 +63,7 @@ fn assert_fast_decline(onto: &Ontology, needle: &str, label: &str) {
     };
     let elapsed = started.elapsed();
     let message = error.to_string();
+    println!("[fast-decline] {label}: declined in {elapsed:?} — {message}");
     assert!(
         message.contains("pre-scan"),
         "{label}: the decline must come from the up-front pre-scan, got: {message}"
@@ -766,6 +767,7 @@ fn previously_timing_out_fixtures_decline_fast_and_fall_back() -> Result<()> {
             Err(error) => error,
         };
         let elapsed = started.elapsed();
+        println!("[fast-decline] {path}: declined in {elapsed:?}");
         assert!(
             error.to_string().contains("pre-scan"),
             "{path}: expected a pre-scan decline, got: {error}"
@@ -787,6 +789,60 @@ fn previously_timing_out_fixtures_decline_fast_and_fall_back() -> Result<()> {
         status.success(),
         "child process with OXIDOWL_HYPER=1 failed ({status})"
     );
+    Ok(())
+}
+
+/// W3C `WebOnt-description-logic-026` / `-027` — the **known-decline pin**.
+///
+/// The engine *detects* the clash this shape derives (`E34 post-merge clash …
+/// both c and ¬c`) but an open choice point rewinds it and the run answers
+/// `Satisfiable` — a wrong answer on an ontology HermiT and the traditional
+/// engine both call inconsistent. Until that defect is fixed (ISSUE candidate:
+/// "lost post-merge clash under an open choice point"; repro
+/// `target/repro/o27.ofn`), the pre-scan must decline the **interaction**
+/// before any engine work, so the soundness-first fallback answers instead of
+/// a silent wrong verdict. This pins the decline — deliberately *not* the
+/// underlying defect, which stays open.
+#[test]
+fn the_026_027_interaction_is_declined_and_falls_back() -> Result<()> {
+    for path in [
+        "tests/fixtures/w3c/WebOnt-description-logic-026_premise.rdf",
+        "tests/fixtures/w3c/WebOnt-description-logic-027_premise.rdf",
+    ] {
+        let onto = parse_file_auto(path)?;
+
+        // 1. The hyper constructor must decline up front (no engine work).
+        let started = Instant::now();
+        let error = match factory().create_for_consistency_hyper(&onto) {
+            Ok(_) => panic!("{path}: the 026/027 interaction must be declined, not answered"),
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        let message = error.to_string();
+        assert!(
+            message.contains("pre-scan"),
+            "{path}: the decline must come from the up-front pre-scan, got: {message}"
+        );
+        assert!(
+            message.contains("transitive role + sub-property closure"),
+            "{path}: unexpected decline reason: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{path}: the pre-scan must decline before any engine work, took {elapsed:?}"
+        );
+        println!("[fast-decline] {path}: declined in {elapsed:?}");
+
+        // 2. The fallback must answer with the W3C expectation (both fixtures
+        //    are `InconsistencyTest` → inconsistent), through the product path
+        //    the harness measures.
+        let mut reasoner = oxidowl::core::reasoner::Reasoner::new(ReasonerConfig::default())?;
+        reasoner.load_ontology(parse_file_auto(path)?)?;
+        assert!(
+            !reasoner.is_consistent()?,
+            "{path}: the traditional fallback must answer inconsistent (W3C expectation)"
+        );
+    }
     Ok(())
 }
 

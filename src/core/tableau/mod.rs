@@ -704,9 +704,7 @@ impl Tableau {
             // tableau completed "Satisfiable" with a contradiction already on
             // the node (W3C `Consistent-but-all-unsat`: the `b ⊓ c` probe
             // witness on disjoint `b`/`c` never clashed).
-            if std::env::var_os("OXIDOWL_AB_NODIRTY").is_none() {
-                self.dirty_nodes.push(node_id);
-            }
+            self.dirty_nodes.push(node_id);
             self.touch_label_revision();
         }
     }
@@ -733,9 +731,6 @@ impl Tableau {
     /// — which do not route additions back through the wrapper — are complete
     /// on their own. The original opaque label is never removed.
     fn label_translations(label: &ConceptLabel, node_id: NodeId) -> Vec<ConceptLabel> {
-        if std::env::var_os("OXIDOWL_AB_NOTRANS").is_some() {
-            return Vec::new();
-        }
         // Root labels are clash- and clause-exempt TBox encodings; companion
         // labels there never participate in a clash and only make the root's
         // (fictional) expansion churn through ∀/∃ companions — W3C
@@ -887,19 +882,6 @@ impl Tableau {
                 _ => {}
             }
         }
-        if !out.is_empty() && std::env::var_os("OXIDOWL_AB_TRACECOMP").is_some() {
-            log::debug!(
-                "TEMP-COMP node {node_id} n={} arms={:?}",
-                out.len(),
-                out.iter()
-                    .map(|l| match l {
-                        ConceptLabel::Complex(e) =>
-                            format!("{e:?}").chars().take(48).collect::<String>(),
-                        other => format!("{other:?}").chars().take(48).collect(),
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
         out
     }
 
@@ -1018,10 +1000,6 @@ impl Tableau {
                     // `WebOnt-description-logic-001`: the `a ⊓ b` branch of
                     // `Unsatisfiable ≡ (a⊓b)⊔…` completed "Satisfiable").
                     let companions = Self::label_translations(&complex_label, node_id);
-                    log::debug!(
-                        "TEMP-COMPANIONS node {node_id} target={expr:?} n={}",
-                        companions.len()
-                    );
                     for companion in companions {
                         let ConceptLabel::Complex(cexpr) = &companion else {
                             continue;
@@ -2001,26 +1979,23 @@ impl Tableau {
                 // never met a forced merge. The converse direction
                 // (`C`-members ⊆ the enumeration) needs equality reasoning
                 // over every C-instance and is not seeded here.
-                if std::env::var_os("OXIDOWL_AB_NOONEOF").is_none() {
-                    for (oi, operand) in equiv.classes.iter().enumerate() {
-                        let ClassExpression::ObjectOneOf(members) = operand else {
+                for (oi, operand) in equiv.classes.iter().enumerate() {
+                    let ClassExpression::ObjectOneOf(members) = operand else {
+                        continue;
+                    };
+                    for (oj, other) in equiv.classes.iter().enumerate() {
+                        if oj == oi || matches!(other, ClassExpression::ObjectOneOf(_)) {
                             continue;
-                        };
-                        for (oj, other) in equiv.classes.iter().enumerate() {
-                            if oj == oi || matches!(other, ClassExpression::ObjectOneOf(_)) {
-                                continue;
-                            }
-                            for member in members {
-                                let member_id = self.get_or_create_nominal_node(member)?;
-                                self.add_concept_to_node(
-                                    member_id,
-                                    ConceptLabel::Complex(Box::new(other.clone())),
-                                )?;
-                            }
+                        }
+                        for member in members {
+                            let member_id = self.get_or_create_nominal_node(member)?;
+                            self.add_concept_to_node(
+                                member_id,
+                                ConceptLabel::Complex(Box::new(other.clone())),
+                            )?;
                         }
                     }
                 }
-                // A/B temporarily OFF
                 // Equivalence operands are deliberately **not** seeded on the
                 // Root node, and their expansion rules are not queued there.
                 // Root labels are clash- and clause-exempt TBox encodings, so
