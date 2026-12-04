@@ -48,6 +48,15 @@ pub struct ReasoningStatistics {
     /// `DeclinePolicy::FallbackToTraditional`.
     /// Always zero in M3 phase 1 (the traditional oracle never declines).
     pub hyper_declines: u64,
+
+    /// Name of the engine that served the **most recent** reasoning run:
+    /// `"traditional"`, `"hypertableau"` (only under `OXIDOWL_HYPER=1`),
+    /// `"el-profile"` or `"rl-profile"` (the profile reasoners behind
+    /// `TableauAlgorithm::ProfileOptimised`), or `""` before any run.
+    ///
+    /// A run served from a memoised cache does not update it (the value keeps
+    /// naming the engine that actually produced the cached answer).
+    pub last_engine: &'static str,
 }
 
 impl ReasoningStatistics {
@@ -121,6 +130,10 @@ impl ReasoningStatistics {
         // Ratios are not additive: take the most recent observation.
         if other.cache_hit_ratio != 0.0 {
             self.cache_hit_ratio = other.cache_hit_ratio;
+        }
+        // The engine label is not additive: take the most recent run's engine.
+        if !other.last_engine.is_empty() {
+            self.last_engine = other.last_engine;
         }
     }
 

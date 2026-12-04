@@ -189,7 +189,10 @@ pub struct ReasonerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningConfig {
-    /// Tableau algorithm type to use
+    /// Engine-selection strategy: `Traditional` (default, historical
+    /// behaviour), `Hypertableau` (one-time warning only; `OXIDOWL_HYPER`
+    /// stays the hyper switch) or `ProfileOptimised` (specialised OWL 2 EL/RL
+    /// profile reasoner with sound fallback).  See [`TableauAlgorithm`].
     pub tableau_algorithm: TableauAlgorithm,
     /// Blocking strategy for the tableau algorithm
     pub blocking_strategy: BlockingStrategy,
@@ -217,7 +220,14 @@ pub struct ReasoningConfig {
     pub dump_clauses: bool,
     /// Clause dump file path
     pub clause_dump_file: Option<String>,
-    /// Target OWL profile for optimization
+    /// Target OWL profile for optimization.
+    ///
+    /// Under `TableauAlgorithm::ProfileOptimised` it selects which profile
+    /// reasoner may run: `Auto` auto-detects (EL first, then RL), `EL`/`RL`
+    /// pin one specialised engine, `QL` always falls back (no QL reasoner is
+    /// implemented) and `DL` opts out of the specialised engines entirely.
+    /// Under `Traditional` it keeps its historical role (an explicit
+    /// `DL`/`QL`/`RL` target disables the automatic EL fast path).
     pub target_profile: OWLProfile,
     /// Enable absorption + dependency-graph (Elgot-style) classification
     /// (workstream A8).  When enabled, deterministic GCIs are discharged by
@@ -246,37 +256,50 @@ impl ReasoningConfig {
 
 /// Tableau algorithm options stored in `ReasoningConfig::tableau_algorithm`.
 ///
-/// **Inert for engine selection** (owner ruling 2026-12-01): this field never
-/// chooses an engine. The traditional-vs-hypertableau decision is made
-/// exclusively by the `OXIDOWL_HYPER` predicate (`1`/`true` opts into hyper,
-/// unset/`0`/`false` keeps the default) implemented in
-/// `src/core/reasoner/tableau.rs` (`TableauFactory::hyper_enabled`), so
-/// setting [`Self::Hypertableau`] here does **not** run the hypertableau
-/// engine.
+/// The field selects the **engine-selection strategy** (it never rewrites
+/// `OXIDOWL_HYPER`, which stays the only switch for the hypertableau
+/// engine):
 ///
-/// All three options are currently served by the **traditional tableau
-/// engine**: [`crate::core::reasoner::TableauFactory`] builds a
-/// `TraditionalTableauRunner` for consistency, subsumption and
-/// satisfiability checks regardless of this setting. [`Self::Traditional`] is
-/// the default algorithm (the value `ReasoningConfig::default()` sets);
-/// [`Self::Hypertableau`] only affects the one-time delegation warning and
-/// otherwise changes nothing — the experimental hypertableau adapter (which
-/// seeds only concept names, so it cannot detect ABox inconsistency) is
-/// retained for future work and delegates to the traditional engine so the
-/// answers stay sound; [`Self::ProfileOptimised`] is likewise served by the
-/// traditional engine.
+/// * [`Self::Traditional`] — the default: the general classification service
+///   plus the historical automatic OWL 2 EL fast path when `target_profile`
+///   is `Auto`/`EL`.  Unchanged behaviour.
+/// * [`Self::Hypertableau`] — unchanged: only the one-time delegation
+///   warning fires and the experimental hypertableau adapter (which cannot
+///   seed ABoxes) still delegates every check to the traditional engine;
+///   the real hypertableau engine is selected with `OXIDOWL_HYPER=1`.
+/// * [`Self::ProfileOptimised`] — **profile-optimised engine selection**
+///   (`crate::profiles::selection`): the matching specialised profile
+///   reasoner (OWL 2 EL or OWL 2 RL, chosen from `target_profile` or by
+///   auto-detection) classifies the ontology when it *conforms* to the
+///   profile **and** every axiom is covered by that reasoner, with a sound
+///   completeness guard (told-subsumption check + consistency gate) and an
+///   automatic fallback to the general engine otherwise.  `target_profile =
+///   QL` and non-conforming ontologies fall back — no OWL 2 QL reasoner is
+///   implemented.  The engine that actually ran is reported in
+///   [`crate::core::reasoner::statistics::ReasoningStatistics::last_engine`]
+///   (`"traditional"`, `"hypertableau"`, `"el-profile"`, `"rl-profile"`).
+///
+/// Selectable from a TOML config file (`--config`), e.g.:
+///
+/// ```toml
+/// [reasoning]
+/// tableau_algorithm = "ProfileOptimised"   # or "Traditional" / "Hypertableau"
+/// target_profile = "Auto"                  # Auto | EL | QL | RL | DL
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableauAlgorithm {
-    /// Traditional tableau algorithm — the default value of this field (the
-    /// field is inert for engine selection; see the enum docs).
+    /// Traditional tableau algorithm — the default value of this field: the
+    /// general engine plus the historical automatic EL fast path (see the
+    /// enum docs).
     Traditional,
     /// Experimental hypertableau option — **does not switch engines**: it
     /// only affects the one-time delegation warning, and every check is
     /// still served by the traditional engine (see the enum docs). The real
     /// hypertableau engine is selected with `OXIDOWL_HYPER=1`.
     Hypertableau,
-    /// Profile-optimized option — currently also served by the traditional
-    /// engine.
+    /// Profile-optimised option — selects the specialised OWL 2 EL / RL
+    /// profile reasoner when the ontology conforms and is fully covered by
+    /// it, otherwise the general engine (see the enum docs).
     ProfileOptimised,
 }
 

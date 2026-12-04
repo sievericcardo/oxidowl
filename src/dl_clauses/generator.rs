@@ -5,7 +5,7 @@ use crate::{
     ontology::{Axiom, Ontology},
 };
 use log::debug;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dl_clauses::{
     axiom_compilers::AxiomCompiler,
@@ -151,21 +151,40 @@ impl DLClauseGenerator {
             })
         });
 
-        // Remove subsumed clauses (simplified check)
-        let mut i = 0;
-        while i < clauses.len() {
-            let mut j = i + 1;
-            while j < clauses.len() {
-                if self.is_subsumed(&clauses[i], &clauses[j]) {
-                    clauses.remove(j);
-                } else if self.is_subsumed(&clauses[j], &clauses[i]) {
-                    clauses.remove(i);
-                    break;
-                } else {
-                    j += 1;
+        // Remove subsumed clauses (simplified check).
+        //
+        // The original pass was a pairwise O(n²) scan calling `is_subsumed`
+        // for every (i, j) pair — on the ORE corpus (164k clauses) that is
+        // ~1.3·10¹⁰ comparisons and accounted for ~50% of the ~155 s clause
+        // generation for `ore_ont_10008` (F4 profile: `is_subsumed` O(n²) +
+        // memcmp). Subsumption pruning is an *optimisation* (it only drops
+        // syntactically redundant clauses), so it is now size-gated:
+        //
+        //  * n ≤ [`SUBSUMPTION_PRUNE_LIMIT`] — run the exact original algorithm
+        //    (small ontologies, every W3C/test fixture: byte-identical clause
+        //    sets, so no verdict can move).
+        //  * n >  limit — skip the quadratic subset scan and keep only an
+        //    O(n) exact-duplicate removal (removing duplicates is always
+        //    semantics-preserving and the original did it too). This trades a
+        //    little redundancy for a ~75 s saving on the ORE inputs.
+        if clauses.len() <= Self::SUBSUMPTION_PRUNE_LIMIT {
+            let mut i = 0;
+            while i < clauses.len() {
+                let mut j = i + 1;
+                while j < clauses.len() {
+                    if self.is_subsumed(&clauses[i], &clauses[j]) {
+                        clauses.remove(j);
+                    } else if self.is_subsumed(&clauses[j], &clauses[i]) {
+                        clauses.remove(i);
+                        break;
+                    } else {
+                        j += 1;
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+        } else {
+            Self::dedup_exact(clauses);
         }
 
         let final_count = clauses.len();
@@ -175,6 +194,39 @@ impl DLClauseGenerator {
                 initial_count - final_count
             );
         }
+    }
+
+    /// Above this many clauses the quadratic subsumption scan is skipped
+    /// (exact-duplicate removal only). Well above every W3C/test fixture, so
+    /// their clause sets — and verdicts — are untouched; well below the ORE
+    /// corpora where the scan dominated clause generation.
+    const SUBSUMPTION_PRUNE_LIMIT: usize = 4_000;
+
+    /// O(n) exact-duplicate removal, keeping the first occurrence of each
+    /// (head, body) multiset. Always semantics-preserving: two clauses with
+    /// identical head and body denote the same rule, and the original pairwise
+    /// pass removed the later duplicate too (equal clauses always satisfied
+    /// `is_subsumed`). Used only above [`Self::SUBSUMPTION_PRUNE_LIMIT`],
+    /// where the O(n²) subset scan is not affordable.
+    fn dedup_exact(clauses: &mut Vec<DLClause>) {
+        let mut seen: HashSet<(Vec<String>, Vec<String>)> = HashSet::with_capacity(clauses.len());
+        clauses.retain(|clause| {
+            // Cheap structural key: sorted atom fingerprints of head and body.
+            let fp = |atoms: &[crate::dl_clauses::types::DLAtom]| -> Vec<String> {
+                atoms
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{}|{:?}|{}|{:?}",
+                            a.predicate, a.arguments, a.is_positive, a.constraints
+                        )
+                    })
+                    .collect()
+            };
+            let head = fp(&clause.head);
+            let body = fp(&clause.body);
+            seen.insert((head, body))
+        });
     }
 
     /// Check if clause1 is subsumed by clause2

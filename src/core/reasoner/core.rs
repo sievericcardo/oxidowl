@@ -600,6 +600,53 @@ impl Reasoner {
             return Ok(true); // Empty ontology is consistent (cheap, nothing to memoise).
         };
 
+        // ── Profile-optimised canonical-model fast path ─────────────────────
+        // `TableauAlgorithm::ProfileOptimised` may prove consistency without
+        // a tableau when `selection::admits_trivial_model` certifies the
+        // one-element model (see `profiles::selection`): `Ok(true)` is then a
+        // *proof*, never a failure to find a clash.  Every other case — no
+        // engine selected, or a model the proof cannot certify — falls through
+        // to the unchanged general check below, so `Traditional`,
+        // `Hypertableau` and `OXIDOWL_HYPER` behaviour is untouched.
+        if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            use crate::profiles::selection::{self, Selection};
+            let selection = {
+                let guard = read_lock(
+                    ontology,
+                    "core: reading ontology for profile consistency selection",
+                )?;
+                selection::select(&self.config.reasoning, &guard)
+            };
+            if let Selection::Engine { engine, .. } = selection {
+                let certified = {
+                    let guard = read_lock(
+                        ontology,
+                        "core: reading ontology for the canonical-model consistency proof",
+                    )?;
+                    selection::admits_trivial_model(&guard)
+                };
+                if certified {
+                    log::info!(
+                        "Profile-optimised consistency: {} proved by the canonical \
+                         one-element model (no tableau run)",
+                        engine.name()
+                    );
+                    self.statistics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_engine = engine.name();
+                    return Ok(true);
+                }
+            }
+        }
+        // Every remaining exit answers from the general engine.
+        self.statistics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_engine = crate::profiles::selection::general_engine_name();
+
         // The guard is scoped to the pre-check + tableau *build*: every probe
         // below (`cross_check_top_equivalences`) re-enters the lock, so it
         // must not be held here.
@@ -2467,6 +2514,48 @@ impl Reasoner {
         use crate::profiles::ProfileValidator;
 
         if let Some(ontology) = self.ontology.clone() {
+            // ── Profile-optimised selection (`TableauAlgorithm::ProfileOptimised`) ──
+            // `Traditional` / `Hypertableau` keep the historical behaviour
+            // below bit-for-bit, and `OXIDOWL_HYPER` stays the only switch for
+            // the hypertableau engine (it also governs the general engine a
+            // profile-optimised run falls back to).
+            if self.config.reasoning.tableau_algorithm
+                == crate::config::TableauAlgorithm::ProfileOptimised
+            {
+                use crate::profiles::selection::{self, Selection};
+                let selection = {
+                    let guard = read_lock(&ontology, "classify: profile engine selection")?;
+                    selection::select(&self.config.reasoning, &guard)
+                };
+                match selection {
+                    Selection::Engine { engine, profile } => {
+                        log::info!(
+                            "Profile-optimised selection: {} reasoner (target profile {:?})",
+                            engine.name(),
+                            profile
+                        );
+                        return self.classify_with_profile_engine(engine, &ontology, statistics);
+                    }
+                    Selection::Fallback { reason } => {
+                        log::info!(
+                            "Profile-optimised classification falls back to the general \
+                             engine: {reason}"
+                        );
+                        let result = self.classification_service.classify(
+                            &ontology,
+                            statistics,
+                            &mut self.cache_manager,
+                        )?;
+                        statistics.last_engine = selection::general_engine_name();
+                        return Ok(result);
+                    }
+                    Selection::NotRequested => {
+                        // `select` only reports this when the algorithm is not
+                        // `ProfileOptimised`; keep the historical path below.
+                    }
+                }
+            }
+
             // ── EL profile short-circuit ─────────────────────────────────────
             // Only honour the EL fast path when the configured target profile
             // allows it: an explicit DL/QL/RL target must always run the
@@ -2502,11 +2591,13 @@ impl Reasoner {
                     log::info!(
                         "EL profile detected: using A8 absorption path (deterministic EL fragment)"
                     );
-                    return self.classification_service.classify(
+                    let result = self.classification_service.classify(
                         &ontology,
                         statistics,
                         &mut self.cache_manager,
-                    );
+                    )?;
+                    statistics.last_engine = crate::profiles::selection::general_engine_name();
+                    return Ok(result);
                 }
 
                 log::info!("EL profile detected: using ELReasoner (100x speedup)");
@@ -2553,6 +2644,8 @@ impl Reasoner {
                                 .store_classification(result.clone());
                             self.cache_manager
                                 .store_classification_result(&ontology, result.clone());
+                            statistics.last_engine =
+                                crate::profiles::selection::ProfileEngine::El.name();
                             return Ok(result);
                         }
                         log::warn!(
@@ -2584,13 +2677,140 @@ impl Reasoner {
             }
 
             // ── General tableau classification ───────────────────────────────
-            self.classification_service
-                .classify(&ontology, statistics, &mut self.cache_manager)
+            let result = self.classification_service.classify(
+                &ontology,
+                statistics,
+                &mut self.cache_manager,
+            )?;
+            statistics.last_engine = crate::profiles::selection::general_engine_name();
+            Ok(result)
         } else {
             Err(Error::ontology_parsing(
                 "No ontology loaded for classification",
             ))
         }
+    }
+
+    /// Classification for `TableauAlgorithm::ProfileOptimised` once
+    /// [`crate::profiles::selection::select`] has chosen a specialised
+    /// engine.
+    ///
+    /// Soundness guards, in order:
+    ///
+    /// 1. **Consistency gate.** The profile reasoners cannot publish the
+    ///    ex-falso hierarchy of an inconsistent ontology (nor see
+    ///    clash-derived unsatisfiability), so when the canonical-model proof
+    ///    ([`crate::profiles::selection::admits_trivial_model`]) does not
+    ///    apply the memoised general consistency check settles the question
+    ///    first; an inconsistent ontology is classified by the general
+    ///    engine.
+    /// 2. **Translation coverage** — already enforced by `select`
+    ///    ([`crate::profiles::selection::el_classifiable`] /
+    ///    [`crate::profiles::selection::rl_classifiable`]).
+    /// 3. **Result completeness** — [`finalise_profile_result`] reshapes the
+    ///    answer to the general engine's contract and refuses anything it
+    ///    cannot certify, in which case the general engine classifies
+    ///    instead.
+    fn classify_with_profile_engine(
+        &mut self,
+        engine: crate::profiles::selection::ProfileEngine,
+        ontology: &OntologyRef,
+        statistics: &mut ReasoningStatistics,
+    ) -> Result<ClassificationResult> {
+        use crate::profiles::selection::{
+            ProfileEngine, admits_trivial_model, general_engine_name,
+        };
+
+        // 1. Consistency gate (see the method docs).
+        let trivially_consistent = {
+            let guard = read_lock(ontology, "classify: profile consistency gate")?;
+            admits_trivial_model(&guard)
+        };
+        if !trivially_consistent && !self.is_consistent()? {
+            log::info!(
+                "Profile-optimised classification: ontology is inconsistent; the \
+                 general engine derives the ex-falso hierarchy"
+            );
+            let result = self.classification_service.classify(
+                ontology,
+                statistics,
+                &mut self.cache_manager,
+            )?;
+            statistics.last_engine = general_engine_name();
+            return Ok(result);
+        }
+
+        // 2. Run the specialised reasoner (read-lock scoped exactly like the
+        //    historical EL fast path: the lock is released before `self` is
+        //    mutated and a failure can never leave a half-initialised reasoner
+        //    cached).
+        let start = std::time::Instant::now();
+        let attempt = match engine {
+            ProfileEngine::El => {
+                let ont = read_lock(ontology, "classify: profile EL")?;
+                let mut reasoner =
+                    crate::profiles::el_reasoner::ELReasoner::new(self.config.clone());
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (Some(reasoner), result))
+            }
+            ProfileEngine::Rl => {
+                let ont = read_lock(ontology, "classify: profile RL")?;
+                let mut reasoner =
+                    crate::profiles::rl_reasoner::RLReasoner::new(self.config.clone());
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (None, result))
+            }
+        };
+        let elapsed = start.elapsed();
+
+        match attempt {
+            Ok((el_reasoner, mut result)) => {
+                statistics.add_reasoning_time(elapsed);
+                if finalise_profile_result(ontology, &mut result) {
+                    if let Some(el_reasoner) = el_reasoner {
+                        self.el_reasoner = Some(Box::new(el_reasoner));
+                    }
+                    self.classification_service
+                        .store_classification(result.clone());
+                    self.cache_manager
+                        .store_classification_result(ontology, result.clone());
+                    statistics.last_engine = engine.name();
+                    return Ok(result);
+                }
+                log::warn!(
+                    "{} profile classification failed the completeness guard; \
+                     falling back to the general engine",
+                    engine.name()
+                );
+                self.el_reasoner = None;
+            }
+            Err(err) => {
+                statistics.add_reasoning_time(elapsed);
+                // The memory guard abort is not a translation problem: the
+                // general path would only be heavier, so it propagates.
+                if err.is_memory_limit() {
+                    return Err(err);
+                }
+                log::warn!(
+                    "{} profile reasoner failed ({err}); falling back to the general engine",
+                    engine.name()
+                );
+                self.el_reasoner = None;
+            }
+        }
+
+        // 3. Fallback: the general engine (still governed by `OXIDOWL_HYPER`).
+        let result =
+            self.classification_service
+                .classify(ontology, statistics, &mut self.cache_manager)?;
+        statistics.last_engine = general_engine_name();
+        Ok(result)
     }
 
     /// Realize the ontology (compute instance relationships).
@@ -4879,6 +5099,181 @@ fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult)
         return false;
     }
 
+    result.ontology_iri = guard.id.ontology_iri.as_ref().map(ToString::to_string);
+
+    let mut object_properties: Vec<String> = signature
+        .object_properties
+        .iter()
+        .map(|p| p.iri.to_string())
+        .collect();
+    object_properties.sort();
+    object_properties.dedup();
+    result.object_properties = object_properties;
+
+    let mut data_properties: Vec<String> = signature
+        .data_properties
+        .iter()
+        .map(|p| p.iri.to_string())
+        .collect();
+    data_properties.sort();
+    data_properties.dedup();
+    result.data_properties = data_properties;
+
+    true
+}
+
+/// Completeness guard + shape parity for the **profile-optimised** engines.
+///
+/// The general classification service publishes a hierarchy keyed by every
+/// signature class plus `owl:Thing`, derives `unsat` / `equivalents` /
+/// `subsumees` from it and fills the metadata.  The specialised reasoners
+/// answer in their own shape (the RL closure keys complex expressions and
+/// seeds `C ⊑ C` reflexively; the EL writer does not derive the indexes), so
+/// this function:
+///
+/// 1. **refuses** the result when a *told* named subsumption (or its told
+///    closure) is missing — a cheap, sound necessary condition for
+///    completeness that catches any translation/closure gap without running
+///    the general engine;
+/// 2. keeps only named-class keys from `signature ∪ {owl:Thing}` and drops
+///    reflexive `C ⊑ C` entries (semantic no-ops; the general engine only
+///    publishes them as an artefact of its closure);
+/// 3. seeds every signature class and `owl:Thing` that nothing derived
+///    (matching the general engine's key coverage);
+/// 4. derives `unsat` from published `C ⊑ owl:Nothing` edges, `equivalents`
+///    from mutual subsumption and rebuilds `subsumees`;
+/// 5. fills the metadata (`ontology_iri`, object/data property lists).
+///
+/// Returns `false` when the ontology cannot be read or guard 1 fires; the
+/// caller then falls back to the general engine.
+fn finalise_profile_result(ontology: &OntologyRef, result: &mut ClassificationResult) -> bool {
+    use crate::ontology::axioms::Axiom;
+
+    let Ok(guard) = read_lock(ontology, "classify: profile result finalisation") else {
+        return false;
+    };
+    let Ok(signature) = guard.signature() else {
+        return false;
+    };
+
+    let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+        crate::ontology::IRI::owl_thing(),
+    ));
+    let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+        crate::ontology::IRI::owl_nothing(),
+    ));
+    let named_keys: HashSet<ClassExpression> = signature
+        .classes
+        .iter()
+        .cloned()
+        .map(ClassExpression::Class)
+        .chain(std::iter::once(owl_thing.clone()))
+        .collect();
+
+    let is_named = |expr: &ClassExpression| matches!(expr, ClassExpression::Class(_));
+
+    // ── Guard 1: the told named subsumption closure must be published ──────
+    let mut told: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
+    for axiom in guard.axioms() {
+        match axiom {
+            Axiom::SubClassOf(axiom)
+                if is_named(&axiom.subclass) && is_named(&axiom.superclass) =>
+            {
+                told.entry(axiom.subclass.clone())
+                    .or_default()
+                    .insert(axiom.superclass.clone());
+            }
+            Axiom::EquivalentClasses(axiom) => {
+                for (i, lhs) in axiom.classes.iter().enumerate() {
+                    for (j, rhs) in axiom.classes.iter().enumerate() {
+                        if i != j && is_named(lhs) && is_named(rhs) {
+                            told.entry(lhs.clone()).or_default().insert(rhs.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut additions = Vec::new();
+        for (sub, supers) in &told {
+            for known in supers.clone() {
+                if let Some(above) = told.get(&known) {
+                    for transitive in above {
+                        if !supers.contains(transitive) {
+                            additions.push((sub.clone(), transitive.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        for (sub, sup) in additions {
+            told.entry(sub).or_default().insert(sup);
+        }
+    }
+    for (sub, supers) in &told {
+        let published = result.hierarchy.get(sub);
+        if !supers
+            .iter()
+            .all(|sup| published.is_some_and(|p| p.contains(sup)))
+        {
+            log::warn!(
+                "Profile classification is missing a told subsumption of {sub:?} \
+                 (published: {published:?}); falling back to the general engine"
+            );
+            return false;
+        }
+    }
+
+    // ── Shape parity: named keys only, no reflexive entries, full coverage ─
+    let mut hierarchy: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
+    for (sub, sups) in &result.hierarchy {
+        if !named_keys.contains(sub) {
+            continue;
+        }
+        let entry = hierarchy.entry(sub.clone()).or_default();
+        for sup in sups {
+            if sup != sub {
+                entry.insert(sup.clone());
+            }
+        }
+    }
+    for key in &named_keys {
+        hierarchy.entry(key.clone()).or_default();
+    }
+    result.hierarchy = hierarchy;
+
+    // ── Derived indexes (same rules as the general service) ────────────────
+    result.unsat.clear();
+    for (sub, sups) in &result.hierarchy {
+        if sups.contains(&owl_nothing) {
+            result.unsat.insert(sub.clone());
+        }
+    }
+    result.equivalents.clear();
+    for (sub, sups) in &result.hierarchy {
+        for sup in sups {
+            if result.hierarchy.get(sup).is_some_and(|s| s.contains(sub)) {
+                result
+                    .equivalents
+                    .entry(sub.clone())
+                    .or_default()
+                    .insert(sup.clone());
+                result
+                    .equivalents
+                    .entry(sup.clone())
+                    .or_default()
+                    .insert(sub.clone());
+            }
+        }
+    }
+    result.rebuild_subsumees();
+
+    // ── Metadata (shared with the historical EL finaliser) ─────────────────
     result.ontology_iri = guard.id.ontology_iri.as_ref().map(ToString::to_string);
 
     let mut object_properties: Vec<String> = signature

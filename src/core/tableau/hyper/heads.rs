@@ -429,6 +429,58 @@ pub(crate) fn add_role(
         engine
             .tableau
             .add_edge_trail(from, to, RoleLabel::parse(predicate), &mut engine.trail)?;
+        // Universal instantiation on the new edge — see the function doc.
+        instantiate_universals(engine, from, predicate, to)?;
+    }
+    Ok(())
+}
+
+/// Push the filler of every `∀R.C` label carried by `from` onto the target of
+/// a **newly derived** `R` edge.
+///
+/// `∀R.C` is expanded exactly once per `(node, predicate)`
+/// (`heads::expand_label`'s `expanded` set), so a node that received the label
+/// *before* it had any `R`-successor used to keep it inert: a successor created
+/// later — an `∃` witness, a told edge, a merge product — never received `C`,
+/// and the run could answer `Satisfiable` while the tableau had a clash to
+/// derive (the `A ⊑ ∀R.C`, `A ⊑ ∃R.⊤`, `C ⊑ ⊥` shape, and the W3C
+/// `WebOnt-description-logic-102` family).
+///
+/// Instantiating on edge creation makes the rule order-independent: the two
+/// orders ("label first, edge later" and "edge first, label later") derive the
+/// same facts, which is exactly the completion-rule behaviour of the
+/// traditional engine. Idempotent (the store dedups class facts), journaled
+/// through the normal `add_class` trail path, and bounded: each `(edge, label)`
+/// pair fires once per branch state.
+fn instantiate_universals(
+    engine: &mut HyperTableauEngine,
+    from: NodeId,
+    predicate: &str,
+    to: NodeId,
+) -> Result<()> {
+    // Collected first: `add_class` needs `&mut engine`, so the label borrow
+    // must not live across the call.
+    let labels: Vec<String> = engine
+        .store
+        .node_classes(from)
+        .filter(|label| label.starts_with('∀'))
+        .map(str::to_string)
+        .collect();
+    for label in labels {
+        let Some(rest) = label.strip_prefix('∀') else {
+            continue;
+        };
+        let (role, filler) = matcher::split_restriction(rest, &engine.store);
+        if role != predicate || filler.is_empty() {
+            continue;
+        }
+        if let Some(clash) = add_class(engine, to, filler)? {
+            engine.pending_clash = Some(clash);
+            break;
+        }
+        if engine.pending_clash.is_some() {
+            break;
+        }
     }
     Ok(())
 }
@@ -632,7 +684,49 @@ pub(crate) fn merge_nodes(
         .first()
         .map(|clash| clash.explanation.clone());
     engine.tableau.clash_detector_mut().clear();
+    // Universal instantiation over the merged node: the survivor now carries
+    // the union of both label sets *and* the union of both successor sets, and
+    // neither half went through `add_role`/`add_class`, so no hook has seen the
+    // new (label, edge) pairs. Without this the `∀` half of a merge is inert —
+    // the `≤1`-merge + `∀` shape (W3C `WebOnt-description-logic-015`) answered
+    // `Satisfiable` on an ontology with a real clash to derive.
+    let instantiated_clash = instantiate_merged_universals(engine, survivor)?;
     engine.debug_assert_checkpoint_invariants();
+    Ok(instantiated_clash.or(clash))
+}
+
+/// [`instantiate_universals`] over **every** outgoing edge of `node` after a
+/// merge (the cheap cross product: `|∀ labels| × |successors|`, both bounded by
+/// the merge itself). Idempotent — `add_class` only journals genuinely new
+/// facts — and it consumes `pending_clash` so the §11.4 checkpoint invariant
+/// still holds when it returns.
+fn instantiate_merged_universals(
+    engine: &mut HyperTableauEngine,
+    node: NodeId,
+) -> Result<Option<String>> {
+    let edges: Vec<(String, NodeId)> = engine
+        .tableau
+        .nodes
+        .get(node)
+        .map(|n| {
+            n.role_successors
+                .iter()
+                .flat_map(|(role, targets)| {
+                    targets.iter().map(|target| (role.to_string(), *target))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut clash = None;
+    for (role, target) in edges {
+        if clash.is_some() {
+            break;
+        }
+        instantiate_universals(engine, node, &role, target)?;
+        if let Some(pending) = engine.pending_clash.take() {
+            clash = Some(pending);
+        }
+    }
     Ok(clash)
 }
 

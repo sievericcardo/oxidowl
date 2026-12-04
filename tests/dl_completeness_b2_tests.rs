@@ -2118,3 +2118,170 @@ fn negated_exact_keeps_satisfiable_branch() -> oxidowl::Result<()> {
     );
     Ok(())
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// False-consistent cluster (W3C WebOnt-description-logic-001/004/007/008/
+// 019/022/035/613 + one=two): the label-translation families that were missing
+// from the traditional tableau. Engine-pinned through `traditional_consistent`.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// De Morgan on a negated union: `¬(B ⊔ C)` must yield `¬B ⊓ ¬C`, so a node
+/// also in `B` clashes. Without the `label_translations` De Morgan arm the
+/// negated union stayed opaque and the node never clashed (W3C dl-001 shape).
+#[test]
+fn de_morgan_negated_union_clashes_with_member() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(df.complement_of(df.union_of(vec![b.clone(), c])), x.clone()),
+        df.class_assertion(b, x),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "x:¬(B⊔C) expands to ¬B⊓¬C, clashing with x:B"
+    );
+    Ok(())
+}
+
+/// Control: `x:¬(B⊔C)` alone is satisfiable (x is in neither) — the De Morgan
+/// arm must not over-derive `B`/`C`.
+#[test]
+fn de_morgan_negated_union_alone_stays_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let b = df.class_ce(format!("{EX}B"));
+    let c = df.class_ce(format!("{EX}C"));
+    let x = df.named(format!("{EX}x"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(df.complement_of(df.union_of(vec![b, c])), x),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "x:¬(B⊔C) with nothing forcing x into B or C is satisfiable (control)"
+    );
+    Ok(())
+}
+
+/// Quantifier duality `¬∃R.C ⇒ ∀R.¬C`: an `R`-successor asserted `C` clashes.
+#[test]
+fn negated_exists_forall_dual_clashes_with_successor() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let cc = df.class_ce(format!("{EX}C"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(
+            df.complement_of(df.some_values_from(r.clone(), cc.clone())),
+            x.clone(),
+        ),
+        df.object_property_assertion(r, x, y.clone()),
+        df.class_assertion(cc, y),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "x:¬∃R.C yields ∀R.¬C, so the R-successor y:C clashes"
+    );
+    Ok(())
+}
+
+/// Control: the same `¬∃R.C` with a non-`C` successor is satisfiable — the
+/// duality must not over-fire.
+#[test]
+fn negated_exists_forall_dual_successor_without_c_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}R"));
+    let cc = df.class_ce(format!("{EX}C"));
+    let x = df.named(format!("{EX}x"));
+    let y = df.named(format!("{EX}y"));
+    let mut ont = df.build_ontology(vec![
+        df.class_assertion(
+            df.complement_of(df.some_values_from(r.clone(), cc)),
+            x.clone(),
+        ),
+        df.object_property_assertion(r, x, y),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "x:¬∃R.C with an R-successor not in C is satisfiable (control)"
+    );
+    Ok(())
+}
+
+/// `A ≡ {i,j}` seeds both members *into* `A`, so `A ⊑ B` puts `i` in `B` and
+/// `i:¬B` clashes. Without oneOf-membership seeding `i` never receives the `A`
+/// label and the GCI chain never fired (W3C `one=two` completed Satisfiable).
+#[test]
+fn oneof_equivalence_seeds_members_into_class() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let a = df.class_ce(format!("{EX}A"));
+    let b = df.class_ce(format!("{EX}B"));
+    let i = df.named(format!("{EX}i"));
+    let j = df.named(format!("{EX}j"));
+    let mut ont = df.build_ontology(vec![
+        df.equivalent_classes(vec![a.clone(), df.one_of(vec![i.clone(), j])]),
+        df.sub_class_of(a, b.clone()),
+        df.class_assertion(df.complement_of(b), i),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "i ∈ {{i,j}} ≡ A must seed i:A, then A ⊑ B puts i in B, clashing with i:¬B"
+    );
+    Ok(())
+}
+
+/// Inverse-edge cardinality re-queue (W3C dl-035/613): with
+/// `InverseObjectProperties(P, invP)`, asserting `P(a,x)`/`P(b,x)` materialises
+/// `invP(x,a)`/`invP(x,b)`, so `x : ≤1 invP.⊤` must re-run its `≤n` rule, merge
+/// them and clash on the `DifferentIndividuals`. Without the declared inverse
+/// (and the re-queue of the `≤n` rule after the inverse edge is materialised)
+/// the bound stayed stale and the node never clashed.
+#[test]
+fn inverse_cardinality_requeue_merges_distinct_predecessors() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let p = df.obj_prop(format!("{EX}P"));
+    let invp = df.obj_prop(format!("{EX}invP"));
+    let x = df.named(format!("{EX}x"));
+    let a = df.named(format!("{EX}a"));
+    let b = df.named(format!("{EX}b"));
+    let mut ont = df.build_ontology(vec![
+        df.inverse_object_properties(p.clone(), invp.clone()),
+        df.class_assertion(df.max_cardinality(1, invp, df.owl_thing()), x.clone()),
+        df.object_property_assertion(p.clone(), a.clone(), x.clone()),
+        df.object_property_assertion(p, b.clone(), x.clone()),
+        df.different_individuals(vec![a, b]),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        !traditional_consistent(&ont)?,
+        "two distinct P-predecessors of x violate x:≤1 invP.⊤ (must merge → clash)"
+    );
+    Ok(())
+}
+
+/// Control: a single `P`-predecessor satisfies `≤1 invP.⊤`.
+#[test]
+fn inverse_cardinality_single_predecessor_consistent() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let p = df.obj_prop(format!("{EX}P"));
+    let invp = df.obj_prop(format!("{EX}invP"));
+    let x = df.named(format!("{EX}x"));
+    let a = df.named(format!("{EX}a"));
+    let mut ont = df.build_ontology(vec![
+        df.inverse_object_properties(p.clone(), invp.clone()),
+        df.class_assertion(df.max_cardinality(1, invp, df.owl_thing()), x.clone()),
+        df.object_property_assertion(p, a, x),
+    ]);
+    df.auto_declare(&mut ont);
+    assert!(
+        traditional_consistent(&ont)?,
+        "a single P-predecessor satisfies ≤1 invP.⊤ (control)"
+    );
+    Ok(())
+}

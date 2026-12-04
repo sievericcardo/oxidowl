@@ -35,6 +35,7 @@ mod branching;
 mod clause_index;
 mod engine;
 mod fact_store;
+pub(crate) mod fragment;
 mod heads;
 mod matcher;
 mod model;

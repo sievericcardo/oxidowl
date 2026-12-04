@@ -15,11 +15,14 @@ pub mod el_reasoner;
 pub mod ql;
 pub mod rl;
 pub mod rl_reasoner;
+pub mod selection;
 pub mod validator;
 
 // Re-export reasoners for easier access
 pub use el_reasoner::ELReasoner;
 pub use rl_reasoner::RLReasoner;
+// Re-export the profile-optimised engine selection (`TableauAlgorithm::ProfileOptimised`)
+pub use selection::{ProfileEngine, Selection};
 
 /// OWL 2 Profile types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

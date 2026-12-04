@@ -2163,6 +2163,28 @@ impl Tableau {
                 let concept = ConceptLabel::Complex(Box::new(assertion.class.clone()));
                 self.seed_concept(node_id, concept.clone());
 
+                // Companion labels entailed by the asserted label (De Morgan
+                // `¬(C⊔D)⇒¬C,¬D`, `¬(C⊓D)⇒¬C⊔¬D`, quantifier duality
+                // `¬∃R.C⇒∀R.¬C`, double negation, numeric complements).
+                // `seed_concept` inserts the raw label and bypasses the
+                // `add_concept_to_node` wrapper (line ~2947) that computes these,
+                // so a *bare* `ClassAssertion(¬(B⊔C), x)` / `ClassAssertion(¬∃R.C, x)`
+                // never decomposed — a false-consistent the GCI-encoding fixtures
+                // never hit (their `a ⊑ ¬(b⊔c)` reaches the instance through
+                // `unfold_named_superclasses`, which does apply `label_translations`).
+                // Each companion goes through `add_concept_to_node` — not
+                // `seed_concept` — so its own completion rule is queued: the direct
+                // clash (`¬(B⊔C)` vs a neighbouring `B`) needs only the label present,
+                // but `∀R.¬C` (from `¬∃R.C`) needs the universal rule to push `¬C`
+                // onto the *existing* R-successor before its `C` clashes. That
+                // wrapper recurses into `label_translations` itself (every arm
+                // terminates: each strictly reduces the input's negation depth; the
+                // `¬∀R.C⇒∃R.¬C` arm was removed because it did *not* and looped on
+                // equivalence-heavy inputs), so one level here suffices.
+                for companion in Self::label_translations(&concept, node_id) {
+                    self.add_concept_to_node(node_id, companion)?;
+                }
+
                 // Also add all equivalent classes (if any) - but only if we have equivalence closure
                 // This is an optimization to avoid expensive lookups when not needed.
                 // E26: route the seeds through `seed_concept` so they are drain-eligible;

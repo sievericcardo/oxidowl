@@ -1722,6 +1722,18 @@ impl TableauExecutor {
             let concepts_before = tableau.nodes[target].concepts.clone();
             let dirty_len_before = tableau.dirty_nodes.len();
             tableau.add_concept_to_node(target, concept.clone())?;
+            // A merge copy pushes exactly **one** dirty entry — the explicit
+            // insert. The named-superclass unfold and `label_translations`
+            // companions inside `add_concept_to_node` also mark `target` dirty
+            // (through `seed_concept`, which *must* do so for mid-search
+            // superclass targets so they get clash-scanned — W3C
+            // `Consistent-but-all-unsat`), but here those marks are redundant:
+            // `record_merged_node_clash` below re-scans the survivor's whole
+            // label set, and the journal/undo contract is one dirty push per
+            // copy iteration. Drop the extras so that contract holds.
+            if tableau.dirty_nodes.len() > dirty_len_before + 1 {
+                tableau.dirty_nodes.truncate(dirty_len_before + 1);
+            }
             let dirty_pushes = tableau.dirty_nodes.len() - dirty_len_before;
             debug_assert!(
                 dirty_pushes <= 1,
@@ -1741,8 +1753,8 @@ impl TableauExecutor {
             for label in added {
                 // The single dirty push (if any) belongs to the label passed
                 // to `add_concept_to_node`; labels added by named-superclass
-                // unfolding go through `seed_concept` and never touch
-                // `dirty_nodes`.
+                // unfolding are journaled with `dirty_pushed = false` (their
+                // redundant marks were dropped above).
                 let dirty_pushed = dirty_pushes == 1 && label == concept;
                 trail.push(super::hyper::trail::TrailRecord::LabelAdded {
                     node: target,

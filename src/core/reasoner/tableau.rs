@@ -686,6 +686,22 @@ impl HyperTableauRunner {
         max_memory_mb: Option<u64>,
     ) -> Result<Self> {
         use crate::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
+        // ── Fast decline (up-front fragment pre-scan) ──────────────────────
+        // Runs *before* any clause generation/seeding/saturation: an ontology
+        // that uses a construct the engine does not decide is declined here in
+        // microseconds, so the factory's soundness-first fallback to the
+        // traditional runner happens immediately instead of after the engine's
+        // 60 s budget (which is what the W3C harness recorded as timeouts).
+        // One line, then `Err` — the factory logs the fallback itself.
+        if let Some(reason) = crate::core::tableau::hyper::fragment::unsupported_ontology(ontology)
+        {
+            log::warn!(
+                "hypertableau fragment pre-scan declined this ontology (no engine work): {reason}"
+            );
+            return Err(crate::Error::reasoning(format!(
+                "hypertableau fragment pre-scan: {reason}"
+            )));
+        }
         let mut config = HyperConfig::default();
         if let Some(timeout) = reasoning_timeout {
             config.timeout = Some(timeout);

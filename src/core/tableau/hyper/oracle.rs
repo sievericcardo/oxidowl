@@ -94,6 +94,13 @@ impl HyperSubsumptionOracle {
     }
 
     fn run_fresh(&self, ontology: &Ontology, labels: &[ClassExpression]) -> Result<HyperResult> {
+        // Up-front fragment pre-scan: the probe is declined before any engine
+        // work when the ontology or a seeded label is outside the decided
+        // fragment, so `DeclinePolicy::FallbackToTraditional` re-asks
+        // immediately instead of after the probe budget is spent.
+        if let Some(reason) = Self::declined(ontology, labels) {
+            return Ok(HyperResult::Unknown(reason));
+        }
         let Some(config) = self.config() else {
             self.record(true);
             return Ok(HyperResult::Unknown("probe deadline exhausted".to_string()));
@@ -111,6 +118,10 @@ impl HyperSubsumptionOracle {
         individual: &Individual,
         labels: &[ClassExpression],
     ) -> Result<HyperResult> {
+        // Same up-front decline as `run_fresh` (see the module pre-scan doc).
+        if let Some(reason) = Self::declined(ontology, labels) {
+            return Ok(HyperResult::Unknown(reason));
+        }
         let Some(config) = self.config() else {
             self.record(true);
             return Ok(HyperResult::Unknown("probe deadline exhausted".to_string()));
@@ -121,6 +132,20 @@ impl HyperSubsumptionOracle {
             self.record(Self::budget_reason(reason) || self.deadline_passed());
         }
         Ok(result)
+    }
+
+    /// The up-front fragment decline for a probe: the first unsupported
+    /// construct in the ontology **or** in one of the seeded labels (the
+    /// `A ⊓ ¬B` witness of a subsumption probe, the `¬C` of an instance probe).
+    ///
+    /// Reported as [`HyperResult::Unknown`] — a fragment decline, never a
+    /// budget exhaustion, so `take_probe_stats().budget_exhausted` stays `0`.
+    fn declined(ontology: &Ontology, labels: &[ClassExpression]) -> Option<String> {
+        super::fragment::unsupported_ontology(ontology).or_else(|| {
+            labels
+                .iter()
+                .find_map(super::fragment::unsupported_expression)
+        })
     }
 }
 

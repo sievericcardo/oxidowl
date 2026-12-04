@@ -269,7 +269,17 @@ impl ELReasoner {
     // Private methods
 
     fn normalize_ontology(&mut self, ontology: &Ontology) -> Result<()> {
-        let normalizer = ELNormalizer::new();
+        // Profile-optimised runs get the enhanced translation (equivalences,
+        // domains, role propagation — the axioms the `profiles::selection`
+        // coverage guard assumes are translated); the legacy fast path keeps
+        // the historical translation bit-for-bit.
+        let normalizer = if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            ELNormalizer::profile_optimised()
+        } else {
+            ELNormalizer::new()
+        };
         self.normalized_axioms = normalizer.normalize_axioms(&ontology.axioms)?;
         Ok(())
     }
@@ -471,21 +481,40 @@ impl ELConcept {
     }
 }
 
-/// EL normalizer for converting general axioms to EL normal form
-#[derive(Debug)]
-pub struct ELNormalizer;
+/// OWL 2 EL normal form translator.
+///
+/// `enhanced` selects the **profile-optimised translation** used when the
+/// reasoner is configured with `TableauAlgorithm::ProfileOptimised`
+/// (see `ELReasoner::normalize_ontology`): besides the legacy four
+/// axiom kinds it translates `EquivalentClasses` (pairwise inclusions) and
+/// `ObjectPropertyDomain` (`∃P.⊤ ⊑ D`) and propagates told existentials
+/// along the role hierarchy (`A ⊑ ∃R.C`, `R ⊑ S` ⇒ `A ⊑ ∃S.C`), which is
+/// exactly what the `profiles::selection` coverage guard assumes.
+/// The legacy translation (default) is kept bit-for-bit so the historical
+/// `TableauAlgorithm::Traditional` EL fast path never changes behaviour.
+#[derive(Debug, Clone, Copy)]
+pub struct ELNormalizer {
+    /// Profile-optimised translation (see the type docs).
+    enhanced: bool,
+}
 
 impl Default for ELNormalizer {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
 impl ELNormalizer {
-    /// Create a new normalizer
+    /// Create a new normalizer (legacy translation — four axiom kinds only).
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self { enhanced: false }
+    }
+
+    /// Create the profile-optimised normalizer (see [`ELNormalizer`]).
+    #[must_use]
+    pub fn profile_optimised() -> Self {
+        Self { enhanced: true }
     }
 
     /// Normalize axioms to EL normal form
@@ -541,13 +570,151 @@ impl ELNormalizer {
                         target: target.clone(),
                     });
                 }
+                // ── Profile-optimised translation ────────────────────────────
+                // `A ≡ B ≡ …` is exactly the set of pairwise inclusions
+                // (legacy translation skips the axiom, which loses `A ⊑ B`).
+                Axiom::EquivalentClasses(axiom) if self.enhanced => {
+                    for (i, lhs) in axiom.classes.iter().enumerate() {
+                        for (j, rhs) in axiom.classes.iter().enumerate() {
+                            if i == j {
+                                continue;
+                            }
+                            let el_lhs = self.normalize_class_expression(lhs)?;
+                            let el_rhs = self.normalize_class_expression(rhs)?;
+                            el_axioms.push(ELAxiom::ConceptInclusion {
+                                lhs: el_lhs,
+                                rhs: el_rhs,
+                            });
+                        }
+                    }
+                }
+                // `Domain(P, D)` is exactly `∃P.⊤ ⊑ D` (legacy translation
+                // skips it, which loses `A ⊑ D` for `A ⊑ ∃P.⊤`).
+                Axiom::ObjectPropertyDomain(axiom) if self.enhanced => {
+                    let domain = self.normalize_class_expression(&axiom.domain)?;
+                    let top = ELConcept::Atomic(crate::ontology::Class::new(
+                        crate::ontology::IRI::owl_thing(),
+                    ));
+                    el_axioms.push(ELAxiom::ConceptInclusion {
+                        lhs: ELConcept::Existential {
+                            role: axiom.property.clone(),
+                            filler: Box::new(top),
+                        },
+                        rhs: domain,
+                    });
+                }
                 _ => {
                     // Skip non-EL axioms
                 }
             }
         }
 
+        if self.enhanced {
+            el_axioms = self.propagate_role_existentials(el_axioms, axioms);
+        }
         Ok(el_axioms)
+    }
+
+    /// Profile-optimised completeness step: for every told inclusion whose
+    /// right-hand side is an existential `lhs ⊑ ∃R.C`, also record
+    /// `lhs ⊑ ∃S.C` for every `S` with `R ⊑ S` (role hierarchies never
+    /// propagate into existentials by themselves), plus `∃R.C ⊑ ∃R.⊤` when
+    /// the ontology has a domain axiom that can consume it
+    /// (`∃R.⊤ ⊑ D` was translated above).  Both are exact entailments; the
+    /// generic subsumption closure of the completion engine chains them into
+    /// the named-class hierarchy.
+    fn propagate_role_existentials(
+        &self,
+        el_axioms: Vec<ELAxiom>,
+        source: &[Axiom],
+    ) -> Vec<ELAxiom> {
+        use std::collections::{HashMap, HashSet};
+
+        // Role-hierarchy closure (`R ⊑ S ⊑ T` …).
+        let mut role_supers: HashMap<ObjectPropertyExpression, HashSet<ObjectPropertyExpression>> =
+            HashMap::new();
+        for axiom in &el_axioms {
+            if let ELAxiom::RoleInclusion {
+                sub_role,
+                super_role,
+            } = axiom
+            {
+                role_supers
+                    .entry(sub_role.clone())
+                    .or_default()
+                    .insert(super_role.clone());
+            }
+        }
+        loop {
+            let mut additions = Vec::new();
+            for (sub, supers) in &role_supers {
+                for known in supers.clone() {
+                    if let Some(above) = role_supers.get(&known) {
+                        for transitive in above {
+                            if !supers.contains(transitive) {
+                                additions.push((sub.clone(), transitive.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if additions.is_empty() {
+                break;
+            }
+            for (sub, sup) in additions {
+                role_supers.entry(sub).or_default().insert(sup);
+            }
+        }
+
+        let has_domain = source
+            .iter()
+            .any(|axiom| matches!(axiom, Axiom::ObjectPropertyDomain(_)));
+        let top = || {
+            ELConcept::Atomic(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_thing(),
+            ))
+        };
+
+        let mut out = el_axioms.clone();
+        for axiom in &el_axioms {
+            if let ELAxiom::ConceptInclusion { lhs, rhs } = axiom
+                && let ELConcept::Existential { role, filler } = rhs
+            {
+                if has_domain {
+                    // `∃R.C ⊑ ∃R.⊤` — makes a `Domain(R, D)` (`∃R.⊤ ⊑ D`)
+                    // reachable from every told `lhs ⊑ ∃R.C`.
+                    out.push(ELAxiom::ConceptInclusion {
+                        lhs: rhs.clone(),
+                        rhs: ELConcept::Existential {
+                            role: role.clone(),
+                            filler: Box::new(top()),
+                        },
+                    });
+                }
+                if let Some(supers) = role_supers.get(role) {
+                    for super_role in supers {
+                        let propagated = ELConcept::Existential {
+                            role: super_role.clone(),
+                            filler: filler.clone(),
+                        };
+                        if has_domain {
+                            out.push(ELAxiom::ConceptInclusion {
+                                lhs: propagated.clone(),
+                                rhs: ELConcept::Existential {
+                                    role: super_role.clone(),
+                                    filler: Box::new(top()),
+                                },
+                            });
+                        }
+                        out.push(ELAxiom::ConceptInclusion {
+                            lhs: lhs.clone(),
+                            rhs: propagated,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn normalize_class_expression(&self, class_expr: &ClassExpression) -> Result<ELConcept> {
