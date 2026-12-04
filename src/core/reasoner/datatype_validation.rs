@@ -916,9 +916,15 @@ impl DatatypeValidator {
     }
 
     // URI validator
-    fn validate_any_uri(value: &str) -> Result<bool> {
-        // Basic URI validation - should be more comprehensive
-        Ok(!value.is_empty() && !value.contains(char::is_whitespace))
+    fn validate_any_uri(_value: &str) -> Result<bool> {
+        // The lexical space of `xsd:anyURI` is *any* string: XSD assigns the
+        // datatype the `collapse` whiteSpace facet, so whitespace is folded
+        // into the value, never rejected — a space-containing lexical form
+        // such as "IMG/Organe de Corti.gif" (GitHub issue #40) is a member,
+        // and so is the empty (relative) URI. Membership against *other*
+        // datatypes is unaffected: `xsd:anyURI` remains a distinct value
+        // space from `xsd:string`/`normalizedString`/`token`.
+        Ok(true)
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

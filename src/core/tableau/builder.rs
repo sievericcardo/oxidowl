@@ -294,6 +294,23 @@ impl TableauBuilder {
             super::Tableau::from_ontology(Arc::new(ontology.clone()), self.config.clone())?;
 
         let witness = tableau.add_node(crate::core::tableau::NodeType::Generated)?;
+        // The witness stands for an arbitrary element of the domain, so it is
+        // an instance of `owl:Thing` exactly like every other node: nominals
+        // get the label in `get_or_create_nominal_node` and existentially
+        // minted successors get it in the executor's `∪`/∃ rules.  The probe
+        // node was the only node left without it, and two consequences of that
+        // gap are user-visible:
+        //
+        //   * `DisjointClasses(C owl:Thing)` never clashed on the probe, so
+        //     `C ⊑ owl:Nothing` was refused and the F-32 sweep left `C` looking
+        //     satisfiable (GitHub #38);
+        //   * a `⊤ ⊑ φ` GCI never fired on the probe, so `⊤ ⊑ φ` could not
+        //     contribute to a subsumption probe (GitHub #37.3).
+        //
+        // Adding it is a pure strengthening in the *sound* direction: the
+        // label is a truth of the ontology, so a probe that turns
+        // unsatisfiable because of it was unsatisfiable anyway.
+        tableau.add_concept_to_node(witness, super::Tableau::thing_label())?;
         tableau.add_concept_to_node(witness, probe)?;
 
         Ok(tableau)

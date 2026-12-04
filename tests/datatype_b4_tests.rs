@@ -1303,6 +1303,205 @@ src="vn.png" title=
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// GitHub issue #40 — datatype soundness (xsd:anyURI lexical space,
+// rdf:langString vs xsd:string ranges)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Issue #40 fixture A: a space-containing `xsd:anyURI` value must not clash
+/// with its `DataPropertyRange` — the lexical space of `xsd:anyURI` is *any*
+/// string (XSD's `collapse` whiteSpace normalises whitespace, never rejects
+/// it). Ground truth: Konclude `CONSISTENT`.
+#[test]
+fn gh40_a_anyuri_with_spaces_is_consistent() {
+    let fs = include_str!("fixtures/gh40/gh40-a-anyuri-space.ofn");
+    let ontology = parse_functional(fs).expect("fixture A must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "issue #40 fixture A (space-containing anyURI) is consistent"
+    );
+}
+
+/// Issue #40 fixture B: a language-tagged literal is an `rdf:langString`
+/// value, never an `xsd:string` one — the range check must clash. Ground
+/// truth: HermiT and Konclude both `INCONSISTENT`.
+#[test]
+fn gh40_b_langstring_literal_violates_string_range() {
+    let fs = include_str!("fixtures/gh40/gh40-b-langstring-not-string.ofn");
+    let ontology = parse_functional(fs).expect("fixture B must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(ontology)
+        .expect("ontology must load");
+    assert!(
+        !reasoner
+            .is_consistent()
+            .expect("consistency check must run"),
+        "issue #40 fixture B (lang-tagged value in an xsd:string range) is inconsistent"
+    );
+}
+
+/// The same langString-vs-string distinction through `DataAllValuesFrom` and
+/// the `xsd:normalizedString`/`xsd:token` ranges.
+#[test]
+fn gh40_langstring_variants_of_the_string_range_check() {
+    for (local, range_dt) in [
+        ("all", "string"),
+        ("normalized", "normalizedString"),
+        ("token", "token"),
+    ] {
+        let fs = format!(
+            r#"
+Prefix(:=<http://example.org/gh40v/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/gh40v/{local}>
+  Declaration(DataProperty(:title))
+  Declaration(Class(:A))
+  Declaration(NamedIndividual(:x))
+  SubClassOf(:A DataAllValuesFrom(:title xsd:{range_dt}))
+  ClassAssertion(:A :x)
+  DataPropertyAssertion(:title :x "Definice cauchyovské posloupnosti"@cs)
+)
+"#
+        );
+        let ontology = parse_functional(&fs).expect("variant must parse");
+        let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+        reasoner
+            .load_ontology(ontology)
+            .expect("ontology must load");
+        assert!(
+            !reasoner
+                .is_consistent()
+                .expect("consistency check must run"),
+            "a lang-tagged value must violate ∀title.{range_dt}"
+        );
+    }
+}
+
+/// `DataHasValue` with a language tag matches only the same-tagged value:
+/// the tagged ABox value realises the defined class, the `xsd:string`
+/// near-miss does not (Turtle, because the functional parser still rejects
+/// `"v"@tag` inside `DataHasValue` — B3 gap).
+#[test]
+fn gh40_data_has_value_matches_only_language_tagged_values() {
+    let template = |value: &str| -> String {
+        format!(
+            r#"
+@prefix : <http://example.org/gh40h/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+:A rdf:type owl:Class ;
+   owl:equivalentClass [ rdf:type owl:Restriction ;
+                          owl:onProperty :title ;
+                          owl:hasValue "Definice cauchyovské posloupnosti"@cs ] .
+:x :title {value} .
+"#
+        )
+    };
+    let df = DF::new();
+    let class = df.class_ce("http://example.org/gh40h/A");
+    let x = df.named("http://example.org/gh40h/x");
+
+    // Same language tag → the DataHasValue restriction matches.
+    let matching =
+        oxidowl::parsers::parse_turtle(&template("\"Definice cauchyovské posloupnosti\"@cs"))
+            .expect("turtle must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(matching)
+        .expect("ontology must load");
+    assert!(
+        reasoner
+            .is_instance_of(&x, &class)
+            .expect("instance check must not error"),
+        "the @cs ABox value matches the @cs DataHasValue"
+    );
+
+    // Same lexical form, plain xsd:string → no match (different value space).
+    let near_miss = oxidowl::parsers::parse_turtle(&template(
+        "\"Definice cauchyovské posloupnosti\"^^xsd:string",
+    ))
+    .expect("turtle must parse");
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).expect("reasoner must build");
+    reasoner
+        .load_ontology(near_miss)
+        .expect("ontology must load");
+    assert!(
+        !reasoner
+            .is_instance_of(&x, &class)
+            .expect("instance check must not error"),
+        "a plain xsd:string value must NOT match the @cs DataHasValue"
+    );
+}
+
+/// `xsd:anyURI` accepts every string (spaces, empty) but stays a value space
+/// distinct from `xsd:string`/`normalizedString`/`token` — and a language-
+/// tagged literal is not an anyURI value either.
+#[test]
+fn gh40_anyuri_accepts_all_strings_but_stays_distinct() {
+    let anyuri = datatype_range("anyURI");
+    assert!(
+        member(&typed("IMG/Organe de Corti.gif", xsd("anyURI")), &anyuri)
+            .expect("membership must not error"),
+        "a space-containing lexical form is an xsd:anyURI value"
+    );
+    assert!(
+        member(&typed("", xsd("anyURI")), &anyuri).expect("membership must not error"),
+        "the empty string is an (empty relative) xsd:anyURI value"
+    );
+    // Cross-datatype near-misses: the value spaces stay disjoint.
+    assert!(
+        !member(&typed("a b", xsd("string")), &anyuri).expect("membership must not error"),
+        "an xsd:string literal is not an xsd:anyURI value"
+    );
+    assert!(
+        !member(&tagged("a b", "en"), &anyuri).expect("membership must not error"),
+        "a language-tagged literal is not an xsd:anyURI value"
+    );
+    assert!(
+        !member(&typed("a b", xsd("anyURI")), &datatype_range("string"))
+            .expect("membership must not error"),
+        "an xsd:anyURI literal is not an xsd:string value"
+    );
+    assert!(
+        !member(
+            &typed("a b", xsd("anyURI")),
+            &datatype_range("normalizedString")
+        )
+        .expect("membership must not error"),
+        "an xsd:anyURI literal is not an xsd:normalizedString value"
+    );
+    assert!(
+        !member(&typed("a b", xsd("anyURI")), &datatype_range("token"))
+            .expect("membership must not error"),
+        "an xsd:anyURI literal is not an xsd:token value"
+    );
+    // Structural disjointness stays put.
+    for other in ["string", "normalizedString", "token"] {
+        assert!(
+            DatatypeValidator::datatypes_are_disjoint(&xsd("anyURI"), &xsd(other)),
+            "xsd:anyURI ⊓ xsd:{other} = ⊥"
+        );
+        assert!(
+            !DatatypeValidator::datatypes_are_disjoint(&xsd("anyURI"), &xsd("anyURI")),
+            "a datatype is never disjoint from itself"
+        );
+    }
+    // …and equality across the boundary stays false.
+    assert!(
+        !equal(&typed("a", xsd("anyURI")), &typed("a", xsd("string"))),
+        "\"a\"^^anyURI ≠ \"a\"^^xsd:string"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Guardrails: no existing behaviour may weaken
 // ═══════════════════════════════════════════════════════════════════════════
 

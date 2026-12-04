@@ -1,0 +1,8 @@
+Prefix(:=<http://example.org/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/gh40-a>
+  Declaration(DataProperty(:URL))
+  Declaration(NamedIndividual(:cellule_ciliée))
+  DataPropertyRange(:URL xsd:anyURI)
+  DataPropertyAssertion(:URL :cellule_ciliée "IMG/Organe de Corti.gif"^^xsd:anyURI)
+)

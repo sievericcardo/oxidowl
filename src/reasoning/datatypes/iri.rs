@@ -12,13 +12,12 @@ impl ValueSpaceHandler for IriValueSpace {
         "http://www.w3.org/2001/XMLSchema#anyURI"
     }
 
-    fn is_valid_literal(&self, value: &str) -> bool {
-        // An IRI must be a non-empty string.  We do lightweight syntax checking:
-        // 1. Must not contain bare spaces.
-        // 2. Allow relative IRIs.
-        // A full RFC 3987 parser would be overkill here; the regex crate gives
-        // adequate coverage.
-        !value.is_empty() && !value.contains(' ')
+    fn is_valid_literal(&self, _value: &str) -> bool {
+        // The lexical space of `xsd:anyURI` is *any* string: XSD assigns the
+        // `collapse` whiteSpace facet, so whitespace is normalised into the
+        // value and never rejected (GitHub issue #40). Kept in sync with
+        // `crate::core::reasoner::datatype_validation::validate_any_uri`.
+        true
     }
 
     fn normalise(&self, value: &str) -> String {
@@ -82,8 +81,11 @@ mod tests {
         let h = IriValueSpace;
         assert!(h.is_valid_literal("http://example.org/Person"));
         assert!(h.is_valid_literal("urn:isbn:0451450523"));
-        assert!(!h.is_valid_literal("has a space"));
-        assert!(!h.is_valid_literal(""));
+        // XSD: any string is a valid `xsd:anyURI` lexical form — whitespace
+        // and the empty string included (GitHub issue #40).
+        assert!(h.is_valid_literal("has a space"));
+        assert!(h.is_valid_literal("IMG/Organe de Corti.gif"));
+        assert!(h.is_valid_literal(""));
     }
 
     #[test]

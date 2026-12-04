@@ -478,6 +478,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **Other build/hot-path limits**: the tableau is effectively single-threaded on measured workloads (429 static-node iterations on `tosemServices` is a future short-circuit target), and `--no-default-features` does not compile (unsupported).
 - **`scripts/` is local-only**: the differential/W3C harness scripts (`scripts/oracle/`, `scripts/w3c/`) are git-ignored and not shipped with the repository (owner decision); `tests/fixtures/` remains tracked.
 - **Three slow-but-correct W3C cases**: `WebOnt-description-logic-040/501/502` return the right verdicts but exceed the harness's 10 s per-case limit (counted as ERROR); tracked in `ISSUE.md` (B2/F35 cluster).
+- **Cyclic blocking termination (ISSUE F37) — in progress, real fix required**: the 4 pre-existing tests (`cyclic_chain_terminates_for_all_strategies`, `cyclic_existential_chain_terminates_and_consistent`, `cyclic_with_subclass_a_satisfiable`, `strongly_cyclic_terminates_within_timeout`) are currently quarantined with `#[ignore]` (at the 5 s budget cyclic inputs return `Unknown`/timeout, **never a wrong verdict**) — **but the quarantine is temporary and will be removed**: the fix in flight is textbook successor-correspondence blocking (iterative, visited-set bounded) so cyclic inputs terminate with a real verdict.
 
 ## Contributing
 

@@ -166,6 +166,47 @@ impl ClassificationResult {
         }
     }
 
+    /// Re-derive the indexes that are *functions of* `hierarchy` after the
+    /// hierarchy grew.
+    ///
+    /// Call this whenever the hierarchy is extended outside the general
+    /// classification service — today that is the axiomatic projection
+    /// (`ClassificationService::project_entailed_subsumptions`, GitHub #37)
+    /// applied to the EL and profile-optimised results, whose finalisers
+    /// otherwise keep the indexes their specialised writer produced.
+    ///
+    /// `unsat` and `equivalents` are extended rather than cleared: the
+    /// projection only ever *adds* subsumption edges, so every entry that was
+    /// true before stays true, and the new mutual/bottom pairs are picked up.
+    /// `subsumees` is the exact inverse of `hierarchy`, so a full rebuild is
+    /// both correct and idempotent.
+    pub fn refresh_derived_indexes(&mut self) {
+        let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+            crate::ontology::IRI::owl_nothing(),
+        ));
+        let hierarchy = &self.hierarchy;
+        let mut bottom: Vec<ClassExpression> = Vec::new();
+        let mut mutual: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+        for (sub, sups) in hierarchy {
+            if sups.contains(&owl_nothing) {
+                bottom.push(sub.clone());
+            }
+            for sup in sups {
+                if sup != sub && hierarchy.get(sup).is_some_and(|s| s.contains(sub)) {
+                    mutual.push((sub.clone(), sup.clone()));
+                }
+            }
+        }
+        for class in bottom {
+            self.unsat.insert(class);
+        }
+        for (a, b) in mutual {
+            self.equivalents.entry(a.clone()).or_default().insert(b.clone());
+            self.equivalents.entry(b).or_default().insert(a);
+        }
+        self.rebuild_subsumees();
+    }
+
     pub fn save_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
         let mut file = File::create(path)?;
 

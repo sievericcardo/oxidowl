@@ -5119,6 +5119,19 @@ fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult)
     data_properties.dedup();
     result.data_properties = data_properties;
 
+    // GitHub #37: the specialised writer does not materialise the elementary
+    // axiomatic consequences (intersection conjuncts, union arms, `⊤`-GCIs,
+    // role-monotone existentials), so the same projection the general
+    // classification service runs is applied here — and the indexes derived
+    // from the hierarchy are refreshed with it.
+    if crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
+        &mut result.hierarchy,
+        &guard,
+    ) > 0
+    {
+        result.refresh_derived_indexes();
+    }
+
     true
 }
 
@@ -5246,6 +5259,15 @@ fn finalise_profile_result(ontology: &OntologyRef, result: &mut ClassificationRe
         hierarchy.entry(key.clone()).or_default();
     }
     result.hierarchy = hierarchy;
+
+    // ── Axiomatic projection (GitHub #37), then derived indexes ─────────────
+    // The specialised engines answer with their own closure; the elementary
+    // axiomatic consequences are added here so the general service and the
+    // profile engines publish the same edges for the same axioms.
+    crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
+        &mut result.hierarchy,
+        &guard,
+    );
 
     // ── Derived indexes (same rules as the general service) ────────────────
     result.unsat.clear();

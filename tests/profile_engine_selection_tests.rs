@@ -646,17 +646,14 @@ fn role_hierarchy_plus_domain_derives_the_entailed_subsumption() -> Result<()> {
     ]);
     let (engine, profile) = classify_profile(OWLProfile::Auto, &ontology)?;
     assert_eq!(engine, "el-profile");
-    let expected = format!(
-        "{:?} <= {:?}",
-        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
-            "http://ex.org/A"
-        ))),
-        ClassExpression::Class(oxidowl::ontology::Class::new(oxidowl::ontology::IRI::new(
-            "http://ex.org/D"
-        )))
-    );
+    let class_a = ClassExpression::Class(oxidowl::ontology::Class::new(
+        oxidowl::ontology::IRI::new("http://ex.org/A"),
+    ));
+    let class_d = ClassExpression::Class(oxidowl::ontology::Class::new(
+        oxidowl::ontology::IRI::new("http://ex.org/D"),
+    ));
     assert!(
-        profile.0.contains(&expected),
+        profile.is_subsumed(&class_a, &class_d),
         "A ⊑ D must be derived by the profile engine"
     );
     Ok(())

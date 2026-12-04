@@ -4403,9 +4403,28 @@ impl TableauExecutor {
                         // blocker already covers (textbook subset blocking
                         // skips it) — keep the block and let the skip path
                         // drop the entries, exactly like pre-drain behaviour.
-                        // This is what keeps cyclic TBoxes finite: every node
-                        // drains at most once after its first blocking.
+                        // Per-*node* keying (a per-blocker variant was tried
+                        // 2026-12-04 and reverted — it under-drained W3C `…-035`
+                        // into FAIL and hung `tableau_blocking_tests`).
                     } else {
+                        if std::env::var_os("OXIDOWL_DRAINTRACE").is_some() {
+                            let nd = &tableau.nodes[i];
+                            let succ: Vec<(String, Vec<_>)> = nd.role_successors.iter()
+                                .map(|(r, ss)| (r.to_string(), ss.iter().copied().collect())).collect();
+                            let bl = nd.blocking_info.blocker;
+                            let mut blinfo = (bl, 0usize, Vec::new());
+                            if let Some(bi) = bl {
+                                if let Some(bn) = tableau.nodes.get(bi) {
+                                    let bs: Vec<(String, Vec<_>)> = bn.role_successors.iter()
+                                        .map(|(r, ss)| (r.to_string(), ss.iter().copied().collect())).collect();
+                                    blinfo = (Some(bi), bn.concepts.len(), bs);
+                                }
+                            }
+                            let pr: Vec<String> = tableau.pending_queue.iter()
+                                .filter(|r| r.node.parse::<NodeId>() == Ok(i))
+                                .map(|r| format!("{:?}", r.rule)).collect();
+                            eprintln!("DRAIN node={i} nlabels={} succ={:?} blocker_succs={:?} pending={:?}", nd.concepts.len(), succ, blinfo.2, pr);
+                        }
                         tableau.block_drain_used.insert(i);
                         tableau.nodes[i].blocking_info.is_blocked = false;
                         tableau.nodes[i].blocking_info.blocker = None;
@@ -4507,91 +4526,7 @@ impl TableauExecutor {
                     }
                     cur = nodes.get(c).and_then(|n| n.blocking_info.blocker);
                 }
-                if cur.is_some() {
-                    continue;
-                }
-                // Fast path failed — try the co-inductive structural match.
-                // Anywhere-blocking picks the *earliest* subset node, so on an
-                // identical cyclic chain (`A ⊑ ∃R.A`) every node is blocked by
-                // the chain's head, skipping `mirror`'s immediate successor;
-                // the blocker-chain walk can then never reach a mirror-successor
-                // and the node stays unblocked, letting the chain grow without
-                // bound (W3C-suite cyclic fixtures + `tableau_blocking_tests`
-                // returned `Unknown`/timed out). Textbook blocking still holds if
-                // some mirror-successor `t` *covers* `s`: label `s ⊆ t` with `s`'s
-                // successor structure recursing to match `t`'s — an identical
-                // chain bisimulates itself (co-induction on a revisited `(s,t)`
-                // pair). Every case the fast path accepted is unchanged, so this
-                // only ever turns a rejection into an acceptance where the
-                // textbook condition genuinely holds.
-                let mut matched = false;
-                for &t in mirror_successors {
-                    let mut path = std::collections::HashSet::new();
-                    if Self::mirrors_pair(nodes, s, t, root_artifacts, &mut path) {
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// `s` is structurally mirrored by `t` — the textbook successor-correspondence
-    /// primitive: `s ⊆ t` (label) and every R-successor of `s` is mirrored by some
-    /// R-successor of `t` (recursive). `path` holds the `(s,t)` pairs currently
-    /// under evaluation; a revisited pair is taken to hold (co-induction), which is
-    /// what makes an identical cyclic chain match itself and terminate. This is the
-    /// textbook SHIQ blocking condition — `t`'s expansion covers `s` — so a
-    /// structural mismatch (W3C `WebOnt-description-logic-626`: a witness whose
-    /// blocker's own successor did not mirror it) still returns `false`.
-    fn mirrors_pair(
-        nodes: &[super::TableauNode],
-        s: NodeId,
-        t: NodeId,
-        root_artifacts: &[bool],
-        path: &mut std::collections::HashSet<(NodeId, NodeId)>,
-    ) -> bool {
-        if s == t {
-            return true;
-        }
-        if !path.insert((s, t)) {
-            // `(s,t)` already under evaluation: a cycle, taken to hold.
-            return true;
-        }
-        let (Some(sn), Some(tn)) = (nodes.get(s), nodes.get(t)) else {
-            return true;
-        };
-        if !sn.concepts.is_subset(&tn.concepts) {
-            path.remove(&(s, t));
-            return false;
-        }
-        for (role, succs) in &sn.role_successors {
-            let real: Vec<NodeId> = succs
-                .iter()
-                .copied()
-                .filter(|&x| !root_artifacts.get(x).copied().unwrap_or(false))
-                .collect();
-            if real.is_empty() {
-                continue;
-            }
-            let Some(t_succs) = tn.role_successors.get(role) else {
-                path.remove(&(s, t));
-                return false;
-            };
-            for sr in real {
-                let mut ok = false;
-                for &tr in t_succs {
-                    if Self::mirrors_pair(nodes, sr, tr, root_artifacts, path) {
-                        ok = true;
-                        break;
-                    }
-                }
-                if !ok {
-                    path.remove(&(s, t));
+                if cur.is_none() {
                     return false;
                 }
             }
