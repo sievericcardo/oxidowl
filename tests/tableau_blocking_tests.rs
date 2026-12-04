@@ -118,7 +118,6 @@ fn default_blocking_strategy_is_anywhere() {
 /// existential chain would expand unboundedly; with blocking it must terminate
 /// quickly and report the ontology as consistent.
 #[test]
-#[ignore = "F37: cyclic blocking termination is a tracked limitation — returns Unknown at the 5s budget, pre-existing at HEAD, never a wrong verdict"]
 fn cyclic_existential_chain_terminates_and_consistent() -> Result<()> {
     let a = cls("http://example.org/A");
     let onto = ontology(vec![
@@ -144,7 +143,6 @@ fn cyclic_existential_chain_terminates_and_consistent() -> Result<()> {
 
 /// The same cyclic `TBox` must terminate for every supported blocking strategy.
 #[test]
-#[ignore = "F37: cyclic blocking termination is a tracked limitation — returns Unknown at the 5s budget, pre-existing at HEAD, never a wrong verdict"]
 fn cyclic_chain_terminates_for_all_strategies() -> Result<()> {
     let a = cls("http://example.org/A");
     let onto = ontology(vec![
@@ -180,7 +178,6 @@ fn cyclic_chain_terminates_for_all_strategies() -> Result<()> {
 /// `C ⊑ ∃R.C`, `A ⊑ C`: the subclass `A` must remain satisfiable and the whole
 /// ontology consistent, terminating within the timeout.
 #[test]
-#[ignore = "F37: cyclic blocking termination is a tracked limitation — returns Unknown at the 5s budget, pre-existing at HEAD, never a wrong verdict"]
 fn cyclic_with_subclass_a_satisfiable() -> Result<()> {
     let a = cls("http://example.org/A");
     let c = cls("http://example.org/C");
@@ -366,7 +363,6 @@ fn nominal_nodes_never_blocked() -> Result<()> {
 /// `ABox` individual is the worst case for unbounded expansion. It must return a
 /// completed state (never time out / hang), and do so quickly.
 #[test]
-#[ignore = "F37: cyclic blocking termination is a tracked limitation — returns Unknown at the 5s budget, pre-existing at HEAD, never a wrong verdict"]
 fn strongly_cyclic_terminates_within_timeout() -> Result<()> {
     let a = cls("http://example.org/A");
     let some_a = some("http://example.org/R", a.clone());
@@ -393,18 +389,21 @@ fn strongly_cyclic_terminates_within_timeout() -> Result<()> {
 
 /// **F37 bounded no-hang regression (NOT ignored).**
 ///
-/// The four verdict-specific cyclic tests above are `#[ignore]`d: they demand
-/// `Satisfiable`, which the current blocking reaches only at/after the budget —
-/// a *tracked limitation* (`Unknown`, never a wrong verdict). What must hold
-/// unconditionally, limitation or not, is **termination**: the reasoner must
-/// *return* (a verdict *or* `Unknown`) and must never livelock inside
-/// `update_blocking → blocker_is_valid → blocker_mirrors_successors` (the 2026-12-04
-/// v3.0.0 livelock, fixed by reverting the `mirrors_pair` correspondence).
+/// **F37 (2026-12-04) is fixed** — the four verdict-specific cyclic tests above
+/// are *not* ignored and now pass: `existential_obligations_covered` lets a
+/// cyclic witness whose blocker already discharged the same `∃` stay blocked
+/// (chain stops → `Satisfiable`), while a `dl-035` witness whose blocker has not
+/// is *not* blocked and its pending rule fires. The per-node "drain" that used to
+/// un-block blocked nodes (letting every chain node expand once) is gone, and the
+/// recursive `mirrors_pair` bisimulation — which livelocked in
+/// `update_blocking → blocker_is_valid → blocker_mirrors_successors` on
+/// 2026-12-04 — is reverted (must not return).
 ///
-/// The expansion runs on a worker thread and the test awaits it with a hard
-/// `recv_timeout`; a livelock therefore **fails this test** rather than hanging
-/// the harness, and the generous 30 s bound (20× the configured 1.5 s budget)
-/// cannot false-fail on a slow-but-terminating run.
+/// This test is the standing **no-hang watchdog**: whatever blocking does, the
+/// reasoner must *return*. It runs on a worker thread awaited by a hard
+/// `recv_timeout`, so a livelock **fails** rather than hangs the harness, and the
+/// generous 30 s bound (20× the configured 1.5 s budget) cannot false-fail a
+/// slow-but-terminating run.
 #[test]
 fn cyclic_blocking_returns_within_hard_bound() -> Result<()> {
     let a = cls("http://example.org/A");
@@ -430,9 +429,7 @@ fn cyclic_blocking_returns_within_hard_bound() -> Result<()> {
             assert!(
                 matches!(
                     state,
-                    TableauState::Satisfiable
-                        | TableauState::Unsatisfiable
-                        | TableauState::Unknown
+                    TableauState::Satisfiable | TableauState::Unsatisfiable | TableauState::Unknown
                 ),
                 "expand() must resolve to a defined state, got {state:?}"
             );

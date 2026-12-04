@@ -25,12 +25,12 @@
 //! Fix scope: `src/core/tableau/{mod,executor}.rs` / validation only (no
 //! B5 `classification`/`tasks`/`core`, no B4 datatype files).
 
+use oxidowl::Result;
 use oxidowl::config::ReasonerConfig;
 use oxidowl::core::reasoner::tableau::TableauFactory;
 use oxidowl::core::tableau::TableauState;
 use oxidowl::core::tableau::hyper::{HyperResult, HyperTableauEngine};
 use oxidowl::ontology::Ontology;
-use oxidowl::Result;
 use std::time::Duration;
 
 /// Load a fixture from `tests/fixtures/gh39/`.
@@ -108,10 +108,7 @@ fn gh39_b_universal_restrictions_are_consistent() -> Result<()> {
 /// `consistent` or a declared decline, never `inconsistent`.
 #[test]
 fn gh39_both_fixtures_agree_across_engines() -> Result<()> {
-    for rel in [
-        "a_oneof_nine_members.ofn",
-        "b_universal_equivalence.ofn",
-    ] {
+    for rel in ["a_oneof_nine_members.ofn", "b_universal_equivalence.ofn"] {
         let onto = load(rel);
         let trad = traditional_consistent(&onto)?;
         let hyper = hyper_verdict(&onto)?;

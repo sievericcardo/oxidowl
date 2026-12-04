@@ -254,8 +254,8 @@ fn gh37_4_subrole_existential_propagates() -> Result<(), Box<dyn std::error::Err
 /// The four projected edges must also be answerable by the subsumption oracle
 /// — the projection is not allowed to publish something the tableau refuses.
 #[test]
-fn gh37_projected_edges_are_also_entailed_by_the_oracle(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn gh37_projected_edges_are_also_entailed_by_the_oracle() -> Result<(), Box<dyn std::error::Error>>
+{
     if !under_both_engines("gh37_projected_edges_are_also_entailed_by_the_oracle")? {
         return Ok(());
     }
@@ -263,7 +263,9 @@ fn gh37_projected_edges_are_also_entailed_by_the_oracle(
     let intersection = ofn(
         &dir,
         "intersection.ofn",
-        &format!("Prefix(:=<http://ontology.dumontierlab.com/>)\nOntology(\n SubClassOf(:LineBarGraph :BarGraph)\n SubClassOf(:LineBarGraph :LineGraph)\n)\n"),
+        &format!(
+            "Prefix(:=<http://ontology.dumontierlab.com/>)\nOntology(\n SubClassOf(:LineBarGraph :BarGraph)\n SubClassOf(:LineBarGraph :LineGraph)\n)\n"
+        ),
     )?;
     let union = ofn(
         &dir,
@@ -275,7 +277,9 @@ fn gh37_projected_edges_are_also_entailed_by_the_oracle(
     let top = ofn(
         &dir,
         "top.ofn",
-        &format!("Prefix(:=<http://www.absoluteiri.edu/>)\nOntology(\n SubClassOf(:RELAPPROXC278 :RELAPPROXC277)\n)\n"),
+        &format!(
+            "Prefix(:=<http://www.absoluteiri.edu/>)\nOntology(\n SubClassOf(:RELAPPROXC278 :RELAPPROXC277)\n)\n"
+        ),
     )?;
     let subrole = ofn(
         &dir,
@@ -301,7 +305,8 @@ fn gh37_projected_edges_are_also_entailed_by_the_oracle(
 
 /// The published hierarchy must carry `E ⊑ owl:Nothing`.
 #[test]
-fn gh38_disjoint_with_thing_is_published_as_unsatisfiable() -> Result<(), Box<dyn std::error::Error>> {
+fn gh38_disjoint_with_thing_is_published_as_unsatisfiable() -> Result<(), Box<dyn std::error::Error>>
+{
     if !under_both_engines("gh38_disjoint_with_thing_is_published_as_unsatisfiable")? {
         return Ok(());
     }
@@ -345,7 +350,8 @@ fn gh38_unsatisfiable_classes_and_oracle_agree() -> Result<(), Box<dyn std::erro
 /// not empty. Guards the new sweep pre-filter against firing on any
 /// `DisjointClasses` it sees.
 #[test]
-fn gh38_control_disjoint_with_a_satisfiable_class_is_not_empty() -> Result<(), Box<dyn std::error::Error>> {
+fn gh38_control_disjoint_with_a_satisfiable_class_is_not_empty()
+-> Result<(), Box<dyn std::error::Error>> {
     if !under_both_engines("gh38_control_disjoint_with_a_satisfiable_class_is_not_empty")? {
         return Ok(());
     }
@@ -372,7 +378,8 @@ fn gh38_control_disjoint_with_a_satisfiable_class_is_not_empty() -> Result<(), B
 /// consistent — nothing forces any individual *into* `C` (the class may be
 /// empty, or the 9th individual may be identified with one of the 8).
 #[test]
-fn gh39_nominal_one_of_with_differents_stays_consistent() -> Result<(), Box<dyn std::error::Error>> {
+fn gh39_nominal_one_of_with_differents_stays_consistent() -> Result<(), Box<dyn std::error::Error>>
+{
     if !under_both_engines("gh39_nominal_one_of_with_differents_stays_consistent")? {
         return Ok(());
     }
@@ -405,7 +412,8 @@ fn gh39_dolce_universal_intersections_stay_consistent() -> Result<(), Box<dyn st
 /// still be reported inconsistent, otherwise the two `consistent` verdicts
 /// above would come from a blanket "everything is fine".
 #[test]
-fn gh39_control_inconsistent_fixture_stays_inconsistent() -> Result<(), Box<dyn std::error::Error>> {
+fn gh39_control_inconsistent_fixture_stays_inconsistent() -> Result<(), Box<dyn std::error::Error>>
+{
     if !under_both_engines("gh39_control_inconsistent_fixture_stays_inconsistent")? {
         return Ok(());
     }
@@ -432,11 +440,17 @@ fn gh37_control_projection_does_not_over_derive() -> Result<(), Box<dyn std::err
     let union_arms = ofn(
         &dir,
         "union_arms.ofn",
-        &format!("Prefix(:=<http://sweet.jpl.nasa.gov/2.0/sciUnits.owl#>)\nOntology(\n SubClassOf(:BaseUnit :UnitDerivedWithoutChangingOfDimension)\n)\n"),
+        &format!(
+            "Prefix(:=<http://sweet.jpl.nasa.gov/2.0/sciUnits.owl#>)\nOntology(\n SubClassOf(:BaseUnit :UnitDerivedWithoutChangingOfDimension)\n)\n"
+        ),
     )?;
     let hierarchy = classification(P_UNION);
     assert!(
-        !has_super(&hierarchy, &format!("{SCI_UNITS}BaseUnit"), &format!("{SCI_UNITS}UnitDerivedWithoutChangingOfDimension")),
+        !has_super(
+            &hierarchy,
+            &format!("{SCI_UNITS}BaseUnit"),
+            &format!("{SCI_UNITS}UnitDerivedWithoutChangingOfDimension")
+        ),
         "[engine {}] `U ≡ A ⊔ B` must NOT make `A ⊑ B`; superclasses were {:?}",
         engine(),
         hierarchy.get(&format!("{SCI_UNITS}BaseUnit"))
@@ -466,7 +480,8 @@ fn gh37_control_projection_does_not_over_derive() -> Result<(), Box<dyn std::err
 /// above are the gate; this is the independent ground truth they were derived
 /// from.
 #[test]
-fn gh37_hermit_oracle_agrees_reproduces_the_5_entailments() -> Result<(), Box<dyn std::error::Error>> {
+fn gh37_hermit_oracle_agrees_reproduces_the_5_entailments() -> Result<(), Box<dyn std::error::Error>>
+{
     if !under_both_engines("gh37_hermit_oracle_agrees_reproduces_the_5_entailments")? {
         return Ok(());
     }
@@ -474,7 +489,10 @@ fn gh37_hermit_oracle_agrees_reproduces_the_5_entailments() -> Result<(), Box<dy
         "test-reasoners/org.semanticweb.hermit-packaged-1.4.6.519-SNAPSHOT.jar",
     );
     if !jar.exists() {
-        eprintln!("SKIP (engine {}): HermiT jar not vendored at {jar:?}", engine());
+        eprintln!(
+            "SKIP (engine {}): HermiT jar not vendored at {jar:?}",
+            engine()
+        );
         return Ok(());
     }
     if Command::new("java").arg("-version").output().is_err() {
@@ -545,7 +563,8 @@ fn gh37_hermit_oracle_agrees_reproduces_the_5_entailments() -> Result<(), Box<dy
             .unwrap_or("")
             .trim();
         assert_eq!(
-            verdict, "true",
+            verdict,
+            "true",
             "[engine {}] HermiT must answer `true` for {label}; got {verdict:?}\n{stdout}",
             engine()
         );

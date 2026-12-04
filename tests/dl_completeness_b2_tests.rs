@@ -2285,3 +2285,56 @@ fn inverse_cardinality_single_predecessor_consistent() -> oxidowl::Result<()> {
     );
     Ok(())
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// F37 discriminator — dl-035 spy point (pending nominal-witness rule must fire)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// W3C `WebOnt-description-logic-035`, reproduced minimally.
+///
+/// `spy` has `≤2 invP.⊤`; `⊤ ⊑ ∃p.{spy}` gives every individual a `p`-edge to
+/// the spy point (`p` ⊑ `inv(invP)`), and `Unsatisfiable ⊑ ≥3 r.⊤` forces
+/// ≥3 distinct r-successors. Spy ends up with more than 2 invP-predecessors ⇒
+/// inconsistent — **but only if each r-witness's pending `∃p.{spy}` rule actually
+/// fires**. A witness that is subset-blocked and never discharged loses its
+/// `p`-edge, spy stays at ≤2, and the clash is missed (false "consistent").
+///
+/// This is exactly the F37 cyclic-vs-`dl-035` discriminator: the witness owes a
+/// *nominal-targeted* existential and is known-distinct from its sibling blocker,
+/// so it must **not** be blocked (its `Some` rule runs), while a cyclic
+/// `A ⊑ ∃R.A` witness (class filler, not distinct) stays blocked and terminates.
+#[test]
+fn dl035_spy_point_pending_witness_rule_fires() -> oxidowl::Result<()> {
+    let df = DF::new();
+    let r = df.obj_prop(format!("{EX}r"));
+    let p = df.obj_prop(format!("{EX}p"));
+    let invp = df.obj_prop(format!("{EX}invP"));
+    let spy = df.named(format!("{EX}spy"));
+    let x = df.named(format!("{EX}x"));
+    let unsat = df.class_ce(format!("{EX}Unsatisfiable"));
+
+    let mut ont = df.build_ontology(vec![
+        // ≥3 distinct r-successors
+        df.sub_class_of(unsat.clone(), df.min_cardinality(3, r, df.owl_thing())),
+        // p and invP are inverses
+        df.inverse_object_properties(p.clone(), invp.clone()),
+        // every individual gets a p-edge to the spy point (nominal filler)
+        df.sub_class_of(
+            df.owl_thing(),
+            df.some_values_from(p, df.one_of(vec![spy.clone()])),
+        ),
+        // spy has at most 2 invP-successors
+        df.class_assertion(df.max_cardinality(2, invp, df.owl_thing()), spy),
+        // …but x needs ≥3 distinct r-successors, each of which must reach spy
+        df.class_assertion(unsat, x),
+    ]);
+    df.auto_declare(&mut ont);
+
+    assert!(
+        !traditional_consistent(&ont)?,
+        "dl-035 spy point: each ≥3 r-witness's pending ∃p-to-spy rule must fire so \
+         spy exceeds ≤2 invP — blocking a distinct nominal-witness and dropping its \
+         rule misses the clash (false 'consistent')"
+    );
+    Ok(())
+}

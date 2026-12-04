@@ -201,7 +201,10 @@ impl ClassificationResult {
             self.unsat.insert(class);
         }
         for (a, b) in mutual {
-            self.equivalents.entry(a.clone()).or_default().insert(b.clone());
+            self.equivalents
+                .entry(a.clone())
+                .or_default()
+                .insert(b.clone());
             self.equivalents.entry(b).or_default().insert(a);
         }
         self.rebuild_subsumees();

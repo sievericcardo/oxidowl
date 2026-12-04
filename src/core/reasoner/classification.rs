@@ -1584,207 +1584,246 @@ impl ClassificationService {
 
     /// Project the **elementary** subsumptions that follow from an axiom in
     /// one step onto an already-classified hierarchy (GitHub #37).
-///
-/// The three classification engines — A8 absorption, the saturation engine and
-/// the EL fast path — all compute the told-subsumption closure, but they do
-/// not all materialise the four consequences below.  Each is a one-line
-/// consequence of an axiom rather than a reasoning step, and a consumer
-/// reading `classification` saw none of them even though the subsumption
-/// oracle answers `Entailed` for every one:
-///
-/// 1. `D ≡ E ⊓ F` (hence `D ⊑ E ⊓ F`) ⇒ `D ⊑ E` and `D ⊑ F`, recursively
-///    through nested intersections — GitHub #37.1;
-/// 2. `U ≡ A ⊔ B` ⇒ `A ⊑ U` and `B ⊑ U` (the disjuncts are subsumed *by* the
-///    union), plus the `DisjointUnion` form of the same step — #37.2;
-/// 3. `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X` — #37.3;
-/// 4. `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C` (role-monotone existentials), which composes
-///    with the subsumer chain the existential heads — #37.4.
-///
-/// Seeds are pushed through a worklist that only ever *grows* subsumer sets,
-/// so the result is a superset of the input closure and **every added edge is
-/// entailed by an axiom** — the projection can never invent a subsumption.
-/// The pre-scan keeps the common ontology (no intersection/union equivalence,
-/// no `⊤`-GCI, no role hierarchy) at zero cost.
-///
-/// Returns the number of newly derived edges.
-pub(crate) fn project_entailed_subsumptions(
-    hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
-    ontology: &Ontology,
-) -> usize {
-    use crate::ontology::{Class, axioms::Axiom};
+    ///
+    /// The three classification engines — A8 absorption, the saturation engine and
+    /// the EL fast path — all compute the told-subsumption closure, but they do
+    /// not all materialise the four consequences below.  Each is a one-line
+    /// consequence of an axiom rather than a reasoning step, and a consumer
+    /// reading `classification` saw none of them even though the subsumption
+    /// oracle answers `Entailed` for every one:
+    ///
+    /// 1. `D ≡ E ⊓ F` (hence `D ⊑ E ⊓ F`) ⇒ `D ⊑ E` and `D ⊑ F`, recursively
+    ///    through nested intersections — GitHub #37.1;
+    /// 2. `U ≡ A ⊔ B` ⇒ `A ⊑ U` and `B ⊑ U` (the disjuncts are subsumed *by* the
+    ///    union), plus the `DisjointUnion` form of the same step — #37.2;
+    /// 3. `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X` — #37.3;
+    /// 4. `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C` (role-monotone existentials), which composes
+    ///    with the subsumer chain the existential heads — #37.4.
+    ///
+    /// Seeds are pushed through a worklist that only ever *grows* subsumer sets,
+    /// so the result is a superset of the input closure and **every added edge is
+    /// entailed by an axiom** — the projection can never invent a subsumption.
+    /// The pre-scan keeps the common ontology (no intersection/union equivalence,
+    /// no `⊤`-GCI, no role hierarchy) at zero cost.
+    ///
+    /// Returns the number of newly derived edges.
+    pub(crate) fn project_entailed_subsumptions(
+        hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+        ontology: &Ontology,
+    ) -> usize {
+        use crate::ontology::{Class, axioms::Axiom};
 
-    // ── pre-scan: does the ontology have axioms that could seed anything? ──
-    let mut has_intersection_super = false;
-    let mut has_union_equivalence = false;
-    let mut has_top_super = false;
-    let mut has_role_hierarchy = false;
-    for axiom in ontology.axioms() {
-        match axiom {
-            Axiom::SubClassOf(sub) => {
-                has_intersection_super |=
-                    matches!(sub.superclass, ClassExpression::ObjectIntersectionOf(_));
-                has_top_super |= sub.subclass == ClassExpression::Class(Class::new(IRI::owl_thing()));
-            }
-            Axiom::EquivalentClasses(equiv) => {
-                for operand in &equiv.classes {
-                    match operand {
-                        ClassExpression::ObjectIntersectionOf(_) => has_intersection_super = true,
-                        ClassExpression::ObjectUnionOf(_) => has_union_equivalence = true,
-                        _ => {}
-                    }
+        // ── pre-scan: does the ontology have axioms that could seed anything? ──
+        let mut has_intersection_super = false;
+        let mut has_union_equivalence = false;
+        let mut has_top_super = false;
+        let mut has_role_hierarchy = false;
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(sub) => {
+                    has_intersection_super |=
+                        matches!(sub.superclass, ClassExpression::ObjectIntersectionOf(_));
+                    has_top_super |=
+                        sub.subclass == ClassExpression::Class(Class::new(IRI::owl_thing()));
                 }
-                has_top_super |= equiv
-                    .classes
-                    .iter()
-                    .any(|c| *c == ClassExpression::Class(Class::new(IRI::owl_thing())));
+                Axiom::EquivalentClasses(equiv) => {
+                    for operand in &equiv.classes {
+                        match operand {
+                            ClassExpression::ObjectIntersectionOf(_) => {
+                                has_intersection_super = true
+                            }
+                            ClassExpression::ObjectUnionOf(_) => has_union_equivalence = true,
+                            _ => {}
+                        }
+                    }
+                    has_top_super |= equiv
+                        .classes
+                        .iter()
+                        .any(|c| *c == ClassExpression::Class(Class::new(IRI::owl_thing())));
+                }
+                Axiom::DisjointUnion(_) => has_union_equivalence = true,
+                Axiom::SubObjectPropertyOf(_)
+                | Axiom::EquivalentObjectProperties(_)
+                | Axiom::SubDataPropertyOf(_)
+                | Axiom::EquivalentDataProperties(_) => has_role_hierarchy = true,
+                _ => {}
             }
-            Axiom::DisjointUnion(_) => has_union_equivalence = true,
-            Axiom::SubObjectPropertyOf(_)
-            | Axiom::EquivalentObjectProperties(_)
-            | Axiom::SubDataPropertyOf(_)
-            | Axiom::EquivalentDataProperties(_) => has_role_hierarchy = true,
-            _ => {}
         }
-    }
-    if !has_intersection_super && !has_union_equivalence && !has_top_super && !has_role_hierarchy {
-        return 0;
-    }
+        if !has_intersection_super
+            && !has_union_equivalence
+            && !has_top_super
+            && !has_role_hierarchy
+        {
+            return 0;
+        }
 
-    let owl_thing = ClassExpression::Class(Class::new(IRI::owl_thing()));
-    let mut seeds: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+        let owl_thing = ClassExpression::Class(Class::new(IRI::owl_thing()));
+        let mut seeds: Vec<(ClassExpression, ClassExpression)> = Vec::new();
 
-    // (1) `X ⊑ E ⊓ F` ⇒ `X ⊑ E`, `X ⊑ F` (and recursively through nested
-    // intersections).  Sound in *both* directions of an equivalence: the
-    // `D ≡ E ⊓ F` half that matters is `D ⊑ E ⊓ F`.
-    if has_intersection_super {
-        for (sub, sups) in hierarchy.iter() {
-            for sup in sups {
-                if matches!(sup, ClassExpression::ObjectIntersectionOf(_)) {
-                    let mut conjuncts = Vec::new();
-                    named_intersection_conjuncts(sup, &mut conjuncts);
-                    for iri in conjuncts {
-                        let target = ClassExpression::Class(Class::new(iri));
-                        if target != *sub && !sups.contains(&target) {
-                            seeds.push((sub.clone(), target));
+        // (1) `X ⊑ E ⊓ F` ⇒ `X ⊑ E`, `X ⊑ F` (and recursively through nested
+        // intersections).  Sound in *both* directions of an equivalence: the
+        // `D ≡ E ⊓ F` half that matters is `D ⊑ E ⊓ F`.
+        if has_intersection_super {
+            for (sub, sups) in hierarchy.iter() {
+                for sup in sups {
+                    if matches!(sup, ClassExpression::ObjectIntersectionOf(_)) {
+                        let mut conjuncts = Vec::new();
+                        named_intersection_conjuncts(sup, &mut conjuncts);
+                        for iri in conjuncts {
+                            let target = ClassExpression::Class(Class::new(iri));
+                            if target != *sub && !sups.contains(&target) {
+                                seeds.push((sub.clone(), target));
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // (2) `U ≡ A ⊔ B` ⇒ `A ⊑ U`, `B ⊑ U`.  Only the *equivalence* (or
-    // `DisjointUnion`) form entitles us to move from a union to its arms:
-    // `U ⊑ A ⊔ B` on its own does not make either arm a subclass of `U`.
-    if has_union_equivalence {
-        for axiom in ontology.axioms() {
-            match axiom {
-                Axiom::EquivalentClasses(equiv) => {
-                    for named in equiv.classes.iter().filter(|c| c.is_named_class()) {
+        // (2) `U ≡ A ⊔ B` ⇒ `A ⊑ U`, `B ⊑ U`.  Only the *equivalence* (or
+        // `DisjointUnion`) form entitles us to move from a union to its arms:
+        // `U ⊑ A ⊔ B` on its own does not make either arm a subclass of `U`.
+        if has_union_equivalence {
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::EquivalentClasses(equiv) => {
+                        for named in equiv.classes.iter().filter(|c| c.is_named_class()) {
+                            for operand in &equiv.classes {
+                                if let ClassExpression::ObjectUnionOf(arms) = operand {
+                                    for arm in arms {
+                                        if arm.is_named_class() && arm != named {
+                                            seeds.push((arm.clone(), named.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Axiom::DisjointUnion(disjoint) => {
+                        for member in &disjoint.disjoint_classes {
+                            if member.is_named_class() && member != &disjoint.class {
+                                seeds.push((member.clone(), disjoint.class.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // (3) `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X`.  `D ⊑ ⊤` edges are not in the
+        // hierarchy (nothing records the trivial subsumption), so the closure can
+        // never chain `X ⊑ ⊤ ⊑ φ` on its own.
+        if has_top_super {
+            let mut top_supers: Vec<ClassExpression> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::SubClassOf(sub) if sub.subclass == owl_thing => {
+                        top_supers.push(sub.superclass.clone());
+                    }
+                    Axiom::EquivalentClasses(equiv) if equiv.classes.contains(&owl_thing) => {
                         for operand in &equiv.classes {
-                            if let ClassExpression::ObjectUnionOf(arms) = operand {
-                                for arm in arms {
-                                    if arm.is_named_class() && arm != named {
-                                        seeds.push((arm.clone(), named.clone()));
+                            if *operand != owl_thing {
+                                top_supers.push(operand.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            top_supers.sort_by_key(std::string::ToString::to_string);
+            top_supers.dedup();
+            if !top_supers.is_empty() {
+                for (sub, sups) in hierarchy.iter() {
+                    for target in &top_supers {
+                        if target != sub && !sups.contains(target) {
+                            seeds.push((sub.clone(), target.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // (4) `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C`.  The seed is only useful when
+        // `∃R'.C` is itself a hierarchy key — that is exactly the shape
+        // `∃R'.C ⊑ Y` produces (GitHub #37.4: `RELAPPROXC4584 ⊑ ∃hasSubstance.X`
+        // composed with `∃hasChemical.X ⊑ RELAPPROXC4701` under
+        // `hasSubstance ⊑ hasChemical`).
+        if has_role_hierarchy {
+            // Group the *keyed* existentials by filler so the scan below is a
+            // lookup rather than an O(keys) comparison per subsumer.
+            let mut object_keys_by_filler: HashMap<ClassExpression, Vec<ObjectPropertyExpression>> =
+                HashMap::new();
+            let mut data_keys_by_filler: HashMap<
+                crate::ontology::DataRange,
+                Vec<DataPropertyExpression>,
+            > = HashMap::new();
+            for key in hierarchy.keys() {
+                match key {
+                    ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                        object_keys_by_filler
+                            .entry((**filler).clone())
+                            .or_default()
+                            .push(property.clone());
+                    }
+                    ClassExpression::DataSomeValuesFrom { property, filler } => {
+                        data_keys_by_filler
+                            .entry(filler.clone())
+                            .or_default()
+                            .push(property.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            if !object_keys_by_filler.is_empty() {
+                let roles =
+                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
+                        ontology,
+                    );
+                for (sub, sups) in hierarchy.iter() {
+                    for sup in sups {
+                        if let ClassExpression::ObjectSomeValuesFrom { property, filler } = sup {
+                            for super_role in
+                                object_keys_by_filler.get(&(**filler)).into_iter().flatten()
+                            {
+                                if super_role != property
+                                    && roles.supers(property).contains(super_role)
+                                {
+                                    let target = ClassExpression::ObjectSomeValuesFrom {
+                                        property: super_role.clone(),
+                                        filler: filler.clone(),
+                                    };
+                                    if target != *sub && !sups.contains(&target) {
+                                        seeds.push((sub.clone(), target));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                Axiom::DisjointUnion(disjoint) => {
-                    for member in &disjoint.disjoint_classes {
-                        if member.is_named_class() && member != &disjoint.class {
-                            seeds.push((member.clone(), disjoint.class.clone()));
-                        }
-                    }
-                }
-                _ => {}
             }
-        }
-    }
 
-    // (3) `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X`.  `D ⊑ ⊤` edges are not in the
-    // hierarchy (nothing records the trivial subsumption), so the closure can
-    // never chain `X ⊑ ⊤ ⊑ φ` on its own.
-    if has_top_super {
-        let mut top_supers: Vec<ClassExpression> = Vec::new();
-        for axiom in ontology.axioms() {
-            match axiom {
-                Axiom::SubClassOf(sub) if sub.subclass == owl_thing => {
-                    top_supers.push(sub.superclass.clone());
-                }
-                Axiom::EquivalentClasses(equiv) if equiv.classes.contains(&owl_thing) => {
-                    for operand in &equiv.classes {
-                        if *operand != owl_thing {
-                            top_supers.push(operand.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        top_supers.sort_by_key(std::string::ToString::to_string);
-        top_supers.dedup();
-        if !top_supers.is_empty() {
-            for (sub, sups) in hierarchy.iter() {
-                for target in &top_supers {
-                    if target != sub && !sups.contains(target) {
-                        seeds.push((sub.clone(), target.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    // (4) `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C`.  The seed is only useful when
-    // `∃R'.C` is itself a hierarchy key — that is exactly the shape
-    // `∃R'.C ⊑ Y` produces (GitHub #37.4: `RELAPPROXC4584 ⊑ ∃hasSubstance.X`
-    // composed with `∃hasChemical.X ⊑ RELAPPROXC4701` under
-    // `hasSubstance ⊑ hasChemical`).
-    if has_role_hierarchy {
-        // Group the *keyed* existentials by filler so the scan below is a
-        // lookup rather than an O(keys) comparison per subsumer.
-        let mut object_keys_by_filler: HashMap<ClassExpression, Vec<ObjectPropertyExpression>> =
-            HashMap::new();
-        let mut data_keys_by_filler: HashMap<crate::ontology::DataRange, Vec<DataPropertyExpression>> =
-            HashMap::new();
-        for key in hierarchy.keys() {
-            match key {
-                ClassExpression::ObjectSomeValuesFrom { property, filler } => {
-                    object_keys_by_filler
-                        .entry((**filler).clone())
-                        .or_default()
-                        .push(property.clone());
-                }
-                ClassExpression::DataSomeValuesFrom { property, filler } => {
-                    data_keys_by_filler
-                        .entry(filler.clone())
-                        .or_default()
-                        .push(property.clone());
-                }
-                _ => {}
-            }
-        }
-
-        if !object_keys_by_filler.is_empty() {
-            let roles = crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
-                ontology,
-            );
-            for (sub, sups) in hierarchy.iter() {
-                for sup in sups {
-                    if let ClassExpression::ObjectSomeValuesFrom { property, filler } = sup {
-                        for super_role in
-                            object_keys_by_filler.get(&(**filler)).into_iter().flatten()
-                        {
-                            if super_role != property && roles.supers(property).contains(super_role)
+            if !data_keys_by_filler.is_empty() {
+                let roles =
+                    crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
+                        ontology,
+                    );
+                for (sub, sups) in hierarchy.iter() {
+                    for sup in sups {
+                        if let ClassExpression::DataSomeValuesFrom { property, filler } = sup {
+                            for super_role in data_keys_by_filler.get(filler).into_iter().flatten()
                             {
-                                let target = ClassExpression::ObjectSomeValuesFrom {
-                                    property: super_role.clone(),
-                                    filler: filler.clone(),
-                                };
-                                if target != *sub && !sups.contains(&target) {
-                                    seeds.push((sub.clone(), target));
+                                if super_role != property
+                                    && roles.supers(property).contains(super_role)
+                                {
+                                    let target = ClassExpression::DataSomeValuesFrom {
+                                        property: super_role.clone(),
+                                        filler: filler.clone(),
+                                    };
+                                    if target != *sub && !sups.contains(&target) {
+                                        seeds.push((sub.clone(), target));
+                                    }
                                 }
                             }
                         }
@@ -1793,78 +1832,50 @@ pub(crate) fn project_entailed_subsumptions(
             }
         }
 
-        if !data_keys_by_filler.is_empty() {
-            let roles = crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
-                ontology,
-            );
-            for (sub, sups) in hierarchy.iter() {
-                for sup in sups {
-                    if let ClassExpression::DataSomeValuesFrom { property, filler } = sup {
-                        for super_role in data_keys_by_filler.get(filler).into_iter().flatten() {
-                            if super_role != property && roles.supers(property).contains(super_role)
-                            {
-                                let target = ClassExpression::DataSomeValuesFrom {
-                                    property: super_role.clone(),
-                                    filler: filler.clone(),
-                                };
-                                if target != *sub && !sups.contains(&target) {
-                                    seeds.push((sub.clone(), target));
-                                }
-                            }
-                        }
-                    }
-                }
+        if seeds.is_empty() {
+            return 0;
+        }
+
+        // ── propagate: a new edge carries its own subsumers along, and every ──
+        // class *below* the endpoint inherits it too.  The input closure was
+        // already transitive, so this only ever spreads the seeds' consequences.
+        let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
+        for (sub, sups) in hierarchy.iter() {
+            for sup in sups {
+                subclasses.entry(sup.clone()).or_default().push(sub.clone());
             }
         }
-    }
 
-    if seeds.is_empty() {
-        return 0;
-    }
-
-    // ── propagate: a new edge carries its own subsumers along, and every ──
-    // class *below* the endpoint inherits it too.  The input closure was
-    // already transitive, so this only ever spreads the seeds' consequences.
-    let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
-    for (sub, sups) in hierarchy.iter() {
-        for sup in sups {
+        let mut queue: VecDeque<(ClassExpression, ClassExpression)> = seeds.into_iter().collect();
+        let mut derived = 0usize;
+        while let Some((sub, sup)) = queue.pop_front() {
+            {
+                let Some(sups) = hierarchy.get_mut(&sub) else {
+                    continue;
+                };
+                if !sups.insert(sup.clone()) {
+                    continue; // already there (before or from an earlier seed)
+                }
+            }
+            derived += 1;
             subclasses.entry(sup.clone()).or_default().push(sub.clone());
-        }
-    }
 
-    let mut queue: VecDeque<(ClassExpression, ClassExpression)> = seeds.into_iter().collect();
-    let mut derived = 0usize;
-    while let Some((sub, sup)) = queue.pop_front() {
-        {
-            let Some(sups) = hierarchy.get_mut(&sub) else {
-                continue;
-            };
-            if !sups.insert(sup.clone()) {
-                continue; // already there (before or from an earlier seed)
+            // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
+            if let Some(sup_sups) = hierarchy.get(&sup) {
+                let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
+                for t in inherited {
+                    queue.push_back((sub.clone(), t));
+                }
+            }
+            // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
+            if let Some(below) = subclasses.get(&sub).cloned() {
+                for d in below {
+                    queue.push_back((d, sup.clone()));
+                }
             }
         }
-        derived += 1;
-        subclasses
-            .entry(sup.clone())
-            .or_default()
-            .push(sub.clone());
-
-        // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
-        if let Some(sup_sups) = hierarchy.get(&sup) {
-            let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
-            for t in inherited {
-                queue.push_back((sub.clone(), t));
-            }
-        }
-        // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
-        if let Some(below) = subclasses.get(&sub).cloned() {
-            for d in below {
-                queue.push_back((d, sup.clone()));
-            }
-        }
+        derived
     }
-    derived
-}
 
     /// Classify object properties.
     ///

@@ -4334,7 +4334,7 @@ impl TableauExecutor {
                 // one (an ancestor of a real node is never an artifact), so
                 // plain subset semantics match the strategy's own.
                 if root_artifacts[blocker] && !root_artifacts[i] {
-                    match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts) {
+                    match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts, &tableau.inequalities) {
                         Some(alternative) => {
                             tableau.nodes[i].blocking_info.blocker = Some(alternative);
                         }
@@ -4365,9 +4365,9 @@ impl TableauExecutor {
             // the memo, not in an unsound skip).
             if tableau.nodes[i].blocking_info.is_blocked
                 && let Some(blocker) = tableau.nodes[i].blocking_info.blocker
-                && !Self::blocker_is_valid(&tableau.nodes, i, blocker, &root_artifacts)
+                && !Self::blocker_is_valid(&tableau.nodes, i, blocker, &root_artifacts, &tableau.inequalities)
             {
-                match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts) {
+                match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts, &tableau.inequalities) {
                     Some(alternative) => {
                         tableau.nodes[i].blocking_info.blocker = Some(alternative);
                     }
@@ -4380,59 +4380,17 @@ impl TableauExecutor {
                 }
             }
 
-            // A node with *pending rules* must never stay blocked: those
-            // rules were queued before blocking and would be skipped at apply
-            // time, so the node's own obligations vanish — while the successor
-            // correspondence check is still vacuous, because the node has no
-            // successors *yet*. W3C `WebOnt-description-logic-035`: the ≥3
-            // `r`-witnesses were subset-blocked with their `∃p.{spy}` rules
-            // still queued, no `p`-edge was ever materialised, `spy`'s `≤2
-            // invP` clash against the forced distinctness never fired and the
-            // fixture came back "consistent". Blocking resumes on the next
-            // label revision once the queue drained, so termination is
-            // unaffected.
-            if tableau.nodes[i].blocking_info.is_blocked {
-                let pending_here = tableau
-                    .pending_queue
-                    .iter()
-                    .any(|rule| rule.node.parse::<NodeId>() == Ok(i));
-                if pending_here {
-                    if tableau.block_drain_used.contains(&i) {
-                        // Second (or later) blocked-with-pending episode: the
-                        // pending work is *chained* consequence of labels the
-                        // blocker already covers (textbook subset blocking
-                        // skips it) — keep the block and let the skip path
-                        // drop the entries, exactly like pre-drain behaviour.
-                        // Per-*node* keying (a per-blocker variant was tried
-                        // 2026-12-04 and reverted — it under-drained W3C `…-035`
-                        // into FAIL and hung `tableau_blocking_tests`).
-                    } else {
-                        if std::env::var_os("OXIDOWL_DRAINTRACE").is_some() {
-                            let nd = &tableau.nodes[i];
-                            let succ: Vec<(String, Vec<_>)> = nd.role_successors.iter()
-                                .map(|(r, ss)| (r.to_string(), ss.iter().copied().collect())).collect();
-                            let bl = nd.blocking_info.blocker;
-                            let mut blinfo = (bl, 0usize, Vec::new());
-                            if let Some(bi) = bl {
-                                if let Some(bn) = tableau.nodes.get(bi) {
-                                    let bs: Vec<(String, Vec<_>)> = bn.role_successors.iter()
-                                        .map(|(r, ss)| (r.to_string(), ss.iter().copied().collect())).collect();
-                                    blinfo = (Some(bi), bn.concepts.len(), bs);
-                                }
-                            }
-                            let pr: Vec<String> = tableau.pending_queue.iter()
-                                .filter(|r| r.node.parse::<NodeId>() == Ok(i))
-                                .map(|r| format!("{:?}", r.rule)).collect();
-                            eprintln!("DRAIN node={i} nlabels={} succ={:?} blocker_succs={:?} pending={:?}", nd.concepts.len(), succ, blinfo.2, pr);
-                        }
-                        tableau.block_drain_used.insert(i);
-                        tableau.nodes[i].blocking_info.is_blocked = false;
-                        tableau.nodes[i].blocking_info.blocker = None;
-                        tableau.nodes[i].status.fully_expanded = false;
-                        continue;
-                    }
-                }
-            }
+            // F37: blocked nodes are **never un-blocked here** to run their
+            // pending rules (the old per-node "drain"). A drain let every freshly
+            // created cyclic-chain node expand once, growing `A ⊑ ∃R.A`
+            // without bound; suppressing it made `dl-035` drop its witnesses.
+            // The correct discriminator is now in `existential_obligations_covered`:
+            // a node that still *owes* a witness its blocker has not yet
+            // discharged is simply **not blocked** (so its rule runs normally),
+            // while a cyclic witness whose blocker already covers it stays
+            // blocked (so its chain never re-fires). At dequeue the skip path
+            // above drops a blocked node's rule and never re-queues it, which is
+            // exactly the textbook "blocked nodes are not expanded".
 
             // A blocked node needs no further expansion.
             if tableau.nodes[i].blocking_info.is_blocked {
@@ -4466,6 +4424,7 @@ impl TableauExecutor {
         i: NodeId,
         blocker: NodeId,
         root_artifacts: &[bool],
+        inequalities: &std::collections::HashSet<(NodeId, NodeId)>,
     ) -> bool {
         let (Some(node), Some(mirror)) = (nodes.get(i), nodes.get(blocker)) else {
             return true;
@@ -4473,27 +4432,100 @@ impl TableauExecutor {
         if !node.concepts.is_subset(&mirror.concepts) {
             return false;
         }
-        Self::blocker_mirrors_successors(nodes, i, blocker, root_artifacts)
+        // Existing-successor correspondence (unchanged from the pre-F37 code —
+        // this is what keeps W3C `…-626`'s witness-mirror case rejected and the
+        // 263-row parity intact).
+        if !Self::blocker_mirrors_successors(nodes, i, blocker, root_artifacts) {
+            return false;
+        }
+        // F37 existential-coverage half (see [`Self::existential_obligations_covered`]):
+        // a node that still *owes* an R-witness may stay blocked only if `blocker`
+        // already has a covering R-successor. This is the `dl-035` ↔ cyclic
+        // discriminator — both blocks were previously reached vacuously (the
+        // node has no successors yet), so only the *owed* obligation separates them.
+        Self::existential_obligations_covered(nodes, i, blocker, root_artifacts, inequalities)
     }
 
-    /// Whether every role-successor of `i` is mirrored by a role-successor of
-    /// `blocker` under the subset-blocking ordering `≼` (reflexive: the same
-    /// successor node; transitive: walking `blocking_info.blocker` links,
-    /// which strictly decrease in node id, so the walk terminates).
+    /// F37 — the existential-coverage discriminator of successor correspondence.
     ///
-    /// Roles with no successor on the blocker only mirror an empty successor
-    /// set on `i`; a missing role key is therefore a failure exactly when `i`
-    /// still has successors in it.
+    /// `label-subset` + [`Self::blocker_mirrors_successors`] are both *vacuous*
+    /// for a freshly-created witness (it has no successors yet), so they alone
+    /// cannot tell a **cyclic chain** (which must stop) from a **`dl-035` spy
+    /// witness** (whose pending `∃p.{spy}` must still fire). A node that still
+    /// *owes* a witness — carries an `∃R.C` label it has not yet discharged — may
+    /// stay blocked **only by the node that created it** (`i ∈ successors(blocker)`),
+    /// i.e. the blocker's own expansion already contains `i`:
     ///
-    /// **Root artifacts are exempt from the obligation** (`root_artifacts[s]`,
-    /// the mask already computed for blocker candidacy): an edge to a node
-    /// reachable from the clash-exempt TBox-encoding root is an encoding
-    /// artifact, not a genuine domain individual, so no mirror can — or needs
-    /// to — correspond to it. Demanding correspondence for those edges left
-    /// every node created off the root's own witness rules permanently
-    /// unblocked and W3C `WebOnt-description-logic-908` grew 700+ witness
-    /// nodes instead of blocking (45 ms → timeout). Genuine ABox successors
-    /// (the `…-626` rejection) are never artifacts and stay covered.
+    /// * **cyclic `A ⊑ ∃R.A`**: witness `x` owes `∃R.A`; its blocker is the chain
+    ///   node that created `x` (`x ∈ successors(blocker)`) → covered → `x` stays
+    ///   blocked → its own `∃R.A` never fires → chain stops (`Satisfiable`).
+    /// * **`dl-035`**: spy witness `w2` owes `∃p.{spy}` but is blocked by a
+    ///   **sibling** witness `w1` (`w2 ∉ successors(w1)` — `x` created both) →
+    ///   not covered → **not blocked** → its pending `Some` rule runs → the
+    ///   `p`-edge to `spy` materialises and `spy`'s `≤2 invP` clash fires
+    ///   (trace: only `spy`, `x`, `w1` got edges; `w2`/`w3` must too).
+    ///
+    /// Purely **iterative** (no recursion — the `mirrors_pair` bisimulation that
+    /// livelocked in `update_blocking → blocker_is_valid → blocker_mirrors_successors`
+    /// must not return), a single membership scan, budget-bounded, and
+    /// *conservative*: it only ever turns a block into "not blocked", which can
+    /// never livelock and never skips a witness.
+    fn existential_obligations_covered(
+        nodes: &[super::TableauNode],
+        i: NodeId,
+        blocker: NodeId,
+        _root_artifacts: &[bool],
+        inequalities: &std::collections::HashSet<(NodeId, NodeId)>,
+    ) -> bool {
+        let Some(node) = nodes.get(i) else {
+            return true;
+        };
+        // Does `i` still owe a **nominal-targeted** witness (`∃R.{a}` — a
+        // connection to one *specific* named individual) it has not discharged?
+        // Only this case is special: the edge must reach that exact nominal, so
+        // a *known-distinct* blocker's expansion cannot stand in for it. A plain
+        // class-filler witness (`∃R.C`) is left to the ordinary correspondence
+        // (blocking it is what keeps `dl-905`'s functional/inverse chains
+        // terminating — scoping the check to class fillers made `dl-905` hang).
+        let owes_nominal_witness = node.concepts.iter().any(|c| {
+            if let ConceptLabel::Complex(expr) = c {
+                if let ClassExpression::ObjectSomeValuesFrom { filler, .. } = expr.as_ref() {
+                    return matches!(filler.as_ref(), ClassExpression::ObjectOneOf(_));
+                }
+            }
+            false
+        });
+        if !owes_nominal_witness {
+            return true; // nothing special owed — the ordinary correspondence decides
+        }
+        // `i` owes a witness: it may only be represented by a blocker it is
+        // **not known-distinct from**. If `i ≠ blocker` (a recorded inequality),
+        // the blocker is a *different individual* whose expansion cannot satisfy
+        // `i`'s own existential obligation — `i` must run its pending witness rule.
+        //
+        // * `dl-035`: witness `w2` (owes `∃p.{spy}`) is pairwise-distinct from
+        //   its sibling blocker `w1` (the `≥3 r` rule certified them distinct) →
+        //   return false → not blocked → `w2`'s `Some` rule fires → its `p`-edge
+        //   reaches `spy` → the `≤2 invP` clash is found (INCONSISTENT).
+        // * cyclic `A ⊑ ∃R.A`: the witness is *not* known-distinct from its
+        //   chain blocker → return true → it stays blocked → the chain stops.
+        //
+        // O(1) hash probe — iterative, budget-trivial, and only ever turns a
+        // block into "not blocked" (sound, never a livelock).
+        if i != blocker {
+            let (x, y) = if i < blocker { (i, blocker) } else { (blocker, i) };
+            if inequalities.contains(&(x, y)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Existing-successor correspondence: `i` may stay blocked by `blocker`
+    /// only if every real R-successor `s` of `i` is (itself, or transitively
+    /// via its blocker chain) among `blocker`'s R-successors. Iterative (a
+    /// blocker-chain walk bounded by the node count) — **no recursion** (the
+    /// `mirrors_pair` bisimulation that livelocked here must not return).
     fn blocker_mirrors_successors(
         nodes: &[super::TableauNode],
         i: NodeId,
@@ -4545,6 +4577,7 @@ impl TableauExecutor {
         nodes: &[super::TableauNode],
         i: NodeId,
         root_artifacts: &[bool],
+        inequalities: &std::collections::HashSet<(NodeId, NodeId)>,
     ) -> Option<NodeId> {
         for j in 0..i {
             if matches!(nodes[j].node_type, NodeType::Root | NodeType::Nominal) {
@@ -4555,6 +4588,11 @@ impl TableauExecutor {
             }
             if nodes[i].concepts.is_subset(&nodes[j].concepts)
                 && Self::blocker_mirrors_successors(nodes, i, j, root_artifacts)
+                // F37: a witness that still owes an existential may only fall
+                // back to a blocker that *created* it (mirrors the main path —
+                // otherwise the fallback re-picks a sibling and bypasses the
+                // discriminator, keeping `dl-035` witnesses blocked).
+                && Self::existential_obligations_covered(nodes, i, j, root_artifacts, inequalities)
             {
                 return Some(j);
             }
