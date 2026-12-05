@@ -225,6 +225,26 @@ fn gh37_2_union_arms_are_subsumers_of_the_union() -> Result<(), Box<dyn std::err
 /// #37.3: `⊤ ⊑ RELAPPROXC277` ⇒ *every* named class is a subclass of it. The
 /// GCI was registered on `owl:Thing` only, and nothing records `X ⊑ ⊤`, so the
 /// closure could never chain the two.
+///
+/// **Soundness + taxonomy-representation artifact (GH-37.3, verified 2026-12-05).**
+/// `RELAPPROXC278 ⊑ RELAPPROXC277` is a **sound** entailment, not an
+/// over-derivation — and it must **not** be removed:
+///
+/// * `SubClassOf(owl:Thing :RELAPPROXC277)` means `RELAPPROXC277 ≡ owl:Thing`,
+///   so in *every* model `RELAPPROXC277` is the whole domain and trivially
+///   contains `RELAPPROXC278` (a one-element model `M = {a}` with
+///   `C277ᴹ = C278ᴹ = {a}` satisfies the GCI and the subsumption).
+/// * Verified by two independent oracles: `oxidowl check-entailment` → **Entailed**
+///   and the HermiT oracle (`run_oracle.sh hermit entailment …`) → **ENTAILED**.
+///
+/// The *references'* taxonomy JSON reports `[]` for this pair — that is a
+/// **taxonomy-representation artifact, not a missing inference**: the reference
+/// toolchains collapse nodes that are *equivalent to* `owl:Thing` (`C277 ≡ ⊤`)
+/// into the top node and therefore emit no `C278 → C277` edge, even though the
+/// entailment holds. OxidOWL keeps the explicit told edge (correct); the
+/// divergence is in how each tool *serialises* a `⊤`-equivalent superclass.
+/// Recorded here rather than in the oracle fixture, since the oracle
+/// (`hermit entailment`) already answers ENTAILED and agrees.
 #[test]
 fn gh37_3_top_gci_reaches_every_named_class() -> Result<(), Box<dyn std::error::Error>> {
     if !under_both_engines("gh37_3_top_gci_reaches_every_named_class")? {

@@ -205,6 +205,60 @@ fn named_intersection_conjuncts(expr: &ClassExpression, out: &mut Vec<IRI>) {
     }
 }
 
+/// Object properties `P` for which `expr` *forces at least one* `P`-value onto
+/// its instances: `∃P.D`, `P.hasValue(v)`, `P.hasSelf` and `≥1 P.D` all entail
+/// `∃P.⊤`, which is what a role-domain axiom needs to fire.
+///
+/// Recursion is limited to **conjunctions**: `A ⊑ B ⊔ ∃P.C` does not make
+/// every `A` a `B`, and it does not make every `A` have a `P`-value either, so
+/// a disjunct (or any other non-conjunctive) operand is a dead end.
+fn collect_object_value_properties(
+    expr: &ClassExpression,
+    out: &mut Vec<ObjectPropertyExpression>,
+) {
+    match expr {
+        ClassExpression::ObjectSomeValuesFrom { property, .. }
+        | ClassExpression::ObjectHasValue { property, .. }
+        | ClassExpression::ObjectHasSelf { property } => out.push(property.clone()),
+        ClassExpression::ObjectMinCardinality {
+            property,
+            cardinality,
+            ..
+        } if *cardinality >= 1 => out.push(property.clone()),
+        ClassExpression::ObjectIntersectionOf(parts) => {
+            for part in parts {
+                collect_object_value_properties(part, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Data-property twin of [`collect_object_value_properties`].
+///
+/// This is the one the A8/absorption path was missing: `absorption.role_domains`
+/// is keyed by `ObjectPropertyExpression` alone, so a `DataPropertyDomain(P, E)`
+/// axiom was never consumed by classification at all, and
+/// `BadHealthState ≡ DataSomeValuesFrom(ndvi, …)` never reached `Plant`
+/// (GitHub GH-31 / F-31 — `ontologies-test/greenhouse.ofn`).
+fn collect_data_value_properties(expr: &ClassExpression, out: &mut Vec<DataPropertyExpression>) {
+    match expr {
+        ClassExpression::DataSomeValuesFrom { property, .. }
+        | ClassExpression::DataHasValue { property, .. } => out.push(property.clone()),
+        ClassExpression::DataMinCardinality {
+            property,
+            cardinality,
+            ..
+        } if *cardinality >= 1 => out.push(property.clone()),
+        ClassExpression::ObjectIntersectionOf(parts) => {
+            for part in parts {
+                collect_data_value_properties(part, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // `C ≡ ⊤` — top equivalence from an unsatisfiable complement
 // (W3C `WebOnt-description-logic-601`, fix-plan B5 follow-up)
@@ -1583,11 +1637,11 @@ impl ClassificationService {
     }
 
     /// Project the **elementary** subsumptions that follow from an axiom in
-    /// one step onto an already-classified hierarchy (GitHub #37).
+    /// one step onto an already-classified hierarchy (GitHub #37, GH-31).
     ///
     /// The three classification engines — A8 absorption, the saturation engine and
     /// the EL fast path — all compute the told-subsumption closure, but they do
-    /// not all materialise the four consequences below.  Each is a one-line
+    /// not all materialise the six consequences below.  Each is a one-line
     /// consequence of an axiom rather than a reasoning step, and a consumer
     /// reading `classification` saw none of them even though the subsumption
     /// oracle answers `Entailed` for every one:
@@ -1598,13 +1652,20 @@ impl ClassificationService {
     ///    union), plus the `DisjointUnion` form of the same step — #37.2;
     /// 3. `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X` — #37.3;
     /// 4. `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C` (role-monotone existentials), which composes
-    ///    with the subsumer chain the existential heads — #37.4.
+    ///    with the subsumer chain the existential heads — #37.4;
+    /// 5. `C ⊑ ∃P.D` plus `ObjectPropertyDomain(P, E)` / `DataPropertyDomain(P, E)`
+    ///    (with `P ⊑ P₀`) ⇒ `C ⊑ E`, since `∃P.D ⊑ ∃P.⊤ ⊑ E` — **GH-31 / F-31**:
+    ///    `absorption.role_domains` is keyed by `ObjectPropertyExpression`, so a
+    ///    `DataPropertyDomain` axiom was never consumed by classification at all;
+    /// 6. `DisjointUnion(C, [A₁..Aₙ])` (i.e. `C ≡ A₁ ⊔ … ⊔ Aₙ`) with `Aᵢ ⊑ T`
+    ///    for *every* arm ⇒ `C ⊑ T` — **F-06**, the `HealthState ⊑ Plant` half.
+    ///    It runs after (1)–(5) so the arms already carry their domain edges.
     ///
     /// Seeds are pushed through a worklist that only ever *grows* subsumer sets,
     /// so the result is a superset of the input closure and **every added edge is
     /// entailed by an axiom** — the projection can never invent a subsumption.
     /// The pre-scan keeps the common ontology (no intersection/union equivalence,
-    /// no `⊤`-GCI, no role hierarchy) at zero cost.
+    /// no `⊤`-GCI, no role hierarchy, no domain axiom) at zero cost.
     ///
     /// Returns the number of newly derived edges.
     pub(crate) fn project_entailed_subsumptions(
@@ -1618,6 +1679,7 @@ impl ClassificationService {
         let mut has_union_equivalence = false;
         let mut has_top_super = false;
         let mut has_role_hierarchy = false;
+        let mut has_domain_axiom = false;
         for axiom in ontology.axioms() {
             match axiom {
                 Axiom::SubClassOf(sub) => {
@@ -1642,6 +1704,9 @@ impl ClassificationService {
                         .any(|c| *c == ClassExpression::Class(Class::new(IRI::owl_thing())));
                 }
                 Axiom::DisjointUnion(_) => has_union_equivalence = true,
+                Axiom::ObjectPropertyDomain(_) | Axiom::DataPropertyDomain(_) => {
+                    has_domain_axiom = true
+                }
                 Axiom::SubObjectPropertyOf(_)
                 | Axiom::EquivalentObjectProperties(_)
                 | Axiom::SubDataPropertyOf(_)
@@ -1653,6 +1718,7 @@ impl ClassificationService {
             && !has_union_equivalence
             && !has_top_super
             && !has_role_hierarchy
+            && !has_domain_axiom
         {
             return 0;
         }
@@ -1832,13 +1898,127 @@ impl ClassificationService {
             }
         }
 
-        if seeds.is_empty() {
-            return 0;
+        // (5) **role domain** — `C ⊑ ∃P.D` and `ObjectPropertyDomain(P, E)` /
+        // `DataPropertyDomain(P, E)` (with `P ⊑ P₀` for the domain's property)
+        // ⇒ `C ⊑ E`, because `∃P.D ⊑ ∃P.⊤ ⊑ E`.
+        //
+        // The object half is already derived by `absorption.role_domains`, but
+        // the **data** half was not derived anywhere: `role_domains` is keyed by
+        // `ObjectPropertyExpression`, so a `DataPropertyDomain` axiom was never
+        // consumed by the classification layer at all. That is GH-31/F-31 —
+        // `BadHealthState ≡ DataSomeValuesFrom(ndvi, …)` never reached `Plant`
+        // on `ontologies-test/greenhouse.ofn`, although the tableau derives it.
+        // The object half is kept here too so the rule holds when absorption is
+        // switched off (`reasoning.enable_absorption_classification = false`).
+        if has_domain_axiom {
+            let mut object_domains: Vec<(ObjectPropertyExpression, ClassExpression)> = Vec::new();
+            let mut data_domains: Vec<(DataPropertyExpression, ClassExpression)> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::ObjectPropertyDomain(ax) => {
+                        object_domains.push((ax.property.clone(), ax.domain.clone()))
+                    }
+                    Axiom::DataPropertyDomain(ax) => {
+                        data_domains.push((ax.property.clone(), ax.domain.clone()))
+                    }
+                    _ => {}
+                }
+            }
+
+            if !object_domains.is_empty() {
+                let roles =
+                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
+                        ontology,
+                    );
+                for (sub, sups) in hierarchy.iter() {
+                    let mut properties: Vec<ObjectPropertyExpression> = Vec::new();
+                    for sup in sups {
+                        collect_object_value_properties(sup, &mut properties);
+                    }
+                    for property in &properties {
+                        for (domain_property, domain) in &object_domains {
+                            if (property == domain_property
+                                || roles.supers(property).contains(domain_property))
+                                && domain != sub
+                                && !sups.contains(domain)
+                            {
+                                seeds.push((sub.clone(), domain.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !data_domains.is_empty() {
+                let roles =
+                    crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
+                        ontology,
+                    );
+                for (sub, sups) in hierarchy.iter() {
+                    let mut properties: Vec<DataPropertyExpression> = Vec::new();
+                    for sup in sups {
+                        collect_data_value_properties(sup, &mut properties);
+                    }
+                    for property in &properties {
+                        for (domain_property, domain) in &data_domains {
+                            if (property == domain_property
+                                || roles.supers(property).contains(domain_property))
+                                && domain != sub
+                                && !sups.contains(domain)
+                            {
+                                seeds.push((sub.clone(), domain.clone()));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // ── propagate: a new edge carries its own subsumers along, and every ──
         // class *below* the endpoint inherits it too.  The input closure was
         // already transitive, so this only ever spreads the seeds' consequences.
+        //
+        // A nested `fn` (not a closure) so the same propagation can run twice:
+        // rule (6) below has to read the hierarchy *after* rules (1)–(5) have
+        // landed, because the arms of a union only acquire their domain edges
+        // in the first pass.
+        fn close(
+            hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+            subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
+            seeds: Vec<(ClassExpression, ClassExpression)>,
+        ) -> usize {
+            let mut queue: VecDeque<(ClassExpression, ClassExpression)> =
+                seeds.into_iter().collect();
+            let mut derived = 0usize;
+            while let Some((sub, sup)) = queue.pop_front() {
+                {
+                    let Some(sups) = hierarchy.get_mut(&sub) else {
+                        continue;
+                    };
+                    if !sups.insert(sup.clone()) {
+                        continue; // already there (before or from an earlier seed)
+                    }
+                }
+                derived += 1;
+                subclasses.entry(sup.clone()).or_default().push(sub.clone());
+
+                // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
+                if let Some(sup_sups) = hierarchy.get(&sup) {
+                    let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
+                    for t in inherited {
+                        queue.push_back((sub.clone(), t));
+                    }
+                }
+                // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
+                if let Some(below) = subclasses.get(&sub).cloned() {
+                    for d in below {
+                        queue.push_back((d, sup.clone()));
+                    }
+                }
+            }
+            derived
+        }
+
         let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
         for (sub, sups) in hierarchy.iter() {
             for sup in sups {
@@ -1846,34 +2026,71 @@ impl ClassificationService {
             }
         }
 
-        let mut queue: VecDeque<(ClassExpression, ClassExpression)> = seeds.into_iter().collect();
-        let mut derived = 0usize;
-        while let Some((sub, sup)) = queue.pop_front() {
-            {
-                let Some(sups) = hierarchy.get_mut(&sub) else {
+        let mut derived = if seeds.is_empty() {
+            0
+        } else {
+            close(hierarchy, &mut subclasses, seeds)
+        };
+
+        // (6) **union coverage** — `DisjointUnion(C, [A₁..Aₙ])` is
+        // `C ≡ A₁ ⊔ … ⊔ Aₙ`, and `C ≡ A ⊔ B` says the same; combined with
+        // `Aᵢ ⊑ T` for *every* arm this gives `C ⊑ T`, since a disjunction all
+        // of whose arms sit below `T` sits below `T` itself.
+        //
+        // Runs after (1)–(5) so an arm that only reaches `T` through a domain
+        // edge (GH-31: `BadHealthState ⊑ Plant`) is already marked when the
+        // intersection of the arms' subsumer sets is taken. The archetype is
+        // `DisjointUnion(HealthState, Bad, Dead, Good)` — the three members all
+        // get `Plant` from rule (5), and this propagates it to `HealthState`.
+        if has_union_equivalence {
+            let mut unions: Vec<(ClassExpression, Vec<ClassExpression>)> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::DisjointUnion(disjoint) => {
+                        unions.push((disjoint.class.clone(), disjoint.disjoint_classes.clone()))
+                    }
+                    Axiom::EquivalentClasses(equiv) => {
+                        for named in equiv.classes.iter().filter(|c| c.is_named_class()) {
+                            for operand in &equiv.classes {
+                                if let ClassExpression::ObjectUnionOf(arms) = operand {
+                                    unions.push((named.clone(), arms.clone()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut coverage: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+            for (head, arms) in unions {
+                // Every arm must be a named key we can look up, and none may be
+                // the head itself (that arm would make the step circular).
+                if arms.is_empty() || arms.iter().any(|arm| !arm.is_named_class() || *arm == head) {
+                    continue;
+                }
+                let Some(first) = arms.first() else { continue };
+                let Some(common) = hierarchy.get(first).cloned() else {
                     continue;
                 };
-                if !sups.insert(sup.clone()) {
-                    continue; // already there (before or from an earlier seed)
+                for target in common {
+                    if target == head {
+                        continue;
+                    }
+                    let all = arms.iter().all(|arm| {
+                        hierarchy
+                            .get(arm)
+                            .is_some_and(|sups| sups.contains(&target))
+                    });
+                    if all {
+                        coverage.push((head.clone(), target));
+                    }
                 }
             }
-            derived += 1;
-            subclasses.entry(sup.clone()).or_default().push(sub.clone());
-
-            // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
-            if let Some(sup_sups) = hierarchy.get(&sup) {
-                let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
-                for t in inherited {
-                    queue.push_back((sub.clone(), t));
-                }
-            }
-            // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
-            if let Some(below) = subclasses.get(&sub).cloned() {
-                for d in below {
-                    queue.push_back((d, sup.clone()));
-                }
+            if !coverage.is_empty() {
+                derived += close(hierarchy, &mut subclasses, coverage);
             }
         }
+
         derived
     }
 

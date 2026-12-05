@@ -665,39 +665,32 @@ impl TableauExecutor {
                     "Skipping rule {:?} for blocked node {}",
                     rule_app.rule, node_id
                 );
-                // Re-queue instead of dropping the entry. Popping-and-skipping
-                // loses the rule forever: the label stays on the node while its
-                // expansion never applies (the entry is gone before this
-                // iteration's `update_blocking` — whose pending-gate would
-                // unblock a node that still carries work — gets to run). W3C
-                // `WebOnt-description-logic-613`: `A.2`'s conjuncts were
-                // skipped-and-dropped, `p.comp → ≥1 P.1` never minted, the
-                // `≤0` clash never met a successor and the fixture completed
-                // "Satisfiable" after every alternative merge. Force the
-                // blocking recompute now: the pending-gate unblocks this node,
-                // the rule applies on the next pass, and termination is
-                // preserved (one update per skip; a node with no pending work
-                // never reaches this arm).
-                // Deterministic rules only: re-pushing a *disjunction* here
-                // would mint a fresh choice point on every skip — the
-                // clash→restore→re-choose cycle of W3C
-                // `Consistent-but-all-unsat`/`description-logic-905` grows an
-                // unbounded choice stack (the visited-state memo cannot prune
-                // a state whose pending choices differ). A dropped Or-entry
-                // matches the pre-existing behaviour for blocked nodes; the
-                // label itself survives and any later unblock re-queues it
-                // through the normal label-add path.
-                // Give the node its one drain chance first: the pending-gate
-                // inside `update_blocking` unblocks a node whose pending
-                // rules predate its first blocking episode. Re-queue the
-                // entry only when that happened (otherwise we would spin);
-                // a node that has already used its drain keeps the block and
-                // the entry is dropped exactly as before — except for
-                // disjunctions, which are never re-pushed here (a fresh
-                // choice point per skip grows the choice stack without
-                // bound — W3C `Consistent-but-all-unsat`).
+                // Re-validate *only when labels actually changed*: `add_concept_to_node`
+                // elsewhere in this loop bumps `label_revision`, so if a label moved
+                // since the last `update_blocking` this call really recomputes — which
+                // is what lets a node whose blocker became invalid (label/subset
+                // shifted) get re-queued here. That re-queue is load-bearing for
+                // W3C `…-613` (`A.2`'s conjuncts → `p.comp → ≥1 P.1` → the `≤0`
+                // clash); dropping this call made `dl-035`'s cousin `dl-613` FAIL.
+                //
+                // F37 hardening (gh40): we deliberately do **not** call
+                // `touch_label_revision()` here any more. That forced a full
+                // `label_revision` bump — and therefore a full O(n²)
+                // `update_blocking` → `fallback_subset_blocker` → `is_subset`
+                // sweep — on *every* blocked-rule skip even when nothing changed,
+                // which × many pending rules produced the 2h54m livelock.
+                // Honouring the `label_revision == blocking_revision` cache makes
+                // the skip-path recompute a cheap early-return unless labels truly
+                // moved, while `fallback_subset_blocker` is separately bounded by
+                // its per-pass `visited` set + `budget`.
+                //
+                // Deterministic rules only: a re-queued *disjunction* would mint a
+                // fresh choice point on every skip (the clash→restore→re-choose
+                // cycle of `Consistent-but-all-unsat`/`description-logic-905`
+                // grows an unbounded choice stack), so `Or` entries are dropped —
+                // matching pre-existing behaviour; the label survives and any later
+                // unblock re-queues through the normal label-add path.
                 let keep = matches!(rule_app.rule, crate::core::completion::CompletionRule::Or);
-                tableau.touch_label_revision();
                 Self::update_blocking(tableau, &mut blocking_checker)?;
                 if !keep && tableau.nodes.get(node_id).is_some_and(|n| !n.is_blocked()) {
                     Arc::make_mut(&mut tableau.pending_queue).push_back(rule_app);
@@ -4269,6 +4262,11 @@ impl TableauExecutor {
         // clash. Computed with the flags themselves on label-revision changes
         // only (the Phase D edge-staleness policy applies to this set too).
         let node_count = tableau.nodes.len();
+        // F37 hardening: per-pass fallback budget + visited (node,candidate) set
+        // (see `fallback_subset_blocker`) — bounds one `update_blocking` call.
+        let mut fb_visited: std::collections::HashSet<(NodeId, NodeId)> =
+            std::collections::HashSet::with_capacity(64);
+        let mut fb_budget: usize = 4_000_000;
         let mut root_artifacts = vec![false; node_count];
         if node_count > 0 {
             let mut stack: Vec<NodeId> = vec![0];
@@ -4334,7 +4332,14 @@ impl TableauExecutor {
                 // one (an ancestor of a real node is never an artifact), so
                 // plain subset semantics match the strategy's own.
                 if root_artifacts[blocker] && !root_artifacts[i] {
-                    match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts, &tableau.inequalities) {
+                    match Self::fallback_subset_blocker(
+                        &tableau.nodes,
+                        i,
+                        &root_artifacts,
+                        &tableau.inequalities,
+                        &mut fb_visited,
+                        &mut fb_budget,
+                    ) {
                         Some(alternative) => {
                             tableau.nodes[i].blocking_info.blocker = Some(alternative);
                         }
@@ -4365,9 +4370,22 @@ impl TableauExecutor {
             // the memo, not in an unsound skip).
             if tableau.nodes[i].blocking_info.is_blocked
                 && let Some(blocker) = tableau.nodes[i].blocking_info.blocker
-                && !Self::blocker_is_valid(&tableau.nodes, i, blocker, &root_artifacts, &tableau.inequalities)
+                && !Self::blocker_is_valid(
+                    &tableau.nodes,
+                    i,
+                    blocker,
+                    &root_artifacts,
+                    &tableau.inequalities,
+                )
             {
-                match Self::fallback_subset_blocker(&tableau.nodes, i, &root_artifacts, &tableau.inequalities) {
+                match Self::fallback_subset_blocker(
+                    &tableau.nodes,
+                    i,
+                    &root_artifacts,
+                    &tableau.inequalities,
+                    &mut fb_visited,
+                    &mut fb_budget,
+                ) {
                     Some(alternative) => {
                         tableau.nodes[i].blocking_info.blocker = Some(alternative);
                     }
@@ -4488,10 +4506,10 @@ impl TableauExecutor {
         // (blocking it is what keeps `dl-905`'s functional/inverse chains
         // terminating — scoping the check to class fillers made `dl-905` hang).
         let owes_nominal_witness = node.concepts.iter().any(|c| {
-            if let ConceptLabel::Complex(expr) = c {
-                if let ClassExpression::ObjectSomeValuesFrom { filler, .. } = expr.as_ref() {
-                    return matches!(filler.as_ref(), ClassExpression::ObjectOneOf(_));
-                }
+            if let ConceptLabel::Complex(expr) = c
+                && let ClassExpression::ObjectSomeValuesFrom { filler, .. } = expr.as_ref()
+            {
+                return matches!(filler.as_ref(), ClassExpression::ObjectOneOf(_));
             }
             false
         });
@@ -4513,7 +4531,11 @@ impl TableauExecutor {
         // O(1) hash probe — iterative, budget-trivial, and only ever turns a
         // block into "not blocked" (sound, never a livelock).
         if i != blocker {
-            let (x, y) = if i < blocker { (i, blocker) } else { (blocker, i) };
+            let (x, y) = if i < blocker {
+                (i, blocker)
+            } else {
+                (blocker, i)
+            };
             if inequalities.contains(&(x, y)) {
                 return false;
             }
@@ -4573,13 +4595,41 @@ impl TableauExecutor {
     /// requiring the successor correspondence
     /// ([`Self::blocker_mirrors_successors`]) so the fallback never hands
     /// back an equally unsound mirror.
+    /// Next-legitimate-subset-blocker search (F37-hardened).
+    ///
+    /// Scans `0..i` for a textbook-valid blocker (label-superset + successor
+    /// correspondence + [`Self::existential_obligations_covered`]). Structurally
+    /// bounded so a runaway scan is impossible:
+    ///
+    /// * `visited` — a `(node, candidate)` pair is probed at most once **per
+    ///   `update_blocking` pass**, so the artifact-fallback and the
+    ///   correspondence-fallback (both reachable for the same `i`) can never
+    ///   repeat each other's `is_subset` work;
+    /// * `budget` — a hard per-pass ceiling on candidate probes; on exhaustion
+    ///   this returns `None` (no blocker), the node **expands**, and termination
+    ///   still holds because the ordinary correspondence blocks cyclic
+    ///   class-filler chains within the first candidates.
+    ///
+    /// gh40 (2026-12-05) spent 2h54m in
+    /// `update_blocking → fallback_subset_blocker → HashSet::is_subset`; the
+    /// per-skip `update_blocking` that fed it is gone (see the skip path) and
+    /// this scan can no longer run unbounded.
     fn fallback_subset_blocker(
         nodes: &[super::TableauNode],
         i: NodeId,
         root_artifacts: &[bool],
         inequalities: &std::collections::HashSet<(NodeId, NodeId)>,
+        visited: &mut std::collections::HashSet<(NodeId, NodeId)>,
+        budget: &mut usize,
     ) -> Option<NodeId> {
         for j in 0..i {
+            if *budget == 0 {
+                return None; // hard cap → no blocker → the node expands
+            }
+            *budget -= 1;
+            if !visited.insert((i, j)) {
+                continue; // already probed this pass
+            }
             if matches!(nodes[j].node_type, NodeType::Root | NodeType::Nominal) {
                 continue;
             }
@@ -4589,9 +4639,9 @@ impl TableauExecutor {
             if nodes[i].concepts.is_subset(&nodes[j].concepts)
                 && Self::blocker_mirrors_successors(nodes, i, j, root_artifacts)
                 // F37: a witness that still owes an existential may only fall
-                // back to a blocker that *created* it (mirrors the main path —
-                // otherwise the fallback re-picks a sibling and bypasses the
-                // discriminator, keeping `dl-035` witnesses blocked).
+                // back to a blocker it is not known-distinct from (mirrors the
+                // main path — otherwise the fallback re-picks a sibling and
+                // bypasses the discriminator, keeping `dl-035` witnesses blocked).
                 && Self::existential_obligations_covered(nodes, i, j, root_artifacts, inequalities)
             {
                 return Some(j);
