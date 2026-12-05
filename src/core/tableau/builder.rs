@@ -278,7 +278,7 @@ impl TableauBuilder {
     /// Build a satisfiability witness carrying a structured probe label.
     ///
     /// The witness node is deliberately **not** `NodeType::Root`: [`Root`] labels
-    /// are clash-exempt TBox encodings (they may look complementary without
+    /// are clash-exempt `TBox` encodings (they may look complementary without
     /// being a real contradiction), so a probe label on a Root node would never
     /// produce the clash that makes `A ⊓ ¬B` unsatisfiable. `Generated` is the
     /// usual anonymous-witness node type (existential successors), which is

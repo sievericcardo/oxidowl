@@ -2730,7 +2730,7 @@ impl OWL2DLValidator {
 /// OWL 2 §11 global **role** restrictions checked at tableau load (F-09).
 ///
 /// Deliberately narrower than [`OWL2DLValidator::validate`]: only the two
-/// role-focused checks HermiT runs at reasoner construction, so that a legal
+/// role-focused checks `HermiT` runs at reasoner construction, so that a legal
 /// OWL 2 DL ontology is never refused:
 ///
 /// * **§11.2 simple-role restriction** — every class expression and the
@@ -2742,13 +2742,13 @@ impl OWL2DLValidator {
 ///   their inverses) propagate upward over the property hierarchy `→*`
 ///   (plain sub/equivalent/inverse/symmetric edges, inverse-closed).
 ///   `≥1 R.C` is accepted on a non-simple role because it is definitionally
-///   `∃R.C` — HermiT normalises it away too (probe `p12`, 2026-12-01).
+///   `∃R.C` — `HermiT` normalises it away too (probe `p12`, 2026-12-01).
 ///
 /// * **§11.1/§11.2 property-hierarchy regularity** — every property chain
 ///   `R1∘…∘Rn ⊑ S` (n ≥ 2) must admit the strict partial order `<` of §11.2.
 ///   Each chain contributes the forced `<` pairs of the spec's five position
 ///   cases; their union is inverse- and transitively closed and must be
-///   irreflexive and free of pairs `A < B` with `B →* A`. HermiT rejects the
+///   irreflexive and free of pairs `A < B` with `B →* A`. `HermiT` rejects the
 ///   cyclic fixture with "The given property hierarchy is not regular"
 ///   (probe `p3`) and accepts the regular one (probe `p4`).
 ///
@@ -2764,7 +2764,7 @@ pub fn validate_global_role_restrictions(ontology: &Ontology) -> Vec<ValidationE
     const BOTTOM: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
 
     /// §11.2 class-expression walk: flag cardinality / `HasSelf` uses of a
-    /// non-simple property. `≥1` is skipped (≡ `∃R.C`, HermiT probe `p12`);
+    /// non-simple property. `≥1` is skipped (≡ `∃R.C`, `HermiT` probe `p12`);
     /// a chain in property position is structural, not a simplicity question.
     fn walk_class_expression(
         expr: &ClassExpression,

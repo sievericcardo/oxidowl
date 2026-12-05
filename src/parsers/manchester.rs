@@ -858,7 +858,7 @@ impl ManchesterParser {
     /// parser.  A document nested deeper than this (e.g. ~10⁵ nested
     /// parentheses from an untrusted request body) is rejected with a clean
     /// `Err` instead of exhausting the stack — the same discipline as the
-    /// RDFa `MAX_DEPTH` guard (`src/parsers/rio/rdfa.rs`).
+    /// `RDFa` `MAX_DEPTH` guard (`src/parsers/rio/rdfa.rs`).
     const MAX_CLASS_EXPR_DEPTH: usize = 1024;
 
     /// Number of structural tokens (nesting parentheses + operator keywords)

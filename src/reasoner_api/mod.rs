@@ -209,7 +209,7 @@ impl<T: Clone + Eq + Hash> Node<T> {
     {
         self.entities
             .iter()
-            .min_by_key(|entity| entity.to_string())
+            .min_by_key(std::string::ToString::to_string)
             .cloned()
     }
 
@@ -262,6 +262,11 @@ impl<T: Clone + Eq + Hash> Node<T> {
     /// fallback pick the lexicographically smallest entity by `Display`, so a
     /// `HashSet`-ordered node can never return different representatives across
     /// runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the node holds no entities at all (an empty node cannot have
+    /// a representative).
     #[must_use]
     pub fn get_flattened_representative(&self) -> T
     where
@@ -270,7 +275,7 @@ impl<T: Clone + Eq + Hash> Node<T> {
         self.entities
             .iter()
             .filter(|e| !e.is_top_bottom_entity())
-            .min_by_key(|entity| entity.to_string())
+            .min_by_key(std::string::ToString::to_string)
             .cloned()
             .or_else(|| self.try_get_representative_element())
             .expect("Node must have at least one entity")
@@ -859,7 +864,7 @@ pub trait OWLReasoner: Send + Sync {
     ///
     /// Never reports a difference the ontology does not entail. Explicit
     /// `DifferentIndividuals` answers are complete; the *derived* disjoint-type
-    /// scan may be budgeted on large ABoxes, in which case the result is a
+    /// scan may be budgeted on large `ABoxes`, in which case the result is a
     /// **lower bound** (see `TableauOWLReasoner::different_individuals_truncated`).
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>>;
 
@@ -1542,7 +1547,7 @@ impl TableauOWLReasoner {
     ///
     /// The explicit `DifferentIndividuals` answer is always complete; only the
     /// derived disjoint-type scan is budgeted. A non-zero count means derived
-    /// differences may be missing for large ABoxes.
+    /// differences may be missing for large `ABoxes`.
     #[must_use]
     pub fn different_individuals_truncated(&self) -> u64 {
         self.different_individuals_truncated
@@ -1915,7 +1920,7 @@ impl TableauOWLReasoner {
 
     /// Consistency gate for query answering on the OWL API surface.
     ///
-    /// HermiT parity: an inconsistent ontology makes `getInstances` /
+    /// `HermiT` parity: an inconsistent ontology makes `getInstances` /
     /// `getTypes` fail (`InconsistentOntologyException`), because every axiom
     /// is entailed and a concrete answer would be vacuous. The answer is
     /// memoised by the core reasoner, and the lock is released before the
@@ -2406,7 +2411,7 @@ impl OWLReasoner for TableauOWLReasoner {
     /// decisions per call. Memoised decisions are free, so the budget only
     /// bites on ontologies with many distinct type pairs. There is deliberately
     /// **no candidate cap**: every individual is considered (the previous
-    /// 64-candidate truncation silently dropped differences on any ABox larger
+    /// 64-candidate truncation silently dropped differences on any `ABox` larger
     /// than 64 individuals). When the budget runs out the answer is a
     /// **lower bound** for source 2 — the truncation is counted by
     /// [`TableauOWLReasoner::different_individuals_truncated`] and logged once

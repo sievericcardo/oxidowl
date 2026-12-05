@@ -1096,11 +1096,11 @@ impl TBoxHierarchy {
 
     /// Profile-optimised completeness additions (see `profiles::selection`).
     ///
-    /// The plain TBox closure only chains *told* inclusions, which misses
+    /// The plain `TBox` closure only chains *told* inclusions, which misses
     /// three entailment shapes the general tableau derives.  Each addition
     /// below is an exact entailment, so the specialised answer stays sound:
     ///
-    /// 1. **Domains**: `Domain(P, D)` is `∃P.⊤ ⊑ D` (the ABox `prp-dom` rule
+    /// 1. **Domains**: `Domain(P, D)` is `∃P.⊤ ⊑ D` (the `ABox` `prp-dom` rule
     ///    alone never produces the *class* inclusion `A ⊑ D`).
     /// 2. **`HasValue`**: `hasValue(P, v) ⊑ ∃P.⊤`, so a domain can be reached
     ///    from a `hasValue` definition.
@@ -1111,7 +1111,7 @@ impl TBoxHierarchy {
     /// 4. **Filler monotonicity**: `C ⊑ D` ⇒ `∃R.C ⊑ ∃R.D` and
     ///    `∀R.C ⊑ ∀R.D`.
     ///
-    /// Only nodes that actually occur in the TBox are extended, so the
+    /// Only nodes that actually occur in the `TBox` are extended, so the
     /// additions stay proportional to the ontology.
     pub(crate) fn complete_for_profile(&mut self) {
         let top = || RLClassExpression::Class(Class::new(IRI::owl_thing()));

@@ -173,8 +173,7 @@ pub fn is_loopback_bind(bind_address: &str) -> bool {
     }
     address
         .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 // ── Token helpers ───────────────────────────────────────────────────────────
@@ -218,15 +217,12 @@ pub fn parse_allowed_origins(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| match validate_origin(entry) {
-            Some(origin) => Some(origin),
-            None => {
-                tracing::warn!(
-                    entry,
-                    "ignoring invalid entry in {ALLOWED_ORIGINS_ENV}; expected http(s)://host[:port]"
-                );
-                None
-            }
+        .filter_map(|entry| if let Some(origin) = validate_origin(entry) { Some(origin) } else {
+            tracing::warn!(
+                entry,
+                "ignoring invalid entry in {ALLOWED_ORIGINS_ENV}; expected http(s)://host[:port]"
+            );
+            None
         })
         .collect()
 }

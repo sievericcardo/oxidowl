@@ -78,7 +78,7 @@ use crate::ontology::{Axiom, ClassExpression, IRI, ObjectPropertyExpression, Ont
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Position {
     /// Top level of an axiom or of a query witness label: the carrier node is
-    /// named (an ABox individual or the fresh nominal query witness), so a
+    /// named (an `ABox` individual or the fresh nominal query witness), so a
     /// union label can be split by `engine::process_pending_unions`.
     Named,
     /// Filler of a restriction (`∃`/`∀`/cardinality): the label is pushed to
@@ -109,7 +109,7 @@ pub(crate) fn unsupported_ontology(ontology: &Ontology) -> Option<String> {
 /// them, and the post-merge clash (`C ∧ ¬C` on the survivor) can be rewound by
 /// the open choice point instead of deciding the run
 /// (`WebOnt-description-logic-026` / `-027`: hyper reported `consistent`,
-/// HermiT and the traditional engine report `inconsistent`; `-026` also burned
+/// `HermiT` and the traditional engine report `inconsistent`; `-026` also burned
 /// the whole budget before giving up).
 ///
 /// Declining the interaction is sound-by-construction (the traditional engine

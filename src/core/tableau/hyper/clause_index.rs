@@ -60,7 +60,7 @@ pub struct ClauseIndex {
 }
 
 impl ClauseIndex {
-    /// Build the index over `clauses` (static — the TBox does not change
+    /// Build the index over `clauses` (static — the `TBox` does not change
     /// during a run).
     #[must_use]
     pub fn build(clauses: &[DLClause]) -> Self {

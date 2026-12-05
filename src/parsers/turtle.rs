@@ -735,7 +735,7 @@ impl TurtleParser {
             }
 
             match &tokens[idx] {
-                Token::Semicolon | Token::Period => continue,
+                Token::Semicolon | Token::Period => {}
                 Token::Literal(literal_token) => {
                     let literal_value = literal_token.clone();
                     idx += 1;

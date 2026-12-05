@@ -557,7 +557,7 @@ impl Reasoner {
     }
 
     /// Ensure the loaded ontology is consistent before answering a *query*
-    /// (HermiT parity: `InconsistentOntologyException`).
+    /// (`HermiT` parity: `InconsistentOntologyException`).
     ///
     /// Ontology consistency is a precondition of query answering: on an
     /// inconsistent ontology every axiom is entailed, so an instance/type
@@ -588,7 +588,7 @@ impl Reasoner {
         }
     }
 
-    /// The error a query method returns for an inconsistent ontology (HermiT
+    /// The error a query method returns for an inconsistent ontology (`HermiT`
     /// raises `InconsistentOntologyException` for the same situation).
     fn inconsistent_ontology_error() -> Error {
         Error::reasoning("Inconsistent ontology: this query cannot be answered")
@@ -819,7 +819,7 @@ impl Reasoner {
         let mut next_id = augmented
             .axioms()
             .iter()
-            .map(|axiom| axiom.axiom_id())
+            .map(crate::ontology::axioms::AxiomTrait::axiom_id)
             .max()
             .unwrap_or(0)
             .saturating_add(1);
@@ -1039,7 +1039,7 @@ impl Reasoner {
 
     /// Get instances of a class.
     ///
-    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the instance set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
     /// [`Reasoner::ensure_consistent_for_query`]); internal callers that must
@@ -1849,7 +1849,7 @@ impl Reasoner {
 
     /// Get types of an individual.
     ///
-    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the type set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
     /// [`Reasoner::ensure_consistent_for_query`]); [`Reasoner::is_instance_of`]

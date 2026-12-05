@@ -349,7 +349,7 @@ impl MemoryTracker {
                 *HOST_PORT,
                 libc::HOST_VM_INFO64,
                 std::ptr::from_mut(&mut stats).cast::<libc::integer_t>(),
-                &mut count,
+                &raw mut count,
             )
         };
         if kr != libc::KERN_SUCCESS {

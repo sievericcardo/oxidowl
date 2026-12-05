@@ -721,7 +721,7 @@ impl GroundFactStore {
     /// **Journal space** is O(source-mentioning facts + pairs + individual
     /// names) **plus a wholesale capture of both nodes' `class_by_node` sets**
     /// (needed to restore a missing target key exactly), so there is an
-    /// O(|target_classes|) term on top of the source-sized delta.
+    /// `O(|target_classes|)` term on top of the source-sized delta.
     ///
     /// **Forward time is Θ(store), not O(source):** role discovery iterates
     /// every `role_by_pred` bucket, data discovery every `data_by_pred` bucket,
@@ -1803,17 +1803,14 @@ impl GroundFactStore {
     /// (`IndividualBound` undo): `Some(old)` re-inserts, `None` removes the
     /// key that the forward bind created.
     pub(crate) fn set_individual_raw(&mut self, name: &str, old: Option<NodeId>) {
-        match old {
-            Some(node) => {
-                self.individual_nodes.insert(name.to_string(), node);
-            }
-            None => {
-                let removed = self.individual_nodes.remove(name);
-                debug_assert!(
-                    removed.is_some(),
-                    "trail: missing individual binding {name:?}"
-                );
-            }
+        if let Some(node) = old {
+            self.individual_nodes.insert(name.to_string(), node);
+        } else {
+            let removed = self.individual_nodes.remove(name);
+            debug_assert!(
+                removed.is_some(),
+                "trail: missing individual binding {name:?}"
+            );
         }
     }
 

@@ -338,7 +338,7 @@ pub enum DatatypeCategory {
 /// disjoint, even in cases where the abstractions they represent might be
 /// thought of as having values in common"), so `"2"^^xsd:decimal` and
 /// `"2"^^xsd:double` denote different values and `xsd:decimal ⊓ xsd:double` is
-/// the empty value space. HermiT 1.4.6.519 agrees: `decimal ⊓ double`,
+/// the empty value space. `HermiT` 1.4.6.519 agrees: `decimal ⊓ double`,
 /// `float ⊓ double` and `owl:rational ⊓ double` are unsatisfiable while
 /// `decimal ⊓ integer` and `decimal ⊓ owl:rational` are satisfiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,27 +448,30 @@ impl Numeric {
     /// Reduce a fraction (normalising the sign onto the numerator) and collapse
     /// `den == 1` into an integer. `None` only on `i128::MIN` negation.
     fn reduce(num: i128, den: i128) -> Option<Numeric> {
-        let (mut n, mut d) = if den < 0 {
+        let (mut numer, mut denom) = if den < 0 {
             (num.checked_neg()?, den.checked_neg()?)
         } else {
             (num, den)
         };
-        let mut a = n.unsigned_abs();
-        let mut b = d.unsigned_abs();
-        while b != 0 {
-            let t = a % b;
-            a = b;
-            b = t;
+        let mut abs_numer = numer.unsigned_abs();
+        let mut abs_denom = denom.unsigned_abs();
+        while abs_denom != 0 {
+            let rem = abs_numer % abs_denom;
+            abs_numer = abs_denom;
+            abs_denom = rem;
         }
-        if a > 1 {
-            let g = i128::try_from(a).ok()?;
-            n /= g;
-            d /= g;
+        if abs_numer > 1 {
+            let gcd = i128::try_from(abs_numer).ok()?;
+            numer /= gcd;
+            denom /= gcd;
         }
-        if d == 1 {
-            Some(Numeric::Int(n))
+        if denom == 1 {
+            Some(Numeric::Int(numer))
         } else {
-            Some(Numeric::Rat { num: n, den: d })
+            Some(Numeric::Rat {
+                num: numer,
+                den: denom,
+            })
         }
     }
 
@@ -515,22 +518,24 @@ impl Numeric {
         match datatype {
             Some(D::Float) => Some(Numeric::Float(lexical.trim().parse::<f32>().ok()?)),
             Some(D::Double) => Some(Numeric::Double(lexical.trim().parse::<f64>().ok()?)),
-            Some(D::Integer)
-            | Some(D::NonNegativeInteger)
-            | Some(D::NonPositiveInteger)
-            | Some(D::PositiveInteger)
-            | Some(D::NegativeInteger)
-            | Some(D::Long)
-            | Some(D::Int)
-            | Some(D::Short)
-            | Some(D::Byte)
-            | Some(D::UnsignedLong)
-            | Some(D::UnsignedInt)
-            | Some(D::UnsignedShort)
-            | Some(D::UnsignedByte)
-            | Some(D::Decimal)
-            | Some(D::Rational)
-            | Some(D::Real) => Numeric::parse_exact(lexical),
+            Some(
+                D::Integer
+                | D::NonNegativeInteger
+                | D::NonPositiveInteger
+                | D::PositiveInteger
+                | D::NegativeInteger
+                | D::Long
+                | D::Int
+                | D::Short
+                | D::Byte
+                | D::UnsignedLong
+                | D::UnsignedInt
+                | D::UnsignedShort
+                | D::UnsignedByte
+                | D::Decimal
+                | D::Rational
+                | D::Real,
+            ) => Numeric::parse_exact(lexical),
             Some(_) => None,
             None => Numeric::parse_inferred(lexical),
         }
@@ -563,7 +568,7 @@ impl Numeric {
     /// overflow the `i128` model.
     #[must_use]
     pub(crate) fn cmp(&self, other: &Numeric) -> Option<std::cmp::Ordering> {
-        use NumericFamily::*;
+        use NumericFamily::{Double, Exact, Float};
         let exact_ieee = |ex: &Numeric, ie: &Numeric| -> Option<std::cmp::Ordering> {
             let f = match ie {
                 Numeric::Float(v) => f64::from(*v),
@@ -587,7 +592,7 @@ impl Numeric {
             let (mant, exp2) = if biased == 0 {
                 (frac, -1074i32)
             } else {
-                (frac | (1i128 << 52), biased as i32 - 1075)
+                (frac | (1i128 << 52), biased.cast_signed() - 1075)
             };
             let mant = if neg { -mant } else { mant };
             let (rn, rd) = if exp2 >= 0 {
@@ -604,11 +609,9 @@ impl Numeric {
                 let (bn, bd) = other.exact_rational()?;
                 Some(an.checked_mul(bd)?.cmp(&bn.checked_mul(ad)?))
             }
-            (Float, Float) | (Float, Double) | (Double, Float) | (Double, Double) => {
-                self.as_f64()?.partial_cmp(&other.as_f64()?)
-            }
-            (Exact, Float) | (Exact, Double) => exact_ieee(self, other),
-            (Float, Exact) | (Double, Exact) => exact_ieee(other, self).map(|o| o.reverse()),
+            (Float | Double, Float | Double) => self.as_f64()?.partial_cmp(&other.as_f64()?),
+            (Exact, Float | Double) => exact_ieee(self, other),
+            (Float | Double, Exact) => exact_ieee(other, self).map(std::cmp::Ordering::reverse),
         }
     }
 
@@ -778,7 +781,7 @@ impl TemporalKind {
     pub(crate) fn infer(lexical: &str) -> Option<TemporalKind> {
         let s = lexical.trim();
         let body = s.strip_prefix('-').unwrap_or(s);
-        if s.starts_with("P") || s.starts_with("-P") {
+        if s.starts_with('P') || s.starts_with("-P") {
             return Some(TemporalKind::Duration);
         }
         if s.contains('T') && s.contains('-') {
@@ -853,8 +856,9 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let doy =
-        (153 * (if month > 2 { month - 3 } else { month + 9 }) as i64 + 2) / 5 + i64::from(day) - 1;
+    let doy = (153 * i64::from(if month > 2 { month - 3 } else { month + 9 }) + 2) / 5
+        + i64::from(day)
+        - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
@@ -963,7 +967,6 @@ impl Temporal {
                 let (year, month, day) = parse_ymd(date_part)?;
                 let (hour, minute, sec, nanos) = parse_hms(time_body)?;
                 Some(Temporal {
-                    tz,
                     year,
                     month,
                     day,
@@ -971,6 +974,7 @@ impl Temporal {
                     minute,
                     sec,
                     nanos,
+                    tz,
                     ..empty
                 })
             }
@@ -978,10 +982,10 @@ impl Temporal {
                 let (body, tz) = split_tz(lexical)?;
                 let (year, month, day) = parse_ymd(body)?;
                 Some(Temporal {
-                    tz,
                     year,
                     month,
                     day,
+                    tz,
                     ..empty
                 })
             }
@@ -989,11 +993,11 @@ impl Temporal {
                 let (body, tz) = split_tz(lexical)?;
                 let (hour, minute, sec, nanos) = parse_hms(body)?;
                 Some(Temporal {
-                    tz,
                     hour,
                     minute,
                     sec,
                     nanos,
+                    tz,
                     ..empty
                 })
             }
@@ -1084,9 +1088,9 @@ impl Temporal {
                     _ => return None,
                 };
                 Some(Temporal {
-                    tz,
                     month,
                     day,
+                    tz,
                     ..empty
                 })
             }
@@ -1135,7 +1139,7 @@ impl Temporal {
                     while padded.len() < 9 {
                         padded.push('0');
                     }
-                    *nanos = padded.parse::<u32>().ok()? as i128;
+                    *nanos = i128::from(padded.parse::<u32>().ok()?);
                     *any = true;
                     digits.clear();
                     continue;
@@ -1205,7 +1209,7 @@ impl Temporal {
 
     /// Total nanoseconds since the epoch, normalising a timezone offset to UTC.
     fn instant_nanos(&self, tz: i32) -> i128 {
-        let days = days_from_civil(self.year, self.month, self.day) as i128;
+        let days = i128::from(days_from_civil(self.year, self.month, self.day));
         let local = days * 86_400
             + i128::from(self.hour) * 3600
             + i128::from(self.minute) * 60

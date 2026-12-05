@@ -393,7 +393,7 @@ impl ComplementGraph {
 /// [`TableauFactory::tableau_builder`]`::build_for_satisfiability_typed`
 /// (which clones the ontology and loads its clauses), every following class
 /// only `reset()`s that tableau and attaches a fresh witness node — the
-/// clause set survives a reset, the ABox is re-seeded by the next `run()`.
+/// clause set survives a reset, the `ABox` is re-seeded by the next `run()`.
 ///
 /// Why this exists: reconstructing a runner *per class* (the naive
 /// `is_class_satisfiable` loop) recreated a hypertableau runner every few
@@ -681,7 +681,7 @@ impl TopProbes<'_> {
 /// `¬C.6`/`¬C.7`/`¬C.8` are unsatisfiable and the three classes are `⊤` —
 /// which in turn forces `⊤ ⊑ C.6 ⊓ C.7 ⊓ C.8 ≡ Unsatisfiable.comp ≡ ≥1 P.5`
 /// and turns the asserted `…#Unsatisfiable ≡ =0 P.5` individual into the
-/// inconsistency HermiT reports.
+/// inconsistency `HermiT` reports.
 ///
 /// **Soundness (no over-derivation possible):** every returned `D` comes with
 /// a chain of *equivalences only*
@@ -1462,9 +1462,8 @@ impl ClassificationService {
         }
         if bottom_truncated {
             warn!(
-                "unsatisfiable-class sweep truncated after {bottom_checks} checks / {:?} — \
-                 classes beyond the budget keep their pre-existing (unflagged) taxonomy row",
-                bottom_time
+                "unsatisfiable-class sweep truncated after {bottom_checks} checks / {bottom_time:?} — \
+                 classes beyond the budget keep their pre-existing (unflagged) taxonomy row"
             );
         }
         info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
@@ -1674,6 +1673,51 @@ impl ClassificationService {
     ) -> usize {
         use crate::ontology::{Class, axioms::Axiom};
 
+        // ── propagate: a new edge carries its own subsumers along, and every ──
+        // class *below* the endpoint inherits it too.  The input closure was
+        // already transitive, so this only ever spreads the seeds' consequences.
+        //
+        // A nested `fn` (not a closure) so the same propagation can run twice:
+        // rule (6) below has to read the hierarchy *after* rules (1)–(5) have
+        // landed, because the arms of a union only acquire their domain edges
+        // in the first pass.
+        fn close(
+            hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+            subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
+            seeds: Vec<(ClassExpression, ClassExpression)>,
+        ) -> usize {
+            let mut queue: VecDeque<(ClassExpression, ClassExpression)> =
+                seeds.into_iter().collect();
+            let mut derived = 0usize;
+            while let Some((sub, sup)) = queue.pop_front() {
+                {
+                    let Some(sups) = hierarchy.get_mut(&sub) else {
+                        continue;
+                    };
+                    if !sups.insert(sup.clone()) {
+                        continue; // already there (before or from an earlier seed)
+                    }
+                }
+                derived += 1;
+                subclasses.entry(sup.clone()).or_default().push(sub.clone());
+
+                // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
+                if let Some(sup_sups) = hierarchy.get(&sup) {
+                    let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
+                    for t in inherited {
+                        queue.push_back((sub.clone(), t));
+                    }
+                }
+                // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
+                if let Some(below) = subclasses.get(&sub).cloned() {
+                    for d in below {
+                        queue.push_back((d, sup.clone()));
+                    }
+                }
+            }
+            derived
+        }
+
         // ── pre-scan: does the ontology have axioms that could seed anything? ──
         let mut has_intersection_super = false;
         let mut has_union_equivalence = false;
@@ -1692,7 +1736,7 @@ impl ClassificationService {
                     for operand in &equiv.classes {
                         match operand {
                             ClassExpression::ObjectIntersectionOf(_) => {
-                                has_intersection_super = true
+                                has_intersection_super = true;
                             }
                             ClassExpression::ObjectUnionOf(_) => has_union_equivalence = true,
                             _ => {}
@@ -1705,7 +1749,7 @@ impl ClassificationService {
                 }
                 Axiom::DisjointUnion(_) => has_union_equivalence = true,
                 Axiom::ObjectPropertyDomain(_) | Axiom::DataPropertyDomain(_) => {
-                    has_domain_axiom = true
+                    has_domain_axiom = true;
                 }
                 Axiom::SubObjectPropertyOf(_)
                 | Axiom::EquivalentObjectProperties(_)
@@ -1916,10 +1960,10 @@ impl ClassificationService {
             for axiom in ontology.axioms() {
                 match axiom {
                     Axiom::ObjectPropertyDomain(ax) => {
-                        object_domains.push((ax.property.clone(), ax.domain.clone()))
+                        object_domains.push((ax.property.clone(), ax.domain.clone()));
                     }
                     Axiom::DataPropertyDomain(ax) => {
-                        data_domains.push((ax.property.clone(), ax.domain.clone()))
+                        data_domains.push((ax.property.clone(), ax.domain.clone()));
                     }
                     _ => {}
                 }
@@ -1974,51 +2018,6 @@ impl ClassificationService {
             }
         }
 
-        // ── propagate: a new edge carries its own subsumers along, and every ──
-        // class *below* the endpoint inherits it too.  The input closure was
-        // already transitive, so this only ever spreads the seeds' consequences.
-        //
-        // A nested `fn` (not a closure) so the same propagation can run twice:
-        // rule (6) below has to read the hierarchy *after* rules (1)–(5) have
-        // landed, because the arms of a union only acquire their domain edges
-        // in the first pass.
-        fn close(
-            hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
-            subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
-            seeds: Vec<(ClassExpression, ClassExpression)>,
-        ) -> usize {
-            let mut queue: VecDeque<(ClassExpression, ClassExpression)> =
-                seeds.into_iter().collect();
-            let mut derived = 0usize;
-            while let Some((sub, sup)) = queue.pop_front() {
-                {
-                    let Some(sups) = hierarchy.get_mut(&sub) else {
-                        continue;
-                    };
-                    if !sups.insert(sup.clone()) {
-                        continue; // already there (before or from an earlier seed)
-                    }
-                }
-                derived += 1;
-                subclasses.entry(sup.clone()).or_default().push(sub.clone());
-
-                // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
-                if let Some(sup_sups) = hierarchy.get(&sup) {
-                    let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
-                    for t in inherited {
-                        queue.push_back((sub.clone(), t));
-                    }
-                }
-                // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
-                if let Some(below) = subclasses.get(&sub).cloned() {
-                    for d in below {
-                        queue.push_back((d, sup.clone()));
-                    }
-                }
-            }
-            derived
-        }
-
         let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
         for (sub, sups) in hierarchy.iter() {
             for sup in sups {
@@ -2047,7 +2046,7 @@ impl ClassificationService {
             for axiom in ontology.axioms() {
                 match axiom {
                     Axiom::DisjointUnion(disjoint) => {
-                        unions.push((disjoint.class.clone(), disjoint.disjoint_classes.clone()))
+                        unions.push((disjoint.class.clone(), disjoint.disjoint_classes.clone()));
                     }
                     Axiom::EquivalentClasses(equiv) => {
                         for named in equiv.classes.iter().filter(|c| c.is_named_class()) {

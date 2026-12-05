@@ -141,7 +141,7 @@ impl RBoxCache {
                 Axiom::EquivalentDataProperties(x) => Some(
                     x.properties
                         .iter()
-                        .map(|p| p.to_string())
+                        .map(std::string::ToString::to_string)
                         .collect::<Vec<_>>()
                         .join("\0"),
                 ),
@@ -1745,12 +1745,11 @@ impl TableauExecutor {
                 // to `add_concept_to_node`; labels added by named-superclass
                 // unfolding are journaled with `dirty_pushed = false` (their
                 // redundant marks were dropped above).
-                let dirty_pushed = dirty_pushes == 1 && label == concept;
                 trail.push(super::hyper::trail::TrailRecord::LabelAdded {
                     node: target,
+                    dirty_pushed: dirty_pushes == 1 && label == concept,
                     label,
                     label_version_old,
-                    dirty_pushed,
                 });
             }
         }
@@ -2761,7 +2760,7 @@ impl TableauExecutor {
     ///   points). If every member is known distinct from `x`, the nominal cannot be
     ///   satisfied and the branch clashes.
     ///
-    /// This is the classical ν-rule for nominals (HermiT's nominal expansion behaves the
+    /// This is the classical ν-rule for nominals (`HermiT`'s nominal expansion behaves the
     /// same way): a *choice point over the members* rather than a forced merge into each.
     /// Forcing every merge made `a₁ = … = aₙ` a theorem — unsound.
     fn apply_nominal_rule(tableau: &mut super::Tableau, rule_app: RuleApplication) -> Result<()> {
@@ -2869,7 +2868,7 @@ impl TableauExecutor {
                     // created. Deterministic order: lowest member `Display` first.
                     let mut ordered: Vec<&crate::ontology::Individual> =
                         individuals.iter().collect();
-                    ordered.sort_by_key(|ind| ind.to_string());
+                    ordered.sort_by_key(std::string::ToString::to_string);
 
                     let mut candidates: Vec<NodeId> = Vec::with_capacity(ordered.len());
                     for individual in ordered {
@@ -3718,7 +3717,7 @@ impl TableauExecutor {
                     .collect()
             })
             .unwrap_or_default();
-        ranges.sort_by_key(|r| r.to_string());
+        ranges.sort_by_key(std::string::ToString::to_string);
         ranges
     }
 
@@ -4332,7 +4331,7 @@ impl TableauExecutor {
                 // one (an ancestor of a real node is never an artifact), so
                 // plain subset semantics match the strategy's own.
                 if root_artifacts[blocker] && !root_artifacts[i] {
-                    match Self::fallback_subset_blocker(
+                    if let Some(alternative) = Self::fallback_subset_blocker(
                         &tableau.nodes,
                         i,
                         &root_artifacts,
@@ -4340,15 +4339,12 @@ impl TableauExecutor {
                         &mut fb_visited,
                         &mut fb_budget,
                     ) {
-                        Some(alternative) => {
-                            tableau.nodes[i].blocking_info.blocker = Some(alternative);
-                        }
-                        None => {
-                            tableau.nodes[i].blocking_info.is_blocked = false;
-                            tableau.nodes[i].blocking_info.blocker = None;
-                            tableau.nodes[i].status.fully_expanded = false;
-                            continue;
-                        }
+                        tableau.nodes[i].blocking_info.blocker = Some(alternative);
+                    } else {
+                        tableau.nodes[i].blocking_info.is_blocked = false;
+                        tableau.nodes[i].blocking_info.blocker = None;
+                        tableau.nodes[i].status.fully_expanded = false;
+                        continue;
                     }
                 }
             }
@@ -4378,7 +4374,7 @@ impl TableauExecutor {
                     &tableau.inequalities,
                 )
             {
-                match Self::fallback_subset_blocker(
+                if let Some(alternative) = Self::fallback_subset_blocker(
                     &tableau.nodes,
                     i,
                     &root_artifacts,
@@ -4386,15 +4382,12 @@ impl TableauExecutor {
                     &mut fb_visited,
                     &mut fb_budget,
                 ) {
-                    Some(alternative) => {
-                        tableau.nodes[i].blocking_info.blocker = Some(alternative);
-                    }
-                    None => {
-                        tableau.nodes[i].blocking_info.is_blocked = false;
-                        tableau.nodes[i].blocking_info.blocker = None;
-                        tableau.nodes[i].status.fully_expanded = false;
-                        continue;
-                    }
+                    tableau.nodes[i].blocking_info.blocker = Some(alternative);
+                } else {
+                    tableau.nodes[i].blocking_info.is_blocked = false;
+                    tableau.nodes[i].blocking_info.blocker = None;
+                    tableau.nodes[i].status.fully_expanded = false;
+                    continue;
                 }
             }
 
@@ -4675,7 +4668,7 @@ impl TableauExecutor {
                 // operand to an object property expression); a self-loop under
                 // a chain/composite label says nothing about a single property.
                 match &e.role {
-                    super::node::RoleLabel::Atomic(name) => Some((e.from, name.to_string())),
+                    super::node::RoleLabel::Atomic(name) => Some((e.from, name.clone())),
                     _ => None,
                 }
             })
@@ -5640,7 +5633,7 @@ impl TableauExecutor {
                         match c {
                             ConceptLabel::DataValue(v) => out.push(v.clone()),
                             ConceptLabel::Nominal(name) => {
-                                out.push(crate::ontology::Literal::new(name.clone()))
+                                out.push(crate::ontology::Literal::new(name.clone()));
                             }
                             _ => {}
                         }

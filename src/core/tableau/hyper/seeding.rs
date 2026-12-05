@@ -1,4 +1,4 @@
-//! ABox / RBox / datatype seeding for the hypertableau engine (design §3.3).
+//! `ABox` / `RBox` / datatype seeding for the hypertableau engine (design §3.3).
 //!
 //! The seed state is the *traditional* [`Tableau`] built by
 //! `Tableau::from_ontology` — that reuses the existing axiom processing
@@ -15,9 +15,9 @@
 //! 3. `DifferentIndividuals` / `SameIndividual` records already materialised
 //!    by the tableau (`inequalities`, nominal merges).
 //!
-//! The **root node is excluded**: it encodes TBox axioms as inert complex
+//! The **root node is excluded**: it encodes `TBox` axioms as inert complex
 //! labels, and the traditional engine deliberately skips it in clash
-//! detection (root clash would fire on TBox encoding artifacts — see
+//! detection (root clash would fire on `TBox` encoding artifacts — see
 //! `TableauExecutor::detect_clashes`).
 
 use super::fact_store::GroundFactStore;
@@ -311,7 +311,7 @@ pub(crate) fn seed(
             other => other.clone(),
         }
     };
-    for edge in tableau.edges.iter_mut() {
+    for edge in &mut tableau.edges {
         let full = edge.role.to_string();
         edge.role = short(&edge.role);
         // Defensive: a role that never appeared in the signature/class walk

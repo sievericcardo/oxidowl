@@ -120,7 +120,7 @@ pub struct ImportConfig {
     ///
     /// - **`None` (default) = local-CLI trust.**  This is the historical
     ///   behaviour and stays the default: a document's `owl:imports` may name
-    ///   any path the process can read (the operator runs OxidOWL locally and
+    ///   any path the process can read (the operator runs `OxidOWL` locally and
     ///   controls the files).  Nothing is confined, nothing is rewritten.
     /// - **Set it for service deployments.**  With a root configured, every
     ///   local path is canonicalized (resolving `..` components *and*
@@ -265,7 +265,7 @@ impl ReasoningConfig {
 ///   is `Auto`/`EL`.  Unchanged behaviour.
 /// * [`Self::Hypertableau`] — unchanged: only the one-time delegation
 ///   warning fires and the experimental hypertableau adapter (which cannot
-///   seed ABoxes) still delegates every check to the traditional engine;
+///   seed `ABoxes`) still delegates every check to the traditional engine;
 ///   the real hypertableau engine is selected with `OXIDOWL_HYPER=1`.
 /// * [`Self::ProfileOptimised`] — **profile-optimised engine selection**
 ///   (`crate::profiles::selection`): the matching specialised profile

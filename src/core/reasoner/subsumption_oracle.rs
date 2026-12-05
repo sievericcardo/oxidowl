@@ -17,7 +17,7 @@
 //! Every probe is answered over the **unabsorbed** ontology passed in by the
 //! caller. Absorption is an axiom-only rewriting that feeds the deterministic
 //! hierarchy, never the probe input; handing the oracle an absorbed/weakened
-//! TBox would produce false negatives (a GCI that proves `A ⊑ B` would be
+//! `TBox` would produce false negatives (a GCI that proves `A ⊑ B` would be
 //! missing). [`crate::core::reasoner::tasks::ReasoningTaskService`] therefore
 //! always passes the original `&Ontology` it was given.
 

@@ -2,7 +2,7 @@
 //! state) — design document: `docs/HYPERTABLEAU.md`.
 //!
 //! **M1 scope**: the Horn fragment only. Seeding reuses the traditional
-//! [`Tableau`](crate::core::tableau::Tableau) axiom processing (ABox nominals,
+//! [`Tableau`](crate::core::tableau::Tableau) axiom processing (`ABox` nominals,
 //! `SameIndividual`/`DifferentIndividuals`, data successors,
 //! `DatatypeValidator`) plus the DL clause set; the loop is a genuine
 //! hyperresolution over a ground fact store — no completion-rule dispatch.
@@ -23,8 +23,8 @@
 //! split by a dedicated pre-pass in the saturation loop
 //! (`engine::process_pending_unions`), never inside head application, so the
 //! normal choice-point machinery handles it uniformly. Still deferred (see
-//! `docs/HYPERTABLEAU.md` §9): equality disjunction heads, full negative ABox
-//! facts, RBox characteristic/chain clauses as seeds (role clauses from the
+//! `docs/HYPERTABLEAU.md` §9): equality disjunction heads, full negative `ABox`
+//! facts, `RBox` characteristic/chain clauses as seeds (role clauses from the
 //! existing compiler are already resolved), datatype facets/`DatatypeDefinition`
 //! head-level ranges, cardinality (`≥n`/`≤n`) expansion, witness *reuse*, and
 //! grounded per-disjunct clauses for free-variable subclass/equivalence union

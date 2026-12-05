@@ -778,10 +778,9 @@ fn add_obj_sub(
     sub: (IRI, bool),
     sup: (IRI, bool),
 ) {
-    let sub_mirror = (sub.0.clone(), !sub.1);
-    let sup_mirror = (sup.0.clone(), !sup.1);
-    add_obj_edge(edges, nodes, sub, sup);
-    add_obj_edge(edges, nodes, sub_mirror, sup_mirror);
+    add_obj_edge(edges, nodes, sub.clone(), sup.clone());
+    // Mirror of the edge: `inv(sub) ⊑ inv(sup)`.
+    add_obj_edge(edges, nodes, (sub.0, !sub.1), (sup.0, !sup.1));
 }
 
 fn add_obj_edge(

@@ -624,7 +624,7 @@ impl ELNormalizer {
     /// generic subsumption closure of the completion engine chains them into
     /// the named-class hierarchy.
     fn propagate_role_existentials(
-        &self,
+        self,
         el_axioms: Vec<ELAxiom>,
         source: &[Axiom],
     ) -> Vec<ELAxiom> {
@@ -717,7 +717,7 @@ impl ELNormalizer {
         out
     }
 
-    fn normalize_class_expression(&self, class_expr: &ClassExpression) -> Result<ELConcept> {
+    fn normalize_class_expression(self, class_expr: &ClassExpression) -> Result<ELConcept> {
         match class_expr {
             ClassExpression::Class(class) => Ok(ELConcept::Atomic(class.clone())),
             ClassExpression::ObjectIntersectionOf(classes) => {

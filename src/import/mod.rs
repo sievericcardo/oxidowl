@@ -152,7 +152,7 @@ fn ipv6_in_prefix(a: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
 /// globally reachable (plus the RFC 5737 documentation ranges).  Each entry
 /// is `(network, prefix-length)`.
 const BLOCKED_IPV4_PREFIXES: [(Ipv4Addr, u8); 9] = [
-    (Ipv4Addr::new(0, 0, 0, 0), 8),       // 0.0.0.0/8 "this network"
+    (Ipv4Addr::UNSPECIFIED, 8),           // 0.0.0.0/8 "this network"
     (Ipv4Addr::new(100, 64, 0, 0), 10),   // 100.64.0.0/10 CGNAT (RFC 6598)
     (Ipv4Addr::new(192, 0, 0, 0), 24),    // 192.0.0.0/24 IETF protocol assignments
     (Ipv4Addr::new(192, 0, 2, 0), 24),    // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
@@ -270,6 +270,10 @@ pub fn is_ip_addr_blocked(ip: IpAddr) -> bool {
     }
 }
 
+/// Local-only host suffixes checked by [`is_blocked_hostname`] (applied to the
+/// already-lowercased host, so the match is on the normalized form).
+const LOCAL_HOST_SUFFIXES: [&str; 3] = [".localhost", ".local", ".internal"];
+
 /// Returns `true` when a hostname (or IP literal string, lowercased) names a
 /// local/loopback target that must never be resolved or fetched: `localhost`,
 /// `*.localhost`, `*.local` (mDNS) and `*.internal` (e.g. the cloud-metadata
@@ -279,9 +283,9 @@ pub fn is_ip_addr_blocked(ip: IpAddr) -> bool {
 pub fn is_blocked_hostname(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
+        || LOCAL_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(*suffix))
 }
 
 /// Validate the scheme + host of a URL against the import policy **without
@@ -407,6 +411,7 @@ impl ResolvedPin {
 #[cfg(feature = "http-imports")]
 pub trait PinnableClientBuilder: Sized {
     /// See [`reqwest::ClientBuilder::resolve_to_addrs`].
+    #[must_use]
     fn pinned_resolve(self, host: &str, addrs: &[SocketAddr]) -> Self;
 }
 
@@ -492,6 +497,8 @@ fn domain_pin(domain: &str, mut addrs: Vec<SocketAddr>) -> ResolvedPin {
 /// The scheme allowlist, hostname blocklist and IP-literal checks run first
 /// and before any DNS query (see [`check_url_scheme_and_host`]).
 pub fn resolve_and_pin(url: &Url, policy: &ImportConfig) -> Result<ResolvedPin, String> {
+    use std::net::ToSocketAddrs;
+
     match scheme_host_gate(url, policy)? {
         HostTarget::Literal(ip) => Ok(ResolvedPin {
             host: None,
@@ -499,7 +506,6 @@ pub fn resolve_and_pin(url: &Url, policy: &ImportConfig) -> Result<ResolvedPin, 
         }),
         HostTarget::Domain(domain) => {
             let port = url.port_or_known_default().unwrap_or(443);
-            use std::net::ToSocketAddrs;
             let addrs: Vec<SocketAddr> = (domain.as_str(), port)
                 .to_socket_addrs()
                 .map_err(|e| format!("cannot resolve host '{domain}': {e}"))?
@@ -592,7 +598,7 @@ pub fn increment_redirect_hops(hops: u32, policy: &ImportConfig) -> Result<u32, 
 /// # Posture decision (backlog F-08)
 ///
 /// - **`root` is `None` (the default) → `Ok(())` immediately.**  That is the
-///   *local-CLI trust* posture: the operator runs OxidOWL locally, controls
+///   *local-CLI trust* posture: the operator runs `OxidOWL` locally, controls
 ///   the files, and a document's `owl:imports` may name any readable path.
 ///   Nothing is resolved, rewritten or rejected — behaviour is bit-for-bit
 ///   the historical one.

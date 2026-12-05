@@ -239,7 +239,7 @@ fn select_rl(ontology: &Ontology) -> Result<Selection, String> {
 ///   `∃dp.T`, which `ELNormalizer` refuses with an error → the EL attempt
 ///   fails and the caller falls back), `ObjectPropertyRange` (it constrains
 ///   *successors*, never the subject, and every direction-flipping property
-///   characteristic is denied below), ABox identity/negative assertions, and
+///   characteristic is denied below), `ABox` identity/negative assertions, and
 ///   property characteristics that only remove edges (`Irreflexive`,
 ///   `Asymmetric`) or are inert for subsumption (`Functional`,
 ///   `InverseFunctional`, `DisjointObjectProperties`).
@@ -258,6 +258,7 @@ fn select_rl(ontology: &Ontology) -> Result<Selection, String> {
 /// complement already denied it is the only remaining source of
 /// unsatisfiable classes, and refusing it keeps the specialised
 /// `unsat` set (empty) equal to the general engine's.
+#[must_use]
 pub fn el_classifiable(ontology: &Ontology) -> bool {
     ontology
         .axioms()
@@ -319,16 +320,17 @@ fn el_kind_covered(axiom: &Axiom) -> bool {
 /// * `ReflexiveObjectProperty` is denied: the engine materialises
 ///   `R(x, x)` only for *told* individuals, so `Reflexive(R)` +
 ///   `ObjectPropertyRange(R, D)` (or `ObjectHasSelf(R) ⊑ D`) entailed
-///   `owl:Thing ⊑ D`, which the general tableau derives and the RL TBox
+///   `owl:Thing ⊑ D`, which the general tableau derives and the RL `TBox`
 ///   closure does not.
 /// * When the ontology has an `ObjectPropertyRange`, `InverseObjectProperties`
 ///   and `SymmetricObjectProperty` are denied: both flip an edge direction so
 ///   that a range constraint lands on the *subject* of the edge
 ///   (`S(x, y) ∧ R(y, x) ∧ range(R, D) ⊨ D(x)`), another named-subsumption
-///   gap of the TBox closure.
+///   gap of the `TBox` closure.
 ///
 /// As with EL, no axiom may mention `owl:Nothing` (keeps the published `unsat`
 /// set empty on both engines).
+#[must_use]
 pub fn rl_classifiable(ontology: &Ontology) -> bool {
     let has_range = ontology
         .axioms()

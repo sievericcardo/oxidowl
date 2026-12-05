@@ -909,7 +909,7 @@ impl ReasoningTaskService {
     ///
     /// Used by the `Declaration` entailment arm: a conclusion declaring
     /// `owl:Thing` / `owl:Nothing` is entailed even when `O` never mentions
-    /// them (HermiT: `empty ⊨ Declaration(owl:Thing)` = `true`). Declarations
+    /// them (`HermiT`: `empty ⊨ Declaration(owl:Thing)` = `true`). Declarations
     /// of *user* IRIs are not covered here — they stay answered by content
     /// presence, which is the sound (never-false-positive) direction.
     fn entity_is_builtin(entity: &crate::ontology::axioms::Entity) -> bool {
@@ -1710,7 +1710,7 @@ impl ReasoningTaskService {
     ///
     /// A *conclusion* may contain blank nodes — in an entailment check they are
     /// existentially quantified — and an individual that only occurs in a
-    /// `Declaration` has no ABox node of its own. Both are handled here:
+    /// `Declaration` has no `ABox` node of its own. Both are handled here:
     ///
     /// * `R(s, _:b)` → `O ⊨ ∃x.R(s,x)` ⇔ `O ∪ {s : ∀R.⊥}` is inconsistent;
     /// * `R(_:b, t)` → `O ⊨ ∃x.R(x,t)` ⇔ `O ∪ {t : ∀R⁻.⊥}` is inconsistent;
@@ -1908,12 +1908,12 @@ impl ReasoningTaskService {
     /// codebase's exact value-space oracle. Everything else answers `false`,
     /// i.e. "might denote the same value".
     fn definitely_distinct_literals(a: &Literal, b: &Literal) -> bool {
+        const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
         if a.language.is_some() || b.language.is_some() {
             return a.language.is_some()
                 && b.language.is_some()
                 && !DatatypeValidator::literal_values_equal(a, b);
         }
-        const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
         let same_datatype = match (&a.datatype, &b.datatype) {
             (None, None) => true,
             (Some(x), Some(y)) => x == y,
@@ -2164,13 +2164,13 @@ impl ReasoningTaskService {
         values
     }
 
-    /// Whether the *told* ABox already witnesses `individual ∈ class` for the
+    /// Whether the *told* `ABox` already witnesses `individual ∈ class` for the
     /// data-cardinality / data-existential shapes: `n` pairwise distinct told
     /// values inside the filler settle `≥n P.D` outright.
     ///
     /// W3C `New-Feature-DataQCR-001` concludes `Meg : ≥2 hasName.xsd:string`
     /// from two told, provably different names; the tableau never counts them,
-    /// but the ABox alone proves the entailment.
+    /// but the `ABox` alone proves the entailment.
     pub fn told_data_witnesses_instance(
         &self,
         individual: &Individual,

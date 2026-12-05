@@ -175,8 +175,7 @@ pub fn parse(content: &str) -> Result<Ontology> {
     // never read back — silent loss on round-trip).
     if let Some(version) = root.attribute("versionIRI") {
         let resolved = resolve_iri(version, base_iri.as_ref())
-            .map(|u| IRI::new(u.as_str()))
-            .unwrap_or_else(|_| IRI::new(version));
+            .map_or_else(|_| IRI::new(version), |u| IRI::new(u.as_str()));
         ontology.id.version_iri = Some(resolved);
     }
 
@@ -191,7 +190,7 @@ pub fn parse(content: &str) -> Result<Ontology> {
 
 /// Element children of an axiom/expression element **excluding** `<Annotation>`
 /// children: OWL 2 XML places axiom annotations first inside the axiom
-/// element, so count-based parsers (e.g. "SubClassOf must have exactly 2
+/// element, so count-based parsers (e.g. "`SubClassOf` must have exactly 2
 /// children") must not see them. The annotations themselves are collected
 /// separately by [`parse_axiom_annotations`].
 fn is_content_child(node: &roxmltree::Node) -> bool {
@@ -229,8 +228,7 @@ fn parse_annotation(
                     .ok_or_else(|| Error::io("AnnotationProperty missing IRI attribute"))?;
                 property = Some(crate::ontology::AnnotationProperty {
                     iri: resolve_iri(iri, base_iri.as_ref())
-                        .map(|u| IRI::new(u.as_str()))
-                        .unwrap_or_else(|_| IRI::new(iri)),
+                        .map_or_else(|_| IRI::new(iri), |u| IRI::new(u.as_str())),
                 });
             }
             "IRI" => {
@@ -325,8 +323,7 @@ fn parse_axiom_element(
             let text = element.text().unwrap_or("").trim();
             if !text.is_empty() {
                 let iri = resolve_iri(text, base_iri.as_ref())
-                    .map(|u| IRI::new(u.as_str()))
-                    .unwrap_or_else(|_| IRI::new(text));
+                    .map_or_else(|_| IRI::new(text), |u| IRI::new(u.as_str()));
                 ontology.imports.push(crate::ontology::ImportsDeclaration {
                     imported_ontology_iri: iri,
                 });

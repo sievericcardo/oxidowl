@@ -553,20 +553,19 @@ pub(crate) fn add_data(
                 .any(|c| matches!(c, ConceptLabel::DataValue(lit) if literal_matches(lit, value)))
         })
     });
-    let target = match existing {
-        Some(succ) => succ,
-        None => {
-            let succ = engine
-                .tableau
-                .add_node_trail(NodeType::Generated, &mut engine.trail)?;
-            engine.store.ensure_node_trail(succ, &mut engine.trail);
-            engine.tableau.add_concept_to_node_no_queue_trail(
-                succ,
-                ConceptLabel::DataValue(value.clone()),
-                &mut engine.trail,
-            )?;
-            succ
-        }
+    let target = if let Some(succ) = existing {
+        succ
+    } else {
+        let succ = engine
+            .tableau
+            .add_node_trail(NodeType::Generated, &mut engine.trail)?;
+        engine.store.ensure_node_trail(succ, &mut engine.trail);
+        engine.tableau.add_concept_to_node_no_queue_trail(
+            succ,
+            ConceptLabel::DataValue(value.clone()),
+            &mut engine.trail,
+        )?;
+        succ
     };
     // Tableau edge only — a data predicate must NOT land in the store's
     // *role* index (the matcher joins `p(x, v)` against the data index; a
@@ -695,11 +694,7 @@ pub(crate) fn merge_nodes(
         // the merge fired (0 when no trail is active). A merge's applicability
         // depends on the whole current path, so using the last activation's
         // decision would under-approximate the cone.
-        engine
-            .branch_stack
-            .last()
-            .map(|point| point.id)
-            .unwrap_or(0),
+        engine.branch_stack.last().map_or(0, |point| point.id),
         &mut engine.trail,
     );
     // E34: the tableau half's post-merge re-scan is the general clash check.

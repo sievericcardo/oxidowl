@@ -306,7 +306,7 @@ fn canonical_operand_set<'a>(operands: impl IntoIterator<Item = &'a str>) -> Vec
 ///   union disjunction uses (`A(x) → B₁(x) ∨ …`). Multi-atom bodies are not
 ///   indexed (their grounding on one node cannot be checked cheaply here).
 ///
-/// Recording the guard matters for soundness: an ABox
+/// Recording the guard matters for soundness: an `ABox`
 /// `ClassAssertion(ObjectUnionOf(B₁ B₂ B₃), a)` label must keep its label path
 /// even when some unrelated axiom emits a `B₁∨B₂∨B₃` clause guarded by a class
 /// `a` does not carry. Suppression therefore requires the guard fact on the
@@ -543,7 +543,7 @@ impl HyperTableauEngine {
     /// from the fact store and the guard/clash checks read the store, so a
     /// Root-labelled query would silently answer `Satisfiable` for every pair.
     /// A nominal node is never blockable, so the witness label set cannot be
-    /// hidden by an ABox node either. Labels are rendered with the seeding
+    /// hidden by an `ABox` node either. Labels are rendered with the seeding
     /// generator's prefix map and inserted through [`heads::add_class`], so
     /// they take the same expansion/clash/union path as every derived label.
     pub fn seed_query_witness(&mut self, labels: &[ClassExpression]) -> Result<NodeId> {
@@ -760,7 +760,6 @@ impl HyperTableauEngine {
                         // `≤0` with a successor): let the normal clash path
                         // backtrack to the next disjunct, if any.
                         self.clash = Some(reason);
-                        continue 'outer;
                     }
                     FixpointCheck::Unknown(reason) => {
                         return Ok(HyperResult::Unknown(reason));
@@ -770,7 +769,6 @@ impl HyperTableauEngine {
                         // applied; the fixpoint is stale (successor count or
                         // labels changed, new clauses may activate), so
                         // re-saturate.
-                        continue 'outer;
                     }
                 }
             }
@@ -890,7 +888,7 @@ impl HyperTableauEngine {
     /// `PendingUnionQueued` record is written**, and the index itself is
     /// immutable (built from the static clause set, never mutated), so
     /// backtracking restores exactly as before. Suppression also requires the
-    /// covering clause's guard class on the same node, so an ABox
+    /// covering clause's guard class on the same node, so an `ABox`
     /// `ClassAssertion(ObjectUnionOf(…))` label (no guard) and a binary union
     /// (no explicit clause) keep the label path, as do empty-bodied
     /// disjunctive clauses (never indexed).
@@ -1500,8 +1498,7 @@ impl HyperTableauEngine {
     ) -> Result<FixpointCheck> {
         let before = self
             .data_cardinality_values(node, card)
-            .map(|values| values.len())
-            .unwrap_or(0);
+            .map_or(0, |values| values.len());
         let fingerprint = format!("data-reexp:{predicate}@n{node}:k{before}");
         if self.fired.contains(&fingerprint) {
             return Ok(FixpointCheck::Clash(format!(
@@ -1559,8 +1556,7 @@ impl HyperTableauEngine {
         }
         let after = self
             .data_cardinality_values(node, card)
-            .map(|values| values.len())
-            .unwrap_or(0);
+            .map_or(0, |values| values.len());
         if after > before {
             Ok(FixpointCheck::Reexpanded)
         } else {
@@ -1796,7 +1792,6 @@ impl HyperTableauEngine {
                             n as usize,
                         );
                     }
-                    continue;
                 }
                 super::support::CardRequirement::NotEq(n) => {
                     if count != n as usize {

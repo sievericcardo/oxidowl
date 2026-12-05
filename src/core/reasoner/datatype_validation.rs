@@ -1050,7 +1050,7 @@ impl DatatypeValidator {
     ///
     /// * numeric families are disjoint across primitives
     ///   (`xsd:decimal ⊓ xsd:double`, `xsd:float ⊓ xsd:double`,
-    ///   `owl:rational ⊓ xsd:double` — HermiT agrees) while the exact family
+    ///   `owl:rational ⊓ xsd:double` — `HermiT` agrees) while the exact family
     ///   is analysed down to the integer subranges
     ///   (`xsd:positiveInteger ⊓ xsd:negativeInteger` is empty);
     /// * each temporal datatype kind is disjoint from every other kind
@@ -1276,7 +1276,7 @@ impl DatatypeValidator {
                 for candidate in candidates {
                     match self.literal_satisfies_data_range(&candidate, inner) {
                         Ok(false) => return RangeValue::Value(candidate),
-                        Ok(true) => continue,
+                        Ok(true) => {}
                         // Membership in the inner range is undecidable
                         // (unknown datatype / facet): do not guess.
                         Err(_) => return RangeValue::Witness,
@@ -1410,7 +1410,9 @@ impl DatatypeValidator {
                 .is_some_and(|dt| Self::integer_bounds(dt).is_some());
             if discrete {
                 let lower_int = {
-                    let a = min_inc.as_ref().and_then(|b| b.ceil_i128());
+                    let a = min_inc
+                        .as_ref()
+                        .and_then(crate::ontology::datatypes::Numeric::ceil_i128);
                     let b = min_exc
                         .as_ref()
                         .and_then(|b| b.floor_i128().and_then(|f| f.checked_add(1)));
@@ -1421,7 +1423,9 @@ impl DatatypeValidator {
                     }
                 };
                 let upper_int = {
-                    let a = max_inc.as_ref().and_then(|b| b.floor_i128());
+                    let a = max_inc
+                        .as_ref()
+                        .and_then(crate::ontology::datatypes::Numeric::floor_i128);
                     let b = max_exc
                         .as_ref()
                         .and_then(|b| b.ceil_i128().and_then(|c| c.checked_sub(1)));
@@ -1690,7 +1694,7 @@ impl DatatypeValidator {
     /// Value equality inside one numeric family.
     ///
     /// IEEE values compare by **bit pattern**: `+0.0` and `-0.0` are distinct
-    /// values (W3C OWL 2 `Plus-and-Minus-Zero-are-Distinct`; HermiT agrees)
+    /// values (W3C OWL 2 `Plus-and-Minus-Zero-are-Distinct`; `HermiT` agrees)
     /// and `NaN` equals nothing. Exact values compare mathematically.
     fn numeric_values_equal(x: &Numeric, y: &Numeric) -> bool {
         if x.family() != y.family() {
