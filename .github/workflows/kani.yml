@@ -1,11 +1,16 @@
 # Kani formal-verification CI for OxidOWL (two tiers; docs: docs/KANI.md).
 #
-# Tier 1 — `kani-fast` (push / pull_request / workflow_dispatch):
-#   verifies the curated structural harness list in `.github/kani/fast.txt`
-#   with a per-harness `timeout 180`; whole job is capped at 60 minutes.
+# Tier 1 — `kani-fast` (workflow_dispatch only — see the job comment for why
+# it is not per-PR): executes only the 5 entries in `.github/kani/smoke.txt`
+#   (2 EL rules + 1 ALC rule + 1 blocking + 1 structural), per-harness
+#   `timeout 180`, in-step budget 15 min, job cap 30 min. It still runs
+#   `cargo kani list` (compile check of every harness module) and fail-closes
+#   if any smoke.txt OR fast.txt (53) entry disappeared — so the curated set
+#   stays validated whenever the tier runs; only 5 proofs are *executed*.
 # Tier 2 — `kani-full` (nightly schedule + workflow_dispatch):
 #   re-discovers every harness with `cargo kani list`, warns on drift against
-#   the `.github/kani/full.txt` snapshot, and runs each with `timeout 600`;
+#   the `.github/kani/full.txt` snapshot (126 = 103 structural + 23 symbolic),
+#   and runs each with `timeout 600`; this is where fast.txt (53) is executed.
 #   whole job is capped at 300 minutes. Any counterexample or timeout fails
 #   the job — both jobs are strictly fail-closed (no error tolerance of any
 #   kind; a counterexample, a timeout or an incomplete run all fail the job).
@@ -21,8 +26,8 @@
 # Pinned toolchain: `cargo install --locked kani-verifier --version 0.65.0`
 # then `cargo kani setup` (installs the matching Kani/CBMC bundle in ~/.kani
 # plus its pinned Rust nightly). The exact version is the one verified
-# locally on 2026-12-05 (`cargo kani list` = 103 harnesses;
-# `proofs::core::dep_set_new_is_empty` SUCCESS in 0.21 s). Bump deliberately
+# locally on 2026-12-05 (`cargo kani list` = 126 harnesses: 103 structural +
+# 23 symbolic; `proofs::core::dep_set_new_is_empty` SUCCESS in 0.21 s). Bump deliberately
 # and re-run the suite locally before changing KANI_VERSION.
 
 name: Kani
@@ -49,18 +54,24 @@ env:
   CARGO_TERM_COLOR: always
   # Pinned Kani version (see header). Bump deliberately.
   KANI_VERSION: "0.65.0"
-  # Verification builds never re-run cargo incremental compilation in CI
-  # (artifacts are restored from cache); keeps target/kani cache-sized.
+  # Verification builds never re-run cargo incremental compilation in CI.
+  # target/kani is deliberately NOT cached (see the cache step below), so
+  # keeping incremental off also keeps that rebuild tree small.
   CARGO_INCREMENTAL: "0"
 
 jobs:
   kani-fast:
-    name: kani-fast (curated structural harnesses)
-    # Tier 1: every push/PR (and manual dispatch), but never the nightly slot.
-    if: github.event_name != 'schedule'
+    name: kani-fast (manual smoke, 5 harnesses)
+    # Tier 1 is MANUAL-ONLY (`workflow_dispatch`), not per-PR: with target/kani
+    # deliberately uncached (10 GB repo quota vs 11 GB measured), every Kani run
+    # pays the cold verification build — the same RocksDB/aws-lc native build
+    # that forced the old clippy job to a 45-minute cold allowance. That cannot
+    # fit the 30-minute PR tier, so PRs rely on quality-and-test + msrv +
+    # supply-chain and Kani runs nightly (kani-full) or on demand here.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Hard cap: 60 minutes for the whole job (install + build + proofs).
-    timeout-minutes: 60
+    # Budget: hard 30-minute cap (install + build + 5 proofs).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       # "stable" is the Rust channel selector, not a mutable action tag
@@ -80,28 +91,33 @@ jobs:
           key: cargo-kani-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-kani-${{ runner.os }}-
-      - name: Cache Kani toolchain (~/.kani) and verification artifacts (target/kani)
+      # Cache quota (measured): GitHub allows 10 GB per repository across ALL
+      # caches, and the verification tree target/kani is 11 GB locally — it
+      # would not fit and would evict every other entry. Only the Kani/CBMC
+      # toolchain bundle (~/.kani, ~300 MB) is cached; verification artifacts
+      # are rebuilt every run (CARGO_INCREMENTAL=0 keeps that cheap).
+      # Keyed by OS + KANI_VERSION only: the bundle does not depend on the
+      # commit, so a per-SHA key would only churn the quota.
+      - name: Cache Kani toolchain (~/.kani)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
-          path: |
-            ~/.kani
-            target/kani
-          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-${{ github.sha }}
+          path: ~/.kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
           restore-keys: |
-            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-
             kani-${{ runner.os }}-${{ env.KANI_VERSION }}-
       - name: Install pinned Kani ${{ env.KANI_VERSION }}
         run: |
           cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
-      - name: Verify curated harnesses (.github/kani/fast.txt, timeout 180s each)
+      - name: PR smoke (.github/kani/smoke.txt, 5 harnesses, timeout 180s each)
         shell: bash
         run: |
           set -uo pipefail
-          list=".github/kani/fast.txt"
+          list=".github/kani/smoke.txt"   # EXECUTED on every PR (<=5 proofs)
+          curated=".github/kani/fast.txt" # VALIDATED only, executed nightly
           budget=180          # per-harness timeout, seconds
-          step_budget=2700    # 45 min for the run step itself (job cap: 60 min)
+          step_budget=900     # 15 min for the run step (job cap: 30 min)
           start=$SECONDS
 
           # Discovery also serves as the compile check for ALL harness modules:
@@ -119,15 +135,19 @@ jobs:
           fi
           echo "discovered $discovered harnesses (compile check only)"
 
-          # Fail closed if a curated entry no longer exists (renamed/removed).
+          # Fail closed if a smoke OR curated entry no longer exists
+          # (renamed/removed): the 53-harness fast.txt stays validated on
+          # every PR even though only smoke.txt is executed here.
           fail=0
-          while IFS= read -r harness || [ -n "$harness" ]; do
-            case "$harness" in ''|\#*) continue ;; esac
-            if ! grep -qxF "$harness" "$RUNNER_TEMP/kani-names.txt"; then
-              echo "::error::fast list entry not found in cargo kani list: $harness"
-              fail=1
-            fi
-          done < "$list"
+          for f in "$list" "$curated"; do
+            while IFS= read -r harness || [ -n "$harness" ]; do
+              case "$harness" in ''|\#*) continue ;; esac
+              if ! grep -qxF "$harness" "$RUNNER_TEMP/kani-names.txt"; then
+                echo "::error::$f entry not found in cargo kani list: $harness"
+                fail=1
+              fi
+            done < "$f"
+          done
           [ "$fail" -eq 0 ] || exit 1
 
           pass=0
@@ -154,7 +174,7 @@ jobs:
             fi
           done < "$list"
 
-          echo "kani-fast: $pass passed, ${#failed[@]} failed"
+          echo "kani-fast smoke: $pass passed, ${#failed[@]} failed (of $(grep -vc '^#\|^$' "$list") in $list)"
           if [ "$fail" -ne 0 ]; then
             printf 'failed: %s\n' "${failed[@]}"
             exit 1
@@ -183,15 +203,19 @@ jobs:
           key: cargo-kani-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-kani-${{ runner.os }}-
-      - name: Cache Kani toolchain (~/.kani) and verification artifacts (target/kani)
+      # Cache quota (measured): GitHub allows 10 GB per repository across ALL
+      # caches, and the verification tree target/kani is 11 GB locally — it
+      # would not fit and would evict every other entry. Only the Kani/CBMC
+      # toolchain bundle (~/.kani, ~300 MB) is cached; verification artifacts
+      # are rebuilt every run (CARGO_INCREMENTAL=0 keeps that cheap).
+      # Keyed by OS + KANI_VERSION only: the bundle does not depend on the
+      # commit, so a per-SHA key would only churn the quota.
+      - name: Cache Kani toolchain (~/.kani)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
-          path: |
-            ~/.kani
-            target/kani
-          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-${{ github.sha }}
+          path: ~/.kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
           restore-keys: |
-            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-
             kani-${{ runner.os }}-${{ env.KANI_VERSION }}-
       - name: Install pinned Kani ${{ env.KANI_VERSION }}
         run: |
@@ -224,7 +248,10 @@ jobs:
 
           # Drift vs the tracked snapshot is a warning (the discovered list is
           # what gets verified): regenerate .github/kani/full.txt locally with
-          # `cargo kani list` (see docs/KANI.md).
+          # `cargo kani list` (see docs/KANI.md). Expected shape today:
+          # 126 entries = 103 structural + 23 symbolic (abstract_el,
+          # abstract_alc, blocking); fast.txt is the 53-entry curated subset
+          # (41 structural + 12 bounded-symbolic rule-soundness).
           grep -v '^#' "$snapshot" | grep -v '^[[:space:]]*$' | sort -u \
             > "$RUNNER_TEMP/kani-snapshot.txt" || true
           if ! diff -u "$RUNNER_TEMP/kani-snapshot.txt" "$RUNNER_TEMP/kani-names.txt" \

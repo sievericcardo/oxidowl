@@ -1028,9 +1028,10 @@ impl ClauseChecker {
     fn is_ground_equality_constraint(clause: &DLClause) -> bool {
         clause.head.is_empty()
             && !clause.body.is_empty()
-            && clause.body.iter().all(|a| {
-                a.is_positive && a.arguments.is_empty() && a.predicate.starts_with('[')
-            })
+            && clause
+                .body
+                .iter()
+                .all(|a| a.is_positive && a.arguments.is_empty() && a.predicate.starts_with('['))
     }
 
     fn compute_ground_equality_constraint_ids(clauses: &DLClauseSet) -> Vec<usize> {
@@ -1041,6 +1042,14 @@ impl ClauseChecker {
             .filter(|(_, c)| Self::is_ground_equality_constraint(c))
             .map(|(id, _)| id)
             .collect()
+    }
+
+    /// Positions of the ground equality constraints — see
+    /// [`Tableau::ground_eq_fingerprint`](super::Tableau::ground_eq_fingerprint)
+    /// for how the executor gates the path that checks them.
+    #[must_use]
+    pub fn ground_equality_constraint_ids(&self) -> &[usize] {
+        &self.ground_equality_constraint_ids
     }
 
     /// The deterministic clauses that act as role-level constraints: empty head (a
@@ -1206,8 +1215,11 @@ impl ClauseChecker {
                 "Role constraint clause violated at tableau level: {}",
                 clause.id
             );
-            let violating_concepts: Vec<String> =
-                clause.body.iter().map(|atom| atom.predicate.clone()).collect();
+            let violating_concepts: Vec<String> = clause
+                .body
+                .iter()
+                .map(|atom| atom.predicate.clone())
+                .collect();
             return Some(ClauseViolation {
                 clause: clause.clone(),
                 violating_concepts,
@@ -1229,10 +1241,7 @@ impl ClauseChecker {
     }
 
     /// Pre-resolved lookup for one operand (see [`Self::check_ground_equality_constraints`]).
-    fn resolve_operand(
-        name: &str,
-        resolved: &HashMap<&str, Option<NodeId>>,
-    ) -> Option<NodeId> {
+    fn resolve_operand(name: &str, resolved: &HashMap<&str, Option<NodeId>>) -> Option<NodeId> {
         if Self::is_clause_variable(name) {
             return None;
         }
@@ -1276,11 +1285,11 @@ impl ClauseChecker {
         &self,
         tableau: &super::Tableau,
     ) -> Option<ClauseViolation> {
-        // Phase G: ground equality constraints first — pure identity work resolved
-        // from one pass over the nominal labels, no edge/label fact base involved.
-        if let Some(violation) = self.check_ground_equality_constraints(tableau) {
-            return Some(violation);
-        }
+        // Phase G: the ground equality constraints (`:- [a == b]`) are evaluated by
+        // [`Self::check_ground_equality_constraints`] and are *not* re-entered here —
+        // the executor gates that path on [`Tableau::ground_eq_fingerprint`] because
+        // it is a pure function of identity state and otherwise costs ~180 µs per
+        // expansion iteration (measured 11 s of the `…-miscellaneous-001` run).
 
         // Phase C: the executor calls this on **every** expansion iteration;
         // bail out before allocating anything when there is nothing to check

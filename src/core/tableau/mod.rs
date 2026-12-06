@@ -465,6 +465,15 @@ pub struct Tableau {
     /// read-set audit behind that claim).
     pub role_pass_fingerprint: Option<u64>,
 
+    /// **Phase G** — fingerprint of the identity state
+    /// (`individual_map` + every node's `label_version`, i.e. the whole nominal
+    /// labelling) as of the last *clean* evaluation of the ground equality
+    /// constraints (`:- [a == b]`, from `DifferentIndividuals`). `None` means "must
+    /// re-evaluate". Those constraints are a pure function of that state, so an
+    /// unchanged fingerprint can only yield the same answer again; `None` is also
+    /// forced whenever a violation was actually found, so a clash is never masked.
+    pub ground_eq_fingerprint: Option<u64>,
+
     /// Nodes that already used their *one* post-blocking rule drain
     /// (`update_blocking`'s pending-gate unblocks a blocked node exactly once,
     /// so its pre-block queue runs — W3C `dl-035`/`dl-613` — while a cyclic
@@ -677,6 +686,7 @@ impl Tableau {
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
             role_pass_fingerprint: None,
+            ground_eq_fingerprint: None,
             block_drain_used: HashSet::default(),
             role_predecessor_counts: HashMap::default(),
         }

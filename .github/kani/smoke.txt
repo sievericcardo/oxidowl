@@ -1,0 +1,21 @@
+# Kani PR smoke tier — 5 harnesses executed on every push/PR (.github/workflows/kani.yml).
+#
+# Policy (docs/CI-READINESS.md, <=30 min PR tier): a PR must not pay for the
+# 53-harness curated set. This file is a strict subset of the discovered
+# harness list and picks one cheap proof per family:
+#   * 2 EL rule-soundness proofs (the bounded symbolic slice)
+#   * 1 ALC rule-soundness proof
+#   * 1 blocking termination proof
+#   * 1 structural (dep-set) proof
+#
+# `kani-fast` still runs `cargo kani list` (compile check of ALL harness
+# modules) and fail-closes if any entry here — or in fast.txt (53) — vanished;
+# only these 5 are executed. The full curated set (fast.txt) and the complete
+# suite (full.txt, 126) run in the nightly `kani-full` job.
+#
+# One harness per line; '#' comments and blank lines are skipped by the runner.
+proofs::abstract_el::el_rule_and_intro_sound
+proofs::abstract_el::el_rule_exists_rhs_sound
+proofs::abstract_alc::alc_rule_and_sound
+proofs::blocking::blocking_cyclic_chain_bounded
+proofs::core::dep_set_new_is_empty

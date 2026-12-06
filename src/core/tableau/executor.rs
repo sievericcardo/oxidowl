@@ -382,59 +382,6 @@ impl RBoxCache {
     }
 }
 
-// OXIDOWL_SECPROF (temporary diagnostic — REMOVE after use)
-mod secprof {
-    use std::cell::RefCell;
-    use std::time::Instant;
-    thread_local! {
-        static US: RefCell<[u64; 10]> = RefCell::new([0; 10]);
-        static CNT: RefCell<[u64; 4]> = RefCell::new([0; 4]);
-        static ON: bool = std::env::var("OXIDOWL_SECPROF").is_ok();
-    }
-    pub fn start() -> Instant {
-        Instant::now()
-    }
-    pub fn add(i: usize, t: Instant) {
-        if ON.with(|o| *o) {
-            US.with(|c| c.borrow_mut()[i] += t.elapsed().as_micros() as u64);
-        }
-    }
-    pub fn cnt(i: usize, n: u64) {
-        if ON.with(|o| *o) {
-            CNT.with(|c| c.borrow_mut()[i] += n);
-        }
-    }
-    pub fn report() {
-        if !ON.with(|o| *o) {
-            return;
-        }
-        let names = [
-            "apply_role_rules_total_us",
-            "  section_1_6_edges_us",
-            "  section_7_domain_us",
-            "  section_8_functional_us",
-            "  section_9_haskey_us",
-            "  section_10_constraints_us",
-            "  add_concept_dedup_us",
-            "detect_clashes_us",
-            "apply_rule_us",
-        ];
-        let cnames = ["loop_iterations", "apply_inner_calls", "dedup_calls", "dedup_present_hits"];
-        US.with(|c| {
-            let t = c.borrow();
-            for (i, v) in t.iter().enumerate() {
-                eprintln!("SECPROF {:<32} {}", names.get(i).copied().unwrap_or("?"), v);
-            }
-        });
-        CNT.with(|c| {
-            let t = c.borrow();
-            for (i, v) in t.iter().enumerate() {
-                eprintln!("SECPROF {:<32} {}", cnames.get(i).copied().unwrap_or("?"), v);
-            }
-        });
-    }
-}
-
 impl TableauExecutor {
     /// Convert an `ObjectPropertyExpression` to a role name string using Display (not Debug).
     /// Using Display avoids the extra `Atomic(...)` / `Inverse(...)` wrapping that Debug adds,
@@ -752,12 +699,11 @@ impl TableauExecutor {
             }
 
             // Apply the rule
-            { let _x = secprof::start(); Self::apply_rule(tableau, rule_app)?; secprof::add(7, _x); }
-            secprof::cnt(0, 1);
+            Self::apply_rule(tableau, rule_app)?;
 
             // Re-run clash detection after every rule application so that clashes
             // introduced by expansion (e.g. AND-rule adding A and ¬A) are caught.
-            { let _x = secprof::start(); Self::detect_clashes(tableau)?; secprof::add(8, _x); }
+            Self::detect_clashes(tableau)?;
             if tableau.clash_detector.has_clashes() {
                 if Self::attempt_backtrack(tableau)? {
                     continue;
@@ -806,7 +752,6 @@ impl TableauExecutor {
         }
 
         tableau.statistics.finalize();
-        secprof::report();
         debug!(
             "Tableau expansion completed with state: {:?}",
             tableau.state
@@ -4899,16 +4844,13 @@ impl TableauExecutor {
     /// so the pass runs again — identical to the ungated behaviour. A *false match*
     /// needs a genuine 64-bit FNV collision.
     fn role_pass_fingerprint(tableau: &super::Tableau) -> u64 {
-        use core::hash::{Hash, Hasher};
+        use core::hash::Hasher;
         let mut h = crate::core::fast_hash::FastHasher::new();
 
-        h.write_usize(tableau.edges.len());
-        for e in &tableau.edges {
-            h.write_usize(e.from);
-            h.write_usize(e.to);
-            e.role.hash(&mut h);
-        }
-
+        // Node content and status — read directly, so any change shows up no matter
+        // how it was made. `label_version` is the Phase-A "bumped on every
+        // `concepts` mutation" invariant (also relied on by the signature cache and
+        // the Phase-E `clause_check_versions` gating); folding it is O(nodes) ≈ 1 µs.
         h.write_usize(tableau.nodes.len());
         for n in &tableau.nodes {
             h.write_u64(n.label_version);
@@ -4917,32 +4859,31 @@ impl TableauExecutor {
             h.write_u8(u8::from(n.status.processing));
         }
 
+        // Everything else is covered by *shape* counters rather than by folding the
+        // contents, because folding `edges` (3 000 entries here) or hashing IRI keys
+        // cost ~160 µs per call — 9.6 s over the 60 401 iterations of
+        // `…-miscellaneous-001`. Each counter is complete for the state it proxies,
+        // as verified against the mutation sites:
+        //   * edges: only `add_edge_inner` pushes (which bumps `total_edges`) and
+        //     only the merge path rewrites `from`/`to` (which pushes `merge_log`;
+        //     `undo_merges` pops it and restores the recorded `edge_changes`);
+        //     backtracking truncates to `SavedState::edge_count`.
+        //   * inequalities: `add_inequality` changes the length, the merge path
+        //     rewrites it (`remap_inequalities_inner`, counted by `merge_log`) and
+        //     restoring truncates it.
+        //   * `individual_map`: inserts change the length, merge remapping and its
+        //     undo are counted by `merge_log`.
+        // `multi_successor_roles` is derived from the edge set, the negative
+        // assertion vectors are read-only after load, and the clash count makes a
+        // re-registered clash re-run the pass.
+        h.write_usize(tableau.edges.len());
+        h.write_usize(tableau.statistics.total_edges);
+        h.write_usize(tableau.merge_log.len());
         h.write_usize(tableau.inequalities.len());
-        for &(a, b) in &tableau.inequalities {
-            h.write_usize(a);
-            h.write_usize(b);
-        }
-
         h.write_usize(tableau.individual_map.len());
-        for (name, id) in &tableau.individual_map {
-            name.hash(&mut h);
-            h.write_usize(*id);
-        }
-
         h.write_usize(tableau.negative_object_assertions.len());
-        for a in &tableau.negative_object_assertions {
-            a.hash(&mut h);
-        }
         h.write_usize(tableau.negative_data_assertions.len());
-        for a in &tableau.negative_data_assertions {
-            a.hash(&mut h);
-        }
-
         h.write_usize(tableau.multi_successor_roles.len());
-        for r in &tableau.multi_successor_roles {
-            r.hash(&mut h);
-        }
-
         h.write_usize(tableau.clash_detector.clash_count());
         h.finish()
     }
@@ -4964,9 +4905,6 @@ impl TableauExecutor {
                 Ok("0") | Ok("off") | Ok("false")
             );
             GATE.store(u64::from(on), Ordering::Relaxed);
-            if std::env::var("OXIDOWL_ROLEGATE_STATS").is_ok() {
-                // Printed once, from `run`, through the thread-local below.
-            }
         }
 
         if GATE.load(Ordering::Relaxed) == 0 {
@@ -4978,9 +4916,7 @@ impl TableauExecutor {
             let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
             let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
             if std::env::var("OXIDOWL_ROLEGATE_STATS").is_ok() {
-                log::debug!(
-                    "role gate: skip ({hits} of {calls} RBox passes skipped as unchanged)"
-                );
+                log::debug!("role gate: skip ({hits} of {calls} RBox passes skipped as unchanged)");
             }
             return Ok(false);
         }
@@ -4995,10 +4931,6 @@ impl TableauExecutor {
         use crate::core::tableau::node::NodeType;
 
         let mut changed = false;
-        // OXIDOWL_SECPROF (temporary)
-        let _pt = secprof::start();
-        secprof::cnt(1, 1);
-        let _pa = secprof::start();
 
         // ── Collect RBox data (owned, so we can mutate the tableau freely). ─────────
         // Phase C: the extraction depends only on the (immutable) ontology, so
@@ -5140,8 +5072,6 @@ impl TableauExecutor {
             changed = true;
         }
 
-        secprof::add(1, _pa);
-let _pb = secprof::start();
         // ── 7. Domain / range: R(x,y) ⇒ C(x) / C(y). ────────────────────────────────
         for (p, dom) in domains {
             let sources: Vec<NodeId> = tableau
@@ -5236,8 +5166,6 @@ let _pb = secprof::start();
             }
         }
 
-        secprof::add(2, _pb);
-let _pc = secprof::start();
         // ── 8. Functional / inverse-functional: merge forced-equal successors. ───────
         // A functional property P forces P(x,y1) ∧ P(x,y2) ⇒ y1 = y2. Unlike ≤n-merging,
         // this equality is *deterministic* and applies even when the two successors are
@@ -5406,8 +5334,6 @@ let _pc = secprof::start();
             }
         }
 
-        secprof::add(3, _pc);
-let _pd = secprof::start();
         // ── 9. HasKey: C(x) ∧ C(y) ∧ (∀i ∃v. Pi(x,v) ∧ Pi(y,v)) ⇒ x = y. ───────────
         // The common value may differ per key property (OWL 2 semantics), so each key
         // property is checked independently for a *shared* successor node (object) or a
@@ -5538,8 +5464,6 @@ let _pd = secprof::start();
             }
         }
 
-        secprof::add(4, _pd);
-let _pe = secprof::start();
         // ── 10. Role constraint clashes. ────────────────────────────────────────────
         // Asymmetry: A(x,y) ∧ A(y,x) ⇒ ⊥. A self-loop A(x,x) is its own reverse
         // (R(x,x) ∧ R(x,x) holds), so asymmetry also forbids self-loops — this is
@@ -5672,8 +5596,6 @@ let _pe = secprof::start();
             }
         }
 
-        secprof::add(5, _pe);
-        secprof::add(0, _pt);
         Ok(changed)
     }
 
@@ -5746,21 +5668,15 @@ let _pe = secprof::start();
         node: NodeId,
         concept: &ClassExpression,
     ) -> Result<bool> {
-        // OXIDOWL_SECPROF (temporary)
-        let _d = secprof::start();
-        secprof::cnt(2, 1);
         let label = ConceptLabel::Complex(Box::new(concept.clone()));
         let present = tableau
             .nodes
             .get(node)
             .is_some_and(|n| n.concepts.contains(&label));
         if present {
-            secprof::cnt(3, 1);
-            secprof::add(6, _d);
             return Ok(false);
         }
         tableau.add_concept_to_node(node, label)?;
-        secprof::add(6, _d);
         Ok(true)
     }
 
@@ -5938,10 +5854,10 @@ let _pe = secprof::start();
     fn edges_by_source(tableau: &super::Tableau, role: &str) -> Vec<Vec<usize>> {
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); tableau.nodes.len()];
         for (idx, e) in tableau.edges.iter().enumerate() {
-            if e.role.is_role(role) {
-                if let Some(bucket) = buckets.get_mut(e.from) {
-                    bucket.push(idx);
-                }
+            if e.role.is_role(role)
+                && let Some(bucket) = buckets.get_mut(e.from)
+            {
+                bucket.push(idx);
             }
         }
         buckets
@@ -5952,10 +5868,10 @@ let _pe = secprof::start();
     fn edges_by_target(tableau: &super::Tableau, role: &str) -> Vec<Vec<usize>> {
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); tableau.nodes.len()];
         for (idx, e) in tableau.edges.iter().enumerate() {
-            if e.role.is_role(role) {
-                if let Some(bucket) = buckets.get_mut(e.to) {
-                    bucket.push(idx);
-                }
+            if e.role.is_role(role)
+                && let Some(bucket) = buckets.get_mut(e.to)
+            {
+                bucket.push(idx);
             }
         }
         buckets
@@ -6237,7 +6153,49 @@ let _pe = secprof::start();
     /// This is the generic safety net for role clauses that the dedicated `RBox` rules do not
     /// cover (e.g. SWRL-derived constraints or future clause compilations); the primary `RBox`
     /// enforcement lives in [`Self::apply_role_rules`].
+    /// Fingerprint of the identity state the ground equality constraints resolve
+    /// against: every node's `label_version` (the nominal labelling — the same
+    /// "bumped on every `concepts` mutation" invariant the Phase-A signature cache
+    /// and Phase-E clause gating rely on) plus the `individual_map` contents.
+    /// O(nodes + individuals), i.e. ~1 µs, against ~180 µs for re-resolving.
+    fn ground_eq_fingerprint(tableau: &super::Tableau) -> u64 {
+        use core::hash::{Hash, Hasher};
+        let mut h = crate::core::fast_hash::FastHasher::new();
+        h.write_usize(tableau.nodes.len());
+        for n in &tableau.nodes {
+            h.write_u64(n.label_version);
+        }
+        h.write_usize(tableau.individual_map.len());
+        for (name, id) in &tableau.individual_map {
+            name.hash(&mut h);
+            h.write_usize(*id);
+        }
+        h.finish()
+    }
+
     fn check_role_clause_violations(tableau: &mut super::Tableau) -> Result<bool> {
+        // ── Phase G: ground equality constraints, gated on identity state ─────────
+        // `:- [a == b]` (from `DifferentIndividuals`) resolves both operands through
+        // `individual_map` and the nodes' `Nominal` labels and nothing else, so the
+        // answer can only change when one of those changes. Ungated this ran on every
+        // one of the ~60 000 expansion iterations and measured 11 s (50 %) of
+        // `WebOnt-miscellaneous-001`. A fingerprint miss is safe in both directions:
+        // changed state ⇒ we re-evaluate (same as ungated); unchanged ⇒ identical
+        // answer, and a found violation forces `ground_eq_fingerprint = None`.
+        if let Some(checker) = tableau.clause_checker.as_ref()
+            && !checker.ground_equality_constraint_ids().is_empty()
+        {
+            let fingerprint = Self::ground_eq_fingerprint(tableau);
+            if tableau.ground_eq_fingerprint != Some(fingerprint) {
+                if let Some(violation) = checker.check_ground_equality_constraints(tableau) {
+                    tableau.ground_eq_fingerprint = None; // never mask a repeat
+                    Self::register_role_clause_clash(tableau, &violation);
+                    return Ok(true);
+                }
+                tableau.ground_eq_fingerprint = Some(fingerprint);
+            }
+        }
+
         let Some(checker) = tableau.clause_checker.as_ref() else {
             return Ok(false);
         };
@@ -6245,6 +6203,16 @@ let _pe = secprof::start();
         let Some(violation) = violation else {
             return Ok(false);
         };
+        Self::register_role_clause_clash(tableau, &violation);
+        Ok(true)
+    }
+
+    /// Turn a [`ClauseViolation`] found at tableau level into a clash (shared by the
+    /// gated ground-equality path and the role-constraint path above).
+    fn register_role_clause_clash(
+        tableau: &mut super::Tableau,
+        violation: &crate::core::tableau::ClauseViolation,
+    ) {
         let clause_id = violation.clause.id.clone();
         let explanation = violation.explanation.clone();
         let clash = Clash {
@@ -6263,7 +6231,6 @@ let _pe = secprof::start();
         tableau.clash_detector.add_clash(clash);
         tableau.statistics.increment_clashes();
         log::debug!("Detected role clause violation: {clause_id}: {explanation}");
-        Ok(true)
     }
 
     /// Check if the tableau is complete (no more rules to apply)

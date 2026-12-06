@@ -1,0 +1,39 @@
+cff-version: "1.2.0"
+message: "If you use OxidOWL, please cite it as below."
+title: "OxidOWL"
+type: software
+version: "3.0.0"
+date-released: 2026-12-06
+abstract: >-
+  OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D)
+  (most of OWL 2 DL), built on horned-owl and inspired by HermiT and
+  Konclude. Version 3.0.0 passes 100% of the official W3C OWL 2 DL
+  conformance corpus (266/266 applicable cases) on both of its engines.
+authors:
+  - family-names: Sieve
+    given-names: Riccardo
+    affiliation: University of Oslo, Norway
+repository-code: "https://github.com/sievericcardo/oxidowl"
+license: "LGPL-3.0-or-later"
+keywords:
+  - description logic
+  - OWL 2 DL
+  - SROIQV
+  - SPARQL
+  - reasoner
+  - Rust
+references:
+  - type: conference-paper
+    title: "OxidOWL: Development and Maintenance of OWL DL Reasoners with Coding Agents"
+    authors:
+      - family-names: Sieve
+        given-names: Riccardo
+    year: 2026
+    collection-title: "Proceedings of the 39th International Workshop on Description Logics (DL 2026) co-located with the Federated Logic Conference (FLoC 2026)"
+    volume: 4230
+    publisher: "CEUR-WS.org"
+    conference:
+      name: "DL 2026"
+      location: "Lisbon, Portugal"
+      start: 2026-07-17
+      end: 2026-07-19

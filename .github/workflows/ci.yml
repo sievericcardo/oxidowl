@@ -1,8 +1,26 @@
 # Continuous integration for Oxidowl.
 #
-# Runs on pushes to main/master/dev/develop, on pull requests, and on manual
-# dispatch. Tag pushes are intentionally excluded — releases are handled by
-# release.yml.
+# TWO TIERS — policy documented in docs/CI-READINESS.md:
+#
+#   * PR tier (push / pull_request / workflow_dispatch) — 4 jobs, every job
+#     capped at `timeout-minutes: 30`, wall-clock target <= 30 minutes and
+#     minimum billed action-minutes:
+#       quality-and-test  fmt + clippy (debug & release) + full workspace test
+#                         + rustdoc, one job so the expensive native build
+#                         (RocksDB via oxigraph) is paid ONCE per run
+#       msrv              Rust 1.88: default + server,sparql
+#       supply-chain      cargo-deny (metadata only, no compilation)
+#       windows-check     best-effort `cargo check` (continue-on-error)
+#     macOS full test, feature-matrix expansion, perf-smoke and the E24
+#     release-trail test are NOT in the PR tier (macOS bills 10x) — they run
+#     from `schedule`/`workflow_dispatch` only, below.
+#
+#   * Nightly depth (schedule / manual) — the heavy jobs, gated with `if:` so
+#     a PR run never pays for them.
+#
+# Runs on pushes to main/master/dev/develop, on pull requests, on manual
+# dispatch, and nightly. Tag pushes are intentionally excluded — releases are
+# handled by release.yml.
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
 # default GITHUB_TOKEN is used.
@@ -10,6 +28,12 @@
 # Supply chain (F14): third-party actions are pinned to full commit SHAs
 # with a trailing human-readable version comment. dtolnay/rust-toolchain
 # keeps a version ref on purpose — the ref IS the toolchain selector.
+#
+# Lockfile: every check/test/clippy/doc step passes `--locked`, so CI fails
+# loudly instead of silently re-resolving a committed Cargo.lock. Excluded
+# deliberately: `cargo fmt` (no dependency resolution), the `cargo install`
+# tool bootstrap and `cargo deny check` (metadata-only, and deny has no
+# build to lock). `cargo kani` (kani.yml) exposes no `--locked` flag.
 
 name: CI
 
@@ -18,194 +42,62 @@ on:
     branches: [main, master, dev, develop]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly depth (UTC), off the :00 mark to avoid the scheduler stampede.
+    - cron: "43 2 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a scheduled nightly depth run because of an unrelated push.
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
 
 jobs:
-  fmt:
-    name: rustfmt
+  # ---------------------------------------------------------------- PR tier
+  quality-and-test:
+    name: quality + test (ubuntu, <=30 min)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # PR-tier budget: hard 30-minute cap (docs/CI-READINESS.md).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
         with:
-          components: rustfmt
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy
-    runs-on: ubuntu-latest
-    # Cold cache must compile RocksDB (via Oxigraph), so allow more than 30m.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: clippy (lib + bins, warnings are errors)
-        run: cargo clippy --lib --bins -- -D warnings
+        run: cargo clippy --locked --lib --bins -- -D warnings
       # Debug-only clippy hid an unused-in-release tripwire (`seed_count`/`pops`), so release clippy was red while CI stayed green.
       - name: clippy (release profile)
-        run: cargo clippy --release --lib -- -D warnings
+        run: cargo clippy --locked --release --lib -- -D warnings
       - name: clippy (test targets, correctness lints)
-        run: cargo clippy --tests -- -W clippy::correctness
-
-  test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - name: Install native dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - name: Install native dependencies (macOS)
-        if: runner.os == 'macOS'
-        # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
-        run: brew install cmake
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - name: Run workspace tests
+        run: cargo clippy --locked --tests -- -W clippy::correctness
+      # `timeout` is the in-step guard: the job-level 30-minute cap would
+      # otherwise be spent entirely inside one hung test binary. 8 threads keep
+      # the run inside the budget without racing the timing-sensitive tests.
+      - name: Run workspace tests (30-minute budget, in-step guard 1500 s)
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --workspace --no-fail-fast
-      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
-      # (compiled out in release). Linux-only to avoid doubling the release
-      # build across the OS matrix.
-      - name: E24 trail tests (release)
-        if: runner.os == 'Linux'
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test --release --lib core::tableau::hyper::trail
-
-  perf-smoke:
-    # Cross-platform performance parity gate: the same deterministic workloads
-    # must finish under the generous release ceilings of
-    # tests/platform_perf_smoke_tests.rs on macOS, Linux AND Windows, with the
-    # correctness verdict asserted alongside every timing. A ceiling breach or
-    # wrong verdict fails the job (no continue-on-error): this is the gate that
-    # keeps the performance model identical across platforms (direct RSS /
-    # memory APIs per OS, no platform-specific subprocess — see
-    # docs/PERF-PROFILE.md §10). Single-threaded so timings do not race the
-    # parallel test runner; rust-cache keeps the release build modest.
-    name: perf-smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # Release build includes RocksDB (oxigraph) cold;60 min + headroom for
-    # the Windows MSVC release build.
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - name: Install native dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - name: Install native dependencies (macOS)
-        if: runner.os == 'macOS'
-        # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
-        run: brew install cmake
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - name: Perf smoke (release, --include-ignored, single-threaded)
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test --release --test platform_perf_smoke_tests -- --include-ignored --test-threads=1
-
-  windows-check:
-    name: windows check
-    runs-on: windows-latest
-    timeout-minutes: 60
-    # best-effort, RocksDB/MSVC: native RocksDB compilation under MSVC can be
-    # slow or flaky on hosted runners. Keep the job visible but non-blocking.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      # VS Build Tools (MSVC) and CMake are preinstalled on windows-latest.
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - name: cargo check (workspace)
-        run: cargo check --workspace
-
-  conformance:
-    name: conformance suites
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      - name: Run conformance / parity / imports / SWRL suites
-        run: >
-          cargo test
-          --test owl2_conformance_suite
-          --test owl2_conformance_extended_tests
-          --test differential_parity_tests
-          --test parity_tests
-          --test imports_closure_tests
-          --test swrl_reasoning_tests
-
-  features:
-    name: feature matrix
-    runs-on: ubuntu-latest
-    # Six check invocations + docs on a cold cache; allow extra headroom.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      # NOTE: `--no-default-features` is known-broken and intentionally absent.
-      - name: check (default features)
-        run: cargo check --workspace
-      - name: check (server + sparql)
-        run: cargo check --workspace --features server,sparql
-      - name: check (ml)
-        run: cargo check --workspace --features ml
-      - name: check (profiling)
-        run: cargo check --workspace --features profiling
-      - name: check (all features)
-        run: cargo check --workspace --all-features
+        run: timeout 1500 cargo test --locked --workspace --no-fail-fast -- --test-threads=8
       - name: rustdoc
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (1.88) + feature probes
     runs-on: ubuntu-latest
-    # Cold cache must compile RocksDB, so allow more than 30m.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
@@ -215,12 +107,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: cargo check (workspace) on MSRV
-        run: cargo check --workspace
+        run: cargo +1.88 check --locked --workspace
       # server+sparql also compile on the 1.88 MSRV (verified 2026-11-15).
-      # NOT --all-features: candle-core (via `ml`) uses a post-1.88 NEON
-      # intrinsic (`stdarch_neon_f16`) and is known-incompatible with 1.88.
+      # NOT --all-features / NOT ml: candle-core (via `ml`) uses a post-1.88
+      # NEON intrinsic (`stdarch_neon_f16`) and is known-incompatible with 1.88.
       - name: cargo check (server + sparql) on MSRV
-        run: cargo +1.88 check --workspace --features server,sparql
+        run: cargo +1.88 check --locked --workspace --features server,sparql
+      # Feature probes that DO fit the 1.88 budget (the full matrix, incl.
+      # ml/all-features which need a newer toolchain, is nightly-only).
+      - name: cargo check (profiling) on MSRV
+        run: cargo +1.88 check --locked --workspace --features profiling
 
   supply-chain:
     # Supply-chain gate (security finding F-05): fail CI on vulnerability/yanked
@@ -242,3 +138,111 @@ jobs:
         # Deliberately NOT --offline: hosted runners have no advisory-DB cache,
         # and fetching the RustSec DB fresh on every run is the point of the gate.
         run: cargo deny check advisories bans licenses sources
+
+  windows-check:
+    name: windows check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # best-effort, RocksDB/MSVC: native RocksDB compilation under MSVC can be
+    # slow or flaky on hosted runners. Keep the job visible but non-blocking.
+    # (Pre-existing job — the only `continue-on-error` in the repository.)
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # VS Build Tools (MSVC) and CMake are preinstalled on windows-latest.
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo check (workspace)
+        run: cargo check --locked --workspace
+
+  # --------------------------------------------------- nightly depth only
+  # Everything below is gated to schedule/manual dispatch so a PR run never
+  # pays for it (macOS bills 10x the Linux rate; perf-smoke builds release
+  # binaries for three OSes; the feature matrix needs five cold feature sets).
+
+  nightly-macos-test:
+    name: nightly test (macos)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
+      - name: Install native dependencies (macOS)
+        run: brew install cmake
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Run workspace tests (macOS)
+        env:
+          RUST_BACKTRACE: "1"
+        run: timeout 1500 cargo test --locked --workspace --no-fail-fast
+
+  nightly-feature-matrix:
+    name: nightly feature matrix + E24 trail
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      # NOTE: `--no-default-features` is known-broken and intentionally absent.
+      # ml/all-features need a post-1.88 toolchain, so they live here rather
+      # than in the MSRV job.
+      - name: check (server + sparql)
+        run: cargo check --locked --workspace --features server,sparql
+      - name: check (ml)
+        run: cargo check --locked --workspace --features ml
+      - name: check (profiling)
+        run: cargo check --locked --workspace --features profiling
+      - name: check (all features)
+        run: cargo check --locked --workspace --all-features
+      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
+      # (compiled out in release).
+      - name: E24 trail tests (release)
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --locked --release --lib core::tableau::hyper::trail
+
+  nightly-perf-smoke:
+    # Cross-platform performance parity gate: the same deterministic workloads
+    # must finish under the generous release ceilings of
+    # tests/platform_perf_smoke_tests.rs on macOS, Linux AND Windows, with the
+    # correctness verdict asserted alongside every timing. A ceiling breach or
+    # wrong verdict fails the job (no continue-on-error): this is the gate that
+    # keeps the performance model identical across platforms (direct RSS /
+    # memory APIs per OS, no platform-specific subprocess — see
+    # docs/PERF-PROFILE.md §10). Single-threaded so timings do not race the
+    # parallel test runner; rust-cache keeps the release build modest.
+    name: nightly perf-smoke (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    # Release build includes RocksDB (oxigraph) cold; 60 min + headroom for
+    # the Windows MSVC release build. Nightly-only, so it does not count
+    # against the PR-tier 30-minute policy.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
+        run: brew install cmake
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Perf smoke (release, --include-ignored, single-threaded)
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --locked --release --test platform_perf_smoke_tests -- --include-ignored --test-threads=1
