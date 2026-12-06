@@ -82,19 +82,42 @@ impl ELReasoner {
         // Step 0: remember every named class of the signature — the
         // classification result must cover all of them (B1), even when the
         // completion engine never derives a subsumption involving them.
+        let signature_start = Instant::now();
         self.signature_classes = ontology.signature()?.classes;
+        log::info!(
+            "EL initialize step 0 (signature): {:?} ({} classes)",
+            signature_start.elapsed(),
+            self.signature_classes.len()
+        );
 
         // Step 1: Normalize ontology to EL normal form
+        let normalize_start = Instant::now();
         self.normalize_ontology(ontology)?;
+        log::info!(
+            "EL initialize step 1 (normalize): {:?} ({} EL axioms)",
+            normalize_start.elapsed(),
+            self.normalized_axioms.len()
+        );
 
         // Step 2: Extract role hierarchy
+        let roles_start = Instant::now();
         self.extract_role_hierarchy()?;
 
         // Step 3: Initialize completion engine
         self.completion_engine
             .initialize(&self.normalized_axioms, &self.role_hierarchy)?;
+        log::info!(
+            "EL initialize steps 2+3 (roles + completion seed): {:?}",
+            roles_start.elapsed()
+        );
 
         self.statistics.initialization_time = start.elapsed();
+        log::info!(
+            "EL initialize: {:?} ({} normalized axioms, {} signature classes)",
+            self.statistics.initialization_time,
+            self.normalized_axioms.len(),
+            self.signature_classes.len()
+        );
         Ok(())
     }
 
@@ -103,10 +126,18 @@ impl ELReasoner {
         let start = Instant::now();
 
         // Apply completion rules until fixpoint
+        let completion_start = Instant::now();
         self.completion_engine.run_to_completion()?;
+        log::info!(
+            "EL phase 1/3 (completion): {:?} ({} inference steps, {} subsumption pairs)",
+            completion_start.elapsed(),
+            self.completion_engine.completion_steps(),
+            self.completion_engine.subsumption_count()
+        );
 
         // Build concept hierarchy from completion results
         // Use concurrent classification if enabled and rayon is available
+        let hierarchy_start = Instant::now();
         #[cfg(feature = "rayon")]
         if self
             .config
@@ -120,12 +151,19 @@ impl ELReasoner {
 
         #[cfg(not(feature = "rayon"))]
         self.build_concept_hierarchy()?;
+        log::info!("EL phase 2/3 (hierarchy): {:?}", hierarchy_start.elapsed());
 
         let classification_time = start.elapsed();
         self.statistics.classification_time = classification_time;
 
         // Convert hierarchy to ClassificationResult format
+        let convert_start = Instant::now();
         let hierarchy_map = self.convert_to_class_expression_hierarchy();
+        log::info!(
+            "EL phase 3/3 (conversion, {} keys): {:?}",
+            hierarchy_map.len(),
+            convert_start.elapsed()
+        );
 
         Ok(ClassificationResult::new(hierarchy_map))
     }
@@ -1057,6 +1095,18 @@ impl CompletionEngine {
     pub fn get_all_subsumptions(&self) -> Vec<(ELConcept, ELConcept)> {
         self.state.get_all_subsumptions()
     }
+
+    /// Number of inferences popped from the worklist so far (phase mark).
+    #[must_use]
+    pub fn completion_steps(&self) -> usize {
+        self.completion_steps
+    }
+
+    /// Number of distinct subsumption pairs held by the state (phase mark).
+    #[must_use]
+    pub fn subsumption_count(&self) -> usize {
+        self.state.subsumption_count()
+    }
 }
 
 /// Completion state for EL reasoning
@@ -1068,9 +1118,14 @@ pub struct CompletionState {
     sup_by_sub: HashMap<ELConcept, HashSet<ELConcept>>,
     /// Index: for each super-concept, all its sub-concepts
     sub_by_sup: HashMap<ELConcept, HashSet<ELConcept>>,
-    /// Existential fillers for each concept-role pair
-    #[allow(dead_code)]
-    existential_fillers: HashMap<(ELConcept, ObjectPropertyExpression), HashSet<ELConcept>>,
+    /// Index for the existential rule: for every known subsumption whose
+    /// right-hand side is an existential `x ⊑ ∃r.f`, the pair `(x, r)` is
+    /// registered under the filler key `f`.  The rule used to scan *all*
+    /// `subsumptions` for every worklist inference (O(pops × subsumptions) —
+    /// ~100 % of samples on `ore_ont_10008`); the index makes it
+    /// O(matching partners) while producing exactly the same inference set.
+    /// Kept in sync with `subsumptions` (see [`Self::register_pair`]).
+    existential_partners: HashMap<ELConcept, Vec<(ELConcept, ObjectPropertyExpression)>>,
     /// Role hierarchy reference
     role_hierarchy: Option<RoleHierarchy>,
 }
@@ -1089,7 +1144,7 @@ impl CompletionState {
             subsumptions: HashSet::new(),
             sup_by_sub: HashMap::new(),
             sub_by_sup: HashMap::new(),
-            existential_fillers: HashMap::new(),
+            existential_partners: HashMap::new(),
             role_hierarchy: None,
         }
     }
@@ -1101,11 +1156,27 @@ impl CompletionState {
         // Initialize with direct subsumptions from axioms
         for axiom in axioms {
             if let ELAxiom::ConceptInclusion { lhs, rhs } = axiom {
-                self.subsumptions.insert((lhs.clone(), rhs.clone()));
+                self.register_pair(lhs.clone(), rhs.clone());
             }
         }
 
         Ok(())
+    }
+
+    /// Insert one subsumption pair and keep every index (including
+    /// [`Self::existential_partners`]) in sync with `subsumptions`.
+    /// Returns `true` when the pair was new.
+    fn register_pair(&mut self, sub: ELConcept, sup: ELConcept) -> bool {
+        if !self.subsumptions.insert((sub.clone(), sup.clone())) {
+            return false;
+        }
+        if let ELConcept::Existential { role, filler } = &sup {
+            self.existential_partners
+                .entry(filler.as_ref().clone())
+                .or_default()
+                .push((sub.clone(), role.clone()));
+        }
+        true
     }
 
     /// Check if an inference is already known
@@ -1122,7 +1193,11 @@ impl CompletionState {
     pub fn add_inference(&mut self, inference: Inference) {
         match inference {
             Inference::Subsumption { sub, sup } => {
-                self.subsumptions.insert((sub.clone(), sup.clone()));
+                // `register_pair` is idempotent (told axioms are already in
+                // `subsumptions` from `initialize`); the two by-direction
+                // indexes are `HashSet` inserts, so re-running them is a no-op
+                // and keeps told pairs indexed the first time they are popped.
+                self.register_pair(sub.clone(), sup.clone());
                 self.sup_by_sub
                     .entry(sub.clone())
                     .or_default()
@@ -1130,6 +1205,19 @@ impl CompletionState {
                 self.sub_by_sup.entry(sup).or_default().insert(sub);
             }
         }
+    }
+
+    /// Partners `(x, r)` of known subsumptions `x ⊑ ∃r.f` for filler `f`
+    /// (the existential rule's index lookup — see [`Self::existential_partners`]).
+    #[must_use]
+    pub fn existential_partners_of(
+        &self,
+        filler: &ELConcept,
+    ) -> &[(ELConcept, ObjectPropertyExpression)] {
+        self.existential_partners
+            .get(filler)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Get all super-concepts of a given sub-concept (O(1) lookup)
@@ -1152,6 +1240,12 @@ impl CompletionState {
     #[must_use]
     pub fn get_all_subsumptions(&self) -> Vec<(ELConcept, ELConcept)> {
         self.subsumptions.iter().cloned().collect()
+    }
+
+    /// Number of distinct subsumption pairs (phase mark).
+    #[must_use]
+    pub fn subsumption_count(&self) -> usize {
+        self.subsumptions.len()
     }
 
     /// Check if a subsumption holds
@@ -1244,20 +1338,19 @@ impl CompletionRule for ExistentialRule {
             sub: filler_sub,
             sup: parent_filler,
         } = inference;
-        // Look for existential restrictions with this filler
-        for (existing_sub, existing_sup) in &state.subsumptions {
-            if let ELConcept::Existential { role, filler } = existing_sup
-                && filler.as_ref() == filler_sub
-            {
-                // existing_sub ⊑ ∃role.filler_sub, filler_sub ⊑ parent_filler ⟹ existing_sub ⊑ ∃role.parent_filler
-                new_inferences.push(Inference::Subsumption {
-                    sub: existing_sub.clone(),
-                    sup: ELConcept::Existential {
-                        role: role.clone(),
-                        filler: Box::new(parent_filler.clone()),
-                    },
-                });
-            }
+        // Look for existential restrictions whose filler is `filler_sub`.
+        // Indexed lookup (was: a full scan of `state.subsumptions` per
+        // inference — O(pops × subsumptions) and ~100 % of the samples on
+        // `ore_ont_10008`); produces exactly the same inference set.
+        for (existing_sub, role) in state.existential_partners_of(filler_sub) {
+            // existing_sub ⊑ ∃role.filler_sub, filler_sub ⊑ parent_filler ⟹ existing_sub ⊑ ∃role.parent_filler
+            new_inferences.push(Inference::Subsumption {
+                sub: existing_sub.clone(),
+                sup: ELConcept::Existential {
+                    role: role.clone(),
+                    filler: Box::new(parent_filler.clone()),
+                },
+            });
         }
 
         Ok(new_inferences)

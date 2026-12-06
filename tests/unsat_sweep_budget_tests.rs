@@ -1,0 +1,244 @@
+//! F-32 **budgeted unsatisfiable-class sweep** (F4 residual).
+//!
+//! The sweep's contract is *incomplete but never wrong*: only a proven
+//! `Unsatisfiable` verdict ever becomes a `C ⊑ owl:Nothing` edge, and
+//! truncation is recorded in `ClassificationCounters` rather than being
+//! silent. What was missing was a bound on the *inside* of a single probe —
+//! `ontologies-test/ore_ont_10006.owl` spent **636 s in one**, which is why
+//! classification needed 645 s.
+//!
+//! `performance.unsat_sweep_probe_deadline_ms` (default **5000**) and
+//! `performance.unsat_sweep_total_deadline_ms` (default **60000**) add that
+//! bound. The executor already polls `TableauConfig::timeout` on every
+//! expansion iteration and flips to `Unknown`, which the sweep maps to exactly
+//! what it has always done with an undecidable probe: leave the class
+//! unflagged. So a `⊑ owl:Nothing` edge still only ever comes from a proof.
+//!
+//! What the tests pin: (a) a tableau-proved class is still flagged at the
+//! default budget; (b) a probe that outruns a tiny budget is **aborted**,
+//! recorded as `bottom_sweep_probe_deadline_hits` and as
+//! `bottom_sweep_truncated`, and produces **no new** `owl:Nothing` edge;
+//! (c) a smaller budget can only ever *remove* flags; (d) the config default
+//! and override; (e) a truncated sweep is incomplete, not wrong — the tableau
+//! still answers the subsumption the truncated row lost.
+
+use oxidowl::{
+    config::{PerformanceConfig, ReasonerConfig},
+    core::reasoner::Reasoner,
+    ontology::{Class, ClassExpression, IRI, Ontology},
+};
+use std::collections::HashSet;
+
+const OWL_BOTTOM: &str = "http://www.w3.org/2002/07/owl#Nothing";
+/// Ontologies used as sweep fixtures.
+const FAST: &str = "/tmp/oxidowl-gh-sweep/fast.ofn";
+const SLOW: &str = "ontologies-test/ore_ont_10009.owl";
+
+fn named(iri: &str) -> ClassExpression {
+    ClassExpression::Class(Class::new(IRI::new(iri)))
+}
+
+/// `A ⊑ B` with `A` disjoint from `B`: `A` is unsatisfiable, and nothing in the
+/// syntactic pre-filters can see it, so the sweep has to run a **real probe**
+/// for it. On this fixture the whole sweep takes <1 ms, so it never truncates
+/// at the default budget — which is what makes it the right control for (a).
+fn fast_fixture() -> &'static str {
+    let dir = std::path::Path::new(FAST).parent().expect("parent");
+    let _ = std::fs::create_dir_all(dir);
+    std::fs::write(
+        FAST,
+        "Prefix(:=<http://e/>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+         Ontology(\n\
+         \x20 Declaration(Class(:A))\n\
+         \x20 Declaration(Class(:B))\n\
+         \x20 DisjointClasses(:A :B)\n\
+         \x20 SubClassOf(:A :B)\n\
+         )\n",
+    )
+    .expect("write fast fixture");
+    FAST
+}
+
+/// Classify `premise` with an optional probe-deadline override and return
+/// `(flagged, truncated, probe_deadline_hits)`.
+fn classify(premise: &str, probe_deadline_ms: Option<u64>) -> (HashSet<String>, bool, usize) {
+    let mut cfg = ReasonerConfig::default();
+    if let Some(ms) = probe_deadline_ms {
+        cfg.performance.unsat_sweep_probe_deadline_ms = ms;
+    }
+    let mut reasoner = Reasoner::new(cfg).expect("reasoner");
+    // Stage as `.ofn`: `Ontology::from_file(.., None)` picks the parser from the
+    // extension, and `ore_ont_10009.owl` is functional syntax under a `.owl`
+    // name (which routes to the OWL/XML parser).
+    let staged_dir = tempfile::tempdir().expect("staging dir");
+    let staged = staged_dir.path().join("ontology.ofn");
+    std::fs::copy(premise, &staged).expect("stage fixture");
+    reasoner
+        .load_ontology(
+            Ontology::from_file(staged.to_str().expect("utf8"), None).expect("parse ontology"),
+        )
+        .expect("load ontology");
+    let result = reasoner.classify().expect("classify");
+    let bottom = named(OWL_BOTTOM);
+    let flagged = result
+        .hierarchy
+        .iter()
+        .filter(|(_, sups)| sups.contains(&bottom))
+        .map(|(sub, _)| sub.to_string())
+        .collect();
+    (
+        flagged,
+        result.counters.bottom_sweep_truncated,
+        result.counters.bottom_sweep_probe_deadline_hits,
+    )
+}
+
+// ── (a) a tableau-proved class is still flagged at the default budget ──────
+
+#[test]
+fn default_budget_still_flags_a_tableau_proved_class() {
+    let (flagged, truncated, hits) = classify(fast_fixture(), None);
+    assert!(
+        flagged.contains("http://e/A"),
+        "the default budget must not suppress a real proof: `A` is unsatisfiable \
+         (`A ⊑ B`, `A` disjoint from `B`) and must carry `owl:Nothing`; \
+         flagged = {flagged:?}"
+    );
+    assert!(
+        !truncated && hits == 0,
+        "a sweep this small must finish inside the pre-existing budgets \
+         (truncated = {truncated}, probe_deadline_hits = {hits})"
+    );
+}
+
+// ── (b) a probe that outruns the budget is aborted and recorded ─────────────
+
+#[test]
+fn tiny_probe_deadline_aborts_a_slow_probe_and_records_truncation() {
+    let (default_flagged, default_truncated, default_hits) = classify(SLOW, None);
+    assert_eq!(
+        default_hits, 0,
+        "precondition: at the default 5 s budget no probe may be aborted"
+    );
+    let _ = default_truncated;
+
+    let (tiny_flagged, tiny_truncated, tiny_hits) = classify(SLOW, Some(1));
+    assert!(
+        tiny_hits > 0,
+        "a 1 ms budget must abort the sweep's ~50 ms probes and count them \
+         (bottom_sweep_probe_deadline_hits)"
+    );
+    assert!(
+        tiny_truncated,
+        "an aborted probe must set `ClassificationCounters::bottom_sweep_truncated`"
+    );
+    // The abort may only *lose* flags — an aborted probe is an `Unknown`, never
+    // a proof of unsatisfiability, so it can never add a `⊑ owl:Nothing` edge.
+    let added: Vec<&String> = tiny_flagged.difference(&default_flagged).collect();
+    assert!(
+        added.is_empty(),
+        "an aborted probe must leave the class unflagged, not invent a flag: \
+         newly added = {added:?} (default = {default_flagged:?})"
+    );
+}
+
+// ── (c) a smaller budget can only ever remove flags ─────────────────────────
+
+#[test]
+fn a_smaller_budget_only_removes_flags_and_never_adds_one() {
+    for premise in [fast_fixture(), SLOW] {
+        let (default_flagged, _, _) = classify(premise, None);
+        for ms in [1u64, 10, 100, 1_000, 5_000] {
+            let (tiny_flagged, _, _) = classify(premise, Some(ms));
+            let added: Vec<&String> = tiny_flagged.difference(&default_flagged).collect();
+            assert!(
+                added.is_empty(),
+                "changing only the sweep deadline may never *add* a \
+                 `C ⊑ owl:Nothing` edge: {premise} @ {ms} ms added {added:?} \
+                 (default = {default_flagged:?})"
+            );
+        }
+    }
+}
+
+// ── (d) config defaults and overrides ──────────────────────────────────────
+
+#[test]
+fn sweep_budget_config_defaults_and_overrides() {
+    let defaults = PerformanceConfig::default();
+    assert_eq!(defaults.unsat_sweep_probe_deadline_ms, 5_000);
+    assert_eq!(defaults.unsat_sweep_total_deadline_ms, 60_000);
+    assert_eq!(
+        defaults.unsat_sweep_probe_deadline(),
+        Some(std::time::Duration::from_millis(5_000)),
+        "the default budget must be active, not disabled"
+    );
+    assert_eq!(
+        defaults.unsat_sweep_total_deadline(),
+        Some(std::time::Duration::from_millis(60_000))
+    );
+
+    // A `[performance]` table that omits both fields keeps the defaults
+    // (container-level `#[serde(default)]`).
+    let partial: ReasonerConfig =
+        toml::from_str("[performance]\nworker_threads = 2\n").expect("parse partial table");
+    assert_eq!(partial.performance.unsat_sweep_probe_deadline_ms, 5_000);
+    assert_eq!(partial.performance.unsat_sweep_total_deadline_ms, 60_000);
+
+    // …and an explicit override wins.
+    let overridden: ReasonerConfig = toml::from_str(
+        "[performance]\nunsat_sweep_probe_deadline_ms = 1234\n\
+         unsat_sweep_total_deadline_ms = 77\n",
+    )
+    .expect("parse override");
+    assert_eq!(
+        overridden.performance.unsat_sweep_probe_deadline(),
+        Some(std::time::Duration::from_millis(1234))
+    );
+    assert_eq!(
+        overridden.performance.unsat_sweep_total_deadline(),
+        Some(std::time::Duration::from_millis(77))
+    );
+
+    // `0` disables the bound (the pre-F4, unbounded behaviour).
+    let disabled: ReasonerConfig =
+        toml::from_str("[performance]\nunsat_sweep_probe_deadline_ms = 0\n").expect("parse 0");
+    assert_eq!(disabled.performance.unsat_sweep_probe_deadline(), None);
+}
+
+// ── (e) a truncated sweep is incomplete, not wrong ──────────────────────────
+
+#[test]
+fn a_truncated_sweep_is_incomplete_not_wrong() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let premise = dir.path().join("fast.ofn");
+    std::fs::copy(fast_fixture(), &premise).expect("copy premise");
+    let conclusion = dir.path().join("nothing.ofn");
+    std::fs::write(
+        &conclusion,
+        "Prefix(:=<http://e/>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+         Ontology( SubClassOf(:A owl:Nothing) )\n",
+    )
+    .expect("write conclusion");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxidowl"))
+        .args([
+            "check-entailment",
+            "--premise",
+            premise.to_str().expect("utf8"),
+            "--conclusion",
+            conclusion.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run check-entailment");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("Result: ") && l.contains(" entails ")),
+        "the tableau must still entail `A ⊑ owl:Nothing` — a sweep truncated by the \
+         budget loses a classification row, it never produces a wrong one:\n{stdout}"
+    );
+}

@@ -90,6 +90,13 @@ pub struct ClassificationCounters {
     /// named class — classes beyond the budget keep an unflagged row (an
     /// *incomplete* answer, never a wrong one).
     pub bottom_sweep_truncated: bool,
+    /// How many sweep probes were **aborted** by
+    /// `performance.unsat_sweep_probe_deadline_ms` (distinct from
+    /// `bottom_sweep_truncated`, which is also set by the 512-check/250 ms
+    /// caps *before* a probe starts). An aborted probe surfaces as `Unknown`
+    /// and the class stays unflagged — incomplete, never a wrong
+    /// `C ⊑ owl:Nothing`.
+    pub bottom_sweep_probe_deadline_hits: usize,
 }
 
 /// Stable, identifier-only rendering of a class expression for every

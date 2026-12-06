@@ -259,6 +259,76 @@ fn collect_data_value_properties(expr: &ClassExpression, out: &mut Vec<DataPrope
     }
 }
 
+/// One-time index over the three axiom kinds the syntactic subsumption prover
+/// ([`ClassificationService::check_subsumption_from_axioms`]) walks.
+///
+/// **Why this exists (F4, large-ORE throughput).** The prover answered a single
+/// `(subclass, superclass)` pair by scanning `ontology.axioms()` three times per
+/// node visited — and its transitive DFS scanned them *again* for every node it
+/// popped, i.e. `O(reachable × axioms)` per pair. On
+/// `ontologies-test/ore_ont_10006.owl` (~30 000 axioms, 4 classes reaching
+/// Phase 3 × 29 610 candidates = 118 424 pairs, **0 real tableaux**) that was
+/// **252.2 s** of pure axiom scanning — the sole reason the oracle's 300 s
+/// timeout was exceeded.
+///
+/// The index changes nothing about the prover's control flow: the three linear
+/// scans become hash lookups over the *same* axioms, in the *same* axiom order,
+/// so the answer for every pair stays bit-identical. Two shapes are kept as
+/// ordered `Vec`s rather than maps:
+///
+/// * `DisjointUnion` — the prover walks those axioms in source order and checks
+///   both roles (member *and* head) of each one; a per-role map would reorder
+///   them, and reordering can change which recursion the `visited` guard prunes;
+/// * `EquivalentClasses` — the `group.contains(sub) && group.contains(sup)`
+///   test is per group, so the group must be stored whole.
+#[derive(Debug, Default)]
+struct SubsumptionAxiomIndex {
+    /// `C → [D …]`: every `SubClassOf(C, D)`, in axiom order.
+    direct: HashMap<ClassExpression, Vec<ClassExpression>>,
+    /// `C → [group …]`: the full operand list of every `EquivalentClasses`
+    /// axiom `C` takes part in, groups in axiom order, operands in group order.
+    equivalent: HashMap<ClassExpression, Vec<Vec<ClassExpression>>>,
+    /// Every `DisjointUnion` axiom as `(members, head)`, in axiom order.
+    disjoint_unions: Vec<(Vec<ClassExpression>, ClassExpression)>,
+}
+
+impl SubsumptionAxiomIndex {
+    fn build(ontology: &Ontology) -> Self {
+        use crate::ontology::axioms::Axiom;
+        let mut index = Self::default();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(ax) => {
+                    index
+                        .direct
+                        .entry(ax.subclass.clone())
+                        .or_default()
+                        .push(ax.superclass.clone());
+                }
+                Axiom::EquivalentClasses(ax) => {
+                    // Every operand must be able to find its group; store the
+                    // whole group once per member (a group of size k is stored
+                    // k times, and k is always a handful).
+                    for lhs in &ax.classes {
+                        index
+                            .equivalent
+                            .entry(lhs.clone())
+                            .or_default()
+                            .push(ax.classes.clone());
+                    }
+                }
+                Axiom::DisjointUnion(ax) => {
+                    index
+                        .disjoint_unions
+                        .push((ax.disjoint_classes.clone(), ax.class.clone()));
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // `C ≡ ⊤` — top equivalence from an unsatisfiable complement
 // (W3C `WebOnt-description-logic-601`, fix-plan B5 follow-up)
@@ -1040,6 +1110,11 @@ impl ClassificationService {
             crate::ontology::IRI::owl_thing(),
         ));
 
+        // One-time index for the syntactic prover in the loop below (F4):
+        // answering a single pair used to cost three full axiom scans *per node
+        // visited*, and on `ore_ont_10006` that was 252.2 s over 118 424 pairs.
+        let axiom_index = SubsumptionAxiomIndex::build(&ontology_guard);
+
         for subclass in &classes {
             // Per-class memory check (interval-gated; aborts a runaway phase 3).
             memory_guard.check()?;
@@ -1160,7 +1235,7 @@ impl ClassificationService {
                 // Cheap deterministic probe first (syntactic DFS over axioms).
                 // Run for every pair (preserving pre-A8 behaviour); it is cheap
                 // because only genuinely non-deterministic classes reach here.
-                if self.check_subsumption_from_axioms(subclass, superclass, &ontology_guard)? {
+                if self.check_subsumption_from_axioms(subclass, superclass, &axiom_index)? {
                     hierarchy
                         .entry(subclass.clone())
                         .or_insert_with(HashSet::new)
@@ -1233,10 +1308,12 @@ impl ClassificationService {
         // engines do not all materialise (GitHub #37) — must happen while the
         // ontology lock is still held, and before the equivalence map and the
         // F-32 sweep read the hierarchy.
+        let projection_start = Instant::now();
         let projected = Self::project_entailed_subsumptions(&mut hierarchy, &ontology_guard);
-        if projected > 0 {
-            debug!("Axiomatic subsumption projection added {projected} edges");
-        }
+        debug!(
+            "Axiomatic subsumption projection derived {projected} edges in {:?}",
+            projection_start.elapsed()
+        );
 
         // Extract ontology IRI before dropping the read lock
         let ontology_iri = ontology_guard
@@ -1318,6 +1395,25 @@ impl ClassificationService {
         let mut bottom_checks = 0usize;
         let mut bottom_time = std::time::Duration::ZERO;
         let mut bottom_truncated = false;
+
+        // ── F-32 sweep budgets (F4) ────────────────────────────────────────
+        //
+        // The sweep's contract has always been *incomplete but never wrong*:
+        // only a proven `Unsatisfiable` verdict ever becomes a
+        // `C ⊑ owl:Nothing` edge, and truncation is recorded rather than
+        // silent.  What was missing was a bound on the *inside* of a single
+        // probe — `ore_ont_10006` spent **636 s in one** (the executor honours
+        // `TableauConfig::timeout`, but the F-32 path never set one).  With
+        // `performance.unsat_sweep_probe_deadline_ms` the probe aborts as
+        // `Unknown` → `Err`, the class is left unflagged (never a wrong
+        // verdict) and `bottom_sweep_truncated` is set.
+        //
+        // The pre-existing 512-check / 250 ms budgets below are untouched and
+        // normally bind first: one probe over 250 ms already stops the sweep.
+        let probe_deadline = self.performance_config.unsat_sweep_probe_deadline();
+        let total_deadline = self.performance_config.unsat_sweep_total_deadline();
+        let mut probe_budget_warned = false;
+        let mut probe_deadline_hits = 0usize;
         {
             let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
                 crate::ontology::IRI::owl_nothing(),
@@ -1428,15 +1524,36 @@ impl ClassificationService {
                     bottom_truncated = true;
                     break 'sweep;
                 }
+                // Outer bound on the whole sweep.  The 250 ms inter-probe
+                // budget above normally fires first; this is the guarantee when
+                // that budget is raised.
+                if let Some(total) = total_deadline
+                    && bottom_time >= total
+                {
+                    bottom_truncated = true;
+                    warn!(
+                        "unsatisfiable-class sweep stopped after {bottom_time:?} \
+                         (total budget {total:?}) with {bottom_checks} probe(s); \
+                         classes beyond the budget keep their pre-existing, unflagged \
+                         taxonomy row — incomplete, never wrong"
+                    );
+                    break 'sweep;
+                }
 
+                // Hoisted so the two `warn!` arms below format a *binding*
+                // rather than calling `.to_string()` inside format arguments
+                // (clippy::to_string_in_format_args). Same rendered output.
+                let class_name = class.to_string();
                 let probe_start = Instant::now();
-                let satisfiable = self.task_service.check_satisfiability(
-                    &class.to_string(),
+                let satisfiable = self.task_service.check_satisfiability_with_deadline(
+                    &class_name,
                     ontology,
                     statistics,
                     cache,
+                    probe_deadline,
                 );
-                bottom_time += probe_start.elapsed();
+                let probe_elapsed = probe_start.elapsed();
+                bottom_time += probe_elapsed;
                 bottom_checks += 1;
                 match satisfiable {
                     Ok(false) => {
@@ -1450,25 +1567,51 @@ impl ClassificationService {
                     Ok(true) => {}
                     Err(err) => {
                         // Soundness first: a probe that could not decide must
-                        // not become a published bottom edge.
-                        warn!(
-                            "satisfiability sweep could not decide {:?}: {err}; \
-                             leaving the class unflagged",
-                            class.to_string()
-                        );
+                        // not become a published bottom edge — that holds for an
+                        // abort exactly as for any other `Unknown`.
+                        match probe_deadline {
+                            Some(budget) if probe_elapsed >= budget => {
+                                bottom_truncated = true;
+                                probe_deadline_hits += 1;
+                                if !probe_budget_warned {
+                                    warn!(
+                                        "unsatisfiable-class sweep: probe for {class_name} \
+                                         exceeded its {budget:?} budget and was aborted; \
+                                         the class stays unflagged — incomplete, never \
+                                         wrong. Raise \
+                                         `performance.unsat_sweep_probe_deadline_ms` for \
+                                         completeness"
+                                    );
+                                    probe_budget_warned = true;
+                                }
+                            }
+                            _ => warn!(
+                                "satisfiability sweep could not decide {class_name:?}: {err}; \
+                                 leaving the class unflagged"
+                            ),
+                        }
                     }
                 }
             }
         }
         if bottom_truncated {
             warn!(
-                "unsatisfiable-class sweep truncated after {bottom_checks} checks / {bottom_time:?} — \
-                 classes beyond the budget keep their pre-existing (unflagged) taxonomy row"
+                "unsatisfiable-class sweep truncated after {bottom_checks}/{} checks in \
+                 {bottom_time:?} (budgets: probe {probe_deadline:?}, total {total_deadline:?}) — \
+                 classes beyond the budget keep their pre-existing, unflagged taxonomy row",
+                self.max_real_tableau_checks
             );
         }
         info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
         result.counters.bottom_satisfiability_checks = bottom_checks;
         result.counters.bottom_sweep_truncated = bottom_truncated;
+        result.counters.bottom_sweep_probe_deadline_hits = probe_deadline_hits;
+        if probe_deadline_hits > 0 {
+            info!(
+                "Unsatisfiable-class sweep: {probe_deadline_hits} probe(s) aborted by the \
+                 {probe_deadline:?} per-probe budget"
+            );
+        }
 
         // ── `C ≡ ⊤` from an unsatisfiable complement (W3C
         // `WebOnt-description-logic-601`, the "complement-contraposition"
@@ -1767,9 +1910,15 @@ impl ClassificationService {
             return 0;
         }
 
+        let t_pre = Instant::now();
         let owl_thing = ClassExpression::Class(Class::new(IRI::owl_thing()));
         let mut seeds: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+        debug!(
+            "projection: pre-scan done in {:?} (has_int={has_intersection_super} has_union={has_union_equivalence} has_top={has_top_super} has_role={has_role_hierarchy} has_dom={has_domain_axiom})",
+            t_pre.elapsed()
+        );
 
+        let t_rules123 = Instant::now();
         // (1) `X ⊑ E ⊓ F` ⇒ `X ⊑ E`, `X ⊑ F` (and recursively through nested
         // intersections).  Sound in *both* directions of an equivalence: the
         // `D ≡ E ⊓ F` half that matters is `D ⊑ E ⊓ F`.
@@ -1854,6 +2003,21 @@ impl ClassificationService {
             }
         }
 
+        // Rules (4) and (5) both need the property hierarchies: build each
+        // exactly once (`compute` walks every axiom and closes the whole
+        // reachability map, and rule (5) has up to one domain per property).
+        debug!(
+            "projection: rules 1-3 took {:?} (seeds={})",
+            t_rules123.elapsed(),
+            seeds.len()
+        );
+        let mut object_roles: Option<
+            crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy,
+        > = None;
+        let mut data_roles: Option<
+            crate::core::reasoner::property_hierarchy::DataPropertyHierarchy,
+        > = None;
+
         // (4) `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C`.  The seed is only useful when
         // `∃R'.C` is itself a hierarchy key — that is exactly the shape
         // `∃R'.C ⊑ Y` produces (GitHub #37.4: `RELAPPROXC4584 ⊑ ∃hasSubstance.X`
@@ -1887,10 +2051,23 @@ impl ClassificationService {
             }
 
             if !object_keys_by_filler.is_empty() {
-                let roles =
+                let roles = object_roles.get_or_insert_with(|| {
                     crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
                         ontology,
-                    );
+                    )
+                });
+                // `strict_subs` walks the whole reachability map; resolve each
+                // *candidate* role once rather than once per subsumer
+                // occurrence (`R ⊑ R'` is symmetric with `R ∈ strict_subs(R')`).
+                let mut subs_of_role: HashMap<
+                    ObjectPropertyExpression,
+                    HashSet<ObjectPropertyExpression>,
+                > = HashMap::new();
+                for role in object_keys_by_filler.values().flatten() {
+                    subs_of_role
+                        .entry(role.clone())
+                        .or_insert_with(|| roles.subs(role));
+                }
                 for (sub, sups) in hierarchy.iter() {
                     for sup in sups {
                         if let ClassExpression::ObjectSomeValuesFrom { property, filler } = sup {
@@ -1898,7 +2075,9 @@ impl ClassificationService {
                                 object_keys_by_filler.get(&(**filler)).into_iter().flatten()
                             {
                                 if super_role != property
-                                    && roles.supers(property).contains(super_role)
+                                    && subs_of_role
+                                        .get(super_role)
+                                        .is_some_and(|subs| subs.contains(property))
                                 {
                                     let target = ClassExpression::ObjectSomeValuesFrom {
                                         property: super_role.clone(),
@@ -1915,17 +2094,30 @@ impl ClassificationService {
             }
 
             if !data_keys_by_filler.is_empty() {
-                let roles =
+                let roles = data_roles.get_or_insert_with(|| {
                     crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
                         ontology,
-                    );
+                    )
+                });
+                // Same memoisation as the object block above.
+                let mut subs_of_role: HashMap<
+                    DataPropertyExpression,
+                    HashSet<DataPropertyExpression>,
+                > = HashMap::new();
+                for role in data_keys_by_filler.values().flatten() {
+                    subs_of_role
+                        .entry(role.clone())
+                        .or_insert_with(|| roles.subs(role));
+                }
                 for (sub, sups) in hierarchy.iter() {
                     for sup in sups {
                         if let ClassExpression::DataSomeValuesFrom { property, filler } = sup {
                             for super_role in data_keys_by_filler.get(filler).into_iter().flatten()
                             {
                                 if super_role != property
-                                    && roles.supers(property).contains(super_role)
+                                    && subs_of_role
+                                        .get(super_role)
+                                        .is_some_and(|subs| subs.contains(property))
                                 {
                                     let target = ClassExpression::DataSomeValuesFrom {
                                         property: super_role.clone(),
@@ -1954,6 +2146,7 @@ impl ClassificationService {
         // on `ontologies-test/greenhouse.ofn`, although the tableau derives it.
         // The object half is kept here too so the rule holds when absorption is
         // switched off (`reasoning.enable_absorption_classification = false`).
+        let t_rules14 = Instant::now();
         if has_domain_axiom {
             let mut object_domains: Vec<(ObjectPropertyExpression, ClassExpression)> = Vec::new();
             let mut data_domains: Vec<(DataPropertyExpression, ClassExpression)> = Vec::new();
@@ -1970,23 +2163,41 @@ impl ClassificationService {
             }
 
             if !object_domains.is_empty() {
-                let roles =
+                let roles = object_roles.get_or_insert_with(|| {
                     crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
                         ontology,
-                    );
+                    )
+                });
                 for (sub, sups) in hierarchy.iter() {
                     let mut properties: Vec<ObjectPropertyExpression> = Vec::new();
                     for sup in sups {
                         collect_object_value_properties(sup, &mut properties);
                     }
+                    // Invert the lookup: `strict_subs` walks the whole
+                    // reachability map and returns a freshly allocated set, so
+                    // calling `supers(property)` once per (class, subsumer, domain)
+                    // triple made rule (5) the dominant cost of a classification —
+                    // 606 s of a 608 s run on `ore_ont_10006`. Resolve each
+                    // *domain* property once instead (`P ⊑ P0` is symmetric with
+                    // `P0 ∈ strict_subs(P)`), leaving the inner loop a hash lookup.
+                    let mut domains_by_property: HashMap<
+                        ObjectPropertyExpression,
+                        Vec<&ClassExpression>,
+                    > = HashMap::new();
+                    for (domain_property, domain) in &object_domains {
+                        let mut allowed = roles.subs(domain_property);
+                        allowed.insert(domain_property.clone());
+                        for property in allowed {
+                            domains_by_property
+                                .entry(property)
+                                .or_default()
+                                .push(domain);
+                        }
+                    }
                     for property in &properties {
-                        for (domain_property, domain) in &object_domains {
-                            if (property == domain_property
-                                || roles.supers(property).contains(domain_property))
-                                && domain != sub
-                                && !sups.contains(domain)
-                            {
-                                seeds.push((sub.clone(), domain.clone()));
+                        for domain in domains_by_property.get(property).into_iter().flatten() {
+                            if *domain != sub && !sups.contains(domain) {
+                                seeds.push((sub.clone(), (*domain).clone()));
                             }
                         }
                     }
@@ -1994,23 +2205,35 @@ impl ClassificationService {
             }
 
             if !data_domains.is_empty() {
-                let roles =
+                let roles = data_roles.get_or_insert_with(|| {
                     crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
                         ontology,
-                    );
+                    )
+                });
+                // Same inversion as the object block above.
+                let mut domains_by_property: HashMap<
+                    DataPropertyExpression,
+                    Vec<&ClassExpression>,
+                > = HashMap::new();
+                for (domain_property, domain) in &data_domains {
+                    let mut allowed = roles.subs(domain_property);
+                    allowed.insert(domain_property.clone());
+                    for property in allowed {
+                        domains_by_property
+                            .entry(property)
+                            .or_default()
+                            .push(domain);
+                    }
+                }
                 for (sub, sups) in hierarchy.iter() {
                     let mut properties: Vec<DataPropertyExpression> = Vec::new();
                     for sup in sups {
                         collect_data_value_properties(sup, &mut properties);
                     }
                     for property in &properties {
-                        for (domain_property, domain) in &data_domains {
-                            if (property == domain_property
-                                || roles.supers(property).contains(domain_property))
-                                && domain != sub
-                                && !sups.contains(domain)
-                            {
-                                seeds.push((sub.clone(), domain.clone()));
+                        for domain in domains_by_property.get(property).into_iter().flatten() {
+                            if *domain != sub && !sups.contains(domain) {
+                                seeds.push((sub.clone(), (*domain).clone()));
                             }
                         }
                     }
@@ -2018,6 +2241,11 @@ impl ClassificationService {
             }
         }
 
+        debug!(
+            "projection: rules 4-5 took {:?} (seeds={})",
+            t_rules14.elapsed(),
+            seeds.len()
+        );
         let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
         for (sub, sups) in hierarchy.iter() {
             for sup in sups {
@@ -2025,12 +2253,17 @@ impl ClassificationService {
             }
         }
 
+        let t_close1 = Instant::now();
         let mut derived = if seeds.is_empty() {
             0
         } else {
             close(hierarchy, &mut subclasses, seeds)
         };
 
+        debug!(
+            "projection: first close pass derived {derived} in {:?}",
+            t_close1.elapsed()
+        );
         // (6) **union coverage** — `DisjointUnion(C, [A₁..Aₙ])` is
         // `C ≡ A₁ ⊔ … ⊔ Aₙ`, and `C ≡ A ⊔ B` says the same; combined with
         // `Aᵢ ⊑ T` for *every* arm this gives `C ⊑ T`, since a disjunction all
@@ -2090,6 +2323,7 @@ impl ClassificationService {
             }
         }
 
+        debug!("projection: total derived {derived}");
         derived
     }
 
@@ -2755,27 +2989,27 @@ impl ClassificationService {
         Ok(inferred_classes)
     }
 
-    /// Check subsumption using axioms from the ontology
+    /// Check subsumption using axioms from the ontology.
+    ///
+    /// `index` is the one-time [`SubsumptionAxiomIndex`] built before Phase 3.
+    /// The control flow below is byte-identical to the version that scanned
+    /// `ontology.axioms()` linearly — only the three scans became lookups, in
+    /// the same axiom order, so every pair keeps its answer (F4).
     fn check_subsumption_from_axioms(
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
     ) -> Result<bool> {
         let mut visited = HashSet::new();
-        self.check_subsumption_from_axioms_with_visited(
-            subclass,
-            superclass,
-            ontology,
-            &mut visited,
-        )
+        self.check_subsumption_from_axioms_with_visited(subclass, superclass, index, &mut visited)
     }
 
     fn check_subsumption_from_axioms_with_visited(
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
         visited: &mut HashSet<(ClassExpression, ClassExpression)>,
     ) -> Result<bool> {
         // Prevent infinite recursion
@@ -2785,73 +3019,67 @@ impl ClassificationService {
         }
         visited.insert(key);
 
-        // First check for direct SubClassOf axioms
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::SubClassOf(subclass_axiom) = axiom
-                && subclass_axiom.subclass == *subclass
-                && subclass_axiom.superclass == *superclass
-            {
-                return Ok(true);
-            }
+        // (was: scan every `SubClassOf` axiom for one whose pair matches)
+        if index
+            .direct
+            .get(subclass)
+            .is_some_and(|sups| sups.iter().any(|sup| sup == superclass))
+        {
+            return Ok(true);
         }
 
-        // Check for equivalent classes
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::EquivalentClasses(equiv_axiom) = axiom {
-                let classes = &equiv_axiom.classes;
+        // (was: scan every `EquivalentClasses` axiom) — groups are stored per
+        // member in axiom order, so the recursion order is unchanged.
+        if let Some(groups) = index.equivalent.get(subclass) {
+            for classes in groups {
                 if classes.contains(subclass) && classes.contains(superclass) {
                     return Ok(true);
                 }
 
                 // If subclass is equivalent to something that is a subclass of superclass
-                if classes.contains(subclass) {
-                    for equiv_class in classes {
-                        if equiv_class != subclass
-                            && self.check_subsumption_from_axioms_with_visited(
-                                equiv_class,
-                                superclass,
-                                ontology,
-                                visited,
-                            )?
-                        {
-                            return Ok(true);
-                        }
+                for equiv_class in classes {
+                    if equiv_class != subclass
+                        && self.check_subsumption_from_axioms_with_visited(
+                            equiv_class,
+                            superclass,
+                            index,
+                            visited,
+                        )?
+                    {
+                        return Ok(true);
                     }
                 }
             }
         }
 
-        // Check for DisjointUnion relationships
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::DisjointUnion(disjoint_union) = axiom {
-                // If subclass is one of the disjoint classes, it's a subclass of the union class
-                if disjoint_union.disjoint_classes.contains(subclass) {
-                    if disjoint_union.class == *superclass {
-                        return Ok(true);
-                    }
-                    // Also check if the union class is a subclass of superclass
-                    if self.check_subsumption_from_axioms_with_visited(
-                        &disjoint_union.class,
-                        superclass,
-                        ontology,
-                        visited,
-                    )? {
-                        return Ok(true);
-                    }
+        // (was: scan every `DisjointUnion` axiom) — deliberately an ordered
+        // `Vec`, not a per-member map: each axiom is visited in source order
+        // and both of its roles are checked, exactly as before.
+        for (members, head) in &index.disjoint_unions {
+            // If subclass is one of the disjoint classes, it's a subclass of the union class
+            if members.contains(subclass) {
+                if *head == *superclass {
+                    return Ok(true);
                 }
-
-                // If subclass is the union class and superclass is owl:Thing or a superclass of the union
-                if disjoint_union.class == *subclass
-                    && let ClassExpression::Class(super_cls) = superclass
-                    && super_cls.iri.as_str() == "http://www.w3.org/2002/07/owl#Thing"
+                // Also check if the union class is a subclass of superclass
+                if self
+                    .check_subsumption_from_axioms_with_visited(head, superclass, index, visited)?
                 {
                     return Ok(true);
                 }
             }
+
+            // If subclass is the union class and superclass is owl:Thing or a superclass of the union
+            if head == subclass
+                && let ClassExpression::Class(super_cls) = superclass
+                && super_cls.iri.as_str() == "http://www.w3.org/2002/07/owl#Thing"
+            {
+                return Ok(true);
+            }
         }
 
         // Check for transitive subsumption
-        self.check_transitive_subsumption_with_visited(subclass, superclass, ontology, visited)
+        self.check_transitive_subsumption_with_visited(subclass, superclass, index, visited)
     }
 
     /// Check transitive subsumption relationships
@@ -2859,7 +3087,7 @@ impl ClassificationService {
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
         _visited: &mut HashSet<(ClassExpression, ClassExpression)>,
     ) -> Result<bool> {
         // Recursion is already guarded by the caller's `visited` set; the
@@ -2879,17 +3107,17 @@ impl ClassificationService {
             }
             local_visited.insert(current.clone());
 
-            // Check direct subsumption
-            for axiom in ontology.axioms() {
-                if let crate::ontology::axioms::Axiom::SubClassOf(subclass_axiom) = axiom
-                    && subclass_axiom.subclass == current
-                {
-                    if subclass_axiom.superclass == *superclass {
+            // Check direct subsumption — `index.direct[current]` is the same
+            // list of `SubClassOf(current, ·)` axioms, in the same axiom order
+            // the linear scan produced.
+            if let Some(sups) = index.direct.get(&current) {
+                for sup in sups {
+                    if *sup == *superclass {
                         return Ok(true);
                     }
                     // Add to stack for further exploration
-                    if !local_visited.contains(&subclass_axiom.superclass) {
-                        stack.push(subclass_axiom.superclass.clone());
+                    if !local_visited.contains(sup) {
+                        stack.push(sup.clone());
                     }
                 }
             }

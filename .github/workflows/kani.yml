@@ -1,0 +1,265 @@
+# Kani formal-verification CI for OxidOWL (two tiers; docs: docs/KANI.md).
+#
+# Tier 1 — `kani-fast` (push / pull_request / workflow_dispatch):
+#   verifies the curated structural harness list in `.github/kani/fast.txt`
+#   with a per-harness `timeout 180`; whole job is capped at 60 minutes.
+# Tier 2 — `kani-full` (nightly schedule + workflow_dispatch):
+#   re-discovers every harness with `cargo kani list`, warns on drift against
+#   the `.github/kani/full.txt` snapshot, and runs each with `timeout 600`;
+#   whole job is capped at 300 minutes. Any counterexample or timeout fails
+#   the job — both jobs are strictly fail-closed (no error tolerance of any
+#   kind; a counterexample, a timeout or an incomplete run all fail the job).
+#
+# All jobs are read-only (contents: read) and need no secrets: only the
+# default GITHUB_TOKEN is used. No existing workflow (ci.yml, release.yml)
+# is modified by this file.
+#
+# Supply chain (F14): third-party actions are pinned to full commit SHAs
+# with a trailing human-readable version comment. dtolnay/rust-toolchain
+# keeps a channel ref on purpose — the ref IS the toolchain selector.
+#
+# Pinned toolchain: `cargo install --locked kani-verifier --version 0.65.0`
+# then `cargo kani setup` (installs the matching Kani/CBMC bundle in ~/.kani
+# plus its pinned Rust nightly). The exact version is the one verified
+# locally on 2026-12-05 (`cargo kani list` = 103 harnesses;
+# `proofs::core::dep_set_new_is_empty` SUCCESS in 0.21 s). Bump deliberately
+# and re-run the suite locally before changing KANI_VERSION.
+
+name: Kani
+
+on:
+  push:
+    branches: [main, master, dev, develop]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Nightly full tier (UTC). Off the :00 mark to avoid the top-of-hour
+    # scheduler stampede on GitHub-hosted runners.
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a scheduled nightly run because of an unrelated push.
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned Kani version (see header). Bump deliberately.
+  KANI_VERSION: "0.65.0"
+  # Verification builds never re-run cargo incremental compilation in CI
+  # (artifacts are restored from cache); keeps target/kani cache-sized.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  kani-fast:
+    name: kani-fast (curated structural harnesses)
+    # Tier 1: every push/PR (and manual dispatch), but never the nightly slot.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    # Hard cap: 60 minutes for the whole job (install + build + proofs).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # "stable" is the Rust channel selector, not a mutable action tag
+      # (F14 channel-ref exception): only used to `cargo install` the pinned
+      # kani-verifier; the verification builds use Kani's own pinned nightly.
+      - uses: dtolnay/rust-toolchain@stable  # channel-ref exception (F14)
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-kani-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-kani-${{ runner.os }}-
+      - name: Cache Kani toolchain (~/.kani) and verification artifacts (target/kani)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.kani
+            target/kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-
+            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-
+      - name: Install pinned Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+          cargo kani --version
+      - name: Verify curated harnesses (.github/kani/fast.txt, timeout 180s each)
+        shell: bash
+        run: |
+          set -uo pipefail
+          list=".github/kani/fast.txt"
+          budget=180          # per-harness timeout, seconds
+          step_budget=2700    # 45 min for the run step itself (job cap: 60 min)
+          start=$SECONDS
+
+          # Discovery also serves as the compile check for ALL harness modules:
+          # every #[kani::proof] in the tree must at least list cleanly.
+          if ! cargo kani list > "$RUNNER_TEMP/kani-discovered.txt"; then
+            echo "::error::cargo kani list failed — harness modules no longer compile"
+            exit 1
+          fi
+          sed -n 's/^| *| *oxidowl | *\(proofs::[A-Za-z0-9_:]*\) *|$/\1/p' \
+            "$RUNNER_TEMP/kani-discovered.txt" > "$RUNNER_TEMP/kani-names.txt"
+          discovered=$(wc -l < "$RUNNER_TEMP/kani-names.txt")
+          if [ "$discovered" -eq 0 ]; then
+            echo "::error::could not parse any harness name out of cargo kani list"
+            exit 1
+          fi
+          echo "discovered $discovered harnesses (compile check only)"
+
+          # Fail closed if a curated entry no longer exists (renamed/removed).
+          fail=0
+          while IFS= read -r harness || [ -n "$harness" ]; do
+            case "$harness" in ''|\#*) continue ;; esac
+            if ! grep -qxF "$harness" "$RUNNER_TEMP/kani-names.txt"; then
+              echo "::error::fast list entry not found in cargo kani list: $harness"
+              fail=1
+            fi
+          done < "$list"
+          [ "$fail" -eq 0 ] || exit 1
+
+          pass=0
+          failed=()
+          while IFS= read -r harness || [ -n "$harness" ]; do
+            case "$harness" in ''|\#*) continue ;; esac
+            t0=$SECONDS
+            if timeout "$budget" cargo kani --harness "$harness"; then
+              echo "PASS  $harness ($((SECONDS - t0))s)"
+              pass=$((pass + 1))
+            else
+              rc=$?
+              if [ "$rc" -eq 124 ]; then
+                echo "::error::TIMEOUT after ${budget}s: $harness"
+              else
+                echo "::error::FAIL (exit $rc, $((SECONDS - t0))s): $harness"
+              fi
+              fail=1
+              failed+=("$harness")
+            fi
+            if [ "$SECONDS" -ge "$((start + step_budget))" ]; then
+              echo "::error::fast tier exceeded its ${step_budget}s in-step budget"
+              exit 1
+            fi
+          done < "$list"
+
+          echo "kani-fast: $pass passed, ${#failed[@]} failed"
+          if [ "$fail" -ne 0 ]; then
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
+
+  kani-full:
+    name: kani-full (all harnesses)
+    # Tier 2: nightly schedule and manual dispatch only.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Hard cap: 300 minutes for the whole job (install + build + all proofs).
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: dtolnay/rust-toolchain@stable  # channel-ref exception (F14)
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-kani-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-kani-${{ runner.os }}-
+      - name: Cache Kani toolchain (~/.kani) and verification artifacts (target/kani)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            ~/.kani
+            target/kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.job }}-
+            kani-${{ runner.os }}-${{ env.KANI_VERSION }}-
+      - name: Install pinned Kani ${{ env.KANI_VERSION }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+          cargo kani --version
+      - name: Verify every harness (timeout 600s each)
+        shell: bash
+        run: |
+          set -uo pipefail
+          snapshot=".github/kani/full.txt"
+          budget=600         # per-harness timeout, seconds
+          step_budget=16200  # 270 min for the run step itself (job cap: 300 min)
+          start=$SECONDS
+
+          # Runtime discovery: verify what the tree actually contains, so a
+          # newly added harness is never silently skipped by CI.
+          if ! cargo kani list > "$RUNNER_TEMP/kani-discovered.txt"; then
+            echo "::error::cargo kani list failed — harness modules no longer compile"
+            exit 1
+          fi
+          sed -n 's/^| *| *oxidowl | *\(proofs::[A-Za-z0-9_:]*\) *|$/\1/p' \
+            "$RUNNER_TEMP/kani-discovered.txt" | sort -u > "$RUNNER_TEMP/kani-names.txt"
+          discovered=$(wc -l < "$RUNNER_TEMP/kani-names.txt")
+          if [ "$discovered" -eq 0 ]; then
+            echo "::error::could not parse any harness name out of cargo kani list"
+            exit 1
+          fi
+          echo "discovered $discovered harnesses"
+
+          # Drift vs the tracked snapshot is a warning (the discovered list is
+          # what gets verified): regenerate .github/kani/full.txt locally with
+          # `cargo kani list` (see docs/KANI.md).
+          grep -v '^#' "$snapshot" | grep -v '^[[:space:]]*$' | sort -u \
+            > "$RUNNER_TEMP/kani-snapshot.txt" || true
+          if ! diff -u "$RUNNER_TEMP/kani-snapshot.txt" "$RUNNER_TEMP/kani-names.txt" \
+               > "$RUNNER_TEMP/kani-drift.txt"; then
+            echo "::warning::full.txt drift vs 'cargo kani list' — regenerate it (docs/KANI.md)"
+            cat "$RUNNER_TEMP/kani-drift.txt"
+          fi
+
+          fail=0
+          pass=0
+          failed=()
+          while IFS= read -r harness; do
+            [ -n "$harness" ] || continue
+            t0=$SECONDS
+            if timeout "$budget" cargo kani --harness "$harness"; then
+              echo "PASS  $harness ($((SECONDS - t0))s)"
+              pass=$((pass + 1))
+            else
+              rc=$?
+              if [ "$rc" -eq 124 ]; then
+                echo "::error::TIMEOUT after ${budget}s: $harness"
+              else
+                echo "::error::FAIL (exit $rc, $((SECONDS - t0))s): $harness"
+              fi
+              fail=1
+              failed+=("$harness")
+            fi
+            if [ "$SECONDS" -ge "$((start + step_budget))" ]; then
+              echo "::error::full tier exceeded its ${step_budget}s in-step budget"
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/kani-names.txt"
+
+          echo "kani-full: $pass passed, ${#failed[@]} failed (of $discovered discovered)"
+          if [ "$fail" -ne 0 ]; then
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi

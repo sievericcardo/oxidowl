@@ -1,6 +1,6 @@
 # GitHub Actions workflows
 
-Two workflows, both using **only the default `GITHUB_TOKEN`** — no PAT or
+Three workflows, each using **only the default `GITHUB_TOKEN`** — no PAT or
 other repository secrets are required.
 
 ## `ci.yml` — continuous integration
@@ -39,3 +39,28 @@ ghcr.io.
 crates.io publishing is deliberately **commented out** in `release.yml`;
 `cargo publish` is permanent, so it must stay a manual step (needs a
 `CARGO_REGISTRY_TOKEN` secret if ever automated).
+
+## `kani.yml` — Kani formal verification (two tiers)
+
+Separate workflow, read-only (`contents: read`), no secrets. Existing
+workflows are untouched. Full documentation, exact bounds and limitations:
+[`docs/KANI.md`](../../docs/KANI.md).
+
+| Job         | Trigger             | What it does |
+| ----------- | ------------------- | ------------ |
+| `kani-fast` | `push` (main/master/dev/develop), `pull_request`, `workflow_dispatch` | Installs pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`), runs the curated structural list `.github/kani/fast.txt` (41 harnesses), one `timeout 180` per harness, in-step budget 45 min, job cap 60 min; `cargo kani list` doubles as the compile check for **all** 103 harnesses and every `fast.txt` entry must exist |
+| `kani-full` | nightly `17 3 * * *` UTC, `workflow_dispatch` | Re-discovers every harness with `cargo kani list` (warns on drift vs the tracked snapshot `.github/kani/full.txt`, 103 entries) and runs each with `timeout 600`, in-step budget 270 min, job cap 300 min |
+
+Both jobs are fail-closed — a counterexample, a timeout or an incomplete run
+fails the job (no error-tolerance settings). Both cache `~/.kani` (Kani/CBMC
+bundle), `target/kani` (verification artifacts) and the cargo registry.
+Actions are SHA-pinned per F14 (`actions/checkout@11d5960…` v4.4.0,
+`actions/cache@0057852…` v4.3.0); `dtolnay/rust-toolchain@stable` keeps a
+channel ref on purpose (the ref *is* the toolchain selector) and is only used
+to `cargo install` the pinned verifier — verification builds use Kani's own
+pinned nightly toolchain.
+
+Harness lists (one name per line, `#` comments ignored):
+`.github/kani/fast.txt` (curated — add cheap/structural harnesses here) and
+`.github/kani/full.txt` (snapshot — regenerate with `cargo kani list`, see
+`docs/KANI.md` §6).

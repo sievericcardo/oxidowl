@@ -600,6 +600,26 @@ impl Reasoner {
             return Ok(true); // Empty ontology is consistent (cheap, nothing to memoise).
         };
 
+        // ── Finite-model pre-check (sound proofs only) ─────────────────────
+        // `finite::decide` may answer `Inconsistent` with a *proof* (finite
+        // pigeonhole counting over a total-bijection network, or a
+        // propositional clash at a shared witness) — that short-circuits the
+        // tableau for **both** engines before any expansion starts (W3C
+        // `one=two`, `WebOnt-description-logic-040`). `None` and
+        // `EmptyClasses` fall through untouched: the pre-check never guesses,
+        // so a satisfiable ontology keeps its current tableau verdict.
+        {
+            let guard = read_lock(ontology, "core: reading ontology for finite pre-check")?;
+            let decision = crate::core::finite::decide(&guard);
+            drop(guard);
+            if matches!(decision, Some(crate::core::finite::Decision::Inconsistent)) {
+                log::info!(
+                    "Finite-model pre-check proved the ontology inconsistent (no tableau run)"
+                );
+                return Ok(false);
+            }
+        }
+
         // ── Profile-optimised canonical-model fast path ─────────────────────
         // `TableauAlgorithm::ProfileOptimised` may prove consistency without
         // a tableau when `selection::admits_trivial_model` certifies the
@@ -2877,6 +2897,28 @@ impl Reasoner {
                 // real semantic test (W3C `cardinality-*`, `dl-901`, …).
                 if self.is_subclass_of_ontology(&sa.subclass, &sa.superclass, ontology)? {
                     return Ok(true);
+                }
+                // Finite-model pre-check for `C ⊑ owl:Nothing`: a class the
+                // pre-check *proved* empty (or a premise proved inconsistent)
+                // settles the entailment without the subsumption tableau —
+                // this is how W3C `Consistent-but-all-unsat` discharges its
+                // conclusion. The gate keeps the check off every other
+                // subsumption query; `None` falls through as before.
+                if matches!(&sa.superclass, ClassExpression::Class(c) if c.is_nothing())
+                    && let ClassExpression::Class(sub) = &sa.subclass
+                {
+                    let guard = read_lock(ontology, "core: reading ontology for finite pre-check")?;
+                    let decision = crate::core::finite::decide(&guard);
+                    drop(guard);
+                    match decision {
+                        Some(crate::core::finite::Decision::Inconsistent) => return Ok(true),
+                        Some(crate::core::finite::Decision::EmptyClasses(classes))
+                            if classes.iter().any(|iri| iri == &sub.iri) =>
+                        {
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
                 }
                 self.task_service.check_subsumption_expressions(
                     &sa.subclass,

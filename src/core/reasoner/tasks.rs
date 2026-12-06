@@ -209,13 +209,37 @@ impl ReasoningTaskService {
         Ok(result)
     }
 
-    /// Check if a class is satisfiable
+    /// Check if a class is satisfiable (unbounded — every caller except the
+    /// F-32 sweep wants the full tableau).
     pub fn check_satisfiability(
         &self,
         class_iri: &str,
         ontology: &OntologyRef,
         statistics: &mut ReasoningStatistics,
         cache: &mut CacheManager,
+    ) -> Result<bool> {
+        self.check_satisfiability_with_deadline(class_iri, ontology, statistics, cache, None)
+    }
+
+    /// Check if a class is satisfiable, aborting the tableau after `deadline`.
+    ///
+    /// `Some(d)` makes the *traditional* build carry `TableauConfig::timeout`,
+    /// which the executor checks on every expansion iteration and turns into
+    /// `TableauState::Unknown` → `Err`. That is the bound the F-32
+    /// unsatisfiable-class sweep needs: an aborted probe is **incomplete, never
+    /// wrong** — the caller leaves the class unflagged, so a
+    /// `C ⊑ owl:Nothing` edge can still only come from a proven verdict.
+    ///
+    /// The typed oracle path is left untouched: `ProbeBudget::deadline` is
+    /// what the hyper engine honours there (and the traditional oracle has
+    /// always ignored it — pre-existing, documented on the field).
+    pub fn check_satisfiability_with_deadline(
+        &self,
+        class_iri: &str,
+        ontology: &OntologyRef,
+        statistics: &mut ReasoningStatistics,
+        cache: &mut CacheManager,
+        deadline: Option<std::time::Duration>,
     ) -> Result<bool> {
         let start_time = Instant::now();
         statistics.increment_satisfiability_checks();
@@ -273,10 +297,31 @@ impl ReasoningTaskService {
         } else {
             // No typed expression for the oracle: preserve the legacy string path
             // verbatim so unparseable inputs behave exactly as before M3.
-            let tableau = self
-                .tableau_factory
-                .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?;
-            self.run_tableau_satisfiability_check(tableau, statistics)?
+            let build_start = Instant::now();
+            let tableau = if let Some(budget) = deadline {
+                // Budgeted probe (F-32 sweep). The executor polls
+                // `TableauConfig::timeout` inside its expansion loop and flips to
+                // `Unknown`, which `run_tableau_satisfiability_check` turns into
+                // `Err`. Same builder, same witness — only the abort bound differs.
+                let mut built = self
+                    .tableau_factory
+                    .tableau_builder()
+                    .build_for_satisfiability(&ontology_guard, class_iri)?;
+                built.config.timeout = Some(budget);
+                debug!("satisfiability probe budgeted at {budget:?} for {class_iri:?}");
+                TableauAlgorithmInstance::new(built)
+            } else {
+                self.tableau_factory
+                    .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?
+            };
+            let build_elapsed = build_start.elapsed();
+            let run_start = Instant::now();
+            let verdict = self.run_tableau_satisfiability_check(tableau, statistics)?;
+            debug!(
+                "satisfiability probe {class_iri:?}: build {build_elapsed:?} / run {:?}",
+                run_start.elapsed()
+            );
+            verdict
         };
 
         // Cache the result

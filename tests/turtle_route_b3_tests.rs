@@ -271,3 +271,50 @@ fn turtle_bare_owl_nothing_blank_type_is_class_assertion() {
         ont.axioms()
     );
 }
+
+/// Turtle path of the same soundness gap: `sameAs` + `AllDifferent` with
+/// `owl:distinctMembers` and an rdf:list must be inconsistent (HermiT
+/// parity); the `AllDifferent`-alone control stays consistent.
+#[test]
+fn turtle_alldifferent_distinct_members_soundness() {
+    let build = |with_same_as: bool| {
+        format!(
+            "{HEADER}
+:i a owl:NamedIndividual .
+:j a owl:NamedIndividual .
+{j}
+_:d a owl:AllDifferent ; owl:distinctMembers ( :i :j ) .
+",
+            j = if with_same_as {
+                ":i owl:sameAs :j ."
+            } else {
+                ""
+            }
+        )
+    };
+
+    let parsed = parse_ttl(&build(true));
+    assert!(
+        parsed
+            .axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::DifferentIndividuals(d) if d.individuals.len() == 2)),
+        "Turtle AllDifferent must map to DifferentIndividuals, got {:?}",
+        parsed.axioms()
+    );
+    let mut r = oxidowl::core::reasoner::Reasoner::new(oxidowl::config::ReasonerConfig::default())
+        .expect("reasoner");
+    r.load_ontology(parsed).expect("load");
+    assert!(
+        !r.is_consistent().expect("consistency check"),
+        "sameAs + AllDifferent must be inconsistent via the Turtle reader"
+    );
+
+    let mut r2 = oxidowl::core::reasoner::Reasoner::new(oxidowl::config::ReasonerConfig::default())
+        .expect("reasoner");
+    r2.load_ontology(parse_ttl(&build(false))).expect("load");
+    assert!(
+        r2.is_consistent().expect("consistency check"),
+        "AllDifferent alone must stay consistent"
+    );
+}

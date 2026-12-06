@@ -452,3 +452,104 @@ fn vendored_w3c_support011_a_parses_verbatim() {
         ont.axioms()
     );
 }
+
+fn reasoner_for(ont: Ontology) -> oxidowl::core::reasoner::Reasoner {
+    let mut r = oxidowl::core::reasoner::Reasoner::new(oxidowl::config::ReasonerConfig::default())
+        .expect("reasoner");
+    r.load_ontology(ont).expect("load ontology");
+    r
+}
+
+/// Soundness: `sameAs(i,j)` + `AllDifferent(i,j)` must be INCONSISTENT —
+/// the `owl:AllDifferent`/`owl:distinctMembers` axiom used to be dropped by
+/// the RDF mapper, so the clash was invisible (HermiT: inconsistent).
+/// Positive control: `AllDifferent` alone stays consistent.
+#[test]
+fn rdfxml_alldifferent_with_sameas_is_inconsistent() {
+    let doc = |with_same_as: bool| {
+        format!(
+            r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:Ontology rdf:about="http://example.org/alldiff"/>
+  <owl:NamedIndividual rdf:about="http://example.org/i"/>
+  <owl:NamedIndividual rdf:about="http://example.org/j"/>
+  {same_as}
+  <owl:AllDifferent>
+    <owl:distinctMembers rdf:parseType="Collection">
+      <rdf:Description rdf:about="http://example.org/i"/>
+      <rdf:Description rdf:about="http://example.org/j"/>
+    </owl:distinctMembers>
+  </owl:AllDifferent>
+</rdf:RDF>"#,
+            same_as = if with_same_as {
+                r#"<rdf:Description rdf:about="http://example.org/i">
+     <owl:sameAs rdf:resource="http://example.org/j"/>
+   </rdf:Description>"#
+            } else {
+                ""
+            }
+        )
+    };
+
+    // Parse level: the DifferentIndividuals axiom must exist (RED before fix).
+    let parsed = parse_str(&doc(true), OntologyFormat::RdfXml).expect("parse");
+    assert!(
+        parsed
+            .axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::DifferentIndividuals(d) if d.individuals.len() == 2)),
+        "AllDifferent must map to DifferentIndividuals, got {:?}",
+        parsed.axioms()
+    );
+
+    // Soundness: sameAs + AllDifferent → inconsistent.
+    let mut r = reasoner_for(parsed);
+    assert!(
+        !r.is_consistent().expect("consistency check"),
+        "sameAs(i,j) + AllDifferent(i,j) must be inconsistent"
+    );
+
+    // Positive control: AllDifferent without sameAs → consistent.
+    let control = parse_str(&doc(false), OntologyFormat::RdfXml).expect("parse");
+    let mut r2 = reasoner_for(control);
+    assert!(
+        r2.is_consistent().expect("consistency check"),
+        "AllDifferent alone must stay consistent"
+    );
+}
+
+/// rdf:Seq container form (`rdf:_1`, `rdf:_2`, …) with 3 members parses into
+/// one 3-member DifferentIndividuals axiom (end-to-end through the RDF/XML
+/// reader).
+#[test]
+fn rdfxml_alldifferent_seq_container_three_members() {
+    let doc = r#"<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#">
+  <owl:AllDifferent>
+    <owl:distinctMembers>
+      <rdf:Seq>
+        <rdf:_1 rdf:resource="http://example.org/a"/>
+        <rdf:_2 rdf:resource="http://example.org/b"/>
+        <rdf:_3 rdf:resource="http://example.org/c"/>
+      </rdf:Seq>
+    </owl:distinctMembers>
+  </owl:AllDifferent>
+</rdf:RDF>"#;
+    let ont = parse_str(doc, OntologyFormat::RdfXml).expect("parse");
+    let di: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DifferentIndividuals(_)))
+        .collect();
+    assert_eq!(di.len(), 1, "one DifferentIndividuals, got {di:?}");
+    if let Axiom::DifferentIndividuals(d) = di[0] {
+        assert_eq!(
+            d.individuals.len(),
+            3,
+            "three Seq members, got {:?}",
+            d.individuals
+        );
+    }
+}

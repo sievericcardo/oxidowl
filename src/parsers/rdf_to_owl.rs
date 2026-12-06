@@ -119,6 +119,9 @@ pub const OWL_HAS_KEY: &str = "http://www.w3.org/2002/07/owl#hasKey";
 // F-16/F-17: n-ary disjointness and datatype definitions in RDF form.
 pub const OWL_ALL_DISJOINT_CLASSES: &str = "http://www.w3.org/2002/07/owl#AllDisjointClasses";
 pub const OWL_MEMBERS: &str = "http://www.w3.org/2002/07/owl#members";
+pub const OWL_ALL_DISJOINT_PROPERTIES: &str = "http://www.w3.org/2002/07/owl#AllDisjointProperties";
+pub const OWL_ALL_DIFFERENT: &str = "http://www.w3.org/2002/07/owl#AllDifferent";
+pub const OWL_DISTINCT_MEMBERS: &str = "http://www.w3.org/2002/07/owl#distinctMembers";
 pub const OWL_EQUIVALENT_DATATYPE: &str = "http://www.w3.org/2002/07/owl#equivalentDatatype";
 pub const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
 pub const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
@@ -614,10 +617,13 @@ pub fn process_triple(
                     // the Turtle / RDF/XML statement groupers). Never a ClassAssertion
                     // on the (usually blank) reification node.
                 }
-                OWL_ALL_DISJOINT_CLASSES => {
-                    // F-16: structural marker — the n-ary `DisjointClasses`
-                    // axiom is rebuilt by `map_rdf_triples` from the
-                    // `owl:members` list; never a ClassAssertion.
+                OWL_ALL_DISJOINT_CLASSES | OWL_ALL_DIFFERENT | OWL_ALL_DISJOINT_PROPERTIES => {
+                    // F-16/follow-up: structural markers — the n-ary
+                    // `DisjointClasses`, `DifferentIndividuals` and
+                    // `DisjointObjectProperties` axioms are rebuilt by
+                    // `map_rdf_triples` from the members list; never a
+                    // ClassAssertion (the legacy string path has no list
+                    // index and cannot rebuild them itself).
                 }
                 _ => {
                     // Class assertion
@@ -1350,6 +1356,57 @@ fn resolve_list<'a>(index: &BNodeIndex<'a>, head: &'a RdfTerm) -> Option<Vec<&'a
     }
 }
 
+/// Resolve a member list for `owl:members` / `owl:distinctMembers`: an
+/// `rdf:first`/`rdf:rest` chain (what `rdf:parseType="Collection"` and Turtle
+/// `( … )` expand to), falling back to an **`rdf:Seq` container** whose
+/// members hang off `rdf:_1`, `rdf:_2`, … (OWL 1-era `distinctMembers`
+/// documents use both forms).
+fn resolve_member_list<'a>(index: &BNodeIndex<'a>, head: &'a RdfTerm) -> Option<Vec<&'a RdfTerm>> {
+    if let Some(items) = resolve_list(index, head) {
+        return Some(items);
+    }
+    let RdfTerm::BlankNode(seq_id) = head else {
+        return None;
+    };
+    const RDF_SEQ_PRED: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#_";
+    let entries = index.entries(seq_id)?;
+    let mut numbered: Vec<(u32, &'a RdfTerm)> = Vec::new();
+    for (p, o) in entries {
+        if let Some(n) = p
+            .strip_prefix(RDF_SEQ_PRED)
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+        {
+            numbered.push((n, *o));
+        }
+    }
+    if numbered.is_empty() {
+        return None;
+    }
+    numbered.sort_by_key(|(n, _)| *n);
+    Some(numbered.into_iter().map(|(_, o)| o).collect())
+}
+
+/// Collect the `owl:members` / `owl:distinctMembers` list head of `subject`
+/// (marking the triples processed) — shared by the `owl:AllDifferent`,
+/// `owl:AllDisjointClasses` and `owl:AllDisjointProperties` branches.
+fn take_member_list_head<'a>(
+    triples: &'a [RdfTriple],
+    subject: &RdfTerm,
+    processed: &mut [bool],
+) -> Option<&'a RdfTerm> {
+    let mut head = None;
+    for (j, t) in triples.iter().enumerate() {
+        if t.subject == *subject
+            && let RdfTerm::Iri(p) = &t.predicate
+            && (p.as_str() == OWL_MEMBERS || p.as_str() == OWL_DISTINCT_MEMBERS)
+        {
+            head = Some(&t.object);
+            processed[j] = true;
+        }
+    }
+    head
+}
+
 /// Reconstruct a class expression from a term (named class IRI or blank node).
 fn resolve_class_expression(
     term: &RdfTerm,
@@ -1955,18 +2012,12 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             && let RdfTerm::Iri(obj) = object
             && obj.as_str() == OWL_ALL_DISJOINT_CLASSES
         {
-            let mut members_head: Option<&RdfTerm> = None;
-            for (j, t) in triples.iter().enumerate() {
-                if t.subject == *subject
-                    && let RdfTerm::Iri(p) = &t.predicate
-                    && p.as_str() == OWL_MEMBERS
-                {
-                    members_head = Some(&t.object);
-                    processed[j] = true;
-                }
-            }
+            // Accept both list predicates (`owl:members` and the OWL 1
+            // `owl:distinctMembers` alias) and both container forms
+            // (rdf:first/rest chain or rdf:Seq).
+            let members_head = take_member_list_head(triples, subject, &mut processed);
             processed[i] = true;
-            match members_head.and_then(|head| resolve_list(&index, head)) {
+            match members_head.and_then(|head| resolve_member_list(&index, head)) {
                 Some(items) => {
                     let classes: Vec<ClassExpression> = items
                         .into_iter()
@@ -1987,8 +2038,78 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                 }
                 None => {
                     log::warn!(
-                        "rdf_to_owl: owl:AllDisjointClasses without a resolvable owl:members \
+                        "rdf_to_owl: owl:AllDisjointClasses without a resolvable \
+                             owl:members/owl:distinctMembers \
                          list — axiom skipped"
+                    );
+                }
+            }
+            continue;
+        }
+
+        // ── `owl:AllDifferent` → `DifferentIndividuals` over the
+        //    `owl:members`/`owl:distinctMembers` list (rdf:first/rest chain
+        //    or rdf:Seq container). Without this branch the axiom was
+        //    dropped entirely and `sameAs(i,j)` + `AllDifferent(i,j)`
+        //    silently stayed "consistent" (HermiT: inconsistent).
+        //    `owl:AllDisjointProperties` gets the same treatment →
+        //    `DisjointObjectProperties`. ────────────────────────────────────
+        if predicate == RDF_TYPE
+            && let RdfTerm::Iri(obj) = object
+            && (obj.as_str() == OWL_ALL_DIFFERENT || obj.as_str() == OWL_ALL_DISJOINT_PROPERTIES)
+        {
+            let is_all_different = obj.as_str() == OWL_ALL_DIFFERENT;
+            processed[i] = true;
+            let head = take_member_list_head(triples, subject, &mut processed);
+            match head.and_then(|h| resolve_member_list(&index, h)) {
+                Some(items) if is_all_different => {
+                    let individuals: Vec<Individual> =
+                        items.into_iter().filter_map(term_to_individual).collect();
+                    if individuals.len() >= 2 {
+                        ontology.add_axiom(Axiom::DifferentIndividuals(
+                            DifferentIndividualsAxiom {
+                                id: generate_axiom_id(),
+                                individuals,
+                                annotations: Vec::new(),
+                            },
+                        ));
+                    } else {
+                        log::warn!(
+                            "rdf_to_owl: owl:AllDifferent with fewer than 2 resolvable \
+                             members — axiom skipped"
+                        );
+                    }
+                }
+                Some(items) => {
+                    let properties: Vec<ObjectPropertyExpression> = items
+                        .into_iter()
+                        .filter_map(|i| {
+                            as_iri(i).map(|iri| {
+                                ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                                    iri: IRI::new(iri),
+                                })
+                            })
+                        })
+                        .collect();
+                    if properties.len() >= 2 {
+                        ontology.add_axiom(Axiom::DisjointObjectProperties(
+                            crate::ontology::DisjointObjectPropertiesAxiom {
+                                id: generate_axiom_id(),
+                                properties,
+                                annotations: Vec::new(),
+                            },
+                        ));
+                    } else {
+                        log::warn!(
+                            "rdf_to_owl: owl:AllDisjointProperties with fewer than 2 \
+                             resolvable members — axiom skipped"
+                        );
+                    }
+                }
+                None => {
+                    log::warn!(
+                        "rdf_to_owl: {obj} without a resolvable owl:members/\
+                         owl:distinctMembers list — axiom skipped"
                     );
                 }
             }

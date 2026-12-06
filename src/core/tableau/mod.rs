@@ -455,6 +455,16 @@ pub struct Tableau {
     /// stale entry costs one no-op pass, never a missed merge.
     pub multi_successor_roles: HashSet<String, FastBuildHasher>,
 
+    /// **Phase G** — fingerprint of the tableau state the RBox pass
+    /// ([`TableauExecutor::apply_role_rules`](crate::core::tableau::executor::TableauExecutor))
+    /// read the last time it ran to completion, i.e. "the state we already fully
+    /// processed". The pass re-runs whenever the recomputed fingerprint differs;
+    /// an equal one means re-deriving could not produce anything new. Recomputed
+    /// from authoritative state on every call — no incremental maintenance, so it
+    /// cannot desynchronise (see `TableauExecutor::role_pass_fingerprint` for the
+    /// read-set audit behind that claim).
+    pub role_pass_fingerprint: Option<u64>,
+
     /// Nodes that already used their *one* post-blocking rule drain
     /// (`update_blocking`'s pending-gate unblocks a blocked node exactly once,
     /// so its pre-block queue runs — W3C `dl-035`/`dl-613` — while a cyclic
@@ -666,6 +676,7 @@ impl Tableau {
             visited_states: std::collections::HashSet::new(),
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
+            role_pass_fingerprint: None,
             block_drain_used: HashSet::default(),
             role_predecessor_counts: HashMap::default(),
         }

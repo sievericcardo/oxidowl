@@ -1,0 +1,59 @@
+# Kani fast tier — curated harnesses for the kani-fast job (.github/workflows/kani.yml).
+# One harness per line; '#' comments and blank lines are skipped by the runner.
+# Curated set = fast structural harnesses (proofs::core, proofs::ontology, proofs::rdf)
+# + the bounded symbolic rule-soundness slice (12 x el_rule_*/alc_rule_*, batch-timed
+# well inside the 180 s/harness budget); heavier symbolic harnesses stay in full.txt.
+# Sibling snapshot of the complete suite: .github/kani/full.txt (regenerate: cargo kani list).
+proofs::core::dep_set_add_bp_makes_nonempty
+proofs::core::dep_set_add_dep_monotone
+proofs::core::dep_set_add_det_dep_makes_nonempty
+proofs::core::dep_set_add_nondet_dep_makes_nonempty
+proofs::core::dep_set_empty_alias_is_empty
+proofs::core::dep_set_new_is_empty
+proofs::core::dep_set_union_commutativity
+proofs::core::dep_set_union_left_empty_identity
+proofs::core::dep_set_union_right_empty_identity
+proofs::core::dep_set_with_bp_constructor_nonempty
+proofs::core::dep_set_with_det_dep_constructor_nonempty
+proofs::core::dep_set_with_nondet_dep_constructor_nonempty
+proofs::ontology::class_expr_class_wraps_correctly
+proofs::ontology::class_expr_complement_round_trip
+proofs::ontology::class_new_preserves_iri
+proofs::ontology::class_nothing_is_nothing
+proofs::ontology::class_nothing_not_thing
+proofs::ontology::class_thing_is_thing
+proofs::ontology::class_thing_not_nothing
+proofs::ontology::class_thing_vs_nothing_distinct
+proofs::ontology::iri_clone_equals_original
+proofs::ontology::iri_distinct_values_ne
+proofs::ontology::iri_eq_reflexive
+proofs::ontology::iri_from_string_matches_new
+proofs::ontology::iri_new_preserves_str_example
+proofs::ontology::iri_new_preserves_str_owl_thing
+proofs::ontology::iri_same_value_eq
+proofs::rdf::rdf_anonymous_individual_iri_returns_none
+proofs::rdf::rdf_anonymous_individual_is_anonymous
+proofs::rdf::rdf_anonymous_individual_is_not_named
+proofs::rdf::rdf_iri_as_str_round_trip
+proofs::rdf::rdf_iri_clone_equals_original
+proofs::rdf::rdf_iri_different_string_not_equal
+proofs::rdf::rdf_iri_equality_reflexive
+proofs::rdf::rdf_iri_same_string_equal
+proofs::rdf::rdf_named_and_anonymous_are_distinct
+proofs::rdf::rdf_named_individual_iri_returns_some
+proofs::rdf::rdf_named_individual_is_named
+proofs::rdf::rdf_named_individual_is_not_anonymous
+proofs::rdf::rdf_ontology_new_axioms_empty
+proofs::rdf::rdf_ontology_new_has_no_iri
+proofs::abstract_alc::alc_rule_and_sound
+proofs::abstract_alc::alc_rule_clash_sound
+proofs::abstract_alc::alc_rule_exists_sound
+proofs::abstract_alc::alc_rule_forall_sound
+proofs::abstract_alc::alc_rule_or_sound
+proofs::abstract_el::el_rule_and_axiom_sound
+proofs::abstract_el::el_rule_and_elim_sound
+proofs::abstract_el::el_rule_and_intro_sound
+proofs::abstract_el::el_rule_exists_lhs_sound
+proofs::abstract_el::el_rule_exists_monotone_sound
+proofs::abstract_el::el_rule_exists_rhs_sound
+proofs::abstract_el::el_rule_subclass_sound

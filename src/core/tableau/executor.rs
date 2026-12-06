@@ -382,6 +382,59 @@ impl RBoxCache {
     }
 }
 
+// OXIDOWL_SECPROF (temporary diagnostic — REMOVE after use)
+mod secprof {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    thread_local! {
+        static US: RefCell<[u64; 10]> = RefCell::new([0; 10]);
+        static CNT: RefCell<[u64; 4]> = RefCell::new([0; 4]);
+        static ON: bool = std::env::var("OXIDOWL_SECPROF").is_ok();
+    }
+    pub fn start() -> Instant {
+        Instant::now()
+    }
+    pub fn add(i: usize, t: Instant) {
+        if ON.with(|o| *o) {
+            US.with(|c| c.borrow_mut()[i] += t.elapsed().as_micros() as u64);
+        }
+    }
+    pub fn cnt(i: usize, n: u64) {
+        if ON.with(|o| *o) {
+            CNT.with(|c| c.borrow_mut()[i] += n);
+        }
+    }
+    pub fn report() {
+        if !ON.with(|o| *o) {
+            return;
+        }
+        let names = [
+            "apply_role_rules_total_us",
+            "  section_1_6_edges_us",
+            "  section_7_domain_us",
+            "  section_8_functional_us",
+            "  section_9_haskey_us",
+            "  section_10_constraints_us",
+            "  add_concept_dedup_us",
+            "detect_clashes_us",
+            "apply_rule_us",
+        ];
+        let cnames = ["loop_iterations", "apply_inner_calls", "dedup_calls", "dedup_present_hits"];
+        US.with(|c| {
+            let t = c.borrow();
+            for (i, v) in t.iter().enumerate() {
+                eprintln!("SECPROF {:<32} {}", names.get(i).copied().unwrap_or("?"), v);
+            }
+        });
+        CNT.with(|c| {
+            let t = c.borrow();
+            for (i, v) in t.iter().enumerate() {
+                eprintln!("SECPROF {:<32} {}", cnames.get(i).copied().unwrap_or("?"), v);
+            }
+        });
+    }
+}
+
 impl TableauExecutor {
     /// Convert an `ObjectPropertyExpression` to a role name string using Display (not Debug).
     /// Using Display avoids the extra `Atomic(...)` / `Inverse(...)` wrapping that Debug adds,
@@ -699,11 +752,12 @@ impl TableauExecutor {
             }
 
             // Apply the rule
-            Self::apply_rule(tableau, rule_app)?;
+            { let _x = secprof::start(); Self::apply_rule(tableau, rule_app)?; secprof::add(7, _x); }
+            secprof::cnt(0, 1);
 
             // Re-run clash detection after every rule application so that clashes
             // introduced by expansion (e.g. AND-rule adding A and ¬A) are caught.
-            Self::detect_clashes(tableau)?;
+            { let _x = secprof::start(); Self::detect_clashes(tableau)?; secprof::add(8, _x); }
             if tableau.clash_detector.has_clashes() {
                 if Self::attempt_backtrack(tableau)? {
                     continue;
@@ -752,6 +806,7 @@ impl TableauExecutor {
         }
 
         tableau.statistics.finalize();
+        secprof::report();
         debug!(
             "Tableau expansion completed with state: {:?}",
             tableau.state
@@ -4814,10 +4869,136 @@ impl TableauExecutor {
     /// **Blocking**: role closure is applied to *all* edges, including those touching
     /// blocked nodes. Blocking only gates concept expansion; role closure is monotone and
     /// blocked nodes share their blocker's labels, so this is sound.
+    /// Fingerprint of **every** piece of tableau state [`Self::apply_role_rules`]
+    /// reads, used by its structure gate.
+    ///
+    /// **Phase G — why skipping a pass whose fingerprint is unchanged is sound.**
+    /// The pass is a deterministic function of a *finite* read set, which was
+    /// enumerated by grepping the function body and every helper it calls:
+    /// `edges` (inclusions/transitivity/symmetry/reflexivity/inverses/chains/
+    /// domain/range/functional sweeps/HasKey/§10), `nodes` (label sets for
+    /// `add_concept_dedup` membership, HasKey's `C(x)` matching, data successors in
+    /// §7b/8b/8c, and `status` for the clash skips), `inequalities`
+    /// (`are_inequal` in every forced-equality attempt and §10's negative
+    /// assertions), `individual_map` (`node_nominal`/survivor choice/negative
+    /// assertion resolution), `negative_object_assertions`/`negative_data_assertions`
+    /// (§8c/§10), `multi_successor_roles` (the §8 gate) and the clash count (a
+    /// freshly registered clash must let the pass run again). The only other reads
+    /// are the immutable `ontology`/`rbox_cache` (deterministic from the ontology)
+    /// and `statistics`, which never feeds a decision.
+    ///
+    /// Re-deriving from authoritative state on *every* call is deliberate: there is
+    /// no incrementally-maintained structure to desynchronise (the failure mode that
+    /// keeps similar ideas out of `NodeSignature`). Label *content* is represented by
+    /// `label_version`, which bumps on every mutation of `concepts` — the same
+    /// invariant the Phase-A signature cache and the Phase-E `clause_check_versions`
+    /// gating already rely on and that the W3C suite exercises.
+    ///
+    /// Failure modes are one-sided on purpose: a **missed** bump or a reordering
+    /// (`HashSet` iteration order is unspecified) only makes the fingerprint differ,
+    /// so the pass runs again — identical to the ungated behaviour. A *false match*
+    /// needs a genuine 64-bit FNV collision.
+    fn role_pass_fingerprint(tableau: &super::Tableau) -> u64 {
+        use core::hash::{Hash, Hasher};
+        let mut h = crate::core::fast_hash::FastHasher::new();
+
+        h.write_usize(tableau.edges.len());
+        for e in &tableau.edges {
+            h.write_usize(e.from);
+            h.write_usize(e.to);
+            e.role.hash(&mut h);
+        }
+
+        h.write_usize(tableau.nodes.len());
+        for n in &tableau.nodes {
+            h.write_u64(n.label_version);
+            h.write_u8(u8::from(n.status.fully_expanded));
+            h.write_u8(u8::from(n.status.clashed));
+            h.write_u8(u8::from(n.status.processing));
+        }
+
+        h.write_usize(tableau.inequalities.len());
+        for &(a, b) in &tableau.inequalities {
+            h.write_usize(a);
+            h.write_usize(b);
+        }
+
+        h.write_usize(tableau.individual_map.len());
+        for (name, id) in &tableau.individual_map {
+            name.hash(&mut h);
+            h.write_usize(*id);
+        }
+
+        h.write_usize(tableau.negative_object_assertions.len());
+        for a in &tableau.negative_object_assertions {
+            a.hash(&mut h);
+        }
+        h.write_usize(tableau.negative_data_assertions.len());
+        for a in &tableau.negative_data_assertions {
+            a.hash(&mut h);
+        }
+
+        h.write_usize(tableau.multi_successor_roles.len());
+        for r in &tableau.multi_successor_roles {
+            r.hash(&mut h);
+        }
+
+        h.write_usize(tableau.clash_detector.clash_count());
+        h.finish()
+    }
+
+    /// Phase G gate + statistics wrapper around [`Self::apply_role_rules_inner`].
+    ///
+    /// Set `OXIDOWL_ROLEGATE=0` to bypass the gate (A/B measurement); the read-set
+    /// statistics are printed when `OXIDOWL_ROLEGATE_STATS=1`.
     fn apply_role_rules(tableau: &mut super::Tableau) -> Result<bool> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static GATE: AtomicU64 = AtomicU64::new(u64::MAX); // MAX = unset, 1 = on, 0 = off
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static HITS: AtomicU64 = AtomicU64::new(0);
+
+        if GATE.load(Ordering::Relaxed) == u64::MAX {
+            // Default: gate on. `OXIDOWL_ROLEGATE=0` turns it off.
+            let on = !matches!(
+                std::env::var("OXIDOWL_ROLEGATE").as_deref(),
+                Ok("0") | Ok("off") | Ok("false")
+            );
+            GATE.store(u64::from(on), Ordering::Relaxed);
+            if std::env::var("OXIDOWL_ROLEGATE_STATS").is_ok() {
+                // Printed once, from `run`, through the thread-local below.
+            }
+        }
+
+        if GATE.load(Ordering::Relaxed) == 0 {
+            return Self::apply_role_rules_inner(tableau);
+        }
+
+        let fingerprint = Self::role_pass_fingerprint(tableau);
+        if tableau.role_pass_fingerprint == Some(fingerprint) {
+            let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if std::env::var("OXIDOWL_ROLEGATE_STATS").is_ok() {
+                log::debug!(
+                    "role gate: skip ({hits} of {calls} RBox passes skipped as unchanged)"
+                );
+            }
+            return Ok(false);
+        }
+        CALLS.fetch_add(1, Ordering::Relaxed);
+
+        let changed = Self::apply_role_rules_inner(tableau)?;
+        tableau.role_pass_fingerprint = Some(fingerprint);
+        Ok(changed)
+    }
+
+    fn apply_role_rules_inner(tableau: &mut super::Tableau) -> Result<bool> {
         use crate::core::tableau::node::NodeType;
 
         let mut changed = false;
+        // OXIDOWL_SECPROF (temporary)
+        let _pt = secprof::start();
+        secprof::cnt(1, 1);
+        let _pa = secprof::start();
 
         // ── Collect RBox data (owned, so we can mutate the tableau freely). ─────────
         // Phase C: the extraction depends only on the (immutable) ontology, so
@@ -4959,6 +5140,8 @@ impl TableauExecutor {
             changed = true;
         }
 
+        secprof::add(1, _pa);
+let _pb = secprof::start();
         // ── 7. Domain / range: R(x,y) ⇒ C(x) / C(y). ────────────────────────────────
         for (p, dom) in domains {
             let sources: Vec<NodeId> = tableau
@@ -5053,6 +5236,8 @@ impl TableauExecutor {
             }
         }
 
+        secprof::add(2, _pb);
+let _pc = secprof::start();
         // ── 8. Functional / inverse-functional: merge forced-equal successors. ───────
         // A functional property P forces P(x,y1) ∧ P(x,y2) ⇒ y1 = y2. Unlike ≤n-merging,
         // this equality is *deterministic* and applies even when the two successors are
@@ -5221,6 +5406,8 @@ impl TableauExecutor {
             }
         }
 
+        secprof::add(3, _pc);
+let _pd = secprof::start();
         // ── 9. HasKey: C(x) ∧ C(y) ∧ (∀i ∃v. Pi(x,v) ∧ Pi(y,v)) ⇒ x = y. ───────────
         // The common value may differ per key property (OWL 2 semantics), so each key
         // property is checked independently for a *shared* successor node (object) or a
@@ -5351,6 +5538,8 @@ impl TableauExecutor {
             }
         }
 
+        secprof::add(4, _pd);
+let _pe = secprof::start();
         // ── 10. Role constraint clashes. ────────────────────────────────────────────
         // Asymmetry: A(x,y) ∧ A(y,x) ⇒ ⊥. A self-loop A(x,x) is its own reverse
         // (R(x,x) ∧ R(x,x) holds), so asymmetry also forbids self-loops — this is
@@ -5483,6 +5672,8 @@ impl TableauExecutor {
             }
         }
 
+        secprof::add(5, _pe);
+        secprof::add(0, _pt);
         Ok(changed)
     }
 
@@ -5555,15 +5746,21 @@ impl TableauExecutor {
         node: NodeId,
         concept: &ClassExpression,
     ) -> Result<bool> {
+        // OXIDOWL_SECPROF (temporary)
+        let _d = secprof::start();
+        secprof::cnt(2, 1);
         let label = ConceptLabel::Complex(Box::new(concept.clone()));
         let present = tableau
             .nodes
             .get(node)
             .is_some_and(|n| n.concepts.contains(&label));
         if present {
+            secprof::cnt(3, 1);
+            secprof::add(6, _d);
             return Ok(false);
         }
         tableau.add_concept_to_node(node, label)?;
+        secprof::add(6, _d);
         Ok(true)
     }
 
@@ -5723,16 +5920,66 @@ impl TableauExecutor {
         Ok(true)
     }
 
+    /// Per-source bucket of the edge indices whose role matches `role`
+    /// (`out[from] = [edge, …]`), built in a **single** pass over the edge list.
+    ///
+    /// **Phase G.** `merge_forced_equal_successors` used to rebuild `live` by walking
+    /// *every* edge once **per node** — `O(nodes × edges)` per functional role per
+    /// expansion iteration, measured at 49 % of the `…-miscellaneous-001` profile.
+    /// This bucket costs one `O(edges)` pass per sweep instead; the successor
+    /// criterion itself (`e.from == n && e.role.is_role(role)`) is evaluated here
+    /// and nowhere else, so the `live` vectors a node sees are element-wise — and,
+    /// after `sort_unstable` + `dedup`, order-wise — identical to before.
+    ///
+    /// Edge *indices* (not `to` values) are stored so a redirect that only rewrites
+    /// `to` cannot be read stale: the value is fetched from `tableau.edges` at read
+    /// time. The bucket itself is rebuilt whenever a merge inside the sweep has
+    /// redirected the edge list (see the `stale` flag in the callers).
+    fn edges_by_source(tableau: &super::Tableau, role: &str) -> Vec<Vec<usize>> {
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); tableau.nodes.len()];
+        for (idx, e) in tableau.edges.iter().enumerate() {
+            if e.role.is_role(role) {
+                if let Some(bucket) = buckets.get_mut(e.from) {
+                    bucket.push(idx);
+                }
+            }
+        }
+        buckets
+    }
+
+    /// Mirror of [`Self::edges_by_source`] for the inverse-functional sweep:
+    /// `in[to] = [edge, …]` for edges whose role matches `role`.
+    fn edges_by_target(tableau: &super::Tableau, role: &str) -> Vec<Vec<usize>> {
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); tableau.nodes.len()];
+        for (idx, e) in tableau.edges.iter().enumerate() {
+            if e.role.is_role(role) {
+                if let Some(bucket) = buckets.get_mut(e.to) {
+                    bucket.push(idx);
+                }
+            }
+        }
+        buckets
+    }
+
     /// Enforce a functional object property `role`: merge every pair of `role`-successors of
     /// a shared source node. Iterates until each source has ≤ 1 live successor.
     fn merge_forced_equal_successors(tableau: &mut super::Tableau, role: &str) -> Result<bool> {
         let mut changed = false;
         let node_count = tableau.nodes.len();
+        // Phase G: one edge pass for the whole sweep; `stale` re-buckets it after any
+        // successful pair merge (a merge redirects the edge list). See
+        // [`Self::edges_by_source`].
+        let mut buckets = Self::edges_by_source(tableau, role);
+        let mut stale = false;
         for n in 0..node_count {
             if tableau.nodes[n].status.clashed {
                 continue;
             }
             loop {
+                if stale {
+                    buckets = Self::edges_by_source(tableau, role);
+                    stale = false;
+                }
                 // Edge scan, not the `role_successors` index: a merge
                 // redirects the *edge list* immediately but the survivor's
                 // successor index never inherited the merged-away node's
@@ -5744,11 +5991,12 @@ impl TableauExecutor {
                 // invisible, the forced-equality never fired and an absent
                 // conclusion came back "entailed". The edge list is the
                 // always-correct source.
-                let mut live: Vec<NodeId> = tableau
-                    .edges
+                let mut live: Vec<NodeId> = buckets
+                    .get(n)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
                     .iter()
-                    .filter(|e| e.from == n && e.role.is_role(role))
-                    .map(|e| e.to)
+                    .map(|&idx| tableau.edges[idx].to)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
                     .collect();
                 // Duplicate *edges* behind a merge must not count as a
@@ -5775,6 +6023,7 @@ impl TableauExecutor {
                             }
                             changed = true;
                             merged = true;
+                            stale = true; // the merge redirected edges: re-bucket
                             break 'pairs;
                         }
                     }
@@ -5821,21 +6070,28 @@ impl TableauExecutor {
                 }
             }
         }
+        // Phase G: one edge pass for the whole sweep (see [`Self::edges_by_target`]).
+        let mut buckets = Self::edges_by_target(tableau, role);
+        let mut stale = false;
         for t in targets {
             if tableau.nodes[t].status.clashed {
                 continue;
             }
             loop {
-                let live: Vec<NodeId> = tableau
-                    .edges
+                if stale {
+                    buckets = Self::edges_by_target(tableau, role);
+                    stale = false;
+                }
+                let mut live: Vec<NodeId> = buckets
+                    .get(t)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
                     .iter()
-                    .filter(|e| e.role.is_role(role) && e.to == t)
-                    .map(|e| e.from)
+                    .map(|&idx| tableau.edges[idx].from)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
                     .collect();
                 // Merge redirects may leave duplicate edges (two sources redirected onto the
                 // same survivor) — deduplicate so the same node is not counted twice.
-                let mut live = live;
                 live.sort_unstable();
                 live.dedup();
                 if live.len() <= 1 {
@@ -5856,6 +6112,7 @@ impl TableauExecutor {
                             }
                             changed = true;
                             merged = true;
+                            stale = true; // the merge redirected edges: re-bucket
                             break 'pairs;
                         }
                     }

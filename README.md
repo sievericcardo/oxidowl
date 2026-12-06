@@ -14,7 +14,8 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 **Current status — v3.0.0** (Rust edition 2024, MSRV 1.88):
 
-- **Tests (v3.0.0 final): 126 test targets — 2923 passed / 0 failed / 6 ignored; doctests 8 / 0 / 7 — combined 2931 / 0 / 13** (artifact `target/qa/all-binaries-summary.txt`; the `cargo test --workspace` wrapper suffers dyld first-exec stalls on this tree, so the **direct-binary runner** is the authoritative evidence — 20 new targets vs the previous 106). Gates clean: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
+- **Tests (v3.0.0 final, post-finite): 187 test targets — 3028 passed / 0 failed / 13 ignored** (authoritative run 2026-12-06; the full suite now includes the finite pre-check — `core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control; the `cargo test --workspace` wrapper suffers dyld first-exec stalls on this tree, so **direct-binary runs** are the evidence — the earlier `target/qa/all-binaries-summary.txt` snapshot of 126/2923 is historical). Gates clean: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
+- **Official W3C OWL 2 DL corpus: 266/266 (100 %) PASS on both engines** (traditional and hyper, zero engine divergence) via the sound finite-model pre-check (`src/core/finite/`; `tests/finite_precheck_tests` 12/0, `lib` 891/0) — HermiT/Konclude may time out or be wrong on the three former residuals; we match the W3C expected verdicts.
 - Feature builds verified: default, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
 ## Table of Contents
@@ -53,16 +54,22 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
 
 - **Official W3C OWL 2 DL conformance corpus + differential oracle harness**: the
   full W3C `owl-test` manifest (489 cases → **266 applicable DL**, hash-guarded)
-  with a HermiT/Konclude side-by-side oracle. **v3.0.0 freeze, both engines:
-  traditional 263 PASS / 1 FAIL / 2 ERROR, hyper 263 / 1 / 2 — zero engine
-  divergence.** The 3 non-PASS are documented: `WebOnt-description-logic-040`
-  and `one=two` are **slow/undecided** (ERROR at 10 s, still timing out at
-  120 s — never a wrong verdict), and `Consistent-but-all-unsat` is
-  **wrong-fast** (252–258 ms) — a finite-pigeonhole capability gap documented
-  in `docs/OWL2-DL-PARITY.md`. Oracle: `greenhouse.ofn`, `ore_ont_10004/10009`,
+  with a HermiT/Konclude side-by-side oracle. **Current (2026-12-06):
+  266/266 (100 %) PASS on both engines — traditional and hyper, zero engine
+  divergence** — via the sound **finite-model pre-check**
+  (`src/core/finite/`: totality-aware cardinality/pigeonhole LP with
+  Fourier–Motzkin, DPLL propositional abstraction with witness propagation),
+  which decides `Consistent-but-all-unsat`, `one=two` and
+  `WebOnt-description-logic-040` soundly and falls back to the tableau
+  otherwise; negative controls prevent false positives (`tests/finite_precheck_tests`
+  12/0, `core::finite` lib 22/0, `lib` 891/0) — all now part of the full
+  workspace suite: **187 targets, 3028 passed / 0 failed / 13 ignored**. Honest note: **HermiT/Konclude
+  may time out or be wrong on those three — we match the W3C expected
+  verdicts.** Oracle: `greenhouse.ofn`, `ore_ont_10004/10009`,
   `test_arrow_iri.ofn` and `simple_test.owl` **AGREE** with HermiT + Konclude;
-  large ORE `10006/10008/14543` are **INCONCLUSIVE by throughput (>300 s, no
-  divergence)** — a performance residual (ISSUE F4), not a correctness one;
+  large-ORE *consistency* remains throughput-bound (e.g. `ore_ont_10006`
+  ≈ 606 s) — a performance residual (ISSUE F4), not a correctness one
+  (classification now 2.83 s / 2.90 s / 12.5 s);
   `thing_gci` is a documented taxonomy-representation artifact (`DOCUMENTED`
   in the oracle). Harness scripts live in `scripts/` — local-only, not shipped.
 - **Engine: traditional is the default (correctness-first)** — `OXIDOWL_HYPER=1`
@@ -113,7 +120,7 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
 
 | Feature | Status | Notes |
 |---|---|---|
-| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the **traditional engine is the default (owner ruling 2026-12-01, correctness-first)** — the clause-driven hypertableau engine (E19) is an explicit opt-in with `OXIDOWL_HYPER=1` (W3C OWL 2 DL corpus at the v3.0.0 freeze: traditional **263 PASS / 1 FAIL / 2 ERROR** vs hyper **263 / 1 / 2** — zero engine divergence; the 3 residuals are documented in `docs/OWL2-DL-PARITY.md`), and any hyper fragment decline falls back to traditional (soundness first). M2a adds disjunctive backtracking with real union-label splitting plus a **default-deny fragment guard** that declines what is not yet implemented (cardinalities beyond E22's bounded increment, opaque data-cardinality `ComplexExpr_*` labels (E27), witness unions) and falls back to the traditional engine; **witness chains and complex-operand union ancestors plus named-operand unions are decided by both engines (E20/E23 closed via E26 expression-keyed forward chaining; the E27 guard hardening makes data-cardinality labels decline instead of being accepted inert)**; choice-point cost was replaced by an undo/trailing log (E24) instead of whole-state snapshots, and provably-empty disjuncts are now filtered before branching (E25 `partial` — the measured exponential wall is gone for the tested shapes; residual: the duplicate encoding was unified by layer-2 phase 0 (2026-11-28, `docs/HYPERTABLEAU.md` §13) — one decision per n-ary union — but E25 phases 1–4 (backjumping) are designed in §13 and deferred: no general backjumping yet, and the distinct-clause shape remains quadratic); M2b/M2c residuals pending; **M3 phases 1+3 and M4 delivered (2026-11-29); the 2026-11-30 hyper default was reverted by the 2026-12-01 owner ruling (traditional default, hyper opt-in `OXIDOWL_HYPER=1`)** — hyper classification 0.05–0.32× traditional and the M4 both-decide perf gate **0.046×** (≤1.5×); residuals: **E28** (unbounded cardinality `n`), **E25 phases 1–4** (designed in `docs/HYPERTABLEAU.md` §13, deferred); **E33 closed (2026-11-29, §12.10)** — traditional backward-existential / `≥2` / nominal-merge gaps fixed by the post-saturation pass, M4 now `TRADITIONAL_WRONG=0` — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
+| Tableau reasoner (SROIQV(D)) | **Stable** | Consistency, satisfiability, classification, realisation, instance queries, entailment; the **traditional engine is the default (owner ruling 2026-12-01, correctness-first)** — the clause-driven hypertableau engine (E19) is an explicit opt-in with `OXIDOWL_HYPER=1` (W3C OWL 2 DL corpus **current 2026-12-06: 266/266 (100 %) PASS on both engines — traditional and hyper, zero engine divergence**, via the sound finite-model pre-check `src/core/finite/`), and any hyper fragment decline falls back to traditional (soundness first). M2a adds disjunctive backtracking with real union-label splitting plus a **default-deny fragment guard** that declines what is not yet implemented (cardinalities beyond E22's bounded increment, opaque data-cardinality `ComplexExpr_*` labels (E27), witness unions) and falls back to the traditional engine; **witness chains and complex-operand union ancestors plus named-operand unions are decided by both engines (E20/E23 closed via E26 expression-keyed forward chaining; the E27 guard hardening makes data-cardinality labels decline instead of being accepted inert)**; choice-point cost was replaced by an undo/trailing log (E24) instead of whole-state snapshots, and provably-empty disjuncts are now filtered before branching (E25 `partial` — the measured exponential wall is gone for the tested shapes; residual: the duplicate encoding was unified by layer-2 phase 0 (2026-11-28, `docs/HYPERTABLEAU.md` §13) — one decision per n-ary union — but E25 phases 1–4 (backjumping) are designed in §13 and deferred: no general backjumping yet, and the distinct-clause shape remains quadratic); M2b/M2c residuals pending; **M3 phases 1+3 and M4 delivered (2026-11-29); the 2026-11-30 hyper default was reverted by the 2026-12-01 owner ruling (traditional default, hyper opt-in `OXIDOWL_HYPER=1`)** — hyper classification 0.05–0.32× traditional and the M4 both-decide perf gate **0.046×** (≤1.5×); residuals: **E28** (unbounded cardinality `n`), **E25 phases 1–4** (designed in `docs/HYPERTABLEAU.md` §13, deferred); **E33 closed (2026-11-29, §12.10)** — traditional backward-existential / `≥2` / nominal-merge gaps fixed by the post-saturation pass, M4 now `TRADITIONAL_WRONG=0` — see [Algorithm Selection](#algorithm-selection-traditional-vs-hypertableau) |
 | ABox consistency (functional / inverse-functional / data-functional) | **Stable** | Traditional RBox pass: distinct values on a functional/inverse-functional/data-functional property clash; equal/duplicate values stay consistent; sub-properties and `EquivalentDataProperties` covered |
 | Query-time inconsistency policy | **Stable** | `get_instances`/`get_types` (core + OWL API) return `Err("Inconsistent ontology: this query cannot be answered")` on an inconsistent ontology; `is_instance_of`/`is_entailed`/`has_type` stay vacuous; `explain_inconsistency` uses the unchecked path |
 | CLI (18 subcommands + HermiT-style flags) | **Stable** | See [Quick Start](#quick-start); there is **no** `swrl` or `benchmark` subcommand (SWRL materializes at load time; benchmarks run via `cargo bench`) |
@@ -125,7 +132,7 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
 | SHACL Core + SHACL-SPARQL | **Stable (library)** | Backed by the embedded Oxigraph store |
 | RDF-star / RDF 1.2 support | **Stable** | Quoted triples, SPARQL-star, directional literals, reification interop |
 | Caching & statistics | **Stable** | Snapshot, consistency and classification caches; real reasoning statistics; resource caps (`--timeout`, `--max-memory-mb`) fail gracefully instead of OOM-killing |
-| Formal verification (Kani) | **Stable (harnesses)** | 103 `#[kani::proof]` harnesses across `proofs::{core,ontology,owl_axioms,owl_expressions,owl_properties,rdf,swrl}`; `cargo kani list` OK and a representative harness verifies (`proofs::core::dep_set_new_is_empty`); full Kani verification is manual / not in CI (CBMC cost) |
+| Formal verification (Kani) | **Stable (harnesses) + two-tier CI** | 126 `#[kani::proof]` harnesses — **103 structural + 23 symbolic `kani::any`** across `proofs::{core,ontology,owl_axioms,owl_expressions,owl_properties,rdf,swrl,abstract_el,abstract_alc,blocking}`; **wired into CI in `.github/workflows/kani.yml`**: tier 1 `kani-fast` on push/PR verifies the curated 53-harness list (`.github/kani/fast.txt`, `timeout 180` each, ≤ 60 min), tier 2 `kani-full` runs nightly/on dispatch over all 126 (`timeout 600` each, ≤ 300 min), pinned `kani-verifier 0.65.0`, fail-closed; claims are **bounded only** (the finite pre-check is a target, not yet Kani-verified) — see [`docs/KANI.md`](docs/KANI.md) and the KM/Lean comparison in [`docs/VERIFICATION.md`](docs/VERIFICATION.md) |
 | Distributed reasoning | **Library-only / experimental** | Discovery stubs; no CLI/server surface |
 | ML-enhanced queries (Candle) | **Library-only / experimental** | Heuristic optimizer; no CLI/server surface |
 | REST / OWLlink / SPARQL HTTP servers | **Experimental** | `server` feature; `/explain`, `/entailment`, `POST /ontology` are stubs; server mode ignores CLI input files; SPARQL HTTP endpoint requires `sparql` and is form-encoded |
@@ -189,7 +196,7 @@ oxidowl = { version = "3.0", features = ["server", "sparql", "ml"] }
 | `zip-imports` | ❌ | Zip-archive ontology import support |
 | `debug` | ❌ | Reserved debug toggle (currently a no-op) |
 | `profiling` | ❌ | pprof flamegraph + dhat heap profiling |
-| `kani` | ❌ | Kani formal-verification harnesses (103 `#[kani::proof]` proofs; manual, not in CI) |
+| `kani` | ❌ | Kani formal-verification harnesses (126 `#[kani::proof]` proofs — 103 structural + 23 symbolic `kani::any`; verified in the two-tier Kani CI, fast 53 / full 126, see [`docs/KANI.md`](docs/KANI.md)) |
 
 > `explanations` is a **reserved, currently no-op** flag and is not listed above. Building with `--no-default-features` is **unsupported** (does not compile).
 
@@ -300,11 +307,12 @@ Hyper/traditional selection:
 | unset, empty, `0`, `false`, any other value | **traditional (the default)** |
 | `1` or `true` (case-insensitive) | clause-driven hypertableau (E19) |
 
-The rule exists for correctness: at the v3.0.0 freeze both engines score
-**263 PASS / 1 FAIL / 2 ERROR** on the W3C OWL 2 DL corpus — **zero engine
-divergence**, with the 3 residuals documented in `docs/OWL2-DL-PARITY.md` —
-and the product default stays traditional per the owner ruling (`ISSUE.md`
-F30); hyper is opt-in at parity with fast-decline fallback (µs-scale declines). The factory builds the selected engine for consistency
+The rule exists for correctness: **current (2026-12-06) both engines score
+266/266 (100 %) PASS** on the W3C OWL 2 DL corpus — **zero engine
+divergence**, via the sound finite-model pre-check (`src/core/finite/`,
+`docs/OWL2-DL-PARITY.md`) — and the product default stays traditional per the
+owner ruling (`ISSUE.md` F30); hyper is opt-in at parity with fast-decline
+fallback (µs-scale declines). The factory builds the selected engine for consistency
 checking and for the classification subsumption oracle;
 `create_for_consistency_hyper` still selects hyper explicitly, and the legacy
 `TableauAlgorithm::Hypertableau` adapter delegates to the traditional engine
@@ -395,11 +403,36 @@ and no longer describe distinguishable code paths — measure on your hardware.
 > forks removed — **MemoryGuard −7.6 %** on `ore_ont_10004` consistency and
 > `vm_stat` sampling **3 ms → <1 µs**; cross-platform direct RSS/memory APIs;
 > fail-closed `perf-smoke` CI matrix (ubuntu / macos / windows).
-> **Residual:** large-ORE throughput remains (ISSUE **F4** —
-> `ore_ont_10006/10008/14543` are oracle-INCONCLUSIVE at >300 s with no
-> divergence; blocking-share optimisation candidates are catalogued in
-> `docs/PERF-PROFILE.md` §6). The figures below predate the programme —
-> historical.
+> **Post-freeze wins:** DL clause generation on `ore_ont_10008` **154.8 s →
+> <0.5 s** (164,123 clauses, size-gated `SUBSUMPTION_PRUNE_LIMIT`, identical
+> clause counts); `get_instances` on `ore_ont_10004` **148 ms → 96 ms**; and
+> the **ELReasoner large-ontology fix** — `ore_ont_10008` classification
+> **580.2 s → 11.5 s**, `ore_ont_14543` **891 s → 37.0 s** (both JSONs
+> byte-identical SHA-256, W3C 266/266 parity, oracle AGREE; root cause:
+> `ExistentialRule::apply` scanned the whole subsumption set per inference →
+> exact `existential_partners` index, single writer `register_pair`), then the
+> `Ontology::signature()` `push_class` O(n²) cost (**4.4 s / 17.0 s**, called
+> twice) was fixed (order-preserving HashSet dedup): `ore_ont_10008`
+> classification **11.66 → 2.83 s**, `ore_ont_14543` **37.44 → 2.90 s**.
+> **Residual (tracked, not a release blocker — ISSUE F4):** large-ORE
+> throughput is **improved but still above the <1 s realtime target**
+> (classification now **2.83 s / 2.90 s / 12.5 s** for 10008/14543/10006;
+> large-ORE **consistency** remains expansion-bound — `ore_ont_10006`
+> **606 s**) — hotspot `update_blocking → refresh_all → NodeSignature::build`
+> (clone/hash/sort).
+> **Decision
+> (2026-12-05): the incremental `NodeSignature` was investigated and
+> deliberately not shipped** — the hook set is unclosable (`TableauNode::concepts`
+> is `pub` with 11 write sites plus snapshot-restore/merge/trail writers), so a
+> debug-only oracle would miss unexercised writers and a stale signature in
+> release would corrupt blocking/verdicts. Kept: parallel `refresh_all`
+> (stale-nodes-only, rayon, deterministic) + conditional prune (verdict-neutral);
+> `get_instances` (10004) 148 → 96 ms. Future path: private `concepts` behind a
+> single mutation API with the signature carried in snapshot/trail records →
+> exhaustive oracle by construction. **ORE realtime is not claimed.** The
+> former W3C slow cases `040`/`one=two` are now decided soundly by the
+> finite-model pre-check (`src/core/finite/`) — no >120 s search needed.
+> Figures below predate the programme — historical.
 
 Wall-clock measurements from the 2026-11-15 realtime wave **on the development machine** — measure on your hardware:
 
@@ -451,12 +484,12 @@ ceilings.
 
 ## Testing
 
-- **Tests (v3.0.0 final): 126 targets — 2923 passed / 0 failed / 6 ignored; doctests 8 / 0 / 7 — combined 2931 / 0 / 13** (artifact `target/qa/all-binaries-summary.txt`; 20 new targets vs the previous 106). The authoritative evidence is the **direct-binary runner** — the `cargo test --workspace` wrapper suffers dyld first-exec stalls on this tree, so final sign-off uses the direct-binary summary rather than the workspace wrapper.
+- **Tests (v3.0.0 final, post-finite): 187 targets — 3028 passed / 0 failed / 13 ignored** (authoritative run 2026-12-06; the full suite now includes the finite pre-check: `core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). The authoritative evidence is the **direct-binary runner** — the `cargo test --workspace` wrapper suffers dyld first-exec stalls on this tree, so final sign-off uses direct-binary summaries rather than the workspace wrapper (the earlier `all-binaries-summary.txt` = 126/2923 is historical).
 - **Harnesses are local-only**: `scripts/oracle/` + `scripts/w3c/` (differential + W3C conformance loops) are git-ignored and not shipped (owner decision); `tests/fixtures/` remains tracked.
 - **Lint/format (v3.0.0 final):** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
 - **MSRV after the sweep:** `clippy.toml` now carries **`msrv = "1.88"`** (clippy's standard MSRV mechanism — not an `#[allow]`); **MSRV 1.88 `cargo check --workspace`** and **`cargo check --workspace --features server,sparql`** pass after the clippy sweep, whose only 1.88-incompatible suggestion (`Duration::from_secs(1800)` → `Duration::from_mins(30)`) was reverted to `from_secs`. All **four clippy gates are 0 warnings**: debug/release × CI-exact `-D warnings` and pedantic+correctness.
 
-Key suites: W3C OWL 2 conformance (`owl2_conformance_suite`, `owl2_conformance_extended_tests`), SWRL (`swrl_reasoning_tests`, `swrl_extended_tests`), imports (`imports_closure_tests`, `import_resolution_tests`), entailment (`check_entailment_tests`), instance queries (`instance_query_phase_a_tests`), plus RDF-star, SHACL, profile and format suites (JSON-LD, N3, RDFa, HDT, Binary RDF).
+Key suites: W3C OWL 2 conformance (`owl2_conformance_suite`, `owl2_conformance_extended_tests`), SWRL (`swrl_reasoning_tests`, `swrl_extended_tests`), imports (`imports_closure_tests`, `import_resolution_tests`), entailment (`check_entailment_tests`), instance queries (`instance_query_phase_a_tests`), plus RDF-star, SHACL, profile and format suites (JSON-LD, N3, RDFa, HDT, Binary RDF); and the finite pre-check (`finite_precheck_tests` 12/0, `core::finite` lib 22/0) behind the official W3C corpus **266/266 (100 %) PASS on both engines**.
 
 ```bash
 cargo test --workspace --no-fail-fast   # full suite (what CI runs)
@@ -468,12 +501,24 @@ cargo check --all-features              # feature-matrix builds (CI also checks 
 cargo bench                             # criterion benchmarks
 ```
 
-Kani formal verification (103 `#[kani::proof]` harnesses; run manually, not part of CI):
+Kani formal verification (126 `#[kani::proof]` harnesses — 103 structural + 23
+symbolic `kani::any` — **two-tier CI**, see
+[`docs/KANI.md`](docs/KANI.md) for the exact bounds and what is *not* proved):
 
 ```bash
-cargo kani list
-cargo kani --harness proofs::core::dep_set_new_is_empty
+cargo kani list                                          # all harnesses (compile check)
+cargo kani --harness proofs::core::dep_set_new_is_empty  # one harness
 ```
+
+- **Tier 1 — `kani-fast`** (`.github/workflows/kani.yml`, every push/PR): pinned
+  `kani-verifier 0.65.0`, verifies the curated list
+  (`.github/kani/fast.txt`, 53 harnesses) with `timeout 180` each, ≤ 60 min.
+- **Tier 2 — `kani-full`** (nightly `17 3 * * *` UTC + manual dispatch):
+  re-discovers every harness via `cargo kani list` (snapshot in
+  `.github/kani/full.txt`) and runs each with `timeout 600`, ≤ 300 min.
+- Both tiers are fail-closed: any counterexample, timeout or incomplete run
+  fails the job. Do not run the full suite locally before a PR — the nightly
+  owns it.
 
 ## CI/CD
 
@@ -485,6 +530,8 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - Feature-matrix checks: `server`, `server,sparql`, `ml`, `profiling`, `all-features`
 - `cargo doc --no-deps` and **MSRV 1.88** verification
 
+**Kani** (`.github/workflows/kani.yml`, separate workflow, read-only `GITHUB_TOKEN`): two fail-closed tiers — `kani-fast` on push/PR (curated 53-harness list, structural + symbolic, `timeout 180` each, job cap 60 min) and `kani-full` nightly/on dispatch (all 126 discovered harnesses — 103 structural + 23 symbolic, `timeout 600` each, job cap 300 min). Installs the pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`), caches `~/.kani` + `target/kani`, SHA-pinned actions per F14. Details, bounds and limits: [`docs/KANI.md`](docs/KANI.md).
+
 **Release** (`.github/workflows/release.yml`): pushing a `v*` tag publishes a GitHub Release with binaries for **Linux x86_64, macOS x86_64/aarch64, Windows x86_64** (built with `--features server,sparql`), packaged with SHA-256 checksums. The release workflow also builds the Docker image to validate the Dockerfile but never pushes it; publishing to `ghcr.io/sievericcardo/oxidowl` is a manual owner action.
 
 ## Known Limitations / Experimental Features
@@ -493,7 +540,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **OWLlink (file + HTTP) is experimental/broken**: the ontology is not loaded and requests are not deserialized — do not rely on it as a protocol.
 - **REST server is experimental/partial**: `/explain`, `/entailment` and `POST /ontology` are stubs; server mode currently ignores CLI input files; the SPARQL HTTP endpoint requires the `sparql` feature and is form-encoded.
 - **Distributed reasoning and ML are library-only/experimental**: discovery stubs, ML heuristics, no CLI/server surface. The `explanations` flag is a **reserved no-op** (explanations compile unconditionally; REST explain is a stub).
-- **Full Kani verification is not in CI**: 103 `#[kani::proof]` harnesses compile and can be verified manually (`cargo kani list` / `cargo kani --harness …`), but running the full verification suite in CI is not wired up because of CBMC's cost.
+- **Kani is bounded, in CI on two tiers**: **126 `#[kani::proof]` harnesses — 103 structural + 23 symbolic `kani::any` (`proofs::{abstract_el,abstract_alc,blocking}`)** — run in `.github/workflows/kani.yml`: `kani-fast` (curated **53**-harness list on push/PR) and `kani-full` (all **126** nightly + on dispatch), pinned `kani-verifier 0.65.0`; every claim stays **bounded** (safety, panic-freedom, structural/rule laws within unwind bounds): no all-n results, no DL semantics, no per-answer certificates — the structural audit (zero symbolic input) is in [`docs/VERIFICATION.md`](docs/VERIFICATION.md) §4.1, policy and bounds in [`docs/KANI.md`](docs/KANI.md); the finite pre-check (`src/core/finite/`) is a bounded-proof **target, not yet Kani-verified**.
 - **SWRL materializer**: DL-safe subset only — complex class predicates are exact-structural, no property chains as predicates, builtins are filters (no output binding), symmetric/transitive/domain/range not applied during matching, anonymous individuals excluded, negative assertions not derived.
 - **Realisation/query residuals**: anonymous-headed complex GCIs not evaluated; `getTypes` bounded defined-candidate policy; `getInstances` `direct` flag is honoured since B5 (2026-12-01).
 - **Hypertableau (E19)**: the old `src/core/hypergraph/` prototype is deprecated. A true clause-driven engine is under implementation: M1 (existential-head clauses + Horn-fragment hyperresolution + ABox seeding) and M2a (disjunctive backtracking, real union-label splitting, default-deny fragment guard) are **opt-in** since the 2026-12-01 owner ruling (`OXIDOWL_HYPER=1` opts in — traditional is the default; `create_for_consistency_hyper` selects hyper explicitly). The guard declines what is not yet implemented — cardinality restrictions beyond **E22's bounded increment** (`≥n`/`≤0`/`≤1`/`=1` with atomic non-inverse/non-chain roles are **decided** since 2026-11-28 — E22 `partial` (see below); equality disjunction, n ≥ 2, negated, inverse/chain, body-position and data cardinalities still decline), opaque data-cardinality `ComplexExpr_*` labels (**E27** — positive shape classification: `ComplexExpr_*`/`Complex_*` rejected, data-range functors narrowed to IRI-shaped `functor(var)`, only the inert `atMost(1,R,⊤)` marker accepted), and a union label on an anonymous witness — and falls back to the traditional engine, so no full-parity claim is made (M1's 69-case differential table now carries **no** fragment-declined case — `min_cardinality_consistent` is decided since the E22 bounded increment). **E20 and E23 are `closed` (2026-11-28) via E26 expression-keyed forward chaining**: named antecedents stay in `concept_unfolding_rules`, complex antecedents live in a structurally-keyed `expression_rules` index drained iteratively at the two sanctioned choke points; witness chains (`A ⊑ ∃R.C`, `C ⊑ D`, `D ⊑ ⊥`, `A(i)`) and complex-operand unions (`(B ⊔ ∃R.C) ⊑ E`, `(B⊔C⊔∃R.C) ⊑ E`, `A ≡ B ⊔ ∃R.C`) are now inconsistent in **both** engines, backed by the non-Root bottom-clash widening in `executor.rs` (Root exempt). **E22 `partial` (2026-11-28)**: object cardinalities with atomic non-inverse/non-chain roles are decided for `≥n`, `≤0`, `≤1`/`=1` (post-saturation check) and `=0`/`=1` — `≥n` creates missing witnesses and certifies distinctness only among **created** witnesses; residuals decline to `Unknown`: equality disjunction (`≤1`/`=1` with ≥2 successors and no provable inequality), `≥n` under-satisfied at the fixpoint, n ≥ 2, inverse/chain/nominal/complex fillers, negated `¬≥/¬≤/¬=`, body-position `≤1`/`=1`, data cardinalities (E27). When hyper declines, the traditional fallback decides — including via its documented unique-name assumption, so a logically consistent equality-disjunction shape can surface as `inconsistent` at the product level (a known limitation of the fallback, not of E22's fragment). **E28 `open` (medium)**: `A ⊑ ≥1000000 R.C` + `A(a)` drives both engines to ~2.6 GB with no verdict in 30–40 s (unbounded `O(n²)` `neq` loop, no `n` cap; pre-existing, not introduced by E22) — candidate fix is a parse-time cap plus a periodic budget check on both engines. **Residual list after E22/E26/E27:** the E22 `partial` residuals above, **E28**, **E25 layer 2** (phase 0 unified the duplicate encoding 2026-11-28; phases 1–4 — binary-style compile, per-fact `u32` provenance, `backtrack_to`, failure caching — designed in §13 and deferred; no general backjumping / conflict analysis yet, distinct-clause shape ~quadratic), and the declared `Unknown` declines (residual E22 cardinals, witness unions, opaque labels, complement-of-union). Choice-point cost is an undo/trailing log (E24) — the whole-state `BranchSnapshot` is retained only as a debug-build per-backtrack equality oracle until after M4. Disjunctive scaling was a known limit (E25): independent disjunctions multiplied rather than add, burning the full 60 s budget from N ≥ 6 before `Unknown(timeout)` → traditional fallback. **Layer-1 mitigation applied (E25 `partial`)**: provably-empty disjuncts are filtered before branching, so dual-run comparisons are 0 at every N on the probe shapes and the 60 s burn is gone for those shapes; residual in one clause — the duplicate encoding was unified by layer-2 phase 0 (2026-11-28, `docs/HYPERTABLEAU.md` §13), but E25 phases 1–4 (binary-style compile, per-fact `u32` provenance, `backtrack_to`, failure caching) are designed in §13 and deferred: no general backjumping / conflict analysis yet, and the distinct-clause shape remains ~quadratic. M2b/M2c residuals (equality-disjunction heads, full ABox/RBox clause atoms, cardinalities beyond the E22 bounded increment, HasValue/HasSelf/nominals/datatypes, blocking/witness reuse) remain; M3 realisation/property-value depth is partial (phases 1 + 3 delivered 2026-11-29) and M4 is **implemented** (differential corpus + perf gate + factory documentation + hypergraph deprecation) and the product default is **traditional** (2026-12-01 owner ruling — `OXIDOWL_HYPER=1` opts in; hyper declines fall back to traditional). **E33 `closed` (2026-11-29)** — traditional forward-chaining gaps exposed by M4 (backward existential `∃R.C ⊑ A`; `≥2 R.C ⊑ D` chains; nominal equivalence merge) are fixed by a role-keyed post-saturation pass plus a Nominal-rule inequality check (`docs/HYPERTABLEAU.md` §12.10); the nominal shape remains a hyper decline (M2c residual). Residuals: **E28** unbounded cardinality `n`; **E25 phases 1–4** deferred (§13).
@@ -504,9 +551,10 @@ cargo kani --harness proofs::core::dep_set_new_is_empty
 - **SMOL consumer `-j rdfs` / `-j owl`**: these are RDFS/OWL-RL **materialization** subsets, not full DL consistency checkers; the REPL `consistency` command and `owl_query` use `BridgedReasoner`/OxidOWL, which now detects this class of inconsistency, and `rdf_mapping` maps `owl:FunctionalProperty`/`InverseFunctionalProperty`/`FunctionalDataProperty` correctly.
 - **Other build/hot-path limits**: the tableau is effectively single-threaded on measured workloads (429 static-node iterations on `tosemServices` is a future short-circuit target), and `--no-default-features` does not compile (unsupported).
 - **`scripts/` is local-only**: the differential/W3C harness scripts (`scripts/oracle/`, `scripts/w3c/`) are git-ignored and not shipped with the repository (owner decision); `tests/fixtures/` remains tracked.
-- **Three W3C residuals (documented, never wrong)**: `WebOnt-description-logic-040` and `one=two` are **slow/undecided** (ERROR at the 10 s harness limit, still timing out at 120 s — correct-but-undecided, not wrong), and `Consistent-but-all-unsat` is **wrong-fast** (252–258 ms) — a **finite-pigeonhole capability gap** fully documented in `docs/OWL2-DL-PARITY.md`. These three are the only non-PASS cases at the v3.0.0 freeze (263 PASS / 1 FAIL / 2 ERROR, both engines, zero divergence).
+- **W3C corpus: 266/266 (100 %) PASS on both engines — solved by the sound finite-model pre-check (2026-12-06)**: `src/core/finite/` — a totality-aware cardinality/pigeonhole LP with Fourier–Motzkin (`cardinality.rs`/`lp.rs`) and a bounded DPLL propositional abstraction with witness propagation (`propositional.rs`) — soundly decides the three former residuals `Consistent-but-all-unsat`, `one=two` and `WebOnt-description-logic-040`, falling back to the tableau (`None`) outside the fragment; **negative controls prevent false positives** (`tests/finite_precheck_tests` 12/0, `core::finite` lib 22/0, `lib` 891/0). Honest note: **HermiT/Konclude may time out or be wrong on those three — we match the W3C expected verdicts** (why the LP must be totality-aware: `docs/OWL2-DL-PARITY.md` §8). Previously 3 documented residuals at the v3.0.0 freeze (263/1/2).
 - **Cyclic blocking termination (ISSUE F37) — solved in v3.0.0**: textbook successor-correspondence blocking (iterative, visited-set bounded) replaced the quarantine — `tableau_blocking_tests` **12/0/0** with the 4 cyclic tests un-ignored, `dl-035`/`dl-905` PASS, and the `mirrors_pair` livelock did not return.
-- **Large-ORE throughput (ISSUE F4)**: `ore_ont_10006/10008/14543` exceed 300 s per run — oracle-**INCONCLUSIVE by throughput with no divergence** (a performance residual, not a correctness one); blocking-share optimisation candidates are catalogued in `docs/PERF-PROFILE.md` §6.
+- **Large-ORE throughput (ISSUE F4) — improved, still above target; tracked residual (not a release blocker)**: the **ELReasoner large-ontology fix** cut `ore_ont_10008` classification **580.2 s → 11.5 s** and `ore_ont_14543` **891 s → 37.0 s** (both classification JSONs **byte-identical SHA-256**, W3C 266/266 parity, oracle AGREE; root cause `ExistentialRule::apply` scanned the whole subsumption set per inference → exact `existential_partners` index, single writer `register_pair`) — then the `Ontology::signature()` `push_class` O(n²) cost (**4.4 s / 17.0 s**, called twice) was fixed with an order-preserving `HashSet` dedup (signature phase **4.4 s → 10 ms** / **17.0 s → 21 ms**), giving `10008` **11.66 → 2.83 s**, `14543` **37.44 → 2.90 s**; `ore_ont_10006` sweep budget landed at **645 s → 12.49 s** (classification now **2.83 / 2.90 / 12.5 s**) — still **above the <1 s ORE realtime target** — while large-ORE **consistency** remains expansion-bound (`ore_ont_10006` **606 s**, oracle-INCONCLUSIVE by throughput with no divergence — performance, not correctness). Hotspot: `update_blocking → refresh_all → NodeSignature::build` (clone/hash/sort). **Decision (2026-12-05): the incremental `NodeSignature` was investigated and deliberately not shipped** — the hook set is unclosable (`TableauNode::concepts` is `pub` with 11 write sites plus wholesale snapshot restore, merge clear and the E24 trail), so a debug-only oracle would not cover unexercised writers and a stale signature in release yields wrong blocking/verdicts. **Kept:** parallel `refresh_all` (stale nodes only, rayon, deterministic) + conditional prune — verdict-neutral. **Future path:** make `concepts` private behind a single mutation API and carry the signature in snapshot/trail records, then the oracle becomes exhaustive by construction. Clause generation itself is fixed (**154.8 s → <0.5 s** on `ore_ont_10008`, identical clause counts) and `get_instances` (10004) went **148 ms → 96 ms**; **ORE realtime is not claimed**; details in `docs/PERF-PROFILE.md`.
+- **Budgeted unsat sweep (incomplete, never wrong)**: the F-32 sweep that publishes `C ⊑ owl:Nothing` runs one satisfiability probe per named class under `performance.unsat_sweep_probe_deadline_ms` (default **5 000 ms**) and `performance.unsat_sweep_total_deadline_ms` (default **60 000 ms**), alongside the pre-existing 512-check / 250 ms caps. A probe that outruns its budget is aborted as `Unknown` and the class **stays unflagged** — a class whose unsatisfiability proof exceeds the budget may therefore remain unflagged (incomplete, never wrong: a `⊑ owl:Nothing` edge only ever comes from a proof). Raise the budget — or set the field to `0` — for completeness. `ClassificationCounters::bottom_sweep_probe_deadline_hits` reports how many probes were aborted and `bottom_sweep_truncated` reports any budget truncation. This is what keeps `ontologies-test/ore_ont_10006.owl` classification at **~18 s instead of 645 s** (one probe alone was 636 s); `consistency` on the same ontology is unaffected and still spends **>600 s** in the tableau executor (B2, tracked as the large-ORE residual above).
 - **No OWL 2 QL reasoner / profile fallback**: `TableauAlgorithm::ProfileOptimised` selects EL and RL with sound guards + DL fallback (QL and anything else fall back to the full tableau); validators exist for all four profiles.
 - **Supply-chain follow-ups**: F13 (`im` → `imbl` migration) and F14 (GitHub Actions full-SHA pinning + advisory-ignore expiry calendar) remain open under the **2027-03-31** review date (see [`SECURITY.md`](SECURITY.md)).
 
@@ -518,7 +566,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 **Implemented in 3.0.0**
 
-- [x] Official W3C OWL 2 DL conformance corpus + HermiT/Konclude differential oracle — **263 PASS / 1 FAIL / 2 ERROR, both engines, zero divergence** (3 documented residuals: 2 slow/undecided + 1 finite-pigeonhole gap)
+- [x] Official W3C OWL 2 DL conformance corpus + HermiT/Konclude differential oracle — **266/266 (100 %) PASS, both engines, zero divergence** (sound finite-model pre-check `src/core/finite/` decides the 3 former residuals; HermiT/Konclude may be wrong/time out on those — we match the W3C expected verdicts)
 - [x] Traditional default (correctness-first) with `OXIDOWL_HYPER=1` opt-in at 263 parity + fast-decline fallback; `ProfileOptimised` selects EL/RL with sound guards (EL 32.7×, RL 56.2×); `tableau_algorithm` not fully inert
 - [x] GitHub issues **#37–#40 fixed** (fixtures + tests) and cyclic blocking **solved** (F37: successor-correspondence, `tableau_blocking_tests` 12/0/0); clippy pedantic/correctness sweep (32 files / ~113 fixes → 0 warnings) with a fmt-clean tree
 - [x] Security hardening to PASS WITH HARDENING NOTES — release-ready, zero Medium+ (SSRF default-deny + DNS pinning, server auth/CORS/limits, `cargo deny` CI gate, `SECURITY.md`)
@@ -535,7 +583,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 - [ ] True incremental reasoning (differential recompute instead of A9 full recompute)
 - [ ] Complete the experimental servers (REST/OWLlink/SPARQL) and OWLlink file handling
-- [ ] Wire full Kani verification into CI (harnesses compile and run manually; CBMC cost is the blocker)
+- [x] Wire Kani verification into CI — **two-tier policy shipped** (2026-12-05): `kani-fast` (curated **53**-harness list on push/PR, `timeout 180`/harness) + `kani-full` (nightly + dispatch, all **126** discovered — 103 structural + 23 symbolic `kani::any`, `timeout 600`/harness), pinned `kani-verifier 0.65.0`, fail-closed, cached — see [`docs/KANI.md`](docs/KANI.md). *Remaining Kani ambition: the finite pre-check LP/DPLL (`src/core/finite/`) as a bounded-proof target from `docs/VERIFICATION.md` Stage A.2 — not yet Kani-verified*
 - [ ] WebAssembly (WASM) / Python bindings, GPU acceleration, streaming ontology processing
 
 ## License

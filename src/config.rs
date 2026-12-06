@@ -549,7 +549,31 @@ pub struct PerformanceConfig {
     pub gc_threshold: f64,
     /// Maximum classification parallelism (concurrent subsumption tests)
     pub max_parallel_classification_tasks: Option<usize>,
+    /// Per-probe deadline for the F-32 unsatisfiable-class sweep, in
+    /// milliseconds.  `0` disables it (a probe then runs unbounded, which is
+    /// the pre-F4 behaviour).
+    ///
+    /// The sweep's contract is *incomplete but never wrong*: a probe that
+    /// cannot decide within this budget aborts as `Unknown` and the class is
+    /// simply **left unflagged** — a `C ⊑ owl:Nothing` edge is only ever
+    /// published from a proven `Unsatisfiable` verdict.  Raise it (or set `0`)
+    /// when completeness of the unsatisfiable-class list matters more than
+    /// bounding a classification run; see README *Known Limitations*,
+    /// "budgeted unsat sweep".
+    pub unsat_sweep_probe_deadline_ms: u64,
+    /// Total wall-clock budget for the whole F-32 unsatisfiable-class sweep,
+    /// in milliseconds.  `0` disables it.
+    ///
+    /// In practice the pre-existing 250 ms *inter-probe* budget usually binds
+    /// first (it stops the sweep after any probe that already overran), so
+    /// this is the outer bound for configurations that raise that budget.
+    pub unsat_sweep_total_deadline_ms: u64,
 }
+
+/// Default per-probe deadline for the F-32 sweep (5 s).
+pub const DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS: u64 = 5_000;
+/// Default total budget for the F-32 sweep (60 s).
+pub const DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS: u64 = 60_000;
 
 impl PerformanceConfig {
     /// Check if a specific feature is enabled
@@ -689,6 +713,8 @@ impl Default for PerformanceConfig {
             memory_pool_size_mb: profile.memory_pool_size_mb(),
             gc_threshold: 0.75,
             max_parallel_classification_tasks: Some(profile.max_parallel_classification_tasks()),
+            unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
+            unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
         }
     }
 }
@@ -704,7 +730,27 @@ impl PerformanceConfig {
             memory_pool_size_mb: profile.memory_pool_size_mb(),
             gc_threshold: 0.75,
             max_parallel_classification_tasks: Some(profile.max_parallel_classification_tasks()),
+            // The sweep budget is a correctness/completeness trade, not a
+            // speed knob: every profile gets the same default.
+            unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
+            unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
         }
+    }
+
+    /// Per-probe deadline of the F-32 unsatisfiable-class sweep, or `None`
+    /// when the budget is disabled (`0`).
+    #[must_use]
+    pub fn unsat_sweep_probe_deadline(&self) -> Option<std::time::Duration> {
+        (self.unsat_sweep_probe_deadline_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.unsat_sweep_probe_deadline_ms))
+    }
+
+    /// Total budget of the F-32 unsatisfiable-class sweep, or `None` when the
+    /// budget is disabled (`0`).
+    #[must_use]
+    pub fn unsat_sweep_total_deadline(&self) -> Option<std::time::Duration> {
+        (self.unsat_sweep_total_deadline_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.unsat_sweep_total_deadline_ms))
     }
 
     /// Get the effective number of worker threads

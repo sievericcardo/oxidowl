@@ -21,8 +21,59 @@
 //! comparison) instead of `format!("{:?}", …).contains("…Blocking")`, which
 //! rendered the strategy *and its signature cache* on every pass.
 //!
-//! # Phase E — fast hashing, two-pointer subset, blocker candidacy
+//! # Phase F — incremental signature: assessed, **not shipped** (2026-12-05)
 //!
+//! The residual ORE hotspot after the clause-gen size-gate is
+//! `update_blocking → refresh_all → NodeSignature::build` (clone + hash + sort
+//! per rebuild). Parallelising the rebuild (see [`refresh_all`]) bought nothing
+//! because `update_blocking` typically sees **one stale node per call**, so there
+//! is no data parallelism. The remaining candidate was to maintain the signature
+//! **incrementally on every label mutation** instead of rebuilding it.
+//!
+//! **Decision: not implemented — the hook set cannot be made safe.** Evidence:
+//!
+//! * **The mutation set is not closed.** `TableauNode::concepts` is `pub`
+//!   (`node.rs`), so exhaustiveness over writers is *not* enforced by the type
+//!   system — there are **11 write sites** across `mod.rs`, `executor.rs`,
+//!   `node.rs`, `hyper/trail.rs` and `semantics/owl2.rs`, and any future code
+//!   could add one without maintaining a parallel signature (nor bumping
+//!   `label_version`).
+//! * **Two hooks cannot be delta-maintained at all:** the backtracking
+//!   snapshot restore does a *wholesale replacement* —
+//!   `mod.rs:3255 target.concepts = rec.target_concepts` and
+//!   `mod.rs:3263 source.concepts = rec.source_concepts` — replacing the entire
+//!   set atomically. A per-atom incremental structure cannot follow that without
+//!   also stashing/restoring its own signature inside the same record, i.e. a
+//!   cross-layer change into the snapshot encoding shared by the traditional
+//!   backtrack path *and* the E24 trail oracle. `executor.rs:1969`
+//!   (`source_node.concepts.clear()`) and the E24 trail's
+//!   `concepts.insert/remove` (`hyper/trail.rs:461,487`) have the same problem:
+//!   they would each need signature-undo records co-located with the label undo
+//!   records.
+//! * **The debug oracle cannot certify the release build.** Comparing the
+//!   incremental signature against `NodeSignature::of_node` only validates the
+//!   paths a given test run exercises; a missed writer on an unexercised path
+//!   silently yields a stale signature → wrong subset/successor tests →
+//!   **wrong verdict** (the highest-severity outcome in this workstream), and
+//!   `#[cfg(debug_assertions)]` means the oracle does not exist in release.
+//!   The current design has strictly fewer invariants to break: one
+//!   (`label_version` bumped by `touch_labels`), with the signature *recomputed
+//!   from the authoritative `concepts` set* whenever it moves.
+//! * **The gain is unmeasured.** The samples attribute the cost to both the
+//!   clone *and* `sort_unstable_by_key`; a delta avoids re-cloning unchanged
+//!   labels and the full re-sort but still must hash every live label, and no
+//!   profile yet isolates the split — while ORE 10008/10006/14543 remained
+//!   over 600 s *after* clause-gen was already fixed, so the expansion headroom is
+//!   unproven.
+//!
+//! Ship with the ORE throughput residual documented rather than risk a wrong
+//! verdict. A future attempt should start by making `concepts` non-`pub` (a
+//! single mutation API that bumps `label_version` *and* maintains the
+//! signature), and by making the snapshot/trail records carry the signature —
+//! after which the debug oracle becomes an exhaustive-by-construction check.
+
+//! # Phase E — fast hashing, two-pointer subset, blocker candidacy
+
 //! 1. **Deterministic fast hashing.** [`concept_sort_key`] and the
 //!    [`SignatureCache`] map now use [`FastHasher`](crate::core::fast_hash)
 //!    (seedless FNV-1a) instead of `SipHash`. The digest is a pure function of
@@ -278,23 +329,31 @@ struct SignatureCache {
     entries: HashMap<NodeId, (u64, NodeSignature), FastBuildHasher>,
     /// Debug counter: total signature recomputations over the checker's life.
     recomputations: u64,
+    /// High-water mark of `node_count`; entries only ever need pruning when the
+    /// node array *shrank* (backtracking truncation), so `prune` skips the
+    /// O(capacity) `retain` on the overwhelmingly common grow/same case.
+    max_seen: usize,
 }
 
 impl SignatureCache {
     /// Drop entries for node ids that no longer exist (backtracking truncation).
+    /// A no-op unless the node array actually shrank since the last call.
     fn prune(&mut self, node_count: usize) {
+        if node_count >= self.max_seen {
+            if node_count > self.max_seen {
+                self.max_seen = node_count;
+            }
+            return;
+        }
+        self.max_seen = node_count;
         self.entries.retain(|&id, _| id < node_count);
     }
 
-    /// Recompute the node's signature only when its `label_version` changed.
-    fn refresh(&mut self, node: &TableauNode) {
+    /// Whether the cached signature is missing or stale for this label version.
+    fn needs_refresh(&self, node: &TableauNode) -> bool {
         match self.entries.get(&node.id) {
-            Some((v, _)) if *v == node.label_version => {}
-            _ => {
-                self.entries
-                    .insert(node.id, (node.label_version, NodeSignature::of_node(node)));
-                self.recomputations = self.recomputations.saturating_add(1);
-            }
+            Some((v, _)) => *v != node.label_version,
+            None => true,
         }
     }
 
@@ -348,8 +407,37 @@ fn signature_vec(cache: &SignatureCache, node: &TableauNode) -> Vec<ConceptLabel
 /// decision loop below only ever borrows cached signatures.
 fn refresh_all(cache: &mut SignatureCache, nodes: &[TableauNode]) {
     cache.prune(nodes.len());
-    for node in nodes {
-        cache.refresh(node);
+
+    // Recompute only the *stale* nodes (label_version changed) — the Phase-A
+    // cache already skips unchanged ones. The expensive part of a recompute is
+    // `NodeSignature::of_node` (clone + hash + sort of every label); each
+    // node's signature depends only on that node's own labels, so those
+    // recomputations are independent and order-independent → safe to run in
+    // parallel under the default `parallel` (rayon) feature. The results are
+    // folded into the map sequentially afterwards (content is identical
+    // regardless of completion order, so verdicts are unchanged).
+    let stale: Vec<&TableauNode> = nodes.iter().filter(|n| cache.needs_refresh(n)).collect();
+    if stale.is_empty() {
+        return;
+    }
+
+    #[cfg(feature = "parallel")]
+    let built: Vec<(NodeId, u64, NodeSignature)> = {
+        use rayon::prelude::*;
+        stale
+            .par_iter()
+            .map(|n| (n.id, n.label_version, NodeSignature::of_node(n)))
+            .collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let built: Vec<(NodeId, u64, NodeSignature)> = stale
+        .iter()
+        .map(|n| (n.id, n.label_version, NodeSignature::of_node(n)))
+        .collect();
+
+    for (id, version, sig) in built {
+        cache.entries.insert(id, (version, sig));
+        cache.recomputations = cache.recomputations.saturating_add(1);
     }
 }
 

@@ -1145,3 +1145,273 @@ fn bare_class_definitions_survive_rdf_map() {
         "bare owl:unionOf definition missing: {defs:?}"
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 6. owl:AllDifferent / AllDisjoint* member-list forms (soundness gap:
+//    sameAs + AllDifferent must clash — the axiom used to be dropped)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// rdf:first/rdf:rest list of `items`; the FIRST cell is the head node
+/// `head_id` itself, the rest are `head_id_l2`, `head_id_l3`, …
+fn rdf_list_triples(head_id: &str, items: &[&str]) -> Vec<RdfTriple> {
+    let mut out = Vec::new();
+    for (n, item) in items.iter().enumerate() {
+        let node = if n == 0 {
+            head_id.to_string()
+        } else {
+            format!("{head_id}_l{n}")
+        };
+        out.push(triple(
+            bnode_term(&node),
+            RDF_FIRST,
+            if item.starts_with("_:") {
+                bnode_term(&item[2..])
+            } else {
+                iri_term(item)
+            },
+        ));
+        let rest = if n + 1 == items.len() {
+            iri_term(RDF_NIL)
+        } else {
+            bnode_term(&format!("{head_id}_l{}", n + 1))
+        };
+        out.push(triple(bnode_term(&node), RDF_REST, rest));
+    }
+    out
+}
+
+/// rdf:Seq container of `items` starting at `seq_id` (`rdf:_1`, `rdf:_2`, …).
+fn rdf_seq_triples(seq_id: &str, items: &[&str]) -> Vec<RdfTriple> {
+    let mut out = vec![triple(
+        bnode_term(seq_id),
+        RDF_TYPE,
+        iri_term("http://www.w3.org/1999/02/22-rdf-syntax-ns#Seq"),
+    )];
+    for (n, item) in items.iter().enumerate() {
+        out.push(triple(
+            bnode_term(seq_id),
+            &format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#_{}", n + 1),
+            if item.starts_with("_:") {
+                bnode_term(&item[2..])
+            } else {
+                iri_term(item)
+            },
+        ));
+    }
+    out
+}
+
+fn different_individuals_of(ont: &Ontology) -> Vec<Vec<String>> {
+    ont.axioms()
+        .iter()
+        .filter_map(|a| match a {
+            Axiom::DifferentIndividuals(d) => Some(
+                d.individuals
+                    .iter()
+                    .map(|i| format!("{i:?}"))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `owl:AllDifferent` + `owl:distinctMembers` (list form) must map to ONE
+/// `DifferentIndividuals` axiom — never a spurious assertion.
+#[test]
+fn alldifferent_distinct_members_maps_to_different_individuals() {
+    let triples = vec![
+        triple(
+            bnode_term("d"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDifferent")),
+        ),
+        triple(
+            bnode_term("d"),
+            &format!("{OWL}distinctMembers"),
+            bnode_term("dl"),
+        ),
+    ]
+    .into_iter()
+    .chain(rdf_list_triples(
+        "dl",
+        &["http://ex.org/i", "http://ex.org/j"],
+    ))
+    .collect::<Vec<_>>();
+
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let di = different_individuals_of(&ont);
+    assert_eq!(di.len(), 1, "exactly one DifferentIndividuals, got {di:?}");
+    assert_eq!(di[0].len(), 2, "two members, got {:?}", di[0]);
+    // No spurious axioms from the marker/list predicates.
+    assert!(
+        !ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::ClassAssertion(_))),
+        "AllDifferent marker must not become a ClassAssertion: {:?}",
+        ont.axioms()
+    );
+    assert!(
+        !ont.axioms().iter().any(|a| matches!(
+            a,
+            Axiom::ObjectPropertyAssertion(o) if o.property.to_string().contains("distinctMembers")
+        )),
+        "owl:distinctMembers must not become a property assertion"
+    );
+}
+
+/// `owl:members` alias + 3 members (incl. an anonymous one) + the `rdf:Seq`
+/// container form (`rdf:_1`, `rdf:_2`, …).
+#[test]
+fn alldifferent_members_three_and_seq_forms_map() {
+    // (a) owl:members with 3 members, one anonymous
+    let triples = vec![
+        triple(
+            bnode_term("d"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDifferent")),
+        ),
+        triple(bnode_term("d"), &format!("{OWL}members"), bnode_term("dl")),
+    ]
+    .into_iter()
+    .chain(rdf_list_triples(
+        "dl",
+        &["http://ex.org/a", "http://ex.org/b", "_:anon_member"],
+    ))
+    .collect::<Vec<_>>();
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let di = different_individuals_of(&ont);
+    assert_eq!(di.len(), 1, "members-form: one axiom, got {di:?}");
+    assert_eq!(
+        di[0].len(),
+        3,
+        "members-form: three members, got {:?}",
+        di[0]
+    );
+    assert!(
+        di[0].iter().any(|s| s.contains("Anonymous")),
+        "anonymous member must survive, got {:?}",
+        di[0]
+    );
+
+    // (b) rdf:Seq container form via owl:distinctMembers
+    let triples = vec![
+        triple(
+            bnode_term("d2"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDifferent")),
+        ),
+        triple(
+            bnode_term("d2"),
+            &format!("{OWL}distinctMembers"),
+            bnode_term("seq"),
+        ),
+    ]
+    .into_iter()
+    .chain(rdf_seq_triples(
+        "seq",
+        &["http://ex.org/x", "http://ex.org/y"],
+    ))
+    .collect::<Vec<_>>();
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let di = different_individuals_of(&ont);
+    assert_eq!(di.len(), 1, "seq-form: one axiom, got {di:?}");
+    assert_eq!(di[0].len(), 2, "seq-form: two members, got {:?}", di[0]);
+}
+
+/// `owl:AllDisjointProperties` with a members list → DisjointObjectProperties.
+#[test]
+fn alldisjoint_properties_members_map_to_disjoint_object_properties() {
+    let triples = vec![
+        triple(
+            bnode_term("pd"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDisjointProperties")),
+        ),
+        triple(bnode_term("pd"), &format!("{OWL}members"), bnode_term("pl")),
+    ]
+    .into_iter()
+    .chain(rdf_list_triples(
+        "pl",
+        &["http://ex.org/q1", "http://ex.org/q2"],
+    ))
+    .collect::<Vec<_>>();
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let dop: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointObjectProperties(_)))
+        .collect();
+    assert_eq!(
+        dop.len(),
+        1,
+        "exactly one DisjointObjectProperties, got {dop:?} (axioms: {:?})",
+        ont.axioms()
+    );
+}
+
+/// `owl:AllDisjointClasses` must accept the `owl:distinctMembers` alias and
+/// the `rdf:Seq` container — the F-16 branch only understood `owl:members`
+/// with an rdf:first/rest list.
+#[test]
+fn alldisjoint_classes_accepts_distinct_members_and_seq_forms() {
+    // (a) distinctMembers + list
+    let triples = vec![
+        triple(
+            bnode_term("cd"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDisjointClasses")),
+        ),
+        triple(
+            bnode_term("cd"),
+            &format!("{OWL}distinctMembers"),
+            bnode_term("cl"),
+        ),
+    ]
+    .into_iter()
+    .chain(rdf_list_triples(
+        "cl",
+        &["http://ex.org/C1", "http://ex.org/C2", "http://ex.org/C3"],
+    ))
+    .collect::<Vec<_>>();
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let dc: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointClasses(d) if d.classes.len() == 3))
+        .collect();
+    assert_eq!(dc.len(), 1, "distinctMembers form: {dc:?}");
+
+    // (b) members + rdf:Seq container
+    let triples = vec![
+        triple(
+            bnode_term("cd2"),
+            RDF_TYPE,
+            iri_term(&format!("{OWL}AllDisjointClasses")),
+        ),
+        triple(
+            bnode_term("cd2"),
+            &format!("{OWL}members"),
+            bnode_term("cseq"),
+        ),
+    ]
+    .into_iter()
+    .chain(rdf_seq_triples(
+        "cseq",
+        &["http://ex.org/D1", "http://ex.org/D2"],
+    ))
+    .collect::<Vec<_>>();
+    let mut ont = Ontology::new();
+    map_rdf_triples(&triples, &mut ont).expect("map");
+    let dc: Vec<_> = ont
+        .axioms()
+        .iter()
+        .filter(|a| matches!(a, Axiom::DisjointClasses(d) if d.classes.len() == 2))
+        .collect();
+    assert_eq!(dc.len(), 1, "seq form: {dc:?}");
+}
