@@ -310,9 +310,9 @@ impl NTriplesParser {
 
     /// Parse an RDF-star/RDF 1.2 line with a quoted triple or triple term
     fn parse_rdfstar_line(&self, statement: &str, ontology: &mut Ontology) -> Result<()> {
-        let (subject, rest) = self.parse_rdfstar_term(statement)?;
-        let (predicate, rest) = self.parse_rdfstar_term(rest.trim())?;
-        let (object, _) = self.parse_rdfstar_term(rest.trim())?;
+        let (subject, rest) = self.parse_rdfstar_term(statement, 0)?;
+        let (predicate, rest) = self.parse_rdfstar_term(rest.trim(), 0)?;
+        let (object, _) = self.parse_rdfstar_term(rest.trim(), 0)?;
 
         // Create and store the RDF-star triple
         let triple = crate::semantics::Triple {
@@ -348,13 +348,20 @@ impl NTriplesParser {
         Ok(())
     }
 
-    /// Parse a term that may be a quoted triple (RDF-star)
-    fn parse_rdfstar_term<'a>(&self, input: &'a str) -> Result<(RdfTerm, &'a str)> {
+    /// Parse a term that may be a quoted triple (RDF-star) or triple term
+    /// (RDF 1.2).
+    ///
+    /// `depth` is the current `<<` nesting level (top level = 0); the mutual
+    /// recursion with [`Self::parse_quoted_triple`] is capped at
+    /// [`super::reifies::MAX_QUOTED_TRIPLE_DEPTH`] so untrusted input fails
+    /// with `Error::excessive_quoted_triple_nesting` instead of overflowing
+    /// the stack (security review F-1).
+    fn parse_rdfstar_term<'a>(&self, input: &'a str, depth: usize) -> Result<(RdfTerm, &'a str)> {
         let trimmed = input.trim();
 
         // Check for quoted triple
         if trimmed.starts_with("<<") {
-            return self.parse_quoted_triple(trimmed);
+            return self.parse_quoted_triple(trimmed, depth);
         }
 
         // Otherwise parse as regular term and convert to RdfTerm
@@ -367,7 +374,16 @@ impl NTriplesParser {
     /// `<<( s p o )>>` (RDF 1.2). Returns the embedded triple as an
     /// `RdfTerm::QuotedTriple`; the caller normalizes `rdf:reifies` objects
     /// into real triple terms.
-    fn parse_quoted_triple<'a>(&self, input: &'a str) -> Result<(RdfTerm, &'a str)> {
+    fn parse_quoted_triple<'a>(&self, input: &'a str, depth: usize) -> Result<(RdfTerm, &'a str)> {
+        // Depth cap (F-1): the recursion `parse_quoted_triple` →
+        // `parse_rdfstar_term` → `parse_quoted_triple` has no other base
+        // case for adversarial input like `<< << << … >> >> >>`.
+        if depth >= super::reifies::MAX_QUOTED_TRIPLE_DEPTH {
+            return Err(Error::excessive_quoted_triple_nesting(
+                depth,
+                super::reifies::MAX_QUOTED_TRIPLE_DEPTH,
+            ));
+        }
         if !input.starts_with("<<") {
             return Err(Error::ontology_parsing(
                 "Expected '<<' at start of quoted triple".to_string(),
@@ -381,13 +397,13 @@ impl NTriplesParser {
             .map_or(after_open, str::trim_start);
 
         // Parse subject
-        let (subject, rest) = self.parse_rdfstar_term(rest)?;
+        let (subject, rest) = self.parse_rdfstar_term(rest, depth + 1)?;
 
         // Parse predicate
-        let (predicate, rest) = self.parse_rdfstar_term(rest.trim())?;
+        let (predicate, rest) = self.parse_rdfstar_term(rest.trim(), depth + 1)?;
 
         // Parse object
-        let (object, rest) = self.parse_rdfstar_term(rest.trim())?;
+        let (object, rest) = self.parse_rdfstar_term(rest.trim(), depth + 1)?;
 
         // RDF 1.2: optional closing `)` before `>>`.
         let rest = rest.trim();

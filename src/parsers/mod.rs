@@ -582,7 +582,16 @@ pub fn parse_str(content: &str, format: OntologyFormat) -> Result<Ontology> {
         OntologyFormat::N3 => rio::n3::parse(&parsed_content),
         OntologyFormat::TriG => rio::trig::parse(&parsed_content),
         OntologyFormat::TriX => rio::trix::parse(&parsed_content),
-        OntologyFormat::JsonLd => rio::jsonld::parse(&parsed_content),
+        OntologyFormat::JsonLd => {
+            // Strict RDF 1.1 gate (N-4), mirroring the Turtle/N-Triples/
+            // RDF/XML routing above: documents that carry RDF 1.2 markers
+            // (`rdf:reifies`, `<<`) sniff as RDF12/RDFStar (strict off, so
+            // the lossless reifies round trip keeps working); everything
+            // else parses under strict RDF 1.1.
+            let parser = rio::jsonld::JsonLdParser::new()
+                .with_strict_rdf11_mode(matches!(rdf_version, RdfCompatibilityMode::RDF11));
+            parser.parse(&parsed_content)
+        }
         OntologyFormat::RdfJson => rio::rdf_json::parse(&parsed_content),
         OntologyFormat::Rdfa => rio::rdfa::parse(&parsed_content),
         OntologyFormat::BinaryRdf => rio::binary_rdf::parse(&parsed_content),

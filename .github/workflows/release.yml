@@ -13,8 +13,10 @@
 #               manual owner action (docker build/push locally, or a
 #               one-off re-enable of a login+push step).
 #
-# Secrets: only the default GITHUB_TOKEN (contents: write). No PAT is
-# required and no registry auth is needed — nothing is pushed to ghcr.io.
+# Secrets: only the default GITHUB_TOKEN. Workflow-level permission is
+# `contents: read` (least privilege); `contents: write` is granted to the
+# `release` job ONLY — the single job that creates the GitHub Release. No PAT
+# is required and no registry auth is needed — nothing is pushed to ghcr.io.
 #
 # Supply chain (F14): third-party actions are pinned to full commit SHAs
 # with a trailing human-readable version comment. dtolnay/rust-toolchain
@@ -32,8 +34,11 @@ on:
         required: false
         type: string
 
+# Least privilege: read for every job (checkout, docker metadata). The only
+# writer is the `release` job, which declares its own `contents: write`
+# below — `build`/`docker`/`meta` must never be able to push content.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -188,6 +193,13 @@ jobs:
     needs: [meta, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Sole privilege escalation in the workflow: creating the GitHub Release
+    # and attaching the binaries to it needs `contents: write`. The
+    # workflow-level default is `contents: read`, so no other job (meta,
+    # build, docker) can modify repository content. Artifact download/upload
+    # rides the Actions runtime token, not GITHUB_TOKEN.
+    permissions:
+      contents: write
     steps:
       - name: Download all binary artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0

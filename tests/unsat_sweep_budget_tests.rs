@@ -137,17 +137,23 @@ fn default_budget_still_flags_a_tableau_proved_class() {
 
 #[test]
 fn tiny_probe_deadline_aborts_a_slow_probe_and_records_truncation() {
-    let (default_flagged, default_truncated, default_hits) = classify(SLOW, None);
-    assert_eq!(
-        default_hits, 0,
-        "precondition: at the default 5 s budget no probe may be aborted"
+    // Precondition on a fixture whose probes fit the budget: at the default
+    // configuration nothing is aborted.  (The `SLOW` fixture is *not* usable
+    // for this: the effective per-probe deadline is the smaller of the 5 s
+    // per-probe budget and the sweep's `max_real_tableau_time_ms` share, so
+    // a probe that overruns the shrinking share is aborted even at default —
+    // that is the bound that keeps one slow class from dominating a run.)
+    let (_, default_truncated, default_hits) = classify(fast_fixture(), None);
+    assert!(
+        !default_truncated && default_hits == 0,
+        "a sweep this small must finish inside the default budgets without an \
+         abort (truncated = {default_truncated}, probe_deadline_hits = {default_hits})"
     );
-    let _ = default_truncated;
 
     let (tiny_flagged, tiny_truncated, tiny_hits) = classify(SLOW, Some(1));
     assert!(
         tiny_hits > 0,
-        "a 1 ms budget must abort the sweep's ~50 ms probes and count them \
+        "a 1 ms budget must abort the sweep's slow probes and count them \
          (bottom_sweep_probe_deadline_hits)"
     );
     assert!(
@@ -156,6 +162,7 @@ fn tiny_probe_deadline_aborts_a_slow_probe_and_records_truncation() {
     );
     // The abort may only *lose* flags — an aborted probe is an `Unknown`, never
     // a proof of unsatisfiability, so it can never add a `⊑ owl:Nothing` edge.
+    let (default_flagged, _, _) = classify(SLOW, None);
     let added: Vec<&String> = tiny_flagged.difference(&default_flagged).collect();
     assert!(
         added.is_empty(),
@@ -426,5 +433,71 @@ fn configured_real_tableau_time_cap_truncates_and_only_removes_flags() {
     assert!(
         added.is_empty(),
         "an earlier time cap may only remove flags, never invent one: {added:?}"
+    );
+}
+
+// ── (i) `0` = unlimited must not panic `classify()` (security review F-3) ──
+
+/// `performance.max_real_tableau_time_ms = 0` documents "no budget".  The
+/// unlimited sentinel (`Duration::MAX`) used to be **added to an `Instant`**
+/// at both deadline sites — `phase3_start + max_real_tableau_time` (phase-3
+/// probe budget) and `Instant::now() + max_real_tableau_time`
+/// (top-equivalence derivation) — which overflows, so `classify()` panicked
+/// (`overflow when adding duration to instant`).  Both sites now
+/// `checked_add`, and `None` means exactly what the key says: **no
+/// deadline** (the budget type is already `Option<Instant>`).
+#[test]
+fn unlimited_real_tableau_budget_does_not_panic_classify() {
+    let mut cfg = ReasonerConfig::default();
+    cfg.performance.max_real_tableau_checks = 0;
+    cfg.performance.max_real_tableau_time_ms = 0;
+    cfg.performance.max_type_candidates = 0;
+    assert_eq!(
+        cfg.performance.real_tableau_time_limit(),
+        std::time::Duration::MAX,
+        "`0` maps to the unlimited sentinel"
+    );
+    // `0` is the documented escape hatch, so it must load from a config file
+    // too (`load_from_file` is the entry point that runs `validate()`).
+    cfg.validate()
+        .expect("`max_real_tableau_time_ms = 0` must be a valid configuration");
+
+    // (a) the shape from the finding: an empty ontology
+    let mut empty = Reasoner::new(cfg.clone()).expect("reasoner");
+    empty
+        .load_ontology(Ontology::new())
+        .expect("load empty ontology");
+    let _ = empty.classify().expect("classify an empty ontology");
+
+    // (b) a tiny ontology so *both* deadline sites really execute: the
+    //     phase-3 probe budget is set unconditionally at the start of phase 3
+    //     and the top-equivalence derivation runs after the sweep.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let premise = dir.path().join("tiny.ofn");
+    std::fs::write(
+        &premise,
+        "Prefix(:=<http://e/>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+         Ontology(\n\
+         \x20 Declaration(Class(:A))\n\
+         \x20 Declaration(Class(:B))\n\
+         \x20 SubClassOf(:A :B)\n\
+         \x20 DisjointClasses(:A :B)\n\
+         )\n",
+    )
+    .expect("write tiny fixture");
+    let ontology = Ontology::from_file(premise.to_str().expect("utf8"), None).expect("parse");
+    let mut reasoner = Reasoner::new(cfg).expect("reasoner");
+    reasoner.load_ontology(ontology).expect("load");
+    let result = reasoner.classify().expect("classify must not panic");
+    // The sweep still runs under the unlimited budget: `A` is unsatisfiable
+    // (`A ⊑ B`, `A` disjoint from `B`) and must be flagged either way.
+    let bottom = named(OWL_BOTTOM);
+    assert!(
+        result
+            .hierarchy
+            .iter()
+            .any(|(sub, sups)| sub.to_string() == "http://e/A" && sups.contains(&bottom)),
+        "the unlimited budget must not change the verdict: A must stay flagged"
     );
 }

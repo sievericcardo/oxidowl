@@ -1047,6 +1047,28 @@ impl ReasonerConfig {
         // `None`) means "unlimited", the documented escape hatch for the
         // enforced RSS guard (`crate::performance::MemoryGuard`).
 
+        // Validate the real-tableau probe budget.  `max_real_tableau_time_ms
+        // = 0` is the documented "unlimited" escape hatch (like
+        // `max_memory_mb = 0` above) and is never rejected: it maps to *no
+        // deadline* (`checked_add` → `None` at both classification deadline
+        // sites), not to a deadline value.  Every non-zero value must be
+        // usable as an `Instant` deadline — a value that cannot be
+        // represented is rejected here, at config-load time, instead of
+        // letting `classify()` overflow later (security review F-3).
+        if self.performance.max_real_tableau_time_ms != 0
+            && std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(
+                    self.performance.max_real_tableau_time_ms,
+                ))
+                .is_none()
+        {
+            return Err(Error::config(
+                "performance.max_real_tableau_time_ms is too large to represent as a \
+                 deadline; use a smaller value or 0 (unlimited)"
+                    .to_string(),
+            ));
+        }
+
         // Validate cache settings
         if self.cache.max_cache_size_mb == 0 {
             return Err(Error::config(

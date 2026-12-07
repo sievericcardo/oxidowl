@@ -19,10 +19,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-// `Mutex` is used only by the `rayon`-gated concurrent hierarchy builder.
-#[cfg(feature = "rayon")]
-use std::sync::Mutex;
-
+// `Mutex` was only used by the `rayon`-gated concurrent hierarchy builder,
+// which now folds/reduces into per-worker maps (no shared lock).
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
@@ -176,28 +174,31 @@ impl ELReasoner {
     fn build_concept_hierarchy_concurrent(&mut self) -> Result<()> {
         let subsumptions = self.completion_engine.get_all_subsumptions();
 
-        // Group subsumptions by concept to enable parallel processing
-        let subsumption_map = Arc::new(Mutex::new(HashMap::new()));
+        // Group subsumptions by concept in parallel: every rayon worker folds
+        // into its *own* local map and the partial maps are reduced at the
+        // end.  The previous version shared one `Mutex<HashMap>` and locked
+        // it **per subsumption pair** — 375 211 lock acquisitions serialised
+        // behind a single lock (`ore_ont_10008`: 723 ms of a 2.0 s
+        // classification).  Fold/reduce produces exactly the same
+        // `HashMap<ELConcept, HashSet<ELConcept>>` (grouping is order-free),
+        // so the hierarchy — and with it every dumped classification — is
+        // unchanged.
+        let final_map: HashMap<ELConcept, HashSet<ELConcept>> = subsumptions
+            .par_iter()
+            .fold(
+                HashMap::<ELConcept, HashSet<ELConcept>>::new,
+                |mut map, (sub, sup)| {
+                    map.entry(sub.clone()).or_default().insert(sup.clone());
+                    map
+                },
+            )
+            .reduce(HashMap::new, |mut left, right| {
+                for (sub, sups) in right {
+                    left.entry(sub).or_default().extend(sups);
+                }
+                left
+            });
 
-        // Process subsumptions in parallel; silently skip on poisoned lock
-        // (extremely rare — would only occur if a concurrent thread panics)
-        subsumptions.par_iter().for_each(|(sub, sup)| {
-            if let Ok(mut map) = subsumption_map.lock() {
-                map.entry(sub.clone())
-                    .or_insert_with(HashSet::new)
-                    .insert(sup.clone());
-            }
-        });
-
-        // Build hierarchy from the collected subsumptions
-        // `into_inner()` recovers data even from a poisoned mutex
-        let final_map = match Arc::try_unwrap(subsumption_map) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_default(),
-            Err(arc) => arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        };
         self.concept_hierarchy = ConceptHierarchy::from_subsumption_map_already_closed(final_map);
 
         Ok(())
@@ -1079,9 +1080,13 @@ impl CompletionEngine {
             for rule in &self.rules {
                 let new_inferences = rule.apply(&inference, &mut self.state)?;
                 for new_inf in new_inferences {
-                    let key = new_inf.to_key();
-                    if !self.state.has_inference(&new_inf) && !self.queued.contains(&key) {
-                        self.queued.insert(key);
+                    // Membership first (a clone-free index lookup), then a
+                    // single `insert` that both tests and records the dedup
+                    // key: the old shape cloned the key up front and probed
+                    // `queued` with a separate hash lookup for every
+                    // candidate, on top of the clone the membership test
+                    // needed.
+                    if !self.state.has_inference(&new_inf) && self.queued.insert(new_inf.to_key()) {
                         self.queue.push_back(new_inf);
                     }
                 }
@@ -1115,9 +1120,14 @@ impl CompletionEngine {
 /// Completion state for EL reasoning
 #[derive(Debug)]
 pub struct CompletionState {
-    /// All computed subsumptions
-    subsumptions: HashSet<(ELConcept, ELConcept)>,
-    /// Index: for each sub-concept, all its super-concepts
+    /// Index: for each sub-concept, all its super-concepts.  This **is** the
+    /// set of computed subsumptions: the pair set it replaces
+    /// (`HashSet<(ELConcept, ELConcept)>`) hashed two deep concepts per
+    /// insert *and* per membership probe, and every probe also cloned both
+    /// operands just to build the lookup tuple (`ore_ont_10008`: 375 211
+    /// worklist steps paying both costs).  [`Self::register_pair`] keeps
+    /// this index and [`Self::sub_by_sup`] in sync exactly where it used to
+    /// keep the pair set in sync.
     sup_by_sub: HashMap<ELConcept, HashSet<ELConcept>>,
     /// Index: for each super-concept, all its sub-concepts
     sub_by_sup: HashMap<ELConcept, HashSet<ELConcept>>,
@@ -1127,7 +1137,7 @@ pub struct CompletionState {
     /// `subsumptions` for every worklist inference (O(pops × subsumptions) —
     /// ~100 % of samples on `ore_ont_10008`); the index makes it
     /// O(matching partners) while producing exactly the same inference set.
-    /// Kept in sync with `subsumptions` (see [`Self::register_pair`]).
+    /// Kept in sync with the pair indexes (see [`Self::register_pair`]).
     existential_partners: HashMap<ELConcept, Vec<(ELConcept, ObjectPropertyExpression)>>,
     /// Role hierarchy reference
     role_hierarchy: Option<RoleHierarchy>,
@@ -1144,7 +1154,6 @@ impl CompletionState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            subsumptions: HashSet::new(),
             sup_by_sub: HashMap::new(),
             sub_by_sup: HashMap::new(),
             existential_partners: HashMap::new(),
@@ -1167,17 +1176,33 @@ impl CompletionState {
     }
 
     /// Insert one subsumption pair and keep every index (including
-    /// [`Self::existential_partners`]) in sync with `subsumptions`.
+    /// [`Self::existential_partners`]) in sync with the pair set.
     /// Returns `true` when the pair was new.
+    ///
+    /// The by-direction indexes *are* the pair set now (see the field docs),
+    /// and they are filled **eagerly** — a told axiom registered by
+    /// [`Self::initialize`] is immediately visible to the completion rules.
+    /// The rules are monotone, so the least fixpoint (and therefore the
+    /// worklist pop count) is independent of that timing; only the order of
+    /// derivations moves.
     fn register_pair(&mut self, sub: ELConcept, sup: ELConcept) -> bool {
-        if !self.subsumptions.insert((sub.clone(), sup.clone())) {
+        let is_new = self
+            .sup_by_sub
+            .entry(sub.clone())
+            .or_default()
+            .insert(sup.clone());
+        if !is_new {
             return false;
         }
+        self.sub_by_sup
+            .entry(sup.clone())
+            .or_default()
+            .insert(sub.clone());
         if let ELConcept::Existential { role, filler } = &sup {
             self.existential_partners
                 .entry(filler.as_ref().clone())
                 .or_default()
-                .push((sub.clone(), role.clone()));
+                .push((sub, role.clone()));
         }
         true
     }
@@ -1187,7 +1212,12 @@ impl CompletionState {
     pub fn has_inference(&self, inference: &Inference) -> bool {
         match inference {
             Inference::Subsumption { sub, sup } => {
-                self.subsumptions.contains(&(sub.clone(), sup.clone()))
+                // Index lookup: the pair set this replaced needed both
+                // operands *cloned* to build the lookup tuple, on the hottest
+                // path of the worklist loop.
+                self.sup_by_sub
+                    .get(sub)
+                    .is_some_and(|sups| sups.contains(sup))
             }
         }
     }
@@ -1196,16 +1226,9 @@ impl CompletionState {
     pub fn add_inference(&mut self, inference: Inference) {
         match inference {
             Inference::Subsumption { sub, sup } => {
-                // `register_pair` is idempotent (told axioms are already in
-                // `subsumptions` from `initialize`); the two by-direction
-                // indexes are `HashSet` inserts, so re-running them is a no-op
-                // and keeps told pairs indexed the first time they are popped.
-                self.register_pair(sub.clone(), sup.clone());
-                self.sup_by_sub
-                    .entry(sub.clone())
-                    .or_default()
-                    .insert(sup.clone());
-                self.sub_by_sup.entry(sup).or_default().insert(sub);
+                // `register_pair` maintains every index (and is idempotent —
+                // told axioms are already registered by `initialize`).
+                self.register_pair(sub, sup);
             }
         }
     }
@@ -1242,19 +1265,26 @@ impl CompletionState {
     /// Get all subsumptions
     #[must_use]
     pub fn get_all_subsumptions(&self) -> Vec<(ELConcept, ELConcept)> {
-        self.subsumptions.iter().cloned().collect()
+        // Flattening the by-direction index yields exactly the pair set the
+        // dedicated `HashSet<(ELConcept, ELConcept)>` used to hold.
+        self.sup_by_sub
+            .iter()
+            .flat_map(|(sub, sups)| sups.iter().map(move |sup| (sub.clone(), sup.clone())))
+            .collect()
     }
 
     /// Number of distinct subsumption pairs (phase mark).
     #[must_use]
     pub fn subsumption_count(&self) -> usize {
-        self.subsumptions.len()
+        self.sup_by_sub.values().map(HashSet::len).sum()
     }
 
     /// Check if a subsumption holds
     #[must_use]
     pub fn has_subsumption(&self, sub: &ELConcept, sup: &ELConcept) -> bool {
-        self.subsumptions.contains(&(sub.clone(), sup.clone()))
+        self.sup_by_sub
+            .get(sub)
+            .is_some_and(|sups| sups.contains(sup))
     }
 }
 

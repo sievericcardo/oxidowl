@@ -261,8 +261,16 @@ fn is_supported_cardinality_role(role: &str, store: Option<&GroundFactStore>) ->
 /// rendered full-IRI, prefix-short or `inv(…)`-wrapped is caught either way,
 /// and an over-decline on a pathological class IRI that embeds the name is
 /// sound.
-fn mentions_top_or_bottom_role(text: &str) -> bool {
+pub(crate) fn mentions_top_or_bottom_role(text: &str) -> bool {
     text.contains("topObjectProperty") || text.contains("bottomObjectProperty")
+}
+
+/// Whether the text mentions `owl:topDataProperty` / `owl:bottomDataProperty`
+/// (the data twins of [`mentions_top_or_bottom_role`]): `bottomDataProperty`
+/// relates no value, so a told value over it is a real inconsistency, and
+/// `topDataProperty` relates every value (no clause set here enumerates that).
+pub(crate) fn mentions_top_or_bottom_data_role(text: &str) -> bool {
+    text.contains("topDataProperty") || text.contains("bottomDataProperty")
 }
 
 /// A supported cardinality filler.
@@ -760,7 +768,10 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
                 // Role/data atoms: a top/bottom object role cannot be
                 // enumerated (no clause may reason over its totality), so a
                 // clause that *mentions* it declines the run.
-                if atom.arguments.len() == 2 && mentions_top_or_bottom_role(&atom.predicate) {
+                if atom.arguments.len() == 2
+                    && (mentions_top_or_bottom_role(&atom.predicate)
+                        || mentions_top_or_bottom_data_role(&atom.predicate))
+                {
                     return Some(format!(
                         "unsupported fragment: clause {} ({clause}) mentions {} — the hypertableau engine has no top/bottom role semantics",
                         clause.id, atom.predicate
@@ -776,7 +787,10 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
         }
         for atom in &clause.head {
             if atom.arguments.len() != 1 || matcher::is_equality_atom(atom) {
-                if atom.arguments.len() == 2 && mentions_top_or_bottom_role(&atom.predicate) {
+                if atom.arguments.len() == 2
+                    && (mentions_top_or_bottom_role(&atom.predicate)
+                        || mentions_top_or_bottom_data_role(&atom.predicate))
+                {
                     return Some(format!(
                         "unsupported fragment: clause {} ({clause}) mentions {} — the hypertableau engine has no top/bottom role semantics",
                         clause.id, atom.predicate

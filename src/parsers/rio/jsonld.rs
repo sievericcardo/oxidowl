@@ -31,7 +31,7 @@
 //! blocklist, DNS pinning, per-hop redirect revalidation, timeout and a
 //! 5 MiB streaming byte cap.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxrdf::{BlankNode, GraphNameRef, Literal as OxLiteral, NamedNode, Term as OxTerm, TripleRef};
 use oxrdfio::{JsonLdProfileSet, RdfFormat, RdfParser};
@@ -76,6 +76,14 @@ pub struct JsonLdParser {
     /// (mirrors `LoaderConfig`): parsing untrusted JSON-LD must never issue
     /// HTTP requests to document-controlled URLs (CR-011 M3, SSRF).
     remote_contexts: bool,
+    /// Strict RDF 1.1 mode: reject the RDF 1.2 `rdf:reifies`
+    /// reification-component encoding instead of converting it — the same
+    /// gate the Turtle, N-Triples and RDF/XML readers have
+    /// (`strict_rdf11_mode`). Defaults to `false`; the content sniffer in
+    /// `parsers::parse_str` selects it for documents that carry no RDF
+    /// 1.2/RDF-star markers, so round trips of `rdf:reifies` documents are
+    /// unaffected (they sniff as RDF 1.2).
+    strict_rdf11_mode: bool,
 }
 
 impl Default for JsonLdParser {
@@ -90,7 +98,19 @@ impl JsonLdParser {
         Self {
             base_iri: None,
             remote_contexts: false,
+            strict_rdf11_mode: false,
         }
+    }
+
+    /// Enable/disable strict RDF 1.1 mode (security review N-4): in strict
+    /// mode a document carrying the RDF 1.2 `rdf:reifies`
+    /// reification-component encoding is rejected with an error naming the
+    /// strict RDF 1.1 mode, mirroring `TurtleParserConfig` /
+    /// `NTriplesConfig` / `RdfXmlParserConfig`.
+    #[must_use]
+    pub fn with_strict_rdf11_mode(mut self, strict: bool) -> Self {
+        self.strict_rdf11_mode = strict;
+        self
     }
 
     /// Set a document base IRI (JSON-LD `base` option) used to resolve
@@ -195,7 +215,7 @@ impl JsonLdParser {
         // shape (see `JsonLdRenderer::serialize`) — decode them into real
         // triple terms on the graph *before* the shared RDF→OWL mapping, so
         // the component triples never reach the mapper.
-        let (plain, reifying) = decode_reifying_components(triples);
+        let (plain, reifying) = decode_reifying_components(triples, self.strict_rdf11_mode)?;
         rdf_to_owl::map_rdf_triples(&plain, &mut ontology)?;
         for (reifier, inner) in reifying {
             ontology
@@ -612,10 +632,27 @@ fn jsonld_object_object(term: &RdfTerm) -> Result<Value> {
 /// `rdf:object`) in the same graph. All four triples are consumed (they must
 /// not reach the mapper). Anything incomplete or malformed is left untouched
 /// for the mapper, exactly as before this encoding existed.
-fn decode_reifying_components(triples: Vec<Triple>) -> (Vec<Triple>, Vec<(RdfTerm, Triple)>) {
+///
+/// * **N-2:** components are located through a subject → indices index built
+///   once, so the scan is O(N) instead of the previous O(N²) full rescan per
+///   reifying candidate.
+/// * **N-4:** with `strict_rdf11_mode` the complete component shape is
+///   *rejected* (it is the RDF 1.2 encoding) instead of converted, mirroring
+///   the strict gates of the Turtle / N-Triples / RDF/XML readers.
+fn decode_reifying_components(
+    triples: Vec<Triple>,
+    strict_rdf11_mode: bool,
+) -> Result<(Vec<Triple>, Vec<(RdfTerm, Triple)>)> {
     use crate::semantics::vocabulary::{RDF_OBJECT, RDF_PREDICATE, RDF_REIFIES, RDF_SUBJECT};
 
     let reifies = RdfTerm::Iri(RDF_REIFIES.clone());
+
+    // Subject → triple indices, built once (N-2: O(N) instead of O(N²)).
+    let mut by_subject: HashMap<RdfTerm, Vec<usize>> = HashMap::with_capacity(triples.len());
+    for (j, c) in triples.iter().enumerate() {
+        by_subject.entry(c.subject.clone()).or_default().push(j);
+    }
+
     let mut used = vec![false; triples.len()];
     let mut decoded: Vec<(RdfTerm, Triple)> = Vec::new();
 
@@ -628,16 +665,18 @@ fn decode_reifying_components(triples: Vec<Triple>) -> (Vec<Triple>, Vec<(RdfTer
         };
         let node_term = RdfTerm::BlankNode(node.clone());
         let mut component = [None::<usize>; 3];
-        for (j, c) in triples.iter().enumerate() {
-            if used[j] || c.subject != node_term {
-                continue;
-            }
-            if c.predicate == RdfTerm::Iri(RDF_SUBJECT.clone()) {
-                component[0].get_or_insert(j);
-            } else if c.predicate == RdfTerm::Iri(RDF_PREDICATE.clone()) {
-                component[1].get_or_insert(j);
-            } else if c.predicate == RdfTerm::Iri(RDF_OBJECT.clone()) {
-                component[2].get_or_insert(j);
+        if let Some(indices) = by_subject.get(&node_term) {
+            for &j in indices {
+                if used[j] {
+                    continue;
+                }
+                if triples[j].predicate == RdfTerm::Iri(RDF_SUBJECT.clone()) {
+                    component[0].get_or_insert(j);
+                } else if triples[j].predicate == RdfTerm::Iri(RDF_PREDICATE.clone()) {
+                    component[1].get_or_insert(j);
+                } else if triples[j].predicate == RdfTerm::Iri(RDF_OBJECT.clone()) {
+                    component[2].get_or_insert(j);
+                }
             }
         }
         let [Some(s_idx), Some(p_idx), Some(o_idx)] = component else {
@@ -654,6 +693,15 @@ fn decode_reifying_components(triples: Vec<Triple>) -> (Vec<Triple>, Vec<(RdfTer
             || !embeddable(&triples[o_idx].object)
         {
             continue;
+        }
+
+        // N-4: strict RDF 1.1 mode rejects the RDF 1.2 component encoding
+        // instead of converting it.
+        if strict_rdf11_mode {
+            return Err(Error::ontology_parsing(
+                "RDF 1.2 rdf:reifies not allowed in strict RDF 1.1 mode \
+                 (JSON-LD reification-component encoding)",
+            ));
         }
 
         used[i] = true;
@@ -676,13 +724,9 @@ fn decode_reifying_components(triples: Vec<Triple>) -> (Vec<Triple>, Vec<(RdfTer
         .filter(|(i, _)| !used[*i])
         .map(|(_, t)| t)
         .collect();
-    (plain, decoded)
+    Ok((plain, decoded))
 }
 
-/// JSON-LD expansion always reports plain literals as `"…"^^xsd:string`;
-/// the other parsers of this crate store them without a datatype. The two
-/// denote the same RDF literal, so normalize here to keep the reifying triple
-/// identical across formats.
 fn normalize_simple_literal(term: RdfTerm) -> RdfTerm {
     match term {
         RdfTerm::Literal {
@@ -992,6 +1036,69 @@ mod tests {
             msg.to_lowercase().contains("remote context")
                 || msg.to_lowercase().contains("load document"),
             "error must clearly mention the remote context problem, got: {msg}"
+        );
+    }
+    /// N-2: `decode_reifying_components` must stay O(N). With 32 000 plain
+    /// triples plus one component group, the previous per-candidate full
+    /// rescan did ~32 000² term comparisons (multiple seconds); the indexed
+    /// pass is milliseconds. The generous 1 s bound separates the two by
+    /// orders of magnitude without being timing-fragile on a loaded machine.
+    #[test]
+    fn decode_reifying_components_scales_linearly() {
+        use std::time::Instant;
+
+        let iri = |s: &str| RdfTerm::Iri(url::Url::parse(s).expect("static IRI"));
+        let predicate = iri("http://example.org/p");
+        let mut triples: Vec<Triple> = Vec::with_capacity(32_004);
+        for k in 0..32_000 {
+            triples.push(Triple {
+                subject: iri(&format!("http://example.org/s{k}")),
+                predicate: predicate.clone(),
+                object: iri(&format!("http://example.org/o{k}")),
+            });
+        }
+        // One complete reification-component group on a blank reifier.
+        let reifier = RdfTerm::BlankNode("_:reif".to_string());
+        let node = RdfTerm::BlankNode("_:b".to_string());
+        triples.push(Triple {
+            subject: reifier.clone(),
+            predicate: iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"),
+            object: node.clone(),
+        });
+        for (pred, obj) in [
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#subject",
+                iri("http://example.org/a"),
+            ),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#predicate",
+                iri("http://example.org/b"),
+            ),
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#object",
+                iri("http://example.org/c"),
+            ),
+        ] {
+            triples.push(Triple {
+                subject: node.clone(),
+                predicate: iri(pred),
+                object: obj,
+            });
+        }
+
+        let start = Instant::now();
+        let (plain, decoded) =
+            decode_reifying_components(triples, false).expect("decode must succeed");
+        let elapsed = start.elapsed();
+        assert_eq!(decoded.len(), 1, "the component group must decode");
+        assert_eq!(
+            plain.len(),
+            32_000,
+            "only the four group triples are consumed"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_000),
+            "decode must be O(N), took {elapsed:?}"
         );
     }
 }

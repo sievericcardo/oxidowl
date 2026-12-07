@@ -2123,6 +2123,32 @@ impl Reasoner {
                         }
                     }
                 }
+                // A **top-role universal** constrains the whole domain, not
+                // only the subclass's instances: `A ⊑ ∀owl:topObjectProperty.C`
+                // makes `C` a type of *every* individual, because the top
+                // relation holds of every pair. The named-subclass guard on the
+                // arm below therefore cannot reach it — `b` in the W3C top-role
+                // repro carries no told type at all, yet `C(b)` is entailed and
+                // the tableau derives it. This arm runs **before** that one so
+                // an anonymous subclass with the same shape is covered too (its
+                // own arm contributes nothing here: `∀…` is neither named nor an
+                // intersection). Candidate only — the instance check filters it
+                // exactly like every other candidate.
+                crate::ontology::Axiom::SubClassOf(sub)
+                    if matches!(
+                        &sub.superclass,
+                        ClassExpression::ObjectAllValuesFrom { property, .. }
+                            if crate::core::tableau::executor::TableauExecutor::is_top_object_property(property)
+                    ) =>
+                {
+                    if let ClassExpression::ObjectAllValuesFrom { filler, .. } = &sub.superclass {
+                        let mut heads = Vec::new();
+                        Self::named_conjuncts(filler, &mut heads);
+                        for head in heads {
+                            push(head, &mut candidates);
+                        }
+                    }
+                }
                 crate::ontology::Axiom::SubClassOf(subclass_axiom)
                     if !matches!(&subclass_axiom.subclass, ClassExpression::Class(_)) =>
                 {

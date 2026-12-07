@@ -3,7 +3,7 @@
 Three workflows, each using **only the default `GITHUB_TOKEN`** — no PAT or
 other repository secrets are required.
 
-**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`; full audit recorded in the 2026-12-06 CI wave.
+**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`. **Latest full workspace re-run (2026-12-07): 3 202 passed / 0 failed / 14 ignored** (201 `test result:` lines, `target/qa/full-test-topbottom-v2.log`); W3C `--engine both` **532/532 PASS**.
 
 ## Action pinning (F14)
 
@@ -54,7 +54,10 @@ The former `conformance` job was folded into `quality-and-test`: its suites
 
 Linux jobs install `build-essential cmake clang libclang-dev` because RocksDB
 is compiled from source via Oxigraph (`sparql-store` default feature).
-`--no-default-features` is known-broken and intentionally not tested.
+`--no-default-features` **is supported and tested**: the `quality-and-test`
+job runs `cargo check --no-default-features` and
+`cargo test --no-default-features --lib` (the lib suite is the documented
+minimal subset — integration tests assume the default feature set).
 
 ## `release.yml` — binaries, GitHub Release, Docker build (no push)
 

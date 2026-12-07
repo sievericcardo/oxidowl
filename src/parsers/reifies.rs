@@ -33,6 +33,16 @@ use crate::ontology::Ontology;
 use crate::semantics::{RdfTerm, Triple, vocabulary::RDF_REIFIES};
 use crate::{Error, Result};
 
+/// Maximum accepted nesting depth for quoted triples / triple terms, shared
+/// by the readers (N-Triples `parse_quoted_triple`, Turtle
+/// `process_quoted_triples`) and this module's write-side renderer.
+///
+/// Past the cap the parse/serialization fails with
+/// [`Error::excessive_quoted_triple_nesting`] instead of recursing until the
+/// stack overflows and the process aborts (security review F-1; same pattern
+/// as `MAX_CLASS_EXPR_DEPTH` in `manchester.rs` and the RDFa depth fix).
+pub(crate) const MAX_QUOTED_TRIPLE_DEPTH: usize = 64;
+
 /// Every RDF 1.2 reifying triple of the ontology's RDF graph as
 /// `(reifier, inner triple)`, in deterministic (sorted) order.
 ///
@@ -77,7 +87,7 @@ pub(crate) fn render_reifying_statement(reifier: &RdfTerm, inner: &Triple) -> Re
         RDF_REIFIES.as_str(),
         render_resource(&inner.subject)?,
         render_predicate(&inner.predicate)?,
-        render_term(&inner.object)?,
+        render_term(&inner.object, 0)?,
     ))
 }
 
@@ -108,7 +118,18 @@ fn render_predicate(term: &RdfTerm) -> Result<String> {
 
 /// Render a term in object position: IRI, blank node, literal or (nested)
 /// triple term.
-fn render_term(term: &RdfTerm) -> Result<String> {
+///
+/// `depth` bounds the recursion through nested triple terms (security
+/// review F-1): a programmatically built graph deeper than
+/// [`MAX_QUOTED_TRIPLE_DEPTH`] fails loudly instead of overflowing the
+/// stack while serializing.
+fn render_term(term: &RdfTerm, depth: usize) -> Result<String> {
+    if depth >= MAX_QUOTED_TRIPLE_DEPTH {
+        return Err(Error::excessive_quoted_triple_nesting(
+            depth,
+            MAX_QUOTED_TRIPLE_DEPTH,
+        ));
+    }
     match term {
         RdfTerm::Iri(_) | RdfTerm::BlankNode(_) => render_resource(term),
         RdfTerm::Literal {
@@ -139,7 +160,7 @@ fn render_term(term: &RdfTerm) -> Result<String> {
             "<<( {} {} {} )>>",
             render_resource(&inner.subject)?,
             render_predicate(&inner.predicate)?,
-            render_term(&inner.object)?,
+            render_term(&inner.object, depth + 1)?,
         )),
         RdfTerm::QuotedTriple(_) => Err(Error::ontology_parsing(
             "cannot serialize an RDF-star quoted triple in an RDF 1.2 reifying triple \

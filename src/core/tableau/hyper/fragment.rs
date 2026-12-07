@@ -74,7 +74,9 @@
 //! redefinition of the engine's own fragment.
 
 use crate::core::tableau::MAX_CARDINALITY_BOUND;
-use crate::ontology::{Axiom, ClassExpression, IRI, ObjectPropertyExpression, Ontology};
+use crate::ontology::{
+    Axiom, ClassExpression, DataPropertyExpression, IRI, ObjectPropertyExpression, Ontology,
+};
 
 /// Where a class expression sits, which decides whether a nested union or
 /// nominal can land on an anonymous node.
@@ -264,13 +266,21 @@ fn unsupported_axiom(axiom: &Axiom) -> Option<String> {
         Axiom::AsymmetricObjectProperty(a) => unsupported_property(&a.property, false),
         Axiom::TransitiveObjectProperty(a) => unsupported_property(&a.property, false),
 
-        Axiom::SubDataPropertyOf(_)
-        | Axiom::EquivalentDataProperties(_)
-        | Axiom::DisjointDataProperties(_) => None,
-        Axiom::DataPropertyDomain(a) => classify(&a.domain, Position::Named),
+        Axiom::SubDataPropertyOf(a) => unsupported_data_property(&a.sub_property)
+            .or_else(|| unsupported_data_property(&a.super_property)),
+        Axiom::EquivalentDataProperties(a) => {
+            a.properties.iter().find_map(unsupported_data_property)
+        }
+        Axiom::DisjointDataProperties(a) => a.properties.iter().find_map(unsupported_data_property),
+        Axiom::DataPropertyDomain(a) => {
+            unsupported_data_property(&a.property).or_else(|| classify(&a.domain, Position::Named))
+        }
         // The declared data range is enforced by the shared `DatatypeValidator`
-        // (both engines), so a range axiom never leaves the fragment here.
-        Axiom::DataPropertyRange(_) | Axiom::FunctionalDataProperty(_) => None,
+        // (both engines), so a range axiom never leaves the fragment here —
+        // except over the top/bottom data roles, whose totality no clause set
+        // enumerates (see `unsupported_data_property`).
+        Axiom::DataPropertyRange(a) => unsupported_data_property(&a.property),
+        Axiom::FunctionalDataProperty(a) => unsupported_data_property(&a.property),
 
         Axiom::SameIndividual(_) | Axiom::DifferentIndividuals(_) => None,
         Axiom::ClassAssertion(a) => classify(&a.class, Position::Named),
@@ -278,7 +288,8 @@ fn unsupported_axiom(axiom: &Axiom) -> Option<String> {
         // types, so the arms are split; both pass the same `a.property`.
         Axiom::ObjectPropertyAssertion(a) => unsupported_property(&a.property, false),
         Axiom::NegativeObjectPropertyAssertion(a) => unsupported_property(&a.property, false),
-        Axiom::DataPropertyAssertion(_) | Axiom::NegativeDataPropertyAssertion(_) => None,
+        Axiom::DataPropertyAssertion(a) => unsupported_data_property(&a.property),
+        Axiom::NegativeDataPropertyAssertion(a) => unsupported_data_property(&a.property),
 
         // SWRL is outside the DL clause language the hyper engine saturates.
         Axiom::Rule(_) => Some(
@@ -487,6 +498,27 @@ fn unsupported_property(
         // clause layer compiles.
         ObjectPropertyExpression::PropertyChain(_) => None,
     }
+}
+
+/// `owl:topDataProperty` / `owl:bottomDataProperty` are not relations the
+/// clause set can enumerate (every value would have to be related / no value
+/// ever is), so — mirroring [`unsupported_property_iri`] for the object twins
+/// — any axiom *mentioning* them leaves the fragment, even where the verdict
+/// would happen to be right (a told `topDataProperty` value is consistent;
+/// a told `bottomDataProperty` value is a real inconsistency the traditional
+/// fallback gets wrong — see
+/// `m2c_constructs_tests::bottom_data_property_told_edge_is_wrong_repro`).
+fn unsupported_data_property(property: &DataPropertyExpression) -> Option<String> {
+    let DataPropertyExpression::DataProperty(p) = property;
+    let value = p.iri.as_str();
+    if super::support::mentions_top_or_bottom_data_role(value) {
+        return Some(format!(
+            "unsupported fragment: {value} — the hypertableau engine has no top/bottom \
+             data-property semantics (bottomDataProperty relates no value), so an axiom over it \
+             cannot be decided"
+        ));
+    }
+    None
 }
 
 /// `owl:topObjectProperty` / `owl:bottomObjectProperty` are not relations the
@@ -732,7 +764,11 @@ mod tests {
                 Individual::named(IRI::new(&format!("{EX}b"))),
             ]),
         ));
-        assert_declines(&multi, "multi-nominal split search is exponential", "multi-nominal");
+        assert_declines(
+            &multi,
+            "multi-nominal split search is exponential",
+            "multi-nominal",
+        );
 
         // …but its complement is inert and still declines.
         let mut negated_multi = Ontology::new();

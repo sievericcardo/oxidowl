@@ -89,14 +89,26 @@ fn strip_markup_declarations(s: &str) -> String {
 
 /// Position of the first `<` that starts an IRI in `line`.
 ///
-/// Returns `None` when the line has no single `<`: the `<<` of an RDF-star
-/// quoted triple or an RDF 1.2 triple term (`<<(` … `)>>`) is not an IRI
-/// delimiter, so a statement like `:s :p <<( :a :b "x" )>> .` must not be
-/// mistaken for a malformed IRI containing spaces.
+/// Returns `None` when the line has no single `<`: both `<` of a `<<` marker
+/// (RDF-star quoted triple, RDF 1.2 triple term `<<(` … `)>>`) belong to the
+/// marker, not to an IRI — so a statement like `:s :p <<( :a :b "x" )>> .`
+/// must not be mistaken for a malformed IRI containing spaces (and deeply
+/// nested markers must reach the depth-capped parser instead of dying in
+/// validation).
 fn find_iri_start(line: &str) -> Option<usize> {
-    line.match_indices('<')
-        .find(|(idx, _)| !line[idx + 1..].starts_with('<'))
-        .map(|(idx, _)| idx)
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                i += 2; // `<<` marker — skip both characters
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 impl SyntaxValidator {

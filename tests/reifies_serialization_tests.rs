@@ -449,3 +449,64 @@ fn ntriples_strict_rdf11_rejects_triple_term_syntax() {
         "error must name the strict RDF 1.1 mode, got: {err}"
     );
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 4. Write-side depth cap (security review F-1): nested triple terms must
+//    not recurse without bound in `reifies::render_term`.
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// An ontology whose RDF graph carries one reifying triple whose embedded
+/// triple nests `depth` triple-term levels.
+fn nested_reifying_ontology(depth: usize) -> Ontology {
+    let mut inner = Triple {
+        subject: RdfTerm::Iri(url::Url::parse("http://example.org/s").expect("static IRI")),
+        predicate: RdfTerm::Iri(url::Url::parse("http://example.org/p").expect("static IRI")),
+        object: RdfTerm::Literal {
+            value: "leaf".to_string(),
+            datatype: None,
+            language: None,
+            direction: None,
+        },
+    };
+    for _ in 0..depth {
+        inner = Triple {
+            subject: RdfTerm::Iri(url::Url::parse("http://example.org/s").expect("static IRI")),
+            predicate: RdfTerm::Iri(url::Url::parse("http://example.org/p").expect("static IRI")),
+            object: RdfTerm::TripleTerm(Box::new(inner)),
+        };
+    }
+    let mut ontology = Ontology::new();
+    let graph = ontology.get_or_create_rdf_graph();
+    graph.add_reifying_triple(
+        RdfTerm::Iri(url::Url::parse("http://example.org/reifier").expect("static IRI")),
+        inner,
+    );
+    ontology
+}
+
+#[test]
+fn write_side_nested_triple_term_under_cap_serializes() {
+    let ontology = nested_reifying_ontology(10);
+    let turtle = save_to_string(&ontology, OntologyFormat::Turtle)
+        .expect("10-level nesting is under the cap and must serialize");
+    assert!(
+        turtle.contains("<<(") && turtle.contains(">>"),
+        "the triple-term shape must be written:\n{turtle}"
+    );
+    save_to_string(&ontology, OntologyFormat::NTriples)
+        .expect("10-level nesting must serialize as N-Triples too");
+}
+
+#[test]
+fn write_side_nested_triple_term_over_cap_is_a_loud_error() {
+    // Past MAX_QUOTED_TRIPLE_DEPTH (64): Err, never an unbounded recursion.
+    let ontology = nested_reifying_ontology(70);
+    let err = save_to_string(&ontology, OntologyFormat::Turtle)
+        .expect_err("70-level nesting must be rejected, not recursed");
+    assert!(
+        err.to_string().contains("nesting depth"),
+        "error must name the depth cap, got: {err}"
+    );
+    save_to_string(&ontology, OntologyFormat::NTriples)
+        .expect_err("N-Triples must apply the same depth cap");
+}

@@ -161,14 +161,20 @@ jobs:
               case "$trimmed" in
                 ''|\#*) continue ;;
               esac
-              # Only real YAML entries (`uses:` / `- uses:`) — never a `uses:`
-              # that merely appears inside this script's own text.
+              # Compact ALL whitespace out of the line BEFORE matching: valid
+              # YAML also accepts `-  uses:` (extra spaces) and `uses :` (space
+              # before the colon), and both parse as a `uses` entry — matching
+              # only the exact `- uses:` spelling would skip them silently.
+              compact=$(printf '%s' "$trimmed" | tr -d '[:space:]')
+              # Only real YAML entries (`uses:` / `-uses:` after compaction) —
+              # never a `uses:` that merely appears inside this script's own
+              # text (no script line starts with `uses:`/`-uses:` once compacted).
               ukey='uses:'
-              case "$trimmed" in
-                "$ukey"*|"- $ukey"*) ;;
+              case "$compact" in
+                "$ukey"*|-"$ukey"*) ;;
                 *) continue ;;
               esac
-              spec=${trimmed#*uses:}
+              spec=${compact#*uses:}
               case "$spec" in
                 *'#'*) has_comment=1; spec=${spec%%#*} ;;
                 *) has_comment=0 ;;

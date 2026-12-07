@@ -413,14 +413,13 @@ impl TableauExecutor {
         }
     }
 
-    /// Allocation-free `DataPropertyExpression` role comparison (Phase C).
-    ///
-    /// `DataPropertyExpression` has a single variant whose `Display` is the
-    /// property IRI, so this is exactly `prop.to_string() == role` without the
-    /// per-call `String` allocation.
-    #[inline]
     /// `owl:bottomObjectProperty` relates no pair, so an existential over it
     /// can never be witnessed (W3C `New-Feature-BottomObjectProperty-001`).
+    ///
+    /// Also used by [`Self::detect_told_bottom_role_facts`] for a **told**
+    /// `owl:bottomObjectProperty` edge, which carries no restriction label for
+    /// [`Self::node_concept_clash`] to see.
+    #[inline]
     fn is_bottom_object_property(prop: &crate::ontology::ObjectPropertyExpression) -> bool {
         matches!(
             prop,
@@ -431,7 +430,12 @@ impl TableauExecutor {
 
     /// `owl:topObjectProperty` relates every pair (W3C
     /// `New-Feature-TopObjectProperty-001`).
-    fn is_top_object_property(prop: &crate::ontology::ObjectPropertyExpression) -> bool {
+    ///
+    /// `pub(crate)`: `Reasoner::derived_type_candidates` uses it to nominate
+    /// the filler of a top-role universal as a type candidate for *every*
+    /// individual (the top relation reaches the whole domain).
+    #[inline]
+    pub(crate) fn is_top_object_property(prop: &crate::ontology::ObjectPropertyExpression) -> bool {
         matches!(
             prop,
             crate::ontology::ObjectPropertyExpression::ObjectProperty(p)
@@ -439,9 +443,13 @@ impl TableauExecutor {
         )
     }
 
-    /// `owl:bottomDataProperty` relates no pair — the data twin of
+    /// `owl:bottomDataProperty` relates no value — the data twin of
     /// [`Self::is_bottom_object_property`] (W3C
     /// `New-Feature-BottomDataProperty-001`).
+    ///
+    /// Also used by [`Self::detect_told_bottom_role_facts`] for a **told**
+    /// `owl:bottomDataProperty` value.
+    #[inline]
     fn is_bottom_data_property(prop: &crate::ontology::DataPropertyExpression) -> bool {
         matches!(
             prop,
@@ -450,6 +458,12 @@ impl TableauExecutor {
         )
     }
 
+    /// Allocation-free `DataPropertyExpression` role comparison (Phase C).
+    ///
+    /// `DataPropertyExpression` has a single variant whose `Display` is the
+    /// property IRI, so this is exactly `prop.to_string() == role` without the
+    /// per-call `String` allocation.
+    #[inline]
     fn data_prop_matches_role(prop: &crate::ontology::DataPropertyExpression, role: &str) -> bool {
         use crate::ontology::DataPropertyExpression as DPE;
         match prop {
@@ -506,6 +520,19 @@ impl TableauExecutor {
         // Initialize root node if needed
         if tableau.nodes.is_empty() {
             Self::create_root_node(tableau)?;
+        }
+
+        // Post-seeding bottom-role scan (W3C `New-Feature-BottomObjectProperty-001`
+        // / `New-Feature-BottomDataProperty-001`): a told `owl:bottomObjectProperty`
+        // edge or `owl:bottomDataProperty` value is false in *every* interpretation,
+        // so the branch can only close as `Unsatisfiable`. Registered here rather
+        // than in `Tableau::process_axiom` because that arm is shared with hyper —
+        // see `detect_told_bottom_role_facts`. The clash is picked up by the
+        // initial-state sweep below (or, with no nominal, by the loop's
+        // `has_clashes()` arm, which runs even when nothing is dirty).
+        let told_bottom_fact = Self::detect_told_bottom_role_facts(tableau)?;
+        if told_bottom_fact {
+            debug!("Told bottom-role fact (owl:bottomObjectProperty / owl:bottomDataProperty)");
         }
 
         // Detect clashes in initial state (only needed if there are Nominal nodes with ClassAssertions)
@@ -650,6 +677,14 @@ impl TableauExecutor {
                 if !Self::derive_has_self_labels(tableau)?.is_empty() {
                     continue;
                 }
+                // W3C top-role universals: `∀owl:topObjectProperty.F` holds of
+                // every node, including ones minted after its ALL rule ran (no
+                // top edge exists for the new-successor hook). Sweep before
+                // closing the branch; a change re-enters the fixpoint so the
+                // queued rules and any clash are handled by the normal path.
+                if Self::apply_top_object_property_universals(tableau)? {
+                    continue;
+                }
                 debug!("Tableau is complete and satisfiable");
                 tableau.state = TableauState::Satisfiable;
                 break;
@@ -731,6 +766,12 @@ impl TableauExecutor {
                 // decide the role-successor/nominal antecedents before closing
                 // the branch (see the queue-empty arm above).
                 if tableau.evaluate_complex_antecedent_rules()? {
+                    continue;
+                }
+                // Same top-role sweep as in the queue-empty arm: a witness
+                // minted while the `∀owl:topObjectProperty.F` rule was already
+                // spent still has to receive `F` before the branch closes.
+                if Self::apply_top_object_property_universals(tableau)? {
                     continue;
                 }
                 debug!("Tableau is complete and satisfiable");
@@ -1066,6 +1107,25 @@ impl TableauExecutor {
         if let RuleContext::Concept { concept, .. } = &rule_app.context {
             match concept {
                 ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                    // W3C `New-Feature-TopObjectProperty-001` /
+                    // `∀owl:topObjectProperty.C`: the top relation holds of
+                    // **every** pair of the domain, so the filler holds of
+                    // every node. The generic walk below only ever visits
+                    // *existing* `R`-successors — and no clause can assert an
+                    // `owl:topObjectProperty` edge, so `role_successors` is
+                    // always empty for it and the constraint was silently
+                    // dropped (wrong `Satisfiable`, dead query gate). The
+                    // `is_top_object_property` / `is_bottom_object_property`
+                    // helpers already existed for the SOME/clash paths; the
+                    // ALL rule simply never consulted them.
+                    if Self::is_top_object_property(property) {
+                        let pushed = Self::push_filler_to_all_nodes(tableau, filler)?;
+                        debug!(
+                            "Applied ALL rule (top role) at node {node_id}: filler pushed to {pushed} nodes"
+                        );
+                        return Ok(());
+                    }
+
                     let role_name = Self::prop_to_role_name(property);
 
                     // Find all R-successors
@@ -1096,6 +1156,85 @@ impl TableauExecutor {
             }
         }
         Ok(())
+    }
+
+    /// Push `filler` onto **every** node that stands for an individual — i.e.
+    /// every node except the TBox-encoding `Root` (a meta-artifact: not a
+    /// member of the domain, clash-exempt, never a blocking candidate).
+    ///
+    /// This is the top-role half of the ALL rule: `owl:topObjectProperty`
+    /// relates every pair, so `∀owl:topObjectProperty.F` constrains the whole
+    /// domain instead of an (always empty) successor set. Returns how many
+    /// nodes actually gained the label.
+    ///
+    /// A label that is already present is skipped *before* the call, so the
+    /// named-superclass unfold inside `add_concept_to_node` cannot re-run for
+    /// a label the node already carries (the same "unfold runs unconditionally"
+    /// trap the `merge_nodes_trail` journal fix had to handle).
+    fn push_filler_to_all_nodes(
+        tableau: &mut super::Tableau,
+        filler: &ClassExpression,
+    ) -> Result<usize> {
+        let label = ConceptLabel::Complex(Box::new(filler.clone()));
+        let mut pushed = 0usize;
+        for i in 0..tableau.nodes.len() {
+            if tableau.nodes[i].node_type == NodeType::Root
+                || tableau.nodes[i].concepts.contains(&label)
+            {
+                continue;
+            }
+            tableau.add_concept_to_node(i, label.clone())?;
+            pushed += 1;
+        }
+        Ok(pushed)
+    }
+
+    /// W3C top-role universal sweep: push every `∀owl:topObjectProperty.F`
+    /// filler onto every individual-bearing node.
+    ///
+    /// `apply_all_rule` handles the label *when it fires*, but nodes created
+    /// **afterwards** (the SOME/`≥n`/data rules mint witnesses all the time)
+    /// never see it: the existing new-successor hook in [`Self::apply_some_rule`]
+    /// only re-propagates `∀R.X` labels of the *source* node onto its new
+    /// `R`-successor, and there is no top-role edge for it to fire on. Rather
+    /// than hooking node creation (a write-site set that cannot be made
+    /// exhaustive — `TableauNode::concepts` is `pub`), this sweep reads the
+    /// authoritative label sets at the two points where the engine is about to
+    /// declare the branch `Satisfiable`, so a node minted at any earlier moment
+    /// is covered by construction.
+    ///
+    /// Returns `true` when the sweep changed something (new labels or newly
+    /// queued rules) so the caller re-enters the fixpoint instead of closing
+    /// the branch with pending work.
+    fn apply_top_object_property_universals(tableau: &mut super::Tableau) -> Result<bool> {
+        // Distinct `∀owl:topObjectProperty.F` fillers currently labelled anywhere.
+        let mut fillers: Vec<ClassExpression> = Vec::new();
+        for node in &tableau.nodes {
+            for c in &node.concepts {
+                if let ConceptLabel::Complex(expr) = c
+                    && let ClassExpression::ObjectAllValuesFrom { property, filler } = &**expr
+                    && Self::is_top_object_property(property)
+                    && !fillers.contains(filler.as_ref())
+                {
+                    fillers.push((**filler).clone());
+                }
+            }
+        }
+        if fillers.is_empty() {
+            return Ok(false);
+        }
+
+        // Label counts + queue length are the two things a push can move; the
+        // named-superclass unfold inside `add_concept_to_node` may queue rules
+        // even for a filler the node already carries, so the queue must be part
+        // of the "did anything happen" test.
+        let labels_before: usize = tableau.nodes.iter().map(|n| n.concepts.len()).sum();
+        let queue_before = tableau.pending_queue.len();
+        for filler in &fillers {
+            Self::push_filler_to_all_nodes(tableau, filler)?;
+        }
+        let labels_after: usize = tableau.nodes.iter().map(|n| n.concepts.len()).sum();
+        Ok(labels_after != labels_before || tableau.pending_queue.len() != queue_before)
     }
 
     /// E28: reject a cardinality bound above [`MAX_CARDINALITY_BOUND`] before
@@ -1797,31 +1936,57 @@ impl TableauExecutor {
             let concepts_before = tableau.nodes[target].concepts.clone();
             let dirty_len_before = tableau.dirty_nodes.len();
             tableau.add_concept_to_node(target, concept.clone())?;
-            // A merge copy pushes exactly **one** dirty entry — the explicit
-            // insert. The named-superclass unfold and `label_translations`
+            let added: Vec<ConceptLabel> = tableau.nodes[target]
+                .concepts
+                .difference(&concepts_before)
+                .cloned()
+                .collect();
+            // Journal/undo pairing contract: **at most one** dirty push may
+            // survive a copy iteration, and it exists **iff `concept` itself
+            // was added** — because only then does a push belong to `concept`
+            // (the explicit insert of `add_concept_to_node`, which is the
+            // first push of the iteration).
+            //
+            // The named-superclass unfold and `label_translations`
             // companions inside `add_concept_to_node` also mark `target` dirty
             // (through `seed_concept`, which *must* do so for mid-search
             // superclass targets so they get clash-scanned — W3C
             // `Consistent-but-all-unsat`), but here those marks are redundant:
             // `record_merged_node_clash` below re-scans the survivor's whole
-            // label set, and the journal/undo contract is one dirty push per
-            // copy iteration. Drop the extras so that contract holds.
-            if tableau.dirty_nodes.len() > dirty_len_before + 1 {
-                tableau.dirty_nodes.truncate(dirty_len_before + 1);
+            // label set. So:
+            //   * `concept` added → keep exactly the first push (the insert's),
+            //     drop the unfold's extras;
+            //   * `concept` already present → the insert pushed nothing and
+            //     *every* push of the iteration came from the unfold, i.e. none
+            //     belongs to `concept` → drop them **all**
+            //     (`truncate(dirty_len_before)`).
+            //
+            // The second branch is the W3C `WebOnt-description-logic-615`
+            // shape (hyper inserts labels through the *no-queue* trail path,
+            // which never unfolds, so the copied `Complex(Class(X))` can already
+            // be on the nominal target while the unconditional unfold still
+            // derives a new superclass): keeping that orphan push made the
+            // invariant read `1 != 0` in debug, and in release it silently
+            // mismatched the journal — `LabelAdded { dirty_pushed: false }` for
+            // every label of `added` while a live push survived, so the undo
+            // popped nothing and left a stale `dirty_nodes` entry (and, with
+            // the undo's own LIFO `debug_assert`, tripped the trail oracle).
+            let concept_added = added.contains(&concept);
+            if concept_added {
+                if tableau.dirty_nodes.len() > dirty_len_before + 1 {
+                    tableau.dirty_nodes.truncate(dirty_len_before + 1);
+                }
+            } else {
+                tableau.dirty_nodes.truncate(dirty_len_before);
             }
             let dirty_pushes = tableau.dirty_nodes.len() - dirty_len_before;
             debug_assert!(
                 dirty_pushes <= 1,
                 "merge_nodes_trail: add_concept_to_node pushed {dirty_pushes} dirty entries"
             );
-            let added: Vec<ConceptLabel> = tableau.nodes[target]
-                .concepts
-                .difference(&concepts_before)
-                .cloned()
-                .collect();
             debug_assert_eq!(
                 dirty_pushes,
-                usize::from(added.contains(&concept)),
+                usize::from(concept_added),
                 "merge_nodes_trail: dirty_nodes growth does not match the copied label"
             );
             let trail = trail.as_deref_mut().expect("trail checked above");
@@ -6635,6 +6800,93 @@ impl TableauExecutor {
             explanation: format!("merge of node {merged_away} into {survivor}: {explanation}"),
         });
         tableau.statistics.increment_clashes();
+    }
+
+    /// Post-seeding scan for **told** bottom-role facts — returns `true` when
+    /// it registered at least one clash.
+    ///
+    /// `owl:bottomObjectProperty^I = ∅` and `owl:bottomDataProperty^I = ∅`
+    /// (OWL 2 §16.1), so an *asserted* pair/value is false in every
+    /// interpretation and the ontology is inconsistent, full stop.
+    /// `Tableau::process_axiom` adds that fact (an edge / a data successor)
+    /// without any restriction label, so the label-side checks in
+    /// [`Self::node_concept_clash`] — `∃bottom`, `≥n bottom`, has-value-bottom
+    /// — never see it, and both engines used to answer `consistent` for
+    /// `ObjectPropertyAssertion(owl:bottomObjectProperty …)` /
+    /// `DataPropertyAssertion(owl:bottomDataProperty …)`.
+    ///
+    /// # Why the clash is raised here and not in `process_axiom`
+    ///
+    /// That arm is **shared with the hyper engine**, whose contract is to
+    /// *decline* a stored bottom fact (its `stored role fact` / `stored data
+    /// fact` guard) and let the soundness-first fallback re-ask traditional —
+    /// a clash registered during seeding would make hyper answer
+    /// `Unsatisfiable` itself and break that decline contract. `TableauExecutor`
+    /// is never called by hyper (it only mentions it in comments), so this scan
+    /// is traditional-only by construction.
+    ///
+    /// # Cost / scope
+    ///
+    /// One O(edges) pass per `run()`, taken right after the root node exists;
+    /// the scan is a pure read, so it cannot disturb seeding, and it stops at
+    /// the first hit per node. It covers the **told** facts (the defect class):
+    /// a bottom edge *derived later* by a rule already carries the `∃bottom` /
+    /// `≥n bottom` label its own predecessor must have, which
+    /// [`Self::node_concept_clash`] clashes on every non-`Root` node.
+    fn detect_told_bottom_role_facts(tableau: &mut super::Tableau) -> Result<bool> {
+        const BOTTOM_OBJECT: &str = crate::ontology::vocabulary::owl::BOTTOM_OBJECT_PROPERTY;
+        const BOTTOM_DATA: &str = crate::ontology::vocabulary::owl::BOTTOM_DATA_PROPERTY;
+        let mut found = false;
+        for i in 0..tableau.nodes.len() {
+            let Some(node) = tableau.nodes.get(i) else {
+                break;
+            };
+            // ── object twin: a told `bottom(a, b)` edge ────────────────────
+            if let Some(target) = node
+                .role_successors
+                .get(BOTTOM_OBJECT)
+                .and_then(|succs| succs.iter().min().copied())
+            {
+                tableau.clash_detector.add_clash(Clash {
+                    clash_type: ClashType::Concept {
+                        concept: "owl:bottomObjectProperty".to_string(),
+                        node: i,
+                    },
+                    nodes: vec![i, target],
+                    dependencies: Arc::new(DependencySet::new()),
+                    explanation: format!(
+                        "owl:bottomObjectProperty relates no pair, but a told edge {i} --owl:bottomObjectProperty--> {target} was asserted"
+                    ),
+                });
+                tableau.statistics.increment_clashes();
+                tableau.dirty_nodes.push(i);
+                found = true;
+            }
+            // ── data twin: a told `bottomDataProperty(a, v)` value ─────────
+            if let Some(target) = node
+                .role_successors
+                .get(BOTTOM_DATA)
+                .and_then(|succs| succs.iter().min().copied())
+            {
+                tableau.clash_detector.add_clash(Clash {
+                    clash_type: ClashType::Datatype {
+                        node: i,
+                        description: format!(
+                            "owl:bottomDataProperty relates no value, but a told value on data node {target} was asserted"
+                        ),
+                    },
+                    nodes: vec![i, target],
+                    dependencies: Arc::new(DependencySet::new()),
+                    explanation: format!(
+                        "owl:bottomDataProperty relates no value, but a told value {i} --owl:bottomDataProperty--> {target} was asserted"
+                    ),
+                });
+                tableau.statistics.increment_clashes();
+                tableau.dirty_nodes.push(i);
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     /// Detect clashes in the tableau

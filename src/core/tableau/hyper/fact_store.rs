@@ -541,6 +541,23 @@ impl GroundFactStore {
             .unwrap_or_default()
     }
 
+    /// Every role predicate with at least one stored edge (insertion order of
+    /// the hash map — callers that need determinism must sort).
+    ///
+    /// Used by the fragment guard in `HyperTableauEngine::new`: a *told*
+    /// `owl:topObjectProperty` / `owl:bottomObjectProperty` edge is a role
+    /// fact no unary-label or clause scan can see, so the store is the only
+    /// place the direct API can catch it.
+    pub fn role_predicates(&self) -> impl Iterator<Item = &str> {
+        self.role_by_pred.keys().map(String::as_str)
+    }
+
+    /// Every data-property predicate with at least one stored value
+    /// (see [`Self::role_predicates`] for why the guard needs it).
+    pub fn data_predicates(&self) -> impl Iterator<Item = &str> {
+        self.data_by_pred.keys().map(String::as_str)
+    }
+
     /// `(node, value)` pairs for the data predicate.
     #[must_use]
     pub fn data_tuples(&self, predicate: &str) -> &[(NodeId, Literal)] {

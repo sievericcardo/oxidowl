@@ -777,6 +777,49 @@ const TABLE: &[Row] = &[
             fallback: Some(false),
         },
     },
+    // A *told* top/bottom role edge: the product pre-scan still declines the
+    // assertion axiom and the direct engine still declines the stored role
+    // fact — both unchanged. The **fallback verdict was wrong** (a told
+    // `owl:bottomObjectProperty` edge is a real inconsistency: the relation
+    // relates no pair, yet traditional answered `consistent`); fixed
+    // 2026-12-07 by `TableauExecutor::detect_told_bottom_role_facts`, so the
+    // fallback now answers `false`. Tracker:
+    // `m2c_constructs_tests::bottom_object_property_told_edge_is_wrong_repro`.
+    Row {
+        id: "bottom_told_role_assertion",
+        body: "Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+               ObjectPropertyAssertion(owl:bottomObjectProperty :a :b)",
+        kind: Kind::Declined {
+            direct_needle: "stored role fact",
+            runner_needle: "top/bottom role",
+            fallback: Some(false),
+        },
+    },
+    Row {
+        id: "top_told_role_assertion",
+        body: "Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+               ObjectPropertyAssertion(owl:topObjectProperty :a :b)",
+        kind: Kind::Declined {
+            direct_needle: "stored role fact",
+            runner_needle: "top/bottom role",
+            fallback: Some(true),
+        },
+    },
+    // The data twin: a told `owl:bottomDataProperty` value is likewise a real
+    // inconsistency the recorded fallback used to get **wrong**; the same
+    // 2026-12-07 fix makes it answer `false`. Tracker:
+    // `m2c_constructs_tests::bottom_object_property_told_edge_is_wrong_repro`
+    // (the data twin of that test).
+    Row {
+        id: "bottom_told_data_assertion",
+        body: "Declaration(NamedIndividual(:a)) \
+               DataPropertyAssertion(owl:bottomDataProperty :a \"1\"^^xsd:string)",
+        kind: Kind::Declined {
+            direct_needle: "stored data fact",
+            runner_needle: "top/bottom data-property",
+            fallback: Some(false),
+        },
+    },
     Row {
         id: "property_chain_in_cardinality",
         body: "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) Declaration(ObjectProperty(:S)) SubClassOf(:A ObjectMinCardinality(2 ObjectPropertyChain(:R :S) owl:Thing))",

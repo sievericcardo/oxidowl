@@ -2248,6 +2248,7 @@ impl Tableau {
                 let source_id = self.get_or_create_nominal_node(&op_assertion.source)?;
                 let target_id = self.get_or_create_nominal_node(&op_assertion.target)?;
                 let role_name = op_assertion.property.to_string();
+
                 // Idempotent edge addition: re-asserting R(a,b) adds nothing.
                 if !self.nodes[source_id]
                     .role_successors
@@ -2420,6 +2421,7 @@ impl Tableau {
                 // `DataValue` label for value-space matching.
                 let node_id = self.get_or_create_nominal_node(&assertion.individual)?;
                 let role_name = assertion.property.to_string();
+
                 // Dedup: an identical `(individual, property, value)` assertion must not
                 // mint a *second* data successor — `≤1 P` and `FunctionalDataProperty(P)`
                 // counting would otherwise see one value as two. Same value-space test and

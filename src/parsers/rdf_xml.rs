@@ -113,6 +113,163 @@ pub struct RdfXmlParser {
     config: RdfXmlParserConfig,
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Entity-expansion guard (billion laughs — security review F-2)
+//
+// `oxrdfxml`'s custom DOCTYPE entity table expands `&name;` references with
+// no size limit, so a ~1.5 KB declaration block (lol9) can grow to ~3 GB
+// (or abort the process on allocation failure). The guard below computes
+// each internal general entity's *transitive* expanded length **without
+// materializing it** (memoized DFS over the declaration map) and rejects
+// the document past the caps. DOCTYPE/ENTITY itself is never rejected —
+// the W3C corpus's DOCTYPE/ENTITY cases depend on it.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Maximum bytes a single internal entity may expand to (transitively).
+const MAX_ENTITY_EXPANDED_BYTES: usize = 1024 * 1024; // 1 MiB
+
+/// Maximum entity reference-chain depth; also the cycle guard (a cyclic
+/// pair `a → b → a` would otherwise never terminate).
+const MAX_ENTITY_CHAIN_DEPTH: usize = 64;
+
+/// Reject documents whose internal-entity expansion exceeds the caps
+/// (per entity: 1 MiB; overall: twice the document length). Cheap when the
+/// document declares no entities (the common case).
+fn check_entity_expansion_limits(content: &str) -> Result<()> {
+    let entities = collect_internal_entities(content);
+    if entities.is_empty() {
+        return Ok(());
+    }
+
+    let mut memo: HashMap<String, usize> = HashMap::new();
+    let mut visiting: Vec<String> = Vec::new();
+    let mut total: usize = 0;
+    let total_limit = content.len().saturating_mul(2);
+    for name in entities.keys() {
+        let len = expanded_entity_len(name, &entities, &mut memo, &mut visiting)?;
+        if len > MAX_ENTITY_EXPANDED_BYTES {
+            return Err(Error::xml_parsing(format!(
+                "XML entity '{name}' expands beyond {MAX_ENTITY_EXPANDED_BYTES} bytes — \
+                 entity expansion limit exceeded"
+            )));
+        }
+        total = total.saturating_add(len);
+    }
+    if total > total_limit {
+        return Err(Error::xml_parsing(format!(
+            "total XML entity expansion ({total} bytes) exceeds twice the document length \
+             ({total_limit} bytes) — entity expansion limit exceeded"
+        )));
+    }
+    Ok(())
+}
+
+/// Collect the *internal general* entities (`<!ENTITY name "value">`) of a
+/// document. Parameter entities (`<!ENTITY % … >`) and external ones
+/// (`SYSTEM`/`PUBLIC`) carry no locally expandable value and are skipped.
+/// Only the first declaration of a name wins (XML semantics). Junk
+/// `<!ENTITY` text inside comments/CDATA degrades to a harmless small
+/// entry — it can only ever trip the caps if it really is huge.
+fn collect_internal_entities(content: &str) -> HashMap<String, String> {
+    let mut entities = HashMap::new();
+    let mut rest = content;
+    while let Some(pos) = rest.find("<!ENTITY") {
+        rest = &rest[pos + "<!ENTITY".len()..];
+        let tail = rest.trim_start();
+        if tail.starts_with('%') {
+            continue; // parameter entity — not expanded in content
+        }
+        let name_end = tail.find(|c: char| c.is_whitespace()).unwrap_or(tail.len());
+        if name_end == 0 {
+            continue;
+        }
+        let name = &tail[..name_end];
+        let after_name = tail[name_end..].trim_start();
+        if after_name.starts_with("SYSTEM") || after_name.starts_with("PUBLIC") {
+            continue; // external entity: no internal value to expand
+        }
+        let Some(quote) = after_name
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+        else {
+            continue;
+        };
+        let value_region = &after_name[1..];
+        let Some(end) = value_region.find(quote) else {
+            continue;
+        };
+        entities
+            .entry(name.to_string())
+            .or_insert_with(|| value_region[..end].to_string());
+    }
+    entities
+}
+
+/// Transitive expanded byte length of `name`, computed **without building
+/// the expanded string** (memoized DFS). Errors on reference cycles,
+/// chains deeper than [`MAX_ENTITY_CHAIN_DEPTH`], lengths over
+/// [`MAX_ENTITY_EXPANDED_BYTES`] and `usize` overflow — never returns a
+/// number the caller could not have afforded to materialize.
+fn expanded_entity_len(
+    name: &str,
+    entities: &HashMap<String, String>,
+    memo: &mut HashMap<String, usize>,
+    visiting: &mut Vec<String>,
+) -> Result<usize> {
+    if let Some(&len) = memo.get(name) {
+        return Ok(len);
+    }
+    if visiting.iter().any(|v| v == name) {
+        return Err(Error::xml_parsing(format!(
+            "cyclic XML entity reference '&{name};' — entity expansion limit exceeded"
+        )));
+    }
+    if visiting.len() >= MAX_ENTITY_CHAIN_DEPTH {
+        return Err(Error::xml_parsing(format!(
+            "XML entity reference chain deeper than {MAX_ENTITY_CHAIN_DEPTH} — \
+             entity expansion limit exceeded"
+        )));
+    }
+    let value = entities
+        .get(name)
+        .expect("callers only pass declared entity names");
+    visiting.push(name.to_string());
+
+    let mut len: usize = 0;
+    let mut i = 0;
+    while i < value.len() {
+        if value.as_bytes()[i] == b'&'
+            && let Some(rel_end) = value[i..].find(';')
+            && let ref_name = &value[i + 1..i + rel_end]
+            && entities.contains_key(ref_name)
+        {
+            let sub = expanded_entity_len(ref_name, entities, memo, visiting)?;
+            len = len.checked_add(sub).ok_or_else(|| {
+                Error::xml_parsing(
+                    "XML entity expansion length overflow — entity expansion limit exceeded"
+                        .to_string(),
+                )
+            })?;
+            if len > MAX_ENTITY_EXPANDED_BYTES {
+                visiting.pop();
+                return Err(Error::xml_parsing(format!(
+                    "XML entity '{name}' expands beyond {MAX_ENTITY_EXPANDED_BYTES} bytes — \
+                     entity expansion limit exceeded"
+                )));
+            }
+            i += rel_end + 1; // past `&ref_name;`
+            continue;
+        }
+        len += 1;
+        i += 1;
+    }
+
+    visiting.pop();
+    memo.insert(name.to_string(), len);
+    Ok(len)
+}
+
 impl RdfXmlParser {
     /// Create a new RDF/XML parser with default configuration
     #[must_use]
@@ -182,6 +339,15 @@ impl RdfXmlParser {
                 "Invalid RDF/XML document: missing RDF root element".to_string(),
             ));
         };
+
+        // ── Entity-expansion guard (billion laughs, security review F-2):
+        //    oxrdfxml's custom DOCTYPE entity table expands `&name;`
+        //    references without a size limit (a ~1.5 KB declaration block
+        //    can grow to gigabytes). Pre-scan the internal general entities
+        //    and reject the document past the expansion caps *before* the
+        //    ox parser ever runs. DOCTYPE/ENTITY itself stays legal — the
+        //    W3C corpus's DOCTYPE/ENTITY cases depend on it.
+        check_entity_expansion_limits(&doc)?;
 
         // ── Primary path (F-14): oxrdfio front-end → shared RDF→OWL mapper.
         //    oxrdfxml handles DTD `<!ENTITY>` expansion, `xml:base`/

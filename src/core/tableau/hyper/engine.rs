@@ -382,8 +382,8 @@ impl HyperTableauEngine {
         // whole run *before* the loop so the factory falls back to the
         // traditional engine. The dynamic guard in `heads::add_class` covers
         // labels that only appear through existential fillers.
-        let unsupported =
-            super::support::scan_unsupported(&store, &clauses).or_else(|| {
+        let unsupported = super::support::scan_unsupported(&store, &clauses)
+            .or_else(|| {
                 // SWRL rules are outside the DL clause language the loop
                 // saturates: safe builtin-free rules do compile to clauses, but
                 // non-safe and builtin-carrying rules are *silently dropped* at
@@ -396,6 +396,45 @@ impl HyperTableauEngine {
                  clauses only, so a rule cannot be decided by it"
                     .to_string()
             })
+            })
+            .or_else(|| {
+                // A *told* `owl:topObjectProperty` / `owl:bottomObjectProperty`
+                // edge is a role fact no unary-label or clause scan can see:
+                // the product pre-scan declines any axiom mentioning these
+                // roles, and the direct API must not answer confidently on the
+                // same input. `bottom` relates no pair (a told bottom edge is a
+                // real inconsistency the traditional fallback gets wrong — see
+                // `m2c_constructs_tests::bottom_object_property_told_edge_is_wrong_repro`);
+                // `top` relates every pair, which no clause set here enumerates.
+                let mut role_facts: Vec<&str> = store.role_predicates().collect();
+                role_facts.sort_unstable();
+                role_facts
+                    .iter()
+                    .find(|p| super::support::mentions_top_or_bottom_role(p))
+                    .map(|p| {
+                        format!(
+                            "unsupported fragment: stored role fact {p} — the hypertableau engine \
+                             has no top/bottom role semantics (bottom relates no pair, top \
+                             relates every pair), so the run is declined instead of answered"
+                        )
+                    })
+            })
+            .or_else(|| {
+                // The data twins: a told `owl:bottomDataProperty` value is a
+                // real inconsistency (it relates no value) and neither guard
+                // saw data facts before this scan.
+                let mut data_facts: Vec<&str> = store.data_predicates().collect();
+                data_facts.sort_unstable();
+                data_facts
+                    .iter()
+                    .find(|p| super::support::mentions_top_or_bottom_data_role(p))
+                    .map(|p| {
+                        format!(
+                            "unsupported fragment: stored data fact {p} — the hypertableau engine \
+                             has no top/bottom data-property semantics (bottomDataProperty \
+                             relates no value), so the run is declined instead of answered"
+                        )
+                    })
             });
 
         let mut engine = Self {

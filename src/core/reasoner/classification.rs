@@ -1099,8 +1099,14 @@ impl ClassificationService {
         // §14.6: a hyper probe must never use the engine's 60 s default; the
         // classification budget is the deadline, threaded through the task
         // service into `HyperConfig::timeout`.
+        //
+        // `performance.max_real_tableau_time_ms = 0` documents "no budget"
+        // and maps to `Duration::MAX` — adding that sentinel to an `Instant`
+        // overflows (`panic: overflow when adding duration to instant`), so
+        // both deadline sites use `checked_add`: `None` is already the
+        // budget's "no deadline" state (security review F-3).
         self.task_service.set_probe_budget(ProbeBudget {
-            deadline: Some(phase3_start + self.max_real_tableau_time),
+            deadline: phase3_start.checked_add(self.max_real_tableau_time),
         });
         let mut tableau_checks = 0usize;
         let mut real_tableau_checks = 0usize;
@@ -1320,7 +1326,6 @@ impl ClassificationService {
             tableau_checks,
             real_tableau_checks
         );
-        let mut f4gap = Instant::now();
 
         // Project the elementary axiomatic consequences the three classification
         // engines do not all materialise (GitHub #37) — must happen while the
@@ -1332,9 +1337,6 @@ impl ClassificationService {
             "Axiomatic subsumption projection derived {projected} edges in {:?}",
             projection_start.elapsed()
         );
-        info!("F4GAP projection {projected} edges {:?}", f4gap.elapsed());
-        f4gap = Instant::now();
-
         // Extract ontology IRI before dropping the read lock
         let ontology_iri = ontology_guard
             .id
@@ -1364,9 +1366,6 @@ impl ClassificationService {
             props.dedup();
             props
         };
-        info!("F4GAP iri+properties {:?}", f4gap.elapsed());
-        f4gap = Instant::now();
-
         // Drop the read lock before creating result
         drop(ontology_guard);
 
@@ -1374,9 +1373,6 @@ impl ClassificationService {
         result.object_properties = object_properties;
         result.data_properties = data_properties;
         result.counters = counters;
-        info!("F4GAP result-ctor {:?}", f4gap.elapsed());
-        f4gap = Instant::now();
-
         // Equivalence map: classes mutually subsuming each other.
         for (sub, sups) in &result.hierarchy {
             for sup in sups {
@@ -1394,9 +1390,6 @@ impl ClassificationService {
                 }
             }
         }
-        info!("F4GAP equivalence-map {:?}", f4gap.elapsed());
-        f4gap = Instant::now();
-
         // ── F-32: publish the `C ⊑ owl:Nothing` edge for unsatisfiable classes ──
         // `unsat` (below) is *derived* from this very edge, and every consumer
         // reads it: `is_subclass_of`'s classification fast path, the
@@ -1493,9 +1486,6 @@ impl ClassificationService {
                 }
                 empty
             };
-            info!("F4GAP thing-disjoint scan {:?}", f4gap.elapsed());
-            f4gap = Instant::now();
-
             // Deterministic order: `HashMap` iteration is not, and the sweep is
             // time-budgeted, so a stable sequence is what keeps the (truncated)
             // result reproducible for a given machine.
@@ -1506,15 +1496,7 @@ impl ClassificationService {
                 .cloned()
                 .collect();
             candidates.sort_by_key(std::string::ToString::to_string);
-            info!(
-                "F4GAP candidates {} {:?}",
-                candidates.len(),
-                f4gap.elapsed()
-            );
-            f4gap = Instant::now();
-
             'sweep: for class in candidates {
-                let f4pre = Instant::now();
                 let Some(sups) = result.hierarchy.get(&class) else {
                     continue;
                 };
@@ -1580,14 +1562,6 @@ impl ClassificationService {
                 // Hoisted so the two `warn!` arms below format a *binding*
                 // rather than calling `.to_string()` inside format arguments
                 // (clippy::to_string_in_format_args). Same rendered output.
-                info!(
-                    "F4GAP sweep pre-filter {} {:?}",
-                    {
-                        let s = class.to_string();
-                        s
-                    },
-                    f4pre.elapsed()
-                );
                 let class_name = class.to_string();
                 // The sweep's own time cap must bound the probe *in flight*,
                 // not only the gaps between probes: otherwise the first probe
@@ -1599,8 +1573,7 @@ impl ClassificationService {
                 // — phase 3 already bounds its probes the same way — and an
                 // abort is recorded exactly like any other budget abort: the
                 // class stays unflagged (incomplete, never wrong).
-                let remaining_time_budget =
-                    self.max_real_tableau_time.saturating_sub(bottom_time);
+                let remaining_time_budget = self.max_real_tableau_time.saturating_sub(bottom_time);
                 let effective_probe_deadline =
                     probe_deadline.map(|budget| budget.min(remaining_time_budget));
                 let probe_start = Instant::now();
@@ -1704,7 +1677,11 @@ impl ClassificationService {
             prove_top_equivalent_classes(
                 &graph,
                 self.max_real_tableau_checks,
-                Some(Instant::now() + self.max_real_tableau_time),
+                // `checked_add`: the unlimited sentinel (`Duration::MAX`
+                // behind `max_real_tableau_time_ms = 0`) must yield `None`
+                // (no wall-clock bound) instead of overflowing the `Instant`
+                // (security review F-3).
+                Instant::now().checked_add(self.max_real_tableau_time),
                 |expr| probe.is_satisfiable(expr),
             )?
         };
@@ -3955,6 +3932,20 @@ impl ClassificationService {
                     return Ok(true);
                 }
 
+                // Strategy 8: a **top-role universal** with a non-empty subclass.
+                // `X ⊑ ∀owl:topObjectProperty.D` plus a told `X(i)` forces `D`
+                // on *every* individual — the top relation holds of every pair,
+                // including `(i, i)` — so `D ⊑* cls` makes `cls` a type of
+                // whichever individual is queried. This is the only GCI shape
+                // whose consequent escapes the subclass's own instances, which
+                // is exactly why the BFS/Strategy-6 machinery above (keyed on
+                // the *queried* individual's types) can never reach it: the
+                // W3C top-role repro's `b` carries no told type at all, yet
+                // `C(b)` is entailed and the tableau derives it.
+                if self.told_top_universal_type(&cls.iri, ontology)? {
+                    return Ok(true);
+                }
+
                 // Couldn't determine membership
                 Ok(false)
             }
@@ -4248,6 +4239,58 @@ impl ClassificationService {
                 && asserted_class.iri == class.iri
             {
                 return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Strategy 8 helper: membership from a **top-role universal** GCI.
+    ///
+    /// `X ⊑ ∀owl:topObjectProperty.D` with a *non-empty* `X` forces `D` on
+    /// every individual: `owl:topObjectProperty` holds of every pair of the
+    /// (non-empty) domain, so for any `i ∈ X` the restriction
+    /// `∀top.D(i)` yields `D(z)` for **all** `z` — the consequent escapes
+    /// `X`'s own instances, which is what the subclass-keyed machinery above
+    /// cannot see. `D ⊑* cls` (through the named conjuncts of `D`, each of
+    /// which is equally forced on everyone) then settles the query.
+    ///
+    /// Sound by construction: non-emptiness is taken from a **told**
+    /// `ClassAssertion` (a witness that exists in every model) and the
+    /// subclass closure is the same one Strategy 7 uses. Derived-only
+    /// non-emptiness (`X` reachable only through other inferences) is
+    /// deliberately *not* claimed — it stays with the tableau paths of the
+    /// caller, so this strategy can only ever add a `true` that is already
+    /// entailed.
+    fn told_top_universal_type(&self, class_iri: &IRI, ontology: &Ontology) -> Result<bool> {
+        // (1) Told-typed classes are non-empty in every model.
+        let mut non_empty: HashSet<IRI> = HashSet::new();
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::ClassAssertion(assertion) = axiom
+                && let ClassExpression::Class(typed) = &assertion.class
+            {
+                non_empty.insert(typed.iri.clone());
+            }
+        }
+        if non_empty.is_empty() {
+            return Ok(false);
+        }
+
+        // (2) `X ⊑ ∀owl:topObjectProperty.D` with a non-empty `X`.
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::SubClassOf(sub) = axiom
+                && let ClassExpression::ObjectAllValuesFrom { property, filler } = &sub.superclass
+                && crate::core::tableau::executor::TableauExecutor::is_top_object_property(property)
+                && let ClassExpression::Class(head) = &sub.subclass
+                && non_empty.contains(&head.iri)
+            {
+                // (3) `D ⊑* cls`.
+                let mut heads = Vec::new();
+                named_intersection_conjuncts(filler, &mut heads);
+                for head_iri in heads {
+                    if self.is_subclass_of_iri(&head_iri, class_iri, ontology)? {
+                        return Ok(true);
+                    }
+                }
             }
         }
         Ok(false)

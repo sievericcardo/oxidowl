@@ -752,7 +752,7 @@ impl TurtleParser {
 
         // Parse standard triple
         let tokens = self.tokenize_statement(statement)?;
-        let tokens = self.process_quoted_triples(tokens, state)?;
+        let tokens = self.process_quoted_triples(tokens, state, 0)?;
 
         // F-04: the reified `owl:NegativePropertyAssertion` pattern is parsed as one
         // group — the four structural triples must be consumed together to rebuild the
@@ -3024,8 +3024,26 @@ impl TurtleParser {
     }
 
     /// Process tokens to convert << ... >> into `QuotedTriple` tokens
-    /// Supports recursive quoted triples
-    fn process_quoted_triples(&self, tokens: Vec<Token>, state: &ParseState) -> Result<Vec<Token>> {
+    /// Supports recursive quoted triples.
+    ///
+    /// `depth` is the current `<<` nesting level (top level = 0). The
+    /// recursion at [`Self::process_quoted_triples`] below is capped at
+    /// [`super::reifies::MAX_QUOTED_TRIPLE_DEPTH`]: past the cap the parse
+    /// fails with `Error::excessive_quoted_triple_nesting` instead of
+    /// exhausting the stack on adversarial input like
+    /// `<< << << … >> >> >>` (security review F-1).
+    fn process_quoted_triples(
+        &self,
+        tokens: Vec<Token>,
+        state: &ParseState,
+        depth: usize,
+    ) -> Result<Vec<Token>> {
+        if depth >= super::reifies::MAX_QUOTED_TRIPLE_DEPTH {
+            return Err(Error::excessive_quoted_triple_nesting(
+                depth,
+                super::reifies::MAX_QUOTED_TRIPLE_DEPTH,
+            ));
+        }
         if !self.config.parse_rdf_star {
             return Ok(tokens);
         }
@@ -3035,17 +3053,21 @@ impl TurtleParser {
 
         while i < tokens.len() {
             if matches!(tokens[i], Token::LeftAngleBrackets) {
-                // Find the matching RightAngleBrackets
+                // Find the matching RightAngleBrackets.
+                // NOTE: this bracket counter must NOT shadow the `depth`
+                // parameter — a shadowed `depth + 1` passed the *bracket*
+                // count (always 0 at the match) to the recursion, which
+                // disabled the nesting cap entirely (security review F-1).
                 let start = i + 1;
-                let mut depth = 1;
+                let mut bracket_depth = 1;
                 let mut end = start;
 
-                while end < tokens.len() && depth > 0 {
+                while end < tokens.len() && bracket_depth > 0 {
                     match &tokens[end] {
-                        Token::LeftAngleBrackets => depth += 1,
+                        Token::LeftAngleBrackets => bracket_depth += 1,
                         Token::RightAngleBrackets => {
-                            depth -= 1;
-                            if depth == 0 {
+                            bracket_depth -= 1;
+                            if bracket_depth == 0 {
                                 break;
                             }
                         }
@@ -3054,7 +3076,7 @@ impl TurtleParser {
                     end += 1;
                 }
 
-                if depth != 0 {
+                if bracket_depth != 0 {
                     return Err(Error::ontology_parsing(
                         "Unmatched quoted triple delimiters << >>".to_string(),
                     ));
@@ -3062,7 +3084,8 @@ impl TurtleParser {
 
                 // Recursively process inner tokens first (for nested quoted triples)
                 let inner_tokens = tokens[start..end].to_vec();
-                let processed_inner = self.process_quoted_triples(inner_tokens, state)?;
+                let processed_inner =
+                    self.process_quoted_triples(inner_tokens, state, depth + 1)?;
 
                 // Parse the processed tokens into a quoted triple
                 let triple = self.parse_quoted_triple(&processed_inner, state)?;

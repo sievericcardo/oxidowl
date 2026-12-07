@@ -16,7 +16,7 @@ use oxidowl::Result;
 use oxidowl::config::ReasonerConfig;
 use oxidowl::core::reasoner::TableauFactory;
 use oxidowl::core::tableau::TableauState;
-use oxidowl::core::tableau::hyper::{HyperResult, HyperTableauEngine};
+use oxidowl::core::tableau::hyper::{HyperConfig, HyperResult, HyperTableauEngine};
 use oxidowl::ontology::{Ontology, OntologyFormat};
 use oxidowl::parsers::parse_str;
 
@@ -241,11 +241,13 @@ fn rbox_disjoint_data_properties_clash() -> Result<()> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Latent defect repro (tracked, ignored until the owner fixes executor.rs)
+// Latent defect regression (un-ignored: the executor fix landed 2026-12-07)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// **Latent `merge_nodes_trail` defect, present in HEAD (2026-12-07), on the
-/// hyper direct path — NOT introduced by the M2b/M2c wave.**
+/// **Latent `merge_nodes_trail` defect, present in `HEAD` (2026-12-07), on the
+/// hyper direct path — NOT introduced by the M2b/M2c wave. Fixed in
+/// `src/core/tableau/executor.rs` (this wave); this test is the standing
+/// regression and is no longer `#[ignore]`d.**
 ///
 /// * **Symptom (debug only):**
 ///   `panicked at src/core/tableau/executor.rs: merge_nodes_trail:
@@ -272,26 +274,41 @@ fn rbox_disjoint_data_properties_clash() -> Result<()> {
 ///   pairing then silently mismatches (the surviving push is journaled with
 ///   `dirty_pushed: false` for every label of `added`), so an undo leaves a
 ///   stale `dirty_nodes` entry — the R7 assert-vs-release class.
-/// * **Minimal fix (owner: `src/core/tableau/executor.rs` — outside this
-///   wave's ownership):** in the copy loop, when `!added.contains(&concept)`
-///   truncate *all* pushes of the iteration
-///   (`tableau.dirty_nodes.truncate(dirty_len_before)`), because no surviving
-///   push belongs to `concept` and every label of `added` is already journaled
-///   with `dirty_pushed: false`; keep the `truncate(+1)` only when `concept`
-///   itself was added. The `debug_assert_eq!` then holds as `0 == 0` /
-///   `1 == 1` and release undo stays paired. (Alternative: gate
-///   `unfold_named_superclasses` on `was_new` — rejected here: it changes
-///   derivation semantics, not bookkeeping.)
+/// * **Fix applied (`src/core/tableau/executor.rs`, `merge_nodes_inner`):**
+///   the copy loop now decides the surviving pushes *after* diffing the label
+///   set — `let concept_added = added.contains(&concept)`; keep the
+///   `truncate(+1)` **only when `concept_added`** (the first push is the
+///   explicit insert's), otherwise `truncate(dirty_len_before)` drops **every**
+///   push of the iteration, because none belongs to `concept` and every label
+///   of `added` is already journaled with `dirty_pushed: false`. The invariant
+///   then holds as `1 == 1` / `0 == 0` by construction (the explicit insert is
+///   the only push that can carry `concept`, and it fires iff `concept` was
+///   new), and the release-side journal/undo pairing is exact — no stale
+///   `dirty_nodes` entry after an undo. **Not** done: gating
+///   `unfold_named_superclasses` on `was_new` (rejected — that changes
+///   derivation semantics, not bookkeeping).
+/// * **Red-before → green-after (this test):** unfixed debug build panicked at
+///   `executor.rs:1822` with `left: 1, right: 0` (FAILED, 1.39 s); with the
+///   fix it is green in **debug** and in **release**, alongside
+///   `hypertableau_trail_property_tests` 31/0 (debug) and 21/0 (release).
 ///
-/// Ignored until the fix lands: running it now panics in debug (by design of
-/// the defect) and would fail the workspace gate on someone else's file.
+/// **Verdict unchanged:** the fix only truncates *redundant* dirty marks —
+/// `record_merged_node_clash` below re-scans the survivor's label set, and the
+/// traditional (non-journaled) merge path is untouched (`trail.is_none()`).
 #[test]
-#[ignore = "latent merge_nodes_trail defect in executor.rs — repro only, fix belongs to the executor owner"]
 fn latent_merge_nodes_trail_debug_assert_repro() -> Result<()> {
     let onto = parse_file("tests/fixtures/w3c/WebOnt-description-logic-615_premise.rdf")?;
-    // Debug: panics at the executor assert. Release: runs, but the journal
-    // pairing is silently off — either way the fix is in executor.rs.
-    let _ = HyperTableauEngine::check_consistency(&onto)?;
+    // Debug: used to panic at the executor assert; release: the journal
+    // pairing is now exact instead of silently off.
+    //
+    // Bounded at 8 s (the fixture is one of the data-cardinality *timeout*
+    // family — the engine cannot decide it, only survive it): the original
+    // red run panicked well inside this bound, so the merge path that carried
+    // the defect is still exercised, while the suite no longer pays the
+    // default 60 s budget on every gate run.
+    let mut config = HyperConfig::default();
+    config.timeout = Some(std::time::Duration::from_secs(8));
+    let _ = HyperTableauEngine::check_consistency_with(&onto, config)?;
     Ok(())
 }
 
