@@ -512,28 +512,38 @@ impl FunctionalParser {
                     self.parse_sub_object_property_of(tokens, position, ontology, prefixes)?;
             }
             "AsymmetricObjectProperty" => {
-                position =
-                    self.parse_property_char_axiom(tokens, position, ontology, prefixes, |prop| {
+                position = self.parse_property_char_axiom(
+                    tokens,
+                    position,
+                    ontology,
+                    prefixes,
+                    |prop, annotations| {
                         crate::ontology::Axiom::AsymmetricObjectProperty(
                             crate::ontology::AsymmetricObjectPropertyAxiom {
                                 id: generate_axiom_id(),
                                 property: prop,
-                                annotations: vec![],
+                                annotations,
                             },
                         )
-                    })?;
+                    },
+                )?;
             }
             "IrreflexiveObjectProperty" => {
-                position =
-                    self.parse_property_char_axiom(tokens, position, ontology, prefixes, |prop| {
+                position = self.parse_property_char_axiom(
+                    tokens,
+                    position,
+                    ontology,
+                    prefixes,
+                    |prop, annotations| {
                         crate::ontology::Axiom::IrreflexiveObjectProperty(
                             crate::ontology::IrreflexiveObjectPropertyAxiom {
                                 id: generate_axiom_id(),
                                 property: prop,
-                                annotations: vec![],
+                                annotations,
                             },
                         )
-                    })?;
+                    },
+                )?;
             }
             "DisjointUnion" => {
                 position = self.parse_disjoint_union(tokens, position, ontology, prefixes)?;
@@ -677,6 +687,34 @@ impl FunctionalParser {
                         ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
                     }
                     position += 1;
+                } else if position + 2 < tokens.len()
+                    && (tokens[position].ends_with(':'))
+                    && tokens[position + 1] == "="
+                    && tokens[position + 2].starts_with('<')
+                {
+                    // W3C-style spaced form: `Prefix( xsd: = <iri> )` /
+                    // `Prefix( : = <iri> )` — the name, `=` and IRI are three
+                    // separate tokens. Without this arm the prefix was
+                    // silently dropped and every `:local` use later failed
+                    // with "Relative IRI … no base ontology IRI" (W3C
+                    // corpus groups: 35 relative-IRI + 5 undefined-prefix
+                    // UNSUPPORTED cases).
+                    let prefix_name = tokens[position].trim_end_matches(':').to_string();
+                    let iri = tokens[position + 2].trim_matches(['<', '>']).to_string();
+                    prefixes.insert(prefix_name.clone(), iri.clone());
+                    ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
+                    position += 3;
+                } else if position + 3 < tokens.len()
+                    && tokens[position + 1] == ":"
+                    && tokens[position + 2] == "="
+                    && tokens[position + 3].starts_with('<')
+                {
+                    // Spaced-before-colon form: `Prefix( xsd : = <iri> )`
+                    let prefix_name = tokens[position].clone();
+                    let iri = tokens[position + 3].trim_matches(['<', '>']).to_string();
+                    prefixes.insert(prefix_name.clone(), iri.clone());
+                    ontology.add_prefix(prefix_name, crate::ontology::IRI::new(&iri));
+                    position += 4;
                 } else {
                     position += 1;
                 }
@@ -690,33 +728,124 @@ impl FunctionalParser {
         Ok(position)
     }
 
-    /// Skip over Annotation(...) sequences that can precede axioms
-    /// Returns the new position after all annotations
-    #[inline(always)]
-    fn skip_annotations(&self, tokens: &[String], mut position: usize) -> usize {
-        // Skip any number of Annotation(...) constructs
-        while position < tokens.len() && tokens[position] == "Annotation" {
-            // Check if next token is "(" - if not, this is not an Annotation construct
-            if position + 1 >= tokens.len() || tokens[position + 1] != "(" {
-                // Not an Annotation(...) - stop skipping
-                break;
-            }
-
-            position += 1; // Skip "Annotation"
-            position += 1; // Skip "("
-
-            // Count parentheses to find the matching closing paren
-            let mut paren_count = 1;
-            while position < tokens.len() && paren_count > 0 {
-                if tokens[position] == "(" {
-                    paren_count += 1;
-                } else if tokens[position] == ")" {
-                    paren_count -= 1;
-                }
-                position += 1;
-            }
+    /// Parse one `Annotation(subAnnProperty subAnnValue)` construct
+    /// (OFN: annotations on axioms may themselves be annotated).
+    ///
+    /// This is the F34 fix: leading `Annotation(...)` children of an axiom are
+    /// **parsed and preserved** on the axiom instead of being skipped.
+    /// Returns the annotation and the position after its closing `)`.
+    /// Parse one `Annotation(subAnnProperty subAnnValue)` construct
+    /// (OFN: annotations attached to axioms may themselves be annotated:
+    /// `Annotation(Annotation(p v) p2 v2)`).
+    ///
+    /// This is the F34 fix: leading `Annotation(...)` children of an axiom are
+    /// **parsed and preserved** instead of being skipped.  Returns the
+    /// annotation and the position after its closing `)`.
+    fn parse_annotation(
+        &self,
+        tokens: &[String],
+        mut position: usize,
+        prefixes: &std::collections::HashMap<String, String>,
+    ) -> Result<(crate::ontology::Annotation, usize)> {
+        if position >= tokens.len() || tokens[position] != "Annotation" {
+            return Err(Error::ontology_parsing(
+                "Expected Annotation(...) construct".to_string(),
+            ));
         }
-        position
+        position += 1; // Skip "Annotation"
+        if position >= tokens.len() || tokens[position] != "(" {
+            return Err(Error::ontology_parsing(
+                "Expected '(' after Annotation".to_string(),
+            ));
+        }
+        position += 1;
+
+        // Nested annotations come first per the OFN grammar:
+        // Annotation(Annotation(p v) subAnnProperty subAnnValue)
+        let mut nested = Vec::new();
+        while position + 1 < tokens.len()
+            && tokens[position] == "Annotation"
+            && tokens[position + 1] == "("
+        {
+            let (inner, inner_end) = self.parse_annotation(tokens, position, prefixes)?;
+            nested.push(inner);
+            position = inner_end;
+        }
+
+        // Annotation property (IRI / prefixed name).
+        if position >= tokens.len() {
+            return Err(Error::ontology_parsing(
+                "Expected annotation property after Annotation(".to_string(),
+            ));
+        }
+        let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
+        position += 1;
+
+        // Annotation value: IRI | AnonymousIndividual | Literal.
+        if position >= tokens.len() {
+            return Err(Error::ontology_parsing(
+                "Expected annotation value".to_string(),
+            ));
+        }
+        let value_token = &tokens[position];
+        let value = if value_token.starts_with('"') {
+            // Plain / typed / language-tagged literal — the shared literal
+            // parser consumes the optional `^^<dt>` or `@lang` tokens too.
+            let (literal, literal_end) = self.parse_literal_token(tokens, position, prefixes)?;
+            position = literal_end;
+            crate::ontology::AnnotationValue::Literal(literal)
+        } else if let Some(stripped) = value_token.strip_prefix("_:") {
+            let anon = crate::ontology::AnonymousIndividual::new(stripped.to_string());
+            position += 1;
+            crate::ontology::AnnotationValue::AnonymousIndividual(anon)
+        } else {
+            let iri = self.expand_iri(value_token, prefixes)?;
+            position += 1;
+            crate::ontology::AnnotationValue::IRI(crate::ontology::IRI::new(&iri))
+        };
+
+        if position >= tokens.len() || tokens[position] != ")" {
+            return Err(Error::ontology_parsing(
+                "Expected ')' after Annotation(...)".to_string(),
+            ));
+        }
+        position += 1;
+
+        Ok((
+            crate::ontology::Annotation {
+                property: crate::ontology::AnnotationProperty {
+                    iri: crate::ontology::IRI::new(&prop_iri),
+                },
+                value,
+                annotations: nested,
+            },
+            position,
+        ))
+    }
+
+    /// Parse the run of `Annotation(...)` constructs that can precede an axiom
+    /// (or SWRL rule) body inside its parentheses.  Returns the collected
+    /// annotations — to be attached to the axiom's `annotations` field — and
+    /// the position of the first non-annotation token.
+    ///
+    /// Replaces the old `skip_annotations`, which discarded these children
+    /// (F34: the loss was only visible as a loud adapter error).
+    fn parse_leading_annotations(
+        &self,
+        tokens: &[String],
+        mut position: usize,
+        prefixes: &std::collections::HashMap<String, String>,
+    ) -> Result<(Vec<crate::ontology::Annotation>, usize)> {
+        let mut collected = Vec::new();
+        while position + 1 < tokens.len()
+            && tokens[position] == "Annotation"
+            && tokens[position + 1] == "("
+        {
+            let (annotation, annotation_end) = self.parse_annotation(tokens, position, prefixes)?;
+            collected.push(annotation);
+            position = annotation_end;
+        }
+        Ok((collected, position))
     }
 
     /// Parse a SWRL rule: `DLSafeRule(Body(atom...) Head(atom...))`.
@@ -740,8 +869,10 @@ impl FunctionalParser {
         }
         position += 1; // Skip "("
 
-        // Skip any leading annotations.
-        position = self.skip_annotations(tokens, position);
+        // Parse any leading annotations — they belong to the rule itself.
+        let (axiom_annotations, annotations_end) =
+            self.parse_leading_annotations(tokens, position, prefixes)?;
+        position = annotations_end;
 
         // Parse Body(...)
         let mut body = Vec::new();
@@ -786,7 +917,7 @@ impl FunctionalParser {
             crate::ontology::SWRLRuleAxiom {
                 id: generate_axiom_id(),
                 rule,
-                annotations: Vec::new(),
+                annotations: axiom_annotations,
             },
         ));
 
@@ -1384,7 +1515,9 @@ impl FunctionalParser {
         if position < tokens.len() && tokens[position] == "(" {
             position += 1; // Skip "("
 
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             // Parse sub-property (simple IRI, ObjectInverseOf, or ObjectPropertyChain)
             let (sub_property, new_pos) =
@@ -1400,7 +1533,7 @@ impl FunctionalParser {
                 id: generate_axiom_id(),
                 sub_property,
                 super_property,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::SubObjectPropertyOf(axiom));
 
@@ -1419,12 +1552,17 @@ impl FunctionalParser {
         mut position: usize,
         ontology: &mut Ontology,
         prefixes: &std::collections::HashMap<String, String>,
-        make_axiom: fn(crate::ontology::ObjectPropertyExpression) -> crate::ontology::Axiom,
+        make_axiom: fn(
+            crate::ontology::ObjectPropertyExpression,
+            Vec<crate::ontology::Annotation>,
+        ) -> crate::ontology::Axiom,
     ) -> Result<usize> {
         position += 1; // Skip axiom keyword
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             if position < tokens.len() {
                 let property_iri = self.expand_iri(&tokens[position], prefixes)?;
                 position += 1;
@@ -1433,9 +1571,10 @@ impl FunctionalParser {
                         .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
                         .into(),
                 };
-                let axiom = make_axiom(crate::ontology::ObjectPropertyExpression::ObjectProperty(
-                    property,
-                ));
+                let axiom = make_axiom(
+                    crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    axiom_annotations,
+                );
                 ontology.add_axiom(axiom);
             }
             if position < tokens.len() && tokens[position] == ")" {
@@ -1456,7 +1595,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let (cls, new_pos) = self.parse_class_expression(tokens, position, prefixes)?;
             position = new_pos;
             let mut parts = Vec::new();
@@ -1469,7 +1610,7 @@ impl FunctionalParser {
                 id: generate_axiom_id(),
                 class: cls,
                 disjoint_classes: parts,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::DisjointUnion(axiom));
             if position < tokens.len() && tokens[position] == ")" {
@@ -1491,7 +1632,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let (op, new_pos) =
                 self.parse_object_property_expression(tokens, position, prefixes)?;
             position = new_pos;
@@ -1502,7 +1645,7 @@ impl FunctionalParser {
                     id: generate_axiom_id(),
                     property: op,
                     domain: ce,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ObjectPropertyDomain(axiom));
             } else {
@@ -1510,7 +1653,7 @@ impl FunctionalParser {
                     id: generate_axiom_id(),
                     property: op,
                     range: ce,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ObjectPropertyRange(axiom));
             }
@@ -1532,7 +1675,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let (p1, new_pos) =
                 self.parse_object_property_expression(tokens, position, prefixes)?;
             position = new_pos;
@@ -1543,7 +1688,7 @@ impl FunctionalParser {
                 id: generate_axiom_id(),
                 property1: p1,
                 property2: p2,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::InverseObjectProperties(axiom));
             if position < tokens.len() && tokens[position] == ")" {
@@ -1564,7 +1709,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let sub_iri = self.expand_iri(&tokens[position], prefixes)?;
             position += 1;
             let super_property_iri = self.expand_iri(&tokens[position], prefixes)?;
@@ -1581,7 +1728,7 @@ impl FunctionalParser {
                         iri: crate::ontology::IRI::new(&super_property_iri),
                     },
                 ),
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::SubDataPropertyOf(axiom));
             if position < tokens.len() && tokens[position] == ")" {
@@ -1603,7 +1750,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let dp_iri = self.expand_iri(&tokens[position], prefixes)?;
             position += 1;
             let dpe = crate::ontology::DataPropertyExpression::DataProperty(
@@ -1618,7 +1767,7 @@ impl FunctionalParser {
                     id: generate_axiom_id(),
                     property: dpe,
                     domain: ce,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DataPropertyDomain(axiom));
             } else {
@@ -1628,7 +1777,7 @@ impl FunctionalParser {
                     id: generate_axiom_id(),
                     property: dpe,
                     range: dr,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DataPropertyRange(axiom));
             }
@@ -1651,7 +1800,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let mut individuals = Vec::new();
             while position < tokens.len() && tokens[position] != ")" {
                 individuals.push(self.parse_individual_from_token(&tokens[position], prefixes)?);
@@ -1661,14 +1812,14 @@ impl FunctionalParser {
                 let axiom = crate::ontology::SameIndividualAxiom {
                     id: generate_axiom_id(),
                     individuals,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::SameIndividual(axiom));
             } else {
                 let axiom = crate::ontology::DifferentIndividualsAxiom {
                     id: generate_axiom_id(),
                     individuals,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DifferentIndividuals(axiom));
             }
@@ -1690,7 +1841,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let dp_iri = self.expand_iri(&tokens[position], prefixes)?;
             position += 1;
             let individual = self.parse_individual_from_token(&tokens[position], prefixes)?;
@@ -1706,7 +1859,7 @@ impl FunctionalParser {
                 ),
                 individual,
                 value: literal,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::DataPropertyAssertion(axiom));
             if position < tokens.len() && tokens[position] == ")" {
@@ -1727,7 +1880,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
             position += 1;
             let source = self.parse_individual_from_token(&tokens[position], prefixes)?;
@@ -1743,7 +1898,7 @@ impl FunctionalParser {
                 ),
                 source,
                 target,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::NegativeObjectPropertyAssertion(
                 axiom,
@@ -1766,7 +1921,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let dp_iri = self.expand_iri(&tokens[position], prefixes)?;
             position += 1;
             let individual = self.parse_individual_from_token(&tokens[position], prefixes)?;
@@ -1782,7 +1939,7 @@ impl FunctionalParser {
                 ),
                 individual,
                 value: literal,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::NegativeDataPropertyAssertion(axiom));
             if position < tokens.len() && tokens[position] == ")" {
@@ -1803,7 +1960,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             if position < tokens.len() {
                 let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
                 position += 1;
@@ -1851,7 +2010,7 @@ impl FunctionalParser {
                     },
                     subject: subj,
                     value,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::AnnotationAssertion(axiom));
             }
@@ -1891,30 +2050,41 @@ impl FunctionalParser {
         mut position: usize,
         prefixes: &std::collections::HashMap<String, String>,
     ) -> Result<(crate::ontology::Literal, usize)> {
+        if position >= tokens.len() {
+            return Err(Error::ontology_parsing(
+                "Expected literal value".to_string(),
+            ));
+        }
         let val_token = &tokens[position];
         let value = val_token.trim_matches('"').to_string();
         position += 1;
 
-        // Check for typed literal: "val"^^<datatype_iri>
+        // Typed literal: "val"^^<datatype_iri> — a malformed datatype is an
+        // error, never a silent downgrade to an untyped literal (this matches
+        // the data-range literal paths).
         if position < tokens.len() && tokens[position] == "^^" {
             position += 1; // skip ^^
-            if position < tokens.len() {
-                let dt_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-                if let Ok(url) = url::Url::parse(&dt_iri) {
-                    return Ok((
-                        crate::ontology::Literal {
-                            value,
-                            language: None,
-                            datatype: Some(url),
-                        },
-                        position,
-                    ));
-                }
+            if position >= tokens.len() {
+                return Err(Error::ontology_parsing(
+                    "Expected datatype after ^^".to_string(),
+                ));
             }
+            let dt_iri = self.expand_iri(&tokens[position], prefixes)?;
+            position += 1;
+            let url = url::Url::parse(&dt_iri)
+                .map_err(|e| Error::ontology_parsing(format!("Invalid datatype IRI: {e}")))?;
+            return Ok((
+                crate::ontology::Literal {
+                    value,
+                    language: None,
+                    datatype: Some(url),
+                },
+                position,
+            ));
         }
-        // Check for language-tagged literal: "val"@lang
-        else if position < tokens.len() && tokens[position].starts_with('@') {
+        // Language-tagged literal: "val"@lang (the tokenizer emits the tag as
+        // its own `@lang` token right after the closing quote)
+        if position < tokens.len() && tokens[position].starts_with('@') {
             let lang = tokens[position].trim_start_matches('@').to_string();
             position += 1;
             return Ok((
@@ -1949,7 +2119,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let mut properties = Vec::new();
             while position < tokens.len() && tokens[position] != ")" {
                 let (op, new_pos) =
@@ -1961,14 +2133,14 @@ impl FunctionalParser {
                 let axiom = crate::ontology::EquivalentObjectPropertiesAxiom {
                     id: generate_axiom_id(),
                     properties,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::EquivalentObjectProperties(axiom));
             } else {
                 let axiom = crate::ontology::DisjointObjectPropertiesAxiom {
                     id: generate_axiom_id(),
                     properties,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DisjointObjectProperties(axiom));
             }
@@ -1991,7 +2163,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             let mut properties = Vec::new();
             while position < tokens.len() && tokens[position] != ")" {
                 let dp_iri = self.expand_iri(&tokens[position], prefixes)?;
@@ -2006,14 +2180,14 @@ impl FunctionalParser {
                 let axiom = crate::ontology::EquivalentDataPropertiesAxiom {
                     id: generate_axiom_id(),
                     properties,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::EquivalentDataProperties(axiom));
             } else {
                 let axiom = crate::ontology::DisjointDataPropertiesAxiom {
                     id: generate_axiom_id(),
                     properties,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DisjointDataProperties(axiom));
             }
@@ -2035,7 +2209,9 @@ impl FunctionalParser {
         position += 1;
         if position < tokens.len() && tokens[position] == "(" {
             position += 1;
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
             if position < tokens.len() {
                 let dp_iri = self.expand_iri(&tokens[position], prefixes)?;
                 position += 1;
@@ -2046,7 +2222,7 @@ impl FunctionalParser {
                             iri: crate::ontology::IRI::new(&dp_iri),
                         },
                     ),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::FunctionalDataProperty(axiom));
             }
@@ -2153,36 +2329,12 @@ impl FunctionalParser {
 
                     let mut literals = Vec::new();
                     while position < tokens.len() && tokens[position] != ")" {
-                        let literal_token = &tokens[position];
-                        position += 1;
-
-                        // Parse the literal - check for typed literals (^^datatype)
-                        let literal = if position < tokens.len() && tokens[position] == "^^" {
-                            position += 1; // Skip "^^"
-                            if position >= tokens.len() {
-                                return Err(Error::ontology_parsing(
-                                    "Expected datatype after ^^".to_string(),
-                                ));
-                            }
-                            let datatype_iri = self.expand_iri(&tokens[position], prefixes)?;
-                            position += 1;
-
-                            crate::ontology::Literal {
-                                value: literal_token.trim_matches('"').to_string(),
-                                language: None,
-                                datatype: Some(url::Url::parse(&datatype_iri).map_err(|e| {
-                                    Error::ontology_parsing(format!("Invalid datatype IRI: {e}"))
-                                })?),
-                            }
-                        } else {
-                            // Untyped literal or language-tagged literal
-                            crate::ontology::Literal {
-                                value: literal_token.trim_matches('"').to_string(),
-                                language: None,
-                                datatype: None,
-                            }
-                        };
-
+                        // Shared literal parser: plain / `^^datatype` /
+                        // language-tagged `"v"@lang` (the inline version used
+                        // to swallow the `@lang` token as a second literal)
+                        let (literal, new_pos) =
+                            self.parse_literal_token(tokens, position, prefixes)?;
+                        position = new_pos;
                         literals.push(literal);
                     }
 
@@ -2336,41 +2488,17 @@ impl FunctionalParser {
                     let property_iri = self.expand_iri(&tokens[position], prefixes)?;
                     position += 1;
 
-                    // Parse literal value
+                    // Parse literal value: plain `"v"`, typed `"v"^^<dt>`,
+                    // or language-tagged `"v"@lang` (F: the data-restriction
+                    // path used to drop/replace the language tag)
                     if position >= tokens.len() {
                         return Err(Error::ontology_parsing(
                             "Expected literal value in DataHasValue".to_string(),
                         ));
                     }
-                    let literal_token = &tokens[position];
-                    position += 1;
-
-                    // Parse the literal - check for typed literals (^^datatype)
-                    let literal = if position < tokens.len() && tokens[position] == "^^" {
-                        position += 1; // Skip "^^"
-                        if position >= tokens.len() {
-                            return Err(Error::ontology_parsing(
-                                "Expected datatype after ^^".to_string(),
-                            ));
-                        }
-                        let datatype_iri = self.expand_iri(&tokens[position], prefixes)?;
-                        position += 1;
-
-                        crate::ontology::Literal {
-                            value: literal_token.trim_matches('"').to_string(),
-                            language: None,
-                            datatype: Some(url::Url::parse(&datatype_iri).map_err(|e| {
-                                Error::ontology_parsing(format!("Invalid datatype IRI: {e}"))
-                            })?),
-                        }
-                    } else {
-                        // Untyped literal
-                        crate::ontology::Literal {
-                            value: literal_token.trim_matches('"').to_string(),
-                            language: None,
-                            datatype: None,
-                        }
-                    };
+                    let (literal, new_pos) =
+                        self.parse_literal_token(tokens, position, prefixes)?;
+                    position = new_pos;
 
                     // Skip closing ")"
                     if position < tokens.len() && tokens[position] == ")" {
@@ -3174,7 +3302,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse subclass expression
@@ -3192,7 +3322,7 @@ impl FunctionalParser {
                         id: generate_axiom_id(),
                         subclass,
                         superclass,
-                        annotations: vec![],
+                        annotations: axiom_annotations,
                     };
                     ontology.add_axiom(crate::ontology::Axiom::SubClassOf(axiom));
                 }
@@ -3220,7 +3350,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse class expression (can be simple IRI or complex expression like ObjectSomeValuesFrom)
@@ -3241,7 +3373,7 @@ impl FunctionalParser {
                     id: generate_axiom_id(),
                     class: class_expr,
                     individual,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ClassAssertion(axiom));
             }
@@ -3268,7 +3400,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             let mut classes = Vec::new();
             while position < tokens.len() && tokens[position] != ")" {
@@ -3283,7 +3417,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::DisjointClassesAxiom {
                     id: generate_axiom_id(),
                     classes,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::DisjointClasses(axiom));
             }
@@ -3310,7 +3444,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             let mut classes = Vec::new();
             while position < tokens.len() && tokens[position] != ")" {
@@ -3325,7 +3461,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::EquivalentClassesAxiom {
                     id: generate_axiom_id(),
                     classes,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::EquivalentClasses(axiom));
             }
@@ -3351,7 +3487,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position + 2 < tokens.len() {
                 let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
@@ -3367,7 +3505,7 @@ impl FunctionalParser {
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
                     source: subject,
                     target: object,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ObjectPropertyAssertion(axiom));
 
@@ -3480,7 +3618,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse class
@@ -3539,7 +3679,7 @@ impl FunctionalParser {
                     class: ClassExpression::Class(class),
                     object_properties,
                     data_properties,
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::HasKey(axiom));
 
@@ -3565,7 +3705,9 @@ impl FunctionalParser {
         if position < tokens.len() && tokens[position] == "(" {
             position += 1; // Skip "("
 
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             // Parse the datatype IRI of the defined datatype.
             if position >= tokens.len() {
@@ -3586,7 +3728,7 @@ impl FunctionalParser {
                     .map_err(|e| Error::ontology_parsing(format!("Invalid datatype IRI: {e}")))?
                     .into(),
                 data_range,
-                annotations: vec![],
+                annotations: axiom_annotations,
             };
             ontology.add_axiom(crate::ontology::Axiom::DatatypeDefinition(axiom));
 
@@ -3611,7 +3753,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse property IRI
@@ -3627,7 +3771,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::TransitiveObjectPropertyAxiom {
                     id: generate_axiom_id(),
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::TransitiveObjectProperty(axiom));
 
@@ -3654,7 +3798,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse property IRI
@@ -3670,7 +3816,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::SymmetricObjectPropertyAxiom {
                     id: generate_axiom_id(),
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::SymmetricObjectProperty(axiom));
 
@@ -3697,7 +3843,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse property IRI
@@ -3713,7 +3861,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::ReflexiveObjectPropertyAxiom {
                     id: generate_axiom_id(),
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ReflexiveObjectProperty(axiom));
 
@@ -3740,7 +3888,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse property IRI
@@ -3756,7 +3906,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::FunctionalObjectPropertyAxiom {
                     id: generate_axiom_id(),
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::FunctionalObjectProperty(axiom));
 
@@ -3783,7 +3933,9 @@ impl FunctionalParser {
             position += 1; // Skip "("
 
             // Skip any Annotation(...) sequences
-            position = self.skip_annotations(tokens, position);
+            let (axiom_annotations, annotations_end) =
+                self.parse_leading_annotations(tokens, position, prefixes)?;
+            position = annotations_end;
 
             if position < tokens.len() {
                 // Parse property IRI
@@ -3799,7 +3951,7 @@ impl FunctionalParser {
                 let axiom = crate::ontology::InverseFunctionalObjectPropertyAxiom {
                     id: generate_axiom_id(),
                     property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    annotations: vec![],
+                    annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::InverseFunctionalObjectProperty(
                     axiom,
@@ -3965,7 +4117,81 @@ fn serialize_annotation_subject(subj: &crate::ontology::AnnotationSubject) -> St
     }
 }
 
+/// The axiom-level `Annotation(...)` children carried by an axiom.
+///
+/// Every axiom struct stores them in an `annotations` field except
+/// `DeclarationAxiom`, which has no annotation storage (a `Declaration`'s
+/// annotations are therefore still skipped by the parser — documented
+/// limitation, the struct is shared API).
+fn axiom_annotations(axiom: &crate::ontology::Axiom) -> &[crate::ontology::Annotation] {
+    use crate::ontology::Axiom;
+    match axiom {
+        Axiom::Declaration(_) => &[],
+        Axiom::SubClassOf(a) => &a.annotations,
+        Axiom::EquivalentClasses(a) => &a.annotations,
+        Axiom::DisjointClasses(a) => &a.annotations,
+        Axiom::DisjointUnion(a) => &a.annotations,
+        Axiom::SubObjectPropertyOf(a) => &a.annotations,
+        Axiom::EquivalentObjectProperties(a) => &a.annotations,
+        Axiom::DisjointObjectProperties(a) => &a.annotations,
+        Axiom::InverseObjectProperties(a) => &a.annotations,
+        Axiom::ObjectPropertyDomain(a) => &a.annotations,
+        Axiom::ObjectPropertyRange(a) => &a.annotations,
+        Axiom::FunctionalObjectProperty(a) => &a.annotations,
+        Axiom::InverseFunctionalObjectProperty(a) => &a.annotations,
+        Axiom::ReflexiveObjectProperty(a) => &a.annotations,
+        Axiom::IrreflexiveObjectProperty(a) => &a.annotations,
+        Axiom::SymmetricObjectProperty(a) => &a.annotations,
+        Axiom::AsymmetricObjectProperty(a) => &a.annotations,
+        Axiom::TransitiveObjectProperty(a) => &a.annotations,
+        Axiom::SubDataPropertyOf(a) => &a.annotations,
+        Axiom::EquivalentDataProperties(a) => &a.annotations,
+        Axiom::DisjointDataProperties(a) => &a.annotations,
+        Axiom::DataPropertyDomain(a) => &a.annotations,
+        Axiom::DataPropertyRange(a) => &a.annotations,
+        Axiom::FunctionalDataProperty(a) => &a.annotations,
+        Axiom::SameIndividual(a) => &a.annotations,
+        Axiom::DifferentIndividuals(a) => &a.annotations,
+        Axiom::ClassAssertion(a) => &a.annotations,
+        Axiom::ObjectPropertyAssertion(a) => &a.annotations,
+        Axiom::DataPropertyAssertion(a) => &a.annotations,
+        Axiom::NegativeObjectPropertyAssertion(a) => &a.annotations,
+        Axiom::NegativeDataPropertyAssertion(a) => &a.annotations,
+        Axiom::AnnotationAssertion(a) => &a.annotations,
+        Axiom::SubAnnotationPropertyOf(a) => &a.annotations,
+        Axiom::AnnotationPropertyDomain(a) => &a.annotations,
+        Axiom::AnnotationPropertyRange(a) => &a.annotations,
+        Axiom::Rule(a) => &a.annotations,
+        Axiom::HasKey(a) => &a.annotations,
+        Axiom::DatatypeDefinition(a) => &a.annotations,
+    }
+}
+
+/// Serialize an axiom in OWL 2 Functional Syntax **including its axiom-level
+/// annotations** (F34): the `Annotation(...)` children are written directly
+/// after the axiom keyword's `(`, exactly as the grammar requires —
+/// `SubClassOf(Annotation(rdfs:label "x") :A :B)`.
 fn serialize_axiom(axiom: &crate::ontology::Axiom) -> String {
+    let body = serialize_axiom_body(axiom);
+    let annotations = axiom_annotations(axiom);
+    if annotations.is_empty() {
+        return body;
+    }
+    let rendered: Vec<String> = annotations.iter().map(serialize_annotation).collect();
+    match body.find('(') {
+        // `head` includes the opening paren: "SubClassOf(" + "Annotation(..) .." + " rest)"
+        Some(paren) => format!(
+            "{}{} {}",
+            &body[..=paren],
+            rendered.join(" "),
+            &body[paren + 1..]
+        ),
+        // Not an `Atom(...)` form (should not happen); emit the body unmodified.
+        None => body,
+    }
+}
+
+fn serialize_axiom_body(axiom: &crate::ontology::Axiom) -> String {
     match axiom {
         crate::ontology::Axiom::SubClassOf(sub) => {
             format!(

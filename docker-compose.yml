@@ -43,7 +43,8 @@ services:
   #
   # Flags match the actual CLI (src/bin/main.rs):
   #   --enable-server   start server mode (REST API on --server-port)
-  #   --server-bind     listen address (0.0.0.0 inside the container)
+  #   --server-bind     listen address (0.0.0.0 inside the container —
+  #                     FAILS CLOSED unless OXIDOWL_AUTH_TOKEN is set; see SECURITY.md)
   #   --server-port     REST API port (default 8080, also sets rest_api_port)
   #   --enable-sparql   start the SPARQL endpoint
   #   --sparql-port     SPARQL port (default 8082)
@@ -70,6 +71,13 @@ services:
   #     - "--enable-sparql"
   #     - "--sparql-port"
   #     - "8082"
+  #   # OXIDOWL_* env (see SECURITY.md / docs/FEATURES.md) — REQUIRED with 0.0.0.0:
+  #   environment:
+  #     OXIDOWL_AUTH_TOKEN: "change-me"      # fail-closed: non-loopback bind refuses without it
+  #     OXIDOWL_ALLOWED_ORIGINS: ""          # comma-separated CORS allowlist (never *)
+  #     OXIDOWL_SPARQL_QUERY_TIMEOUT_SECS: "10"
+  #     OXIDOWL_SPARQL_MAX_ROWS: "10000"
+  #     OXIDOWL_HYPER: ""                    # unset/0/false = traditional; 1/true = hyper
   #   healthcheck:
   #     test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v1/health"]
   #     interval: 30s

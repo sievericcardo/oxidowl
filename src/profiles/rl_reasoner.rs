@@ -15,8 +15,8 @@ use crate::{
     core::reasoner::ClassificationResult,
     explanation::{Explanation, ExplanationService},
     ontology::{
-        Axiom, ClassExpression, DataPropertyExpression, Individual, ObjectPropertyExpression,
-        Ontology,
+        Axiom, Class, ClassExpression, DataPropertyExpression, IRI, Individual,
+        ObjectPropertyExpression, Ontology,
     },
 };
 use std::{
@@ -264,6 +264,17 @@ impl RLReasoner {
         }
 
         self.tbox.compute_transitive_closure();
+
+        // Profile-optimised completeness additions (`TableauAlgorithm::
+        // ProfileOptimised`): domains as class inclusions, hasValue/restriction
+        // reachability, role propagation and filler monotonicity.  The legacy
+        // path keeps the historical closure bit-for-bit.
+        if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            self.tbox.complete_for_profile();
+            self.tbox.compute_transitive_closure();
+        }
         Ok(())
     }
 
@@ -1081,6 +1092,230 @@ impl TBoxHierarchy {
     /// Add a domain axiom
     pub fn add_domain(&mut self, property: ObjectPropertyExpression, domain: RLClassExpression) {
         self.domains.entry(property).or_default().insert(domain);
+    }
+
+    /// Profile-optimised completeness additions (see `profiles::selection`).
+    ///
+    /// The plain `TBox` closure only chains *told* inclusions, which misses
+    /// three entailment shapes the general tableau derives.  Each addition
+    /// below is an exact entailment, so the specialised answer stays sound:
+    ///
+    /// 1. **Domains**: `Domain(P, D)` is `∃P.⊤ ⊑ D` (the `ABox` `prp-dom` rule
+    ///    alone never produces the *class* inclusion `A ⊑ D`).
+    /// 2. **`HasValue`**: `hasValue(P, v) ⊑ ∃P.⊤`, so a domain can be reached
+    ///    from a `hasValue` definition.
+    /// 3. **Role propagation**: `∃R.C ⊑ ∃S.C` for `R ⊑ S` (covariant) and
+    ///    `∀S.C ⊑ ∀R.C` for `R ⊑ S` (the universal restriction flips with
+    ///    the property inclusion) — needed e.g. for
+    ///    `A ≡ ∃R.C`, `R ⊑ S`, `Domain(S, D)` ⇒ `A ⊑ D`.
+    /// 4. **Filler monotonicity**: `C ⊑ D` ⇒ `∃R.C ⊑ ∃R.D` and
+    ///    `∀R.C ⊑ ∀R.D`.
+    ///
+    /// Only nodes that actually occur in the `TBox` are extended, so the
+    /// additions stay proportional to the ontology.
+    pub(crate) fn complete_for_profile(&mut self) {
+        let top = || RLClassExpression::Class(Class::new(IRI::owl_thing()));
+        let has_domain = !self.domains.is_empty();
+
+        // ── 1. Domain(P, D) ≡ ∃P.⊤ ⊑ D ────────────────────────────────────
+        let domains: Vec<(ObjectPropertyExpression, HashSet<RLClassExpression>)> = self
+            .domains
+            .iter()
+            .map(|(prop, dset)| (prop.clone(), dset.clone()))
+            .collect();
+        for (prop, dset) in &domains {
+            let exists_top = RLClassExpression::SomeValuesFrom {
+                property: prop.clone(),
+                filler: Box::new(top()),
+            };
+            for domain in dset {
+                self.add_class_inclusion(exists_top.clone(), domain.clone());
+            }
+        }
+
+        // ── 2. hasValue(P, v) ⊑ ∃P.⊤ ──────────────────────────────────────
+        if has_domain {
+            let has_values: Vec<(RLClassExpression, ObjectPropertyExpression)> = self
+                .class_inclusions
+                .keys()
+                .filter_map(|node| match node {
+                    RLClassExpression::HasValue { property, .. } => {
+                        Some((node.clone(), property.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (node, prop) in has_values {
+                let exists_top = RLClassExpression::SomeValuesFrom {
+                    property: prop,
+                    filler: Box::new(top()),
+                };
+                self.add_class_inclusion(node, exists_top);
+            }
+        }
+
+        // ── Collect the restriction nodes that occur in the TBox ───────────
+        let mut present: HashSet<RLClassExpression> =
+            self.class_inclusions.keys().cloned().collect();
+        for supers in self.class_inclusions.values() {
+            present.extend(supers.iter().cloned());
+        }
+        let mut exists_nodes: Vec<(ObjectPropertyExpression, RLClassExpression)> = Vec::new();
+        let mut forall_nodes: Vec<(ObjectPropertyExpression, RLClassExpression)> = Vec::new();
+        for node in &present {
+            match node {
+                RLClassExpression::SomeValuesFrom { property, filler } => {
+                    exists_nodes.push((property.clone(), (**filler).clone()));
+                }
+                RLClassExpression::AllValuesFrom { property, filler } => {
+                    forall_nodes.push((property.clone(), (**filler).clone()));
+                }
+                _ => {}
+            }
+        }
+
+        // ── Role-hierarchy closure (the plain `property_inclusions` map is
+        //    never closed anywhere else) ────────────────────────────────────
+        let mut prop_supers = self.property_inclusions.clone();
+        loop {
+            let mut additions = Vec::new();
+            for (sub, supers) in &prop_supers {
+                for known in supers.clone() {
+                    if let Some(above) = prop_supers.get(&known) {
+                        for transitive in above {
+                            if !supers.contains(transitive) {
+                                additions.push((sub.clone(), transitive.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if additions.is_empty() {
+                break;
+            }
+            for (sub, sup) in additions {
+                prop_supers.entry(sub).or_default().insert(sup);
+            }
+        }
+
+        // ── Named filler pairs from the (already closed) class inclusions ──
+        let named_pairs: Vec<(RLClassExpression, RLClassExpression)> = self
+            .class_inclusions
+            .iter()
+            .filter(|(sub, _)| matches!(sub, RLClassExpression::Class(_)))
+            .flat_map(|(sub, supers)| {
+                supers
+                    .iter()
+                    .filter(|sup| matches!(sup, RLClassExpression::Class(_)))
+                    .map(move |sup| (sub.clone(), sup.clone()))
+            })
+            .collect();
+
+        let mut new_edges: Vec<(RLClassExpression, RLClassExpression)> = Vec::new();
+
+        // ── 3a. ∃R.C ⊑ ∃R.⊤ (reachability of a domain node) ───────────────
+        if has_domain {
+            for (role, filler) in &exists_nodes {
+                new_edges.push((
+                    RLClassExpression::SomeValuesFrom {
+                        property: role.clone(),
+                        filler: Box::new(filler.clone()),
+                    },
+                    RLClassExpression::SomeValuesFrom {
+                        property: role.clone(),
+                        filler: Box::new(top()),
+                    },
+                ));
+            }
+        }
+
+        // ── 3b. Role propagation for the occurring restriction nodes ───────
+        for (role, filler) in &exists_nodes {
+            if let Some(supers) = prop_supers.get(role) {
+                for super_role in supers {
+                    let sub_node = RLClassExpression::SomeValuesFrom {
+                        property: role.clone(),
+                        filler: Box::new(filler.clone()),
+                    };
+                    if !present.contains(&sub_node) {
+                        continue;
+                    }
+                    let super_node = RLClassExpression::SomeValuesFrom {
+                        property: super_role.clone(),
+                        filler: Box::new(filler.clone()),
+                    };
+                    if has_domain {
+                        new_edges.push((
+                            super_node.clone(),
+                            RLClassExpression::SomeValuesFrom {
+                                property: super_role.clone(),
+                                filler: Box::new(top()),
+                            },
+                        ));
+                    }
+                    new_edges.push((sub_node, super_node));
+                }
+            }
+        }
+        for (role, filler) in &forall_nodes {
+            if let Some(supers) = prop_supers.get(role) {
+                for super_role in supers {
+                    // `∀S.C ⊑ ∀R.C` for `R ⊑ S` (contravariant in the property).
+                    let super_node = RLClassExpression::AllValuesFrom {
+                        property: super_role.clone(),
+                        filler: Box::new(filler.clone()),
+                    };
+                    if !present.contains(&super_node) {
+                        continue;
+                    }
+                    new_edges.push((
+                        super_node,
+                        RLClassExpression::AllValuesFrom {
+                            property: role.clone(),
+                            filler: Box::new(filler.clone()),
+                        },
+                    ));
+                }
+            }
+        }
+
+        // ── 4. Filler monotonicity: `C ⊑ D` ⇒ `∃R.C ⊑ ∃R.D`, `∀R.C ⊑ ∀R.D` ─
+        for (sub, sup) in &named_pairs {
+            for (role, _) in &exists_nodes {
+                let from = RLClassExpression::SomeValuesFrom {
+                    property: role.clone(),
+                    filler: Box::new(sub.clone()),
+                };
+                if present.contains(&from) {
+                    new_edges.push((
+                        from,
+                        RLClassExpression::SomeValuesFrom {
+                            property: role.clone(),
+                            filler: Box::new(sup.clone()),
+                        },
+                    ));
+                }
+            }
+            for (role, _) in &forall_nodes {
+                let from = RLClassExpression::AllValuesFrom {
+                    property: role.clone(),
+                    filler: Box::new(sub.clone()),
+                };
+                if present.contains(&from) {
+                    new_edges.push((
+                        from,
+                        RLClassExpression::AllValuesFrom {
+                            property: role.clone(),
+                            filler: Box::new(sup.clone()),
+                        },
+                    ));
+                }
+            }
+        }
+
+        for (sub, sup) in new_edges {
+            self.add_class_inclusion(sub, sup);
+        }
     }
 
     /// Add a range axiom

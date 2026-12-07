@@ -5,10 +5,12 @@
 
 pub mod owllink;
 pub mod rest;
+pub mod security;
 #[cfg(feature = "sparql")]
 pub mod sparql;
 
 // Re-export main types for convenience
+pub use crate::server_guards::{self as guards, SecurityConfig};
 pub use owllink::OWLlinkServer;
 pub use rest::RestApiServer;
 #[cfg(feature = "sparql")]
@@ -115,7 +117,25 @@ impl ServerManager {
     }
 
     /// Start all configured servers
+    ///
+    /// Builds the effective [`SecurityConfig`] (environment overrides +
+    /// fail-closed bind validation) once and applies it to every server.
     pub async fn start_all(&mut self) -> Result<()> {
+        let security = SecurityConfig::from_server_config(&self.config)?;
+
+        let any_enabled = self
+            .config
+            .is_enabled(crate::config::ServerFeature::OWLlink)
+            || self.config.is_enabled(crate::config::ServerFeature::SPARQL)
+            || self
+                .config
+                .is_enabled(crate::config::ServerFeature::RestAPI);
+        if any_enabled {
+            // Fail closed before binding anything: a non-loopback bind
+            // requires OXIDOWL_AUTH_TOKEN to be set.
+            security.ensure_bind_address(&self.config.bind_address)?;
+        }
+
         if self
             .config
             .is_enabled(crate::config::ServerFeature::OWLlink)
@@ -124,7 +144,8 @@ impl ServerManager {
                 self.config.owllink_port,
                 self.config.bind_address.clone(),
                 self.reasoning_service.clone(),
-            );
+            )
+            .with_security(security.clone());
             let handle = owllink_server.start().await?;
             self.servers.push(ServerHandle::OWLlink(handle));
         }
@@ -135,7 +156,8 @@ impl ServerManager {
                 self.config.sparql_port,
                 self.config.bind_address.clone(),
                 self.reasoning_service.clone(),
-            );
+            )
+            .with_security(security.clone());
             let handle = sparql_server.start().await?;
             self.servers.push(ServerHandle::Sparql(handle));
         }
@@ -152,7 +174,8 @@ impl ServerManager {
                 self.config.bind_address.clone(),
                 self.reasoning_service.clone(),
                 explanation_service,
-            );
+            )
+            .with_security(security.clone());
             let handle = rest_server.start().await?;
             self.servers.push(ServerHandle::Rest(handle));
         }

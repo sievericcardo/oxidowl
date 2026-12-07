@@ -1,0 +1,15 @@
+Prefix(:=<http://example.org/oracle/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(<http://example.org/oracle/unsat-class>
+
+Declaration(Class(:Good))
+Declaration(Class(:Bad))
+
+# Good is forced to be both Bad and not-Bad -> unsatisfiable,
+# while the ontology itself stays consistent.
+SubClassOf(:Good :Bad)
+DisjointClasses(:Good :Bad)
+SubClassOf(:Good ObjectComplementOf(:Bad))
+
+)

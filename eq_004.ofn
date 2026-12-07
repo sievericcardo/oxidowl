@@ -1,0 +1,2 @@
+Prefix(:=<http://www.w3.org/2002/03owlt/I5.2/premises004#>)
+Ontology( EquivalentClasses(:notA ObjectComplementOf(:A)) )

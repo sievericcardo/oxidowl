@@ -114,7 +114,7 @@ impl fmt::Debug for Node {
         fmt.debug_struct("Node")
             .field("data", &self.data)
             .field("children", &self.children)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -137,15 +137,14 @@ fn get_parent_and_index(target: &Handle) -> Option<(Handle, usize)> {
     if let Some(weak) = target.parent.take() {
         let parent = weak.upgrade().expect("dangling weak pointer");
         target.parent.set(Some(weak));
-        let i = match parent
+        let Some((i, _)) = parent
             .children
             .borrow()
             .iter()
             .enumerate()
             .find(|&(_, child)| Rc::ptr_eq(child, target))
-        {
-            Some((i, _)) => i,
-            None => panic!("have parent but couldn't find in parent's children!"),
+        else {
+            panic!("have parent but couldn't find in parent's children!")
         };
         Some((parent, i))
     } else {
@@ -395,7 +394,7 @@ impl Default for RcDom {
     fn default() -> RcDom {
         RcDom {
             document: Node::new(NodeData::Document),
-            errors: Default::default(),
+            errors: RefCell::default(),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
         }
     }

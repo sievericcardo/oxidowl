@@ -241,6 +241,9 @@ fn resolve_imports_recursive_reports_unresolvable_import() {
         validate_imports: false,
         merge_imports: true,
         timeout: Some(std::time::Duration::from_secs(10)),
+        // Remote fetches stay default-denied (the `urn:` import under test
+        // never reaches the network either way).
+        ..ImportManagerConfig::default()
     };
     let manager = ImportManager::new(config);
 

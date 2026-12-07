@@ -130,6 +130,32 @@ pub struct TableauStatistics {
     /// Number of backtracks performed
     pub backtracks: usize,
 
+    /// Main-loop iterations of the expansion run (`TableauExecutor::run`).
+    ///
+    /// The documented single-threaded-hot-path residual ("429 static-node
+    /// expansion iterations on `tosemServices`") is exactly this counter: it
+    /// counts loop turns in which the node/edge shape may not have changed at
+    /// all (the loop still churns labels and pops the rule queue).
+    pub expansion_iterations: usize,
+
+    /// `update_blocking` passes that actually ran the pairwise recomputation.
+    pub blocking_passes: usize,
+
+    /// `update_blocking` passes skipped by the executor's blocking-content gate
+    /// (Phase D/D2): no blocker-eligible node's `node_type` or label set moved
+    /// since the previous recomputation, so every pairwise decision is still
+    /// valid. Only [`super::executor::TableauExecutor`] writes it.
+    pub blocking_skips: usize,
+
+    /// `NodeSignature` rebuilds performed by this expansion run's blocking
+    /// checker (`BlockingChecker::signature_recomputations`).
+    ///
+    /// R3 regression handle: a fixture whose nodes are all `Root`/`Nominal`
+    /// (no blocker candidates at all) must rebuild **zero** signatures — any
+    /// non-zero value means an unread signature was hashed again, which is the
+    /// O(n²) cost the F4 blocker-candidacy filter removed.
+    pub signature_recomputations: u64,
+
     /// Start time of tableau construction
     pub start_time: Option<Instant>,
 

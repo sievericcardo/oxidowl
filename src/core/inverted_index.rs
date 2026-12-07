@@ -13,10 +13,11 @@ use crate::ontology::{ClassExpression, ObjectPropertyExpression};
 use dashmap::DashMap;
 #[cfg(not(feature = "cache"))]
 use std::collections::HashMap;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+// `Arc` keys the DashMap-based index only; the fallback `HashMap` path does
+// not use it, so the import follows the `cache` feature.
+#[cfg(feature = "cache")]
+use std::sync::Arc;
 
 /// Index for fast concept lookups by IRI.
 ///

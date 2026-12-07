@@ -10,8 +10,9 @@ use crate::{
     core::{
         lock_helpers::{read_lock, write_lock},
         reasoner::{
-            abox_rules::abox_classification_rules,
-            classification::ClassificationService,
+            classification::{
+                ClassificationService, ComplementGraph, ProbeTableau, prove_top_equivalent_classes,
+            },
             explanation::ExplanationService,
             queries::QueryProcessor,
             results::{ClassificationResult, RealisationResult},
@@ -27,12 +28,19 @@ use crate::{
         ClassExpression, DataPropertyExpression, Individual, ObjectPropertyExpression, OntologyRef,
         axioms::AxiomTrait,
     },
+    query::advanced::{
+        conjunctive::{ConjunctiveQuery, QueryAtom, QueryVariable},
+        execution::{BoundValue, ConjunctiveQueryResult, ExecutionMetadata, QueryBinding},
+    },
 };
 use serde_json;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
 };
+// Used only by the `sparql-store`-gated SPARQL ABox classification path.
+#[cfg(feature = "sparql-store")]
+use crate::core::reasoner::abox_rules::abox_classification_rules;
 
 /// Statistics returned by `ABox` materialization operations.
 #[derive(Debug, Default, Clone)]
@@ -93,6 +101,31 @@ struct TriplePattern {
     predicate: String,
     /// Object (variable or IRI)
     object: String,
+}
+
+/// Shared read-only context for one general-engine conjunctive-query run:
+/// the told `ABox` indexed by role, the inclusion closures used as a sound
+/// shortcut (no probe needed for closure-provable pairs), the individual
+/// universe and the literal pool for unbound literal variables.
+#[derive(Debug, Clone)]
+struct GeneralQueryContext {
+    /// Told individuals of the ontology signature.
+    individuals: Vec<Individual>,
+    /// Every literal mentioned by the ontology (`None` = SWRL rules present,
+    /// literal enumeration refused).
+    literals: Option<Vec<crate::ontology::Literal>>,
+    /// Told object-property assertions by forward role IRI (inverses
+    /// normalised).
+    told_object: HashMap<String, Vec<(Individual, Individual)>>,
+    /// Told data-property assertions by data property IRI.
+    told_data: HashMap<String, Vec<(Individual, crate::ontology::Literal)>>,
+    /// Role-inclusion closure over `(role, inverted)` nodes.
+    role_closure: HashMap<
+        crate::profiles::ql_reasoner::RoleNode,
+        HashSet<crate::profiles::ql_reasoner::RoleNode>,
+    >,
+    /// Data-property-inclusion closure.
+    data_closure: HashMap<String, HashSet<String>>,
 }
 
 /// Main reasoner interface
@@ -555,7 +588,7 @@ impl Reasoner {
     }
 
     /// Ensure the loaded ontology is consistent before answering a *query*
-    /// (HermiT parity: `InconsistentOntologyException`).
+    /// (`HermiT` parity: `InconsistentOntologyException`).
     ///
     /// Ontology consistency is a precondition of query answering: on an
     /// inconsistent ontology every axiom is entailed, so an instance/type
@@ -586,7 +619,7 @@ impl Reasoner {
         }
     }
 
-    /// The error a query method returns for an inconsistent ontology (HermiT
+    /// The error a query method returns for an inconsistent ontology (`HermiT`
     /// raises `InconsistentOntologyException` for the same situation).
     fn inconsistent_ontology_error() -> Error {
         Error::reasoning("Inconsistent ontology: this query cannot be answered")
@@ -594,15 +627,91 @@ impl Reasoner {
 
     /// Run the pre-check + tableau consistency computation (uncached).
     fn compute_consistency(&self) -> Result<bool> {
-        if let Some(ontology) = &self.ontology {
-            let ontology_ref = read_lock(ontology, "core: reading ontology for consistency check")?;
+        let Some(ontology) = &self.ontology else {
+            return Ok(true); // Empty ontology is consistent (cheap, nothing to memoise).
+        };
+
+        // ── Finite-model pre-check (sound proofs only) ─────────────────────
+        // `finite::decide` may answer `Inconsistent` with a *proof* (finite
+        // pigeonhole counting over a total-bijection network, or a
+        // propositional clash at a shared witness) — that short-circuits the
+        // tableau for **both** engines before any expansion starts (W3C
+        // `one=two`, `WebOnt-description-logic-040`). `None` and
+        // `EmptyClasses` fall through untouched: the pre-check never guesses,
+        // so a satisfiable ontology keeps its current tableau verdict.
+        {
+            let guard = read_lock(ontology, "core: reading ontology for finite pre-check")?;
+            let decision = crate::core::finite::decide(&guard);
+            drop(guard);
+            if matches!(decision, Some(crate::core::finite::Decision::Inconsistent)) {
+                log::info!(
+                    "Finite-model pre-check proved the ontology inconsistent (no tableau run)"
+                );
+                return Ok(false);
+            }
+        }
+
+        // ── Profile-optimised canonical-model fast path ─────────────────────
+        // `TableauAlgorithm::ProfileOptimised` may prove consistency without
+        // a tableau when `selection::admits_trivial_model` certifies the
+        // one-element model (see `profiles::selection`): `Ok(true)` is then a
+        // *proof*, never a failure to find a clash.  Every other case — no
+        // engine selected, or a model the proof cannot certify — falls through
+        // to the unchanged general check below, so `Traditional`,
+        // `Hypertableau` and `OXIDOWL_HYPER` behaviour is untouched.
+        if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            use crate::profiles::selection::{self, Selection};
+            let selection = {
+                let guard = read_lock(
+                    ontology,
+                    "core: reading ontology for profile consistency selection",
+                )?;
+                selection::select(&self.config.reasoning, &guard)
+            };
+            if let Selection::Engine { engine, .. } = selection {
+                let certified = {
+                    let guard = read_lock(
+                        ontology,
+                        "core: reading ontology for the canonical-model consistency proof",
+                    )?;
+                    selection::admits_trivial_model(&guard)
+                };
+                if certified {
+                    log::info!(
+                        "Profile-optimised consistency: {} proved by the canonical \
+                         one-element model (no tableau run)",
+                        engine.name()
+                    );
+                    self.statistics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_engine = engine.name();
+                    return Ok(true);
+                }
+            }
+        }
+        // Every remaining exit answers from the general engine.
+        self.statistics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_engine = crate::profiles::selection::general_engine_name();
+
+        // The guard is scoped to the pre-check + tableau *build*: every probe
+        // below (`cross_check_top_equivalences`) re-enters the lock, so it
+        // must not be held here.
+        let state = {
+            let ontology_guard =
+                read_lock(ontology, "core: reading ontology for consistency check")?;
 
             // Pre-consistency check (fast detection of certain inconsistencies)
             log::info!("Running pre-consistency check");
-            let mut pre_checker = crate::core::reasoner::PreConsistencyChecker::new(&ontology_ref)?;
+            let mut pre_checker =
+                crate::core::reasoner::PreConsistencyChecker::new(&ontology_guard)?;
 
             // If pre-check detects inconsistency, return early
-            match pre_checker.check(&ontology_ref) {
+            match pre_checker.check(&ontology_guard) {
                 Err(_) => {
                     log::info!("Pre-consistency check detected inconsistency");
                     return Ok(false);
@@ -613,7 +722,9 @@ impl Reasoner {
             }
 
             // PHASE 2: Tableau-based consistency checking (if pre-check passed)
-            let mut tableau = self.tableau_factory.create_for_consistency(&ontology_ref)?;
+            let mut tableau = self
+                .tableau_factory
+                .create_for_consistency(&ontology_guard)?;
 
             // Run the tableau algorithm
             let state = tableau.run()?;
@@ -636,16 +747,166 @@ impl Reasoner {
                 *slot = Some(std::sync::Arc::new(snapshot));
             }
 
-            // A timed-out / resource-aborted tableau (`Unknown`) proves
-            // nothing: surface an error instead of claiming consistency.
-            match state {
-                TableauState::Satisfiable => Ok(true),
-                TableauState::Unsatisfiable => Ok(false),
-                TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+            state
+        };
+
+        // A timed-out / resource-aborted tableau (`Unknown`) proves
+        // nothing: surface an error instead of claiming consistency.
+        match state {
+            TableauState::Satisfiable => {
+                // The tableau may have missed a `⊤ ⊑ C`-driven clash (see
+                // `cross_check_top_equivalences`); run that cross-check only
+                // on the verdict that would otherwise be published as
+                // "consistent".
+                self.cross_check_top_equivalences()
             }
-        } else {
-            Ok(true) // Empty ontology is consistent
+            TableauState::Unsatisfiable => Ok(false),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
         }
+    }
+
+    /// W3C `WebOnt-description-logic-601` cross-check.
+    ///
+    /// The plain tableau cannot derive `⊤ ⊑ C` for a class whose complement
+    /// is unsatisfiable: the clause compiled from `SubClassOf(owl:Thing, C)`
+    /// is guarded by an `owl:Thing` label that no node ever carries. So when
+    /// [`prove_top_equivalent_classes`] has *proved* `C ≡ ⊤`, this re-runs the
+    /// consistency tableau on an ontology carrying the consequences the
+    /// tableau can actually apply — `X ⊑ C` for every named class `X` and
+    /// `C(i)` for every individual `i`, both of which are theorems of
+    /// `⊤ ⊑ C`. The augmented ontology is equisatisfiable with the original
+    /// *only* because every added axiom is a consequence: a clash found there
+    /// is a clash of the original ontology.
+    ///
+    /// Nothing is derived when no complement pair is present (the common
+    /// case), so a normal consistency check pays **zero** extra tableaux.
+    fn cross_check_top_equivalences(&self) -> Result<bool> {
+        /// Bounded number of satisfiability probes the derivation may run.
+        /// Only named partners of an occurring complement are probed, so this
+        /// cap only ever bites on pathological complement-pair ontologies.
+        const MAX_TOP_EQUIVALENCE_PROBES: usize = 64;
+        /// Wall-clock bound for that probe loop (the count alone cannot stop
+        /// one slow tableau from dominating a consistency run).
+        const TOP_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let Some(ontology) = &self.ontology else {
+            return Ok(true);
+        };
+
+        let tops = {
+            let guard = read_lock(
+                ontology,
+                "core: reading ontology for top-equivalence cross-check",
+            )?;
+            let graph = ComplementGraph::from_ontology(&guard)?;
+            // ONE shared probe tableau for the whole derivation: its clause
+            // set is generated on the first probe and `reset()` between
+            // classes — reconstructing a runner per class recreated a
+            // hypertableau runner every few milliseconds and pushed the W3C
+            // `601`/`642` hyper consistency runs past their timeout.
+            let mut probe = ProbeTableau::new(&self.tableau_factory, &guard);
+            prove_top_equivalent_classes(
+                &graph,
+                MAX_TOP_EQUIVALENCE_PROBES,
+                Some(std::time::Instant::now() + TOP_PROBE_BUDGET),
+                |expr| {
+                    // Cheap fast path: a classification run may already have
+                    // proved this class unsatisfiable.
+                    if let Some(classif) = self.classification_service.cached_classification()
+                        && classif.unsat.contains(expr)
+                    {
+                        return Ok(false);
+                    }
+                    probe.is_satisfiable(expr)
+                },
+            )?
+        };
+        if tops.is_empty() {
+            return Ok(true);
+        }
+        log::info!(
+            "Top-equivalence cross-check: {} class(es) proved equivalent to owl:Thing",
+            tops.len()
+        );
+
+        let augmented = {
+            let guard = read_lock(
+                ontology,
+                "core: reading ontology to augment with top-equivalent classes",
+            )?;
+            Self::augmented_with_top_classes(&guard, &tops)?
+        };
+        let state = {
+            let mut tableau = self.tableau_factory.create_for_consistency(&augmented)?;
+            tableau.run()?
+        };
+        match state {
+            TableauState::Unsatisfiable => {
+                log::info!("Top-equivalence cross-check detected the inconsistency");
+                Ok(false)
+            }
+            TableauState::Satisfiable => Ok(true),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+        }
+    }
+
+    /// Clone `ontology` with the consequences of `⊤ ⊑ top` for each `top`
+    /// expressed as axioms the tableau *does* apply:
+    /// `SubClassOf(X top)` for every named class `X` and
+    /// `ClassAssertion(top i)` for every individual `i`.
+    ///
+    /// Both are theorems of `⊤ ⊑ top`, so the clone is equisatisfiable with
+    /// the input — a clash found in it is a clash of the original ontology.
+    /// (`SubClassOf(owl:Thing, top)` itself is deliberately *not* used: its
+    /// clause is guarded by an `owl:Thing` label no node ever carries.)
+    fn augmented_with_top_classes(
+        ontology: &crate::ontology::Ontology,
+        tops: &[ClassExpression],
+    ) -> Result<crate::ontology::Ontology> {
+        let mut augmented = ontology.clone();
+        let signature = augmented.signature()?;
+        // Fresh ids above every existing one, so no axiom of the clone can
+        // collide with an id the source ontology already uses.
+        let mut next_id = augmented
+            .axioms()
+            .iter()
+            .map(crate::ontology::axioms::AxiomTrait::axiom_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut fresh_id = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        for top in tops {
+            for class in &signature.classes {
+                let subclass = ClassExpression::Class(class.clone());
+                if &subclass == top {
+                    continue; // never emit a reflexive `top ⊑ top`
+                }
+                augmented.add_axiom(crate::ontology::Axiom::SubClassOf(
+                    crate::ontology::SubClassOfAxiom {
+                        id: fresh_id(),
+                        subclass,
+                        superclass: top.clone(),
+                        annotations: Vec::new(),
+                    },
+                ));
+            }
+            for individual in &signature.individuals {
+                augmented.add_axiom(crate::ontology::Axiom::ClassAssertion(
+                    crate::ontology::ClassAssertionAxiom {
+                        id: fresh_id(),
+                        class: top.clone(),
+                        individual: individual.clone(),
+                        annotations: Vec::new(),
+                    },
+                ));
+            }
+        }
+        Ok(augmented)
     }
 
     /// Check if a class is satisfiable
@@ -829,7 +1090,7 @@ impl Reasoner {
 
     /// Get instances of a class.
     ///
-    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the instance set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
     /// [`Reasoner::ensure_consistent_for_query`]); internal callers that must
@@ -885,19 +1146,18 @@ impl Reasoner {
     /// 3. whatever is not proven is evaluated against **one** cached
     ///    completed-tableau snapshot ([`Reasoner::realization_snapshot`]);
     ///    if that snapshot is unsatisfiable every individual is an instance
-    ///    (vacuous truth),
-    /// 4. the result is sorted and deduplicated.
-    ///
-    /// `direct` is accepted for API compatibility and ignored — matching the
-    /// previous behaviour of `ClassificationService::get_instances`, whose
-    /// `_direct` parameter was likewise ignored. That method is unchanged and
-    /// remains available to other callers.
+    ///    (vacuous truth), and when the snapshot is *inconclusive* for the
+    ///    expression the individual gets its own instance tableau
+    ///    ([`Reasoner::instance_via_tableau`]),
+    /// 4. `direct = true` keeps only the individuals that are instances of no
+    ///    *strict* subclass of `class` (OWL API `getInstances(C, direct)`
+    ///    parity — the flag used to be accepted and ignored),
+    /// 5. the result is sorted and deduplicated.
     fn get_instances_inner(
         &mut self,
         class: &ClassExpression,
         direct: bool,
     ) -> Result<Vec<Individual>> {
-        let _ = direct;
         let Some(ontology_ref) = self.ontology.clone() else {
             return Ok(Vec::new());
         };
@@ -917,7 +1177,12 @@ impl Reasoner {
         // vacuous-truth branch: the OWL API contract is an empty instance set.
         if let ClassExpression::Class(cls) = class {
             if cls.is_thing() {
-                return Ok(Self::sort_and_dedup_individuals(individuals));
+                let all = Self::sort_and_dedup_individuals(individuals);
+                return if direct {
+                    self.filter_direct_instances(&ontology_ref, class, all)
+                } else {
+                    Ok(all)
+                };
             }
             if cls.is_nothing() {
                 return Ok(Vec::new());
@@ -945,23 +1210,83 @@ impl Reasoner {
         }
 
         if unresolved.is_empty() {
-            return Ok(Self::sort_and_dedup_individuals(proven));
+            let all = Self::sort_and_dedup_individuals(proven);
+            return if direct {
+                self.filter_direct_instances(&ontology_ref, class, all)
+            } else {
+                Ok(all)
+            };
         }
 
         // Phase 2: one shared completed-tableau snapshot for the remainder.
         let snapshot = self.realization_snapshot(&ontology_ref)?;
-        let mut instances = if snapshot.satisfiable {
-            unresolved
-                .into_iter()
-                .filter(|individual| Self::snapshot_instance_of(&snapshot, individual, class))
-                .collect()
+        let mut instances = Vec::new();
+        if snapshot.satisfiable {
+            for individual in unresolved {
+                match Self::snapshot_instance_of(&snapshot, &individual, class) {
+                    Some(true) => instances.push(individual),
+                    Some(false) => {}
+                    // Inconclusive: the snapshot (one model) can neither prove
+                    // nor refute this membership — ask a real instance tableau.
+                    None => {
+                        if self.instance_via_tableau(&ontology_ref, &individual, class)? {
+                            instances.push(individual);
+                        }
+                    }
+                }
+            }
         } else {
             // Inconsistent ontology: every individual is an instance (vacuous
             // truth) — same policy as `is_instance_of_ontology`.
-            unresolved
-        };
+            instances = unresolved;
+        }
         instances.append(&mut proven);
-        Ok(Self::sort_and_dedup_individuals(instances))
+        let all = Self::sort_and_dedup_individuals(instances);
+        if direct {
+            self.filter_direct_instances(&ontology_ref, class, all)
+        } else {
+            Ok(all)
+        }
+    }
+
+    /// Keep only the individuals that are instances of no *strict* subclass of
+    /// `class` — the OWL API `getInstances(C, direct)` semantics.
+    ///
+    /// `i` is dropped when one of its types `T` (asserted types plus their
+    /// superclass closure, see [`Reasoner::get_types`] with `direct = false`)
+    /// lies strictly below `class` (`T ⊑ class` but not `class ⊑ T`): then `i`
+    /// is an instance of the more specific `T`, so it is not a *direct*
+    /// instance of `class`.  Equivalents of `class` and `class` itself are
+    /// never strict, and every class is strictly below `owl:Thing`, which is
+    /// what makes `get_instances(owl:Thing, direct = true)` return exactly the
+    /// untyped individuals.
+    ///
+    /// The input must already be sorted: the filter preserves order.
+    fn filter_direct_instances(
+        &self,
+        ontology_ref: &OntologyRef,
+        class: &ClassExpression,
+        instances: Vec<Individual>,
+    ) -> Result<Vec<Individual>> {
+        let mut direct = Vec::with_capacity(instances.len());
+        'individual: for individual in instances {
+            // Unchecked variant: `get_instances_unchecked` (explanations) must
+            // keep filtering on an inconsistent ontology.
+            for type_of in self.get_types_unchecked(&individual, false)? {
+                if type_of == *class {
+                    continue;
+                }
+                if self.is_subclass_of_ontology(&type_of, class, ontology_ref)?
+                    && !self.is_subclass_of_ontology(class, &type_of, ontology_ref)?
+                {
+                    // `type_of` is a strict subclass of `class` ⇒ the
+                    // individual belongs to it, not directly to `class`.
+                    continue 'individual;
+                }
+            }
+            direct.push(individual);
+        }
+        Ok(direct)
     }
 
     /// Sort individuals by their Display form and drop duplicates (an
@@ -1090,9 +1415,47 @@ impl Reasoner {
             if cls.is_nothing() {
                 return Ok(false);
             }
+            // Every built-in OWL 2 datatype is an `rdfs:Datatype` by
+            // definition, so an *empty* ontology already entails
+            // `xsd:integer rdf:type rdfs:Datatype` (W3C `WebOnt-I5.8-011`).
+            // Only the OWL 2 datatype map counts — an arbitrary user IRI is
+            // never silently promoted to a datatype.
+            if cls.iri.as_str() == "http://www.w3.org/2000/01/rdf-schema#Datatype"
+                && let Individual::Named(named) = individual
+                && crate::ontology::OWL2Datatype::from_iri(&named.iri).is_some()
+            {
+                return Ok(true);
+            }
         }
+        // NOTE (hand-back to B2): the two natural reductions for
+        // `a ∈ HasSelf(R)` are both blocked in the tableau today, so this
+        // deliberately falls through to the ordinary instance path rather
+        // than leaning on a broken primitive:
+        //
+        // * `O ∪ {¬R(a,a)}` — encoded as `NegativeObjectPropertyAssertion(R,a,a)`
+        //   — is reported **inconsistent on an empty ontology** whenever the
+        //   two endpoints are the same individual (the rule reads the shared
+        //   endpoint as a violated inequality), which would make every
+        //   `HasSelf` query answer `true`;
+        // * `O ∪ {a : ¬HasSelf(R)}` — the canonical instance probe — never
+        //   clashes with an ABox self-loop `R(a,a)`, so it answers `false`
+        //   for a genuine member.
+        //
+        // W3C `New-Feature-SelfRestriction-002` stays open until one of the
+        // two works; both are one-line repros in `tests/`.
         {
             let ontology = read_lock(ontology_ref, "core: reading ontology for is_instance_of")?;
+            // Told data-value witness: `n` pairwise distinct values already
+            // in the ABox settle `≥n P.D` / `∃P.D` outright. The tableau
+            // collapses data successors of one property into a single node, so
+            // `New-Feature-DataQCR-001` (`Meg : ≥2 hasName.xsd:string` with two
+            // told names) is only provable from the assertions themselves.
+            if self
+                .task_service
+                .told_data_witnesses_instance(individual, class, &ontology)
+            {
+                return Ok(true);
+            }
             if self
                 .classification_service
                 .check_instance_with_datatype_reasoning(individual, class, &ontology)?
@@ -1125,95 +1488,419 @@ impl Reasoner {
             // Inconsistent ontology: every instance query is vacuously true.
             return Ok(true);
         }
-        Ok(Self::snapshot_instance_of(&snapshot, individual, class))
+        match Self::snapshot_instance_of(&snapshot, individual, class) {
+            Some(answer) => Ok(answer),
+            // Inconclusive: one model can neither prove nor refute it — ask a
+            // real instance tableau (sound *and* complete).
+            None => self.instance_via_tableau(ontology_ref, individual, class),
+        }
+    }
+
+    /// Authoritative instance decision: `a ∈ C` iff `{a} ⊓ ¬C` is
+    /// unsatisfiable — one tableau run with `¬C` on the individual's own
+    /// nominal node.
+    ///
+    /// This is the fallback for every query the completed-realisation snapshot
+    /// reports as inconclusive ([`Reasoner::snapshot_instance_of`] → `None`):
+    /// universal/max/exact-cardinality restrictions, has-self, complements and
+    /// any expression with an undecided nested operand.  `Unknown` (timeout /
+    /// resource abort) surfaces as `Err`, never as a silently wrong boolean.
+    fn instance_via_tableau(
+        &self,
+        ontology_ref: &OntologyRef,
+        individual: &Individual,
+        class: &ClassExpression,
+    ) -> Result<bool> {
+        // The read lock is released before the run: the runner owns everything
+        // it needs (the builder copies what it reads from the ontology).
+        let mut tableau = {
+            let guard = read_lock(ontology_ref, "core: reading ontology for instance tableau")?;
+            self.tableau_factory
+                .create_for_instance_check(&guard, individual, class)?
+        };
+        match tableau.run()? {
+            TableauState::Satisfiable => Ok(false),
+            TableauState::Unsatisfiable => Ok(true),
+            TableauState::Unknown => Err(Error::reasoning("Tableau returned unknown result")),
+        }
     }
 
     /// Evaluate a class expression against a completed tableau snapshot for a given
     /// individual (see [`Reasoner::is_instance_of_ontology`] for when this is used).
+    ///
+    /// `None` means **inconclusive**: the individual has no node in the model
+    /// (it is not constrained by any axiom, so the model is no counter-model
+    /// for it) or the expression is not decidable from this model.
     fn snapshot_instance_of(
         snapshot: &TableauSnapshot,
         individual: &Individual,
         class: &ClassExpression,
-    ) -> bool {
-        let Some(node) = snapshot.node_of(individual) else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let node = snapshot.node_of(individual)?;
         Self::snapshot_node_instance_of(snapshot, node, class)
     }
 
     /// Evaluate a class expression against a completed tableau snapshot *node*.
-    /// Handles the constructors that are not answerable from the asserted axioms
-    /// alone — chiefly nominal fillers `{b}` whose witnessing edge is derived.
+    ///
+    /// Handles the constructors that are not answerable from the asserted
+    /// axioms alone — chiefly nominal fillers `{b}` whose witnessing edge is
+    /// derived — and reports **`None` (inconclusive)** whenever this one model
+    /// cannot decide the membership, so the caller can fall back to
+    /// [`Reasoner::instance_via_tableau`] instead of guessing `false`
+    /// (F-26: `ObjectAllValuesFrom`, `ObjectHasSelf`, max/exact cardinality,
+    /// data-all/data-cardinality and complex complements used to default to
+    /// `false` here and produced false negatives).
+    ///
+    /// Soundness contract:
+    /// * `Some(false)` — the completed model *falsifies* the expression, i.e.
+    ///   it is a genuine counter-model and the membership is not entailed;
+    /// * `Some(true)` — either the model falsifies the operand of a
+    ///   complement (which *is* the refutation of the operand and therefore
+    ///   proves `O ⊨ ¬operand`), or the constructor's positive answer is
+    ///   preserved from the evaluator's original coverage (named classes,
+    ///   intersection/union/nominal/existential/has-value/min-cardinality);
+    /// * the constructors added by the completeness fix never assert a
+    ///   positive answer from a single model: they return `None` and let the
+    ///   tableau prove it.
     fn snapshot_node_instance_of(
         snapshot: &TableauSnapshot,
         node: usize,
         class: &ClassExpression,
-    ) -> bool {
+    ) -> Option<bool> {
+        /// Distinct `role` successors of `node` (a model's role interpretation
+        /// is a *set* of pairs — duplicate edges must not inflate a count).
+        fn successors(snapshot: &TableauSnapshot, node: usize, role: &str) -> Vec<usize> {
+            let mut seen: Vec<usize> = Vec::new();
+            for (f, t, r) in &snapshot.edges {
+                if *f == node && r == role && !seen.contains(t) {
+                    seen.push(*t);
+                }
+            }
+            seen
+        }
+
+        /// Distinct data values of `node` for `role` (value-space equality).
+        fn data_values<'a>(
+            snapshot: &'a TableauSnapshot,
+            node: usize,
+            role: &str,
+        ) -> Vec<&'a crate::ontology::Literal> {
+            let mut seen: Vec<&crate::ontology::Literal> = Vec::new();
+            for (f, r, v) in &snapshot.data_edges {
+                if *f == node
+                    && r == role
+                    && !seen.iter().any(|d| {
+                        crate::core::reasoner::datatype_validation::DatatypeValidator::
+                            literal_values_equal(d, v)
+                    })
+                {
+                    seen.push(v);
+                }
+            }
+            seen
+        }
+
         match class {
-            ClassExpression::Class(_) => snapshot.node_labeled_as(node, class),
-            ClassExpression::ObjectIntersectionOf(ops) => ops
-                .iter()
-                .all(|op| Self::snapshot_node_instance_of(snapshot, node, op)),
-            ClassExpression::ObjectUnionOf(ops) => ops
-                .iter()
-                .any(|op| Self::snapshot_node_instance_of(snapshot, node, op)),
-            ClassExpression::ObjectOneOf(individuals) => individuals
-                .iter()
-                .any(|ind| snapshot.node_of(ind) == Some(node)),
+            // ── pre-existing coverage (behaviour preserved) ─────────────────
+            ClassExpression::Class(_) => Some(snapshot.node_labeled_as(node, class)),
+
+            ClassExpression::ObjectIntersectionOf(ops) => {
+                let mut undecided = false;
+                for op in ops {
+                    match Self::snapshot_node_instance_of(snapshot, node, op) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(true) }
+            }
+
+            ClassExpression::ObjectUnionOf(ops) => {
+                let mut undecided = false;
+                for op in ops {
+                    match Self::snapshot_node_instance_of(snapshot, node, op) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
+            }
+
+            ClassExpression::ObjectOneOf(individuals) => Some(
+                individuals
+                    .iter()
+                    .any(|ind| snapshot.node_of(ind) == Some(node)),
+            ),
+
             ClassExpression::ObjectSomeValuesFrom { property, filler } => {
                 let role = property.to_string();
-                snapshot.edges.iter().any(|(f, t, r)| {
-                    *f == node
-                        && r == &role
-                        && Self::snapshot_node_instance_of(snapshot, *t, filler)
-                })
+                let mut undecided = false;
+                for target in successors(snapshot, node, &role) {
+                    match Self::snapshot_node_instance_of(snapshot, target, filler) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
             }
+
             ClassExpression::ObjectHasValue { property, value } => {
                 let role = property.to_string();
-                snapshot
-                    .node_of(value)
-                    .is_some_and(|target| snapshot.has_edge(node, target, &role))
+                // A value with no node in the model is unconstrained by it:
+                // the model is no counter-model, so nothing can be decided.
+                let target = snapshot.node_of(value)?;
+                Some(snapshot.has_edge(node, target, &role))
             }
+
             ClassExpression::ObjectMinCardinality {
                 property,
                 cardinality,
                 filler,
             } => {
                 let role = property.to_string();
-                let count = snapshot
-                    .edges
-                    .iter()
-                    .filter(|(f, t, r)| {
-                        *f == node
-                            && r == &role
-                            && Self::snapshot_node_instance_of(snapshot, *t, filler)
-                    })
-                    .count();
-                count >= *cardinality as usize
+                let mut undecided = false;
+                let mut count = 0usize;
+                for target in successors(snapshot, node, &role) {
+                    match Self::snapshot_node_instance_of(snapshot, target, filler) {
+                        Some(true) => count += 1,
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(count >= *cardinality as usize)
+                }
             }
+
             ClassExpression::DataSomeValuesFrom { property, filler } => {
                 let role = property.to_string();
                 let validator =
                     crate::core::reasoner::datatype_validation::DatatypeValidator::new();
-                snapshot.data_edges.iter().any(|(f, r, v)| {
-                    *f == node
-                        && r == &role
-                        && validator
-                            .literal_satisfies_data_range(v, filler)
-                            .unwrap_or(false)
-                })
+                let mut undecided = false;
+                for value in data_values(snapshot, node, &role) {
+                    match validator.literal_satisfies_data_range(value, filler) {
+                        Ok(true) => return Some(true),
+                        Ok(false) => {}
+                        Err(_) => undecided = true,
+                    }
+                }
+                if undecided { None } else { Some(false) }
             }
-            // Constructors the snapshot evaluator cannot decide (universal,
-            // cardinality >1 over non-nominal fillers, complements, data ranges with
-            // facets…) stay conservative: return false so the caller's structural
-            // check remains authoritative.
-            _ => false,
+
+            // ── completeness fix: decided only against a falsifying model ───
+            // (F-26) — a *satisfying* model proves nothing, so the positive
+            // answer comes from `instance_via_tableau`.
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                let role = property.to_string();
+                let targets = successors(snapshot, node, &role);
+                if targets.is_empty() {
+                    return None; // vacuously true in *this* model only
+                }
+                for target in targets {
+                    // One successor outside the filler refutes ∀ in this model;
+                    // an undecided or satisfied filler proves nothing here.
+                    if Self::snapshot_node_instance_of(snapshot, target, filler) == Some(false) {
+                        return Some(false);
+                    }
+                }
+                None
+            }
+
+            ClassExpression::ObjectHasSelf { property } => {
+                let role = property.to_string();
+                // No self-loop in the model ⇒ genuine counter-model.
+                (!snapshot.has_edge(node, node, &role)).then_some(false)
+            }
+
+            ClassExpression::ObjectMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count > *cardinality as usize {
+                    Some(false) // more fillers than allowed ⇒ counter-model
+                } else {
+                    None // at-most holds in this model only
+                }
+            }
+
+            ClassExpression::ObjectExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching(snapshot, node, &role, filler);
+                if undecided || count == *cardinality as usize {
+                    // Undecided, or "exactly n" holds in *this* model only.
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+
+            ClassExpression::DataAllValuesFrom { property, filler } => {
+                let role = property.to_string();
+                let validator =
+                    crate::core::reasoner::datatype_validation::DatatypeValidator::new();
+                let values = data_values(snapshot, node, &role);
+                if values.is_empty() {
+                    return None; // vacuously true in *this* model only
+                }
+                for value in values {
+                    match validator.literal_satisfies_data_range(value, filler) {
+                        Ok(true) => {}
+                        Ok(false) => return Some(false),
+                        Err(_) => return None,
+                    }
+                }
+                None
+            }
+
+            ClassExpression::DataHasValue { property, value } => {
+                let role = property.to_string();
+                // Absent data edge ⇒ counter-model; present ⇒ prove it on the tableau.
+                (!snapshot.has_data_edge_value(node, &role, value)).then_some(false)
+            }
+
+            ClassExpression::DataMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count < *cardinality as usize {
+                    Some(false) // too few values ⇒ counter-model
+                } else {
+                    None
+                }
+            }
+
+            ClassExpression::DataMaxCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided {
+                    None
+                } else if count > *cardinality as usize {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+
+            ClassExpression::DataExactCardinality {
+                property,
+                cardinality,
+                filler,
+            } => {
+                let role = property.to_string();
+                let (count, undecided) =
+                    Self::snapshot_count_matching_data(snapshot, node, &role, filler);
+                if undecided || count == *cardinality as usize {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+
+            ClassExpression::ObjectComplementOf(inner) => {
+                // For a complement the snapshot decides *both* directions, and
+                // soundly so — entailment of `¬φ` is exactly the refutation of
+                // `φ` (`O ⊨ ¬φ` ⟺ no model of `O` satisfies `φ`):
+                //   * the model falsifies `inner` ⇒ no model can satisfy it in
+                //     *this* model's shape, so `¬inner` holds here — and since
+                //     the completed model is a genuine model of the ontology,
+                //     `O ⊨ ¬inner` (this model falsifies `inner`, i.e.
+                //     `O ⊭ inner`);
+                //   * the model satisfies `inner` ⇒ it falsifies `¬inner`, so
+                //     `¬inner` is not entailed.
+                // An undecided operand stays undecided.
+                Self::snapshot_node_instance_of(snapshot, node, inner).map(|answer| !answer)
+            }
         }
+    }
+
+    /// Count the distinct `role` successors of `node` whose filler evaluates
+    /// `Some(true)`; the flag reports an undecided filler (count unreliable).
+    fn snapshot_count_matching(
+        snapshot: &TableauSnapshot,
+        node: usize,
+        role: &str,
+        filler: &ClassExpression,
+    ) -> (usize, bool) {
+        let mut undecided = false;
+        let mut count = 0usize;
+        let mut seen: Vec<usize> = Vec::new();
+        for (f, t, r) in &snapshot.edges {
+            if *f != node || r != role || seen.contains(t) {
+                continue;
+            }
+            seen.push(*t);
+            match Self::snapshot_node_instance_of(snapshot, *t, filler) {
+                Some(true) => count += 1,
+                Some(false) => {}
+                None => undecided = true,
+            }
+        }
+        (count, undecided)
+    }
+
+    /// Data twin of [`Self::snapshot_count_matching`]: counts distinct values
+    /// (value-space equality) satisfying the data range.
+    fn snapshot_count_matching_data(
+        snapshot: &TableauSnapshot,
+        node: usize,
+        role: &str,
+        filler: &crate::ontology::DataRange,
+    ) -> (usize, bool) {
+        use crate::core::reasoner::datatype_validation::DatatypeValidator;
+        let validator = DatatypeValidator::new();
+        let mut undecided = false;
+        let mut matching: Vec<&crate::ontology::Literal> = Vec::new();
+        for (f, r, v) in &snapshot.data_edges {
+            if *f != node || r != role {
+                continue;
+            }
+            match validator.literal_satisfies_data_range(v, filler) {
+                Ok(true) => {
+                    // Distinct values only (OWL counts values, not edges).
+                    if !matching
+                        .iter()
+                        .any(|m| DatatypeValidator::literal_values_equal(m, v))
+                    {
+                        matching.push(v);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => undecided = true,
+            }
+        }
+        (matching.len(), undecided)
     }
 
     /// Get types of an individual.
     ///
-    /// Query answering requires a consistent ontology (HermiT parity): an
+    /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the type set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
     /// [`Reasoner::ensure_consistent_for_query`]); [`Reasoner::is_instance_of`]
@@ -1221,6 +1908,19 @@ impl Reasoner {
     /// every membership.
     pub fn get_types(&self, individual: &Individual, direct: bool) -> Result<Vec<ClassExpression>> {
         self.ensure_consistent_for_query()?;
+        self.get_types_unchecked(individual, direct)
+    }
+
+    /// [`Reasoner::get_types`] **without** the consistency gate, for internal
+    /// callers that must keep answering on an inconsistent ontology — notably
+    /// [`Reasoner::get_instances_unchecked`], which explanations run against
+    /// the very ontology they explain (and whose `direct` filter needs the
+    /// types of each candidate instance).
+    fn get_types_unchecked(
+        &self,
+        individual: &Individual,
+        direct: bool,
+    ) -> Result<Vec<ClassExpression>> {
         if let Some(ontology_ref) = &self.ontology {
             let ontology = read_lock(ontology_ref, "core: reading ontology for get_types")?;
             let mut types = Vec::new();
@@ -1238,46 +1938,47 @@ impl Reasoner {
                 }
             }
 
-            // Derive types from *defined* classes: the named class operand of an
-            // `EquivalentClasses` axiom whose other operand is a complex class
-            // expression (nominals, datatype restrictions, role restrictions, …).
-            // The assertion scan above only sees `ClassAssertion` axioms, so
-            // memberships that follow from a class *definition* — `A ≡ {a}`,
-            // `Adult ≡ ∃age.(int ⊓ [≥ 18])` — would otherwise be invisible here
-            // even though `get_instances` / `is_instance_of` already compute them
-            // through the classification service (locked in by the C2
-            // differential fixtures diff_005 / diff_012).
+            // Derive the *bounded type-candidate set* — the explicit form of
+            // the bounded candidate policy (ISSUE "Realisation/query
+            // residuals"):
             //
-            // The candidate set is deliberately bounded to *defined* classes
-            // rather than every named class in the signature: each membership
-            // check scans the axioms, so an unbounded scan would cost
-            // O(n_classes × n_axioms) per query (ORE-sized ontologies carry
-            // ~10^5 classes).  Classes introduced only by `SubClassOf` /
-            // `ClassAssertion` are already covered by the assertion scan plus
-            // the superclass closure below.
-            let mut candidates: Vec<ClassExpression> = Vec::new();
-            let mut seen_candidates: std::collections::HashSet<crate::ontology::IRI> =
-                std::collections::HashSet::new();
-            for axiom in ontology.axioms() {
-                if let crate::ontology::Axiom::EquivalentClasses(equivalent) = axiom
-                    && equivalent
-                        .classes
-                        .iter()
-                        .any(|operand| !matches!(operand, ClassExpression::Class(_)))
-                {
-                    for operand in &equivalent.classes {
-                        if let ClassExpression::Class(cls) = operand
-                            && seen_candidates.insert(cls.iri.clone())
-                        {
-                            candidates.push(ClassExpression::Class(cls.clone()));
-                        }
-                    }
-                }
-            }
-            // Derived defined-class memberships are candidates for the result
-            // set; a failing derivation must not fail the whole query — the
-            // asserted types above remain authoritative (same error policy as
-            // `get_instances`).
+            //  1. *defined* classes: the named class operand of an
+            //     `EquivalentClasses` axiom whose other operand is a complex
+            //     class expression (nominals, datatype restrictions, role
+            //     restrictions, …).  The assertion scan above only sees
+            //     `ClassAssertion` axioms, so memberships that follow from a
+            //     class *definition* — `A ≡ {a}`,
+            //     `Adult ≡ ∃age.(int ⊓ [≥ 18])` — would otherwise be
+            //     invisible here even though `get_instances` /
+            //     `is_instance_of` already compute them through the
+            //     classification service (locked in by the C2 differential
+            //     fixtures diff_005 / diff_012);
+            //  2. *complex-GCI heads*: the named superclass (and the named
+            //     conjuncts of an intersection superclass) of every
+            //     `SubClassOf` whose **subclass is anonymous/complex** —
+            //     `∃R.C ⊑ D`, `A ⊓ B ⊑ D`, `∃R.C ⊑ D ⊓ E`.  Those
+            //     memberships follow from a GCI that neither the assertion
+            //     scan nor the superclass closure below can see (the
+            //     individual may carry no asserted type at all), yet they are
+            //     entailed types of the individual.
+            //
+            // Classes introduced only by `SubClassOf` / `ClassAssertion` with
+            // a *named* subclass stay covered by the assertion scan plus the
+            // superclass closure below (whose intersection expansion now also
+            // decomposes `E ⊑ D ⊓ F` into `D` and `F`).  Each membership
+            // check scans the axioms, so the candidate list is bounded by
+            // `performance.max_type_candidates` (`0` = unlimited): the bound
+            // truncates the list and *signals* (warn + statistics counter)
+            // instead of silently dropping entailed types.
+            let (candidates, truncated) = Self::bounded_type_candidates(
+                Self::derived_type_candidates(&ontology),
+                self.config.performance.max_type_candidates,
+                "get_types",
+            );
+            // Derived defined-class / complex-GCI memberships are candidates
+            // for the result set; a failing derivation must not fail the
+            // whole query — the asserted types above remain authoritative
+            // (same error policy as `get_instances`).
             for candidate in &candidates {
                 if let Ok(true) = self
                     .classification_service
@@ -1285,6 +1986,13 @@ impl Reasoner {
                 {
                     types.push(candidate.clone());
                 }
+            }
+            if truncated {
+                // Signalled inside `bounded_type_candidates`; counted here.
+                self.statistics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .type_candidate_truncations += 1;
             }
 
             if direct {
@@ -1365,6 +2073,168 @@ impl Reasoner {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    // ── Bounded type-candidate policy (get_types / realisation) ──────────────
+
+    /// The **bounded type-candidate set**: named classes whose membership in
+    /// an individual can only be derived from a *definition* or a *complex
+    /// GCI*, i.e. exactly the classes the assertion scan plus the told
+    /// superclass closure of [`Reasoner::get_types`] cannot see:
+    ///
+    ///  1. named operands of an `EquivalentClasses` axiom that has a complex
+    ///     operand (`A ≡ {a}`, `C ≡ ≥2 p.xsd:string`, …);
+    ///  2. named superclasses — and named conjuncts of an intersection
+    ///     superclass — of every `SubClassOf` whose **subclass is
+    ///     anonymous/complex** (`∃R.C ⊑ D`, `A ⊓ B ⊑ D`,
+    ///     `∃R.C ⊑ D ⊓ E`).  `D` is an entailed type of every individual
+    ///     satisfying the left-hand side even when that individual carries no
+    ///     asserted type at all;
+    ///  3. the named class of every `ObjectPropertyDomain` /
+    ///     `ObjectPropertyRange` / `DataPropertyDomain` axiom — reachable
+    ///     only from property assertions (Strategy 7 of the instance
+    ///     checker), never from the assertion scan.
+    ///
+    /// Named-subclass GCIs (`A ⊑ B`, `A ⊑ D ⊓ F`) are deliberately *not*
+    /// candidates: they are reached through the superclass closure instead.
+    /// The returned order is deterministic (axiom order), which keeps the
+    /// [`Reasoner::bounded_type_candidates`] truncation reproducible.
+    pub(crate) fn derived_type_candidates(
+        ontology: &crate::ontology::Ontology,
+    ) -> Vec<ClassExpression> {
+        let mut candidates: Vec<ClassExpression> = Vec::new();
+        let mut seen: HashSet<crate::ontology::IRI> = HashSet::new();
+        let mut push = |iri: crate::ontology::IRI, candidates: &mut Vec<ClassExpression>| {
+            if seen.insert(iri.clone()) {
+                candidates.push(ClassExpression::Class(crate::ontology::Class { iri }));
+            }
+        };
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::Axiom::EquivalentClasses(equivalent)
+                    if equivalent
+                        .classes
+                        .iter()
+                        .any(|operand| !matches!(operand, ClassExpression::Class(_))) =>
+                {
+                    for operand in &equivalent.classes {
+                        if let ClassExpression::Class(cls) = operand {
+                            push(cls.iri.clone(), &mut candidates);
+                        }
+                    }
+                }
+                // A **top-role universal** constrains the whole domain, not
+                // only the subclass's instances: `A ⊑ ∀owl:topObjectProperty.C`
+                // makes `C` a type of *every* individual, because the top
+                // relation holds of every pair. The named-subclass guard on the
+                // arm below therefore cannot reach it — `b` in the W3C top-role
+                // repro carries no told type at all, yet `C(b)` is entailed and
+                // the tableau derives it. This arm runs **before** that one so
+                // an anonymous subclass with the same shape is covered too (its
+                // own arm contributes nothing here: `∀…` is neither named nor an
+                // intersection). Candidate only — the instance check filters it
+                // exactly like every other candidate.
+                crate::ontology::Axiom::SubClassOf(sub)
+                    if matches!(
+                        &sub.superclass,
+                        ClassExpression::ObjectAllValuesFrom { property, .. }
+                            if crate::core::tableau::executor::TableauExecutor::is_top_object_property(property)
+                    ) =>
+                {
+                    if let ClassExpression::ObjectAllValuesFrom { filler, .. } = &sub.superclass {
+                        let mut heads = Vec::new();
+                        Self::named_conjuncts(filler, &mut heads);
+                        for head in heads {
+                            push(head, &mut candidates);
+                        }
+                    }
+                }
+                crate::ontology::Axiom::SubClassOf(subclass_axiom)
+                    if !matches!(&subclass_axiom.subclass, ClassExpression::Class(_)) =>
+                {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&subclass_axiom.superclass, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                // Domain/range consequences: the class of an
+                // `ObjectPropertyDomain` / `ObjectPropertyRange` /
+                // `DataPropertyDomain` axiom can only become an individual's
+                // type through a property assertion (Strategy 7 of the
+                // instance checker), which the assertion scan above never
+                // sees — so its named head is a candidate too.  Complex
+                // domain/range classes are *not* enumerated (same policy as
+                // every other complex derived type: answered by
+                // `is_instance_of` / `get_instances`, never by `get_types`).
+                crate::ontology::Axiom::ObjectPropertyDomain(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.domain, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                crate::ontology::Axiom::ObjectPropertyRange(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.range, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                crate::ontology::Axiom::DataPropertyDomain(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.domain, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                _ => {}
+            }
+        }
+        candidates
+    }
+
+    /// The *named* conjuncts of a class expression: the expression itself
+    /// when it is named, the (recursively flattened) named operands of an
+    /// intersection, and nothing for any other constructor — `D ⊓ (E ⊓ F)`
+    /// yields `D, E, F`, while `D ⊔ E` and `∃R.D` yield nothing (no named
+    /// consequence follows from a union or an existential).
+    pub(crate) fn named_conjuncts(expr: &ClassExpression, out: &mut Vec<crate::ontology::IRI>) {
+        match expr {
+            ClassExpression::Class(cls) => out.push(cls.iri.clone()),
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                for operand in operands {
+                    Self::named_conjuncts(operand, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply the explicit bound of the bounded type-candidate policy
+    /// (`performance.max_type_candidates`, `0` = unlimited) to a candidate
+    /// list.  Returns the (possibly truncated) list plus whether the bound
+    /// dropped candidates: the truncation is **always** signalled with a
+    /// `warn!` naming the caller, the bound and the total, so an entailed
+    /// type is never lost silently — callers additionally count it in
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::type_candidate_truncations`].
+    pub(crate) fn bounded_type_candidates(
+        candidates: Vec<ClassExpression>,
+        limit: usize,
+        origin: &str,
+    ) -> (Vec<ClassExpression>, bool) {
+        let total = candidates.len();
+        if limit == 0 || total <= limit {
+            return (candidates, false);
+        }
+        log::warn!(
+            "{origin}: type-candidate bound hit — checking {limit}/{total} candidate classes; \
+             some entailed types may be missing. Raise performance.max_type_candidates \
+             (0 = unlimited) when completeness matters more than bounding the query."
+        );
+        let mut bounded = candidates;
+        bounded.truncate(limit);
+        (bounded, true)
     }
 
     // ── Materialised property-value closure (OWLAPI / HermiT parity) ─────────
@@ -1825,6 +2695,826 @@ impl Reasoner {
         }
     }
 
+    /// Answer a conjunctive query over the loaded ontology.
+    ///
+    /// Engine selection mirrors [`Reasoner::classify`]: with
+    /// [`crate::config::TableauAlgorithm::ProfileOptimised`] and a
+    /// `target_profile` that selects the QL engine (`QL`, or `Auto` on a
+    /// QL-conforming ontology), the query is answered by OWL 2 QL rewriting
+    /// over the told `ABox` and the statistics report `ql-profile`.  Every
+    /// other case — a non-QL ontology, a query outside the supported QL
+    /// fragment, no profile selection — answers through the general engine
+    /// and logs the decline reason.  The QL path never returns a partial
+    /// answer: it either returns the complete answer set or declines, so a
+    /// fallback can never be a *wrong* answer.
+    ///
+    /// Like every other query API, consistency is a precondition
+    /// ([`Reasoner::ensure_consistent_for_query`]): an inconsistent ontology
+    /// is an error, not an answer set.
+    pub fn answer_conjunctive_query(
+        &mut self,
+        query: &ConjunctiveQuery,
+    ) -> Result<ConjunctiveQueryResult> {
+        self.ensure_consistent_for_query()?;
+        let start = std::time::Instant::now();
+        let answered = self.conjunctive_query_answers(query);
+        let elapsed = start.elapsed();
+        {
+            let mut statistics = self
+                .statistics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            statistics.instance_queries += 1;
+            statistics.add_reasoning_time(elapsed);
+            if let Ok((engine, _)) = &answered {
+                statistics.last_engine = engine;
+            }
+        }
+        let (engine, bindings) = answered?;
+        Ok(ConjunctiveQueryResult {
+            bindings,
+            metadata: ExecutionMetadata {
+                execution_time: elapsed,
+                strategy_used: engine.to_string(),
+                ..Default::default()
+            },
+            complete: true,
+        })
+    }
+
+    /// Body of [`Reasoner::answer_conjunctive_query`]: returns the engine
+    /// that produced the answers together with the bindings.
+    fn conjunctive_query_answers(
+        &mut self,
+        query: &ConjunctiveQuery,
+    ) -> Result<(&'static str, Vec<QueryBinding>)> {
+        use crate::profiles::selection::{ProfileEngine, Selection, select};
+        use crate::profiles::{QLReasoner, QlQueryOutcome};
+
+        let Some(ontology_ref) = self.ontology.clone() else {
+            return Ok((
+                crate::profiles::selection::general_engine_name(),
+                Vec::new(),
+            ));
+        };
+
+        // ── QL path (profile-optimised selection only) ────────────────────
+        if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            let selection = {
+                let guard = read_lock(&ontology_ref, "query: profile engine selection")?;
+                select(&self.config.reasoning, &guard)
+            };
+            match selection {
+                Selection::Engine {
+                    engine: ProfileEngine::Ql,
+                    ..
+                } => {
+                    let outcome = {
+                        let guard = read_lock(&ontology_ref, "query: QL rewriting")?;
+                        let mut ql = QLReasoner::new();
+                        ql.initialize(&guard).map(|()| ql.answer(query))
+                    };
+                    match outcome {
+                        Ok(QlQueryOutcome::Answered(bindings)) => {
+                            log::debug!(
+                                "Conjunctive query answered by the OWL 2 QL rewriting engine"
+                            );
+                            return Ok((ProfileEngine::Ql.name(), bindings));
+                        }
+                        Ok(QlQueryOutcome::OutOfFragment(reason)) => {
+                            log::info!(
+                                "Conjunctive query outside the OWL 2 QL query fragment ({reason}); \
+                                 answering with the general engine"
+                            );
+                        }
+                        Err(err) => {
+                            log::info!(
+                                "The OWL 2 QL engine declined the conjunctive query ({err}); \
+                                 answering with the general engine"
+                            );
+                        }
+                    }
+                }
+                Selection::Fallback { reason } => {
+                    log::info!(
+                        "Profile-optimised conjunctive query falls back to the general engine: \
+                         {reason}"
+                    );
+                }
+                Selection::Engine { engine, .. } => {
+                    // EL/RL were selected for *classification*; conjunctive
+                    // queries stay on the general engine (the QL engine only
+                    // serves queries when it is the selected engine).
+                    log::debug!(
+                        "Conjunctive query runs on the general engine (profile selection \
+                         chose {})",
+                        engine.name()
+                    );
+                }
+                Selection::NotRequested => {}
+            }
+        }
+
+        // ── General engine (tableau-backed instance checks + entailment ──
+        //                    probes; the `DL` certain answers).
+        let bindings = self.evaluate_conjunctive_query_general(query, &ontology_ref)?;
+        Ok((crate::profiles::selection::general_engine_name(), bindings))
+    }
+
+    /// General-engine conjunctive query evaluation: every atom is decided by
+    /// the general reasoner (instance checks and tableau-backed entailment
+    /// probes), so the answers are the `DL` certain answers of the query.
+    ///
+    /// An object/data property atom whose variables are not yet bound
+    /// enumerates candidate pairs; a pair the told assertions already prove
+    /// (directly or through the role hierarchy — a sound shortcut that costs
+    /// no probe) is answered as-is, every other pair needs a tableau-backed
+    /// entailment probe, bounded by [`Reasoner::MAX_GENERAL_PROBE_BUDGET`].
+    /// Past the budget the method returns an error instead of guessing.
+    fn evaluate_conjunctive_query_general(
+        &mut self,
+        query: &ConjunctiveQuery,
+        ontology_ref: &OntologyRef,
+    ) -> Result<Vec<QueryBinding>> {
+        if query.body_atoms.is_empty() {
+            return Err(Error::reasoning("query has no body atoms"));
+        }
+        if !query.is_well_formed() {
+            return Err(Error::reasoning(
+                "query is not well-formed (an answer variable does not appear in the body)",
+            ));
+        }
+        if !query.constraints.type_constraints.is_empty()
+            || !query.constraints.value_constraints.is_empty()
+        {
+            return Err(Error::reasoning(
+                "type and value constraints are not supported by the general conjunctive-query \
+                 path",
+            ));
+        }
+
+        let ctx = {
+            let guard = read_lock(
+                ontology_ref,
+                "query: reading ontology for conjunctive answers",
+            )?;
+            Self::general_query_context(&guard)?
+        };
+
+        let mut bindings = vec![QueryBinding::new()];
+        let mut probes = 0usize;
+        for atom in &query.body_atoms {
+            let mut next: Vec<QueryBinding> = Vec::new();
+            for binding in &bindings {
+                next.extend(self.dl_atom_matches(
+                    atom,
+                    binding,
+                    &ctx,
+                    ontology_ref,
+                    &mut probes,
+                )?);
+            }
+            bindings = next;
+            if bindings.is_empty() {
+                break;
+            }
+        }
+
+        // Projection onto the answer variables + `distinct` + dedup.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut answer: Vec<QueryBinding> = Vec::new();
+        for binding in bindings {
+            let mut projected = QueryBinding::new();
+            let mut key = String::new();
+            let mut complete = true;
+            for var in &query.answer_variables {
+                match binding.get_binding(var) {
+                    Some(value) => {
+                        projected
+                            .variable_bindings
+                            .insert(var.clone(), value.clone());
+                        key.push_str(&var.name);
+                        key.push('\u{1}');
+                        key.push_str(&format!("{value:?}"));
+                        key.push('\u{2}');
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete
+                && crate::profiles::QLReasoner::distinct_ok(&binding.variable_bindings, query)
+                && seen.insert(key)
+            {
+                answer.push(projected);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Build the [`GeneralQueryContext`] for one query run (told assertions
+    /// indexed by role, inclusion closures, universe, literal pool).
+    fn general_query_context(ontology: &crate::ontology::Ontology) -> Result<GeneralQueryContext> {
+        use crate::ontology::Axiom;
+        use crate::profiles::ql_reasoner::{RoleNode, inclusion_closures};
+
+        let signature = ontology.signature()?;
+        let mut individuals = signature.individuals;
+        individuals.sort_by_key(std::string::ToString::to_string);
+        individuals.dedup();
+
+        let closures = inclusion_closures(ontology)?;
+        let role_closure: HashMap<RoleNode, HashSet<RoleNode>> = closures.roles;
+        let data_closure: HashMap<String, HashSet<String>> = closures.data;
+
+        let mut told_object: HashMap<String, Vec<(Individual, Individual)>> = HashMap::new();
+        let mut told_data: HashMap<String, Vec<(Individual, crate::ontology::Literal)>> =
+            HashMap::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::ObjectPropertyAssertion(assertion) => match &assertion.property {
+                    ObjectPropertyExpression::ObjectProperty(property) => {
+                        told_object
+                            .entry(property.iri.to_string())
+                            .or_default()
+                            .push((assertion.source.clone(), assertion.target.clone()));
+                    }
+                    ObjectPropertyExpression::InverseObjectProperty(property) => {
+                        // `inverse(P)(source, target)` is told as `P(target, source)`.
+                        told_object
+                            .entry(property.iri.to_string())
+                            .or_default()
+                            .push((assertion.target.clone(), assertion.source.clone()));
+                    }
+                    ObjectPropertyExpression::PropertyChain(_) => {}
+                },
+                Axiom::DataPropertyAssertion(assertion) => {
+                    told_data
+                        .entry(assertion.property.to_string())
+                        .or_default()
+                        .push((assertion.individual.clone(), assertion.value.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(GeneralQueryContext {
+            individuals,
+            literals: Self::literal_pool(ontology)?,
+            told_object,
+            told_data,
+            role_closure,
+            data_closure,
+        })
+    }
+
+    /// Decide one query atom under an existing partial binding with the
+    /// general engine (see [`Reasoner::evaluate_conjunctive_query_general`]).
+    fn dl_atom_matches(
+        &mut self,
+        atom: &QueryAtom,
+        binding: &QueryBinding,
+        ctx: &GeneralQueryContext,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<Vec<QueryBinding>> {
+        match atom {
+            QueryAtom::ClassAtom {
+                variable,
+                class_expression,
+            } => {
+                let mut out = Vec::new();
+                match binding.get_binding(variable) {
+                    Some(BoundValue::Individual(individual)) => {
+                        if self.is_instance_of_ontology(
+                            individual,
+                            class_expression,
+                            ontology_ref,
+                        )? {
+                            out.push(binding.clone());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        for individual in &ctx.individuals {
+                            if self.is_instance_of_ontology(
+                                individual,
+                                class_expression,
+                                ontology_ref,
+                            )? {
+                                let mut merged = binding.clone();
+                                merged.variable_bindings.insert(
+                                    variable.clone(),
+                                    BoundValue::Individual(individual.clone()),
+                                );
+                                out.push(merged);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::ObjectPropertyAtom {
+                subject,
+                property,
+                object,
+            } => {
+                if matches!(property, ObjectPropertyExpression::PropertyChain(_)) {
+                    return Err(Error::reasoning(
+                        "property-chain atoms are not supported by the general \
+                         conjunctive-query path",
+                    ));
+                }
+                // Told assertions + role-inclusion closure are entailed
+                // without a probe; every other candidate pair needs a
+                // tableau-backed entailment check.
+                let shortcut = Self::object_shortcut_pairs(property, ctx);
+                let subject_candidates =
+                    Self::candidate_individuals(binding, subject, &ctx.individuals);
+                let object_candidates =
+                    Self::candidate_individuals(binding, object, &ctx.individuals);
+                let mut out = Vec::new();
+                for source in &subject_candidates {
+                    for target in &object_candidates {
+                        let pair = (source.clone(), target.clone());
+                        let entailed = if shortcut.contains(&pair) {
+                            true
+                        } else {
+                            self.probe_object_assertion(
+                                property,
+                                source,
+                                target,
+                                ontology_ref,
+                                probes,
+                            )?
+                        };
+                        if !entailed {
+                            continue;
+                        }
+                        let mut merged = binding.clone();
+                        if Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            subject,
+                            BoundValue::Individual(source.clone()),
+                        ) && Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            object,
+                            BoundValue::Individual(target.clone()),
+                        ) {
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::DataPropertyAtom {
+                subject,
+                property,
+                literal,
+            } => {
+                let shortcut = Self::data_shortcut_pairs(property, ctx);
+                let subject_candidates =
+                    Self::candidate_individuals(binding, subject, &ctx.individuals);
+                let literal_candidates: Vec<crate::ontology::Literal> = match binding
+                    .get_binding(literal)
+                {
+                    Some(BoundValue::Literal(value)) => vec![value.clone()],
+                    Some(_) => Vec::new(),
+                    None => match &ctx.literals {
+                        Some(pool) => pool.clone(),
+                        None => {
+                            return Err(Error::reasoning(
+                                "cannot enumerate literal answers for an ontology that contains \
+                                 SWRL rules",
+                            ));
+                        }
+                    },
+                };
+                let mut out = Vec::new();
+                for individual in &subject_candidates {
+                    for value in &literal_candidates {
+                        let pair = (individual.clone(), value.clone());
+                        let entailed = if shortcut.contains(&pair) {
+                            true
+                        } else {
+                            self.probe_data_assertion(
+                                property,
+                                individual,
+                                value,
+                                ontology_ref,
+                                probes,
+                            )?
+                        };
+                        if !entailed {
+                            continue;
+                        }
+                        let mut merged = binding.clone();
+                        if Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            subject,
+                            BoundValue::Individual(individual.clone()),
+                        ) && Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            literal,
+                            BoundValue::Literal(value.clone()),
+                        ) {
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::ConcreteIndividualAtom {
+                variable,
+                individual,
+            } => Self::cq_bind_constant(
+                binding,
+                variable,
+                BoundValue::Individual(individual.clone()),
+            ),
+            QueryAtom::ConcreteLiteralAtom { variable, literal } => {
+                Self::cq_bind_constant(binding, variable, BoundValue::Literal(literal.clone()))
+            }
+            QueryAtom::SameIndividualAtom { left, right } => {
+                let left_value = binding.get_binding(left).cloned();
+                let right_value = binding.get_binding(right).cloned();
+                match (left_value, right_value) {
+                    (Some(lhs), Some(rhs)) => Ok(if lhs == rhs {
+                        vec![binding.clone()]
+                    } else {
+                        Vec::new()
+                    }),
+                    (Some(value), None) => {
+                        let mut merged = binding.clone();
+                        merged.variable_bindings.insert(right.clone(), value);
+                        Ok(vec![merged])
+                    }
+                    (None, Some(value)) => {
+                        let mut merged = binding.clone();
+                        merged.variable_bindings.insert(left.clone(), value);
+                        Ok(vec![merged])
+                    }
+                    (None, None) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let value = BoundValue::Individual(individual.clone());
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(left.clone(), value.clone());
+                            merged.variable_bindings.insert(right.clone(), value);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            QueryAtom::DifferentIndividualsAtom { left, right } => {
+                let left_value = binding.get_binding(left).cloned();
+                let right_value = binding.get_binding(right).cloned();
+                match (left_value, right_value) {
+                    (Some(lhs), Some(rhs)) => Ok(if lhs != rhs {
+                        vec![binding.clone()]
+                    } else {
+                        Vec::new()
+                    }),
+                    (Some(value), None) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let candidate = BoundValue::Individual(individual.clone());
+                            if candidate == value {
+                                continue;
+                            }
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(right.clone(), candidate);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                    (None, Some(value)) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let candidate = BoundValue::Individual(individual.clone());
+                            if candidate == value {
+                                continue;
+                            }
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(left.clone(), candidate);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                    (None, None) => {
+                        let mut out = Vec::new();
+                        for source in &ctx.individuals {
+                            for target in &ctx.individuals {
+                                if source == target {
+                                    continue;
+                                }
+                                let mut merged = binding.clone();
+                                merged
+                                    .variable_bindings
+                                    .insert(left.clone(), BoundValue::Individual(source.clone()));
+                                merged
+                                    .variable_bindings
+                                    .insert(right.clone(), BoundValue::Individual(target.clone()));
+                                out.push(merged);
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The told object-property pairs that provably satisfy the query's
+    /// property expression — told assertions of roles `P` with `P ⊑ query`
+    /// (in-order) or `P ⊑ query⁻` (reversed).  A sound shortcut: every pair
+    /// is an entailment of the role axioms alone, in any ontology.
+    fn object_shortcut_pairs(
+        property: &ObjectPropertyExpression,
+        ctx: &GeneralQueryContext,
+    ) -> HashSet<(Individual, Individual)> {
+        use crate::profiles::ql_reasoner::RoleNode;
+        let Ok((role, flipped)) = crate::profiles::ql_reasoner::query_role_node(property) else {
+            return HashSet::new();
+        };
+        let forwards: RoleNode = (role.clone(), flipped);
+        let reversed: RoleNode = (role, !flipped);
+        let mut pairs: HashSet<(Individual, Individual)> = HashSet::new();
+        for (told_role, told_pairs) in &ctx.told_object {
+            let from: RoleNode = (told_role.clone(), false);
+            let role_forwards = Self::role_reaches(&ctx.role_closure, &from, &forwards);
+            let role_reversed = Self::role_reaches(&ctx.role_closure, &from, &reversed);
+            if role_forwards {
+                pairs.extend(told_pairs.iter().cloned());
+            }
+            if role_reversed {
+                pairs.extend(
+                    told_pairs
+                        .iter()
+                        .map(|(source, target)| (target.clone(), source.clone())),
+                );
+            }
+        }
+        pairs
+    }
+
+    /// The told data-property pairs that provably satisfy the query's data
+    /// property (`dp' ⊑ dp` ⇒ told `dp'` pairs are `dp` pairs).
+    fn data_shortcut_pairs(
+        property: &DataPropertyExpression,
+        ctx: &GeneralQueryContext,
+    ) -> HashSet<(Individual, crate::ontology::Literal)> {
+        let target = property.to_string();
+        let mut pairs: HashSet<(Individual, crate::ontology::Literal)> = HashSet::new();
+        for (told_role, told_pairs) in &ctx.told_data {
+            let reaches = told_role == &target
+                || ctx
+                    .data_closure
+                    .get(told_role)
+                    .is_some_and(|reached| reached.contains(&target));
+            if reaches {
+                pairs.extend(told_pairs.iter().cloned());
+            }
+        }
+        pairs
+    }
+
+    fn role_reaches(
+        closure: &HashMap<
+            crate::profiles::ql_reasoner::RoleNode,
+            HashSet<crate::profiles::ql_reasoner::RoleNode>,
+        >,
+        from: &crate::profiles::ql_reasoner::RoleNode,
+        to: &crate::profiles::ql_reasoner::RoleNode,
+    ) -> bool {
+        from == to
+            || closure
+                .get(from)
+                .is_some_and(|reached| reached.contains(to))
+    }
+
+    /// Maximum tableau-backed entailment probes one conjunctive query may
+    /// spend in the general (non-QL) evaluation path.  Past the budget the
+    /// query is refused (an error, never a partial answer).
+    const MAX_GENERAL_PROBE_BUDGET: usize = 4_096;
+
+    /// Candidate individuals for one side of a property/equality atom: the
+    /// bound value (if it is an individual), else the told universe.
+    fn candidate_individuals(
+        binding: &QueryBinding,
+        var: &QueryVariable,
+        individuals: &[Individual],
+    ) -> Vec<Individual> {
+        match binding.get_binding(var) {
+            Some(BoundValue::Individual(individual)) => vec![individual.clone()],
+            Some(_) => Vec::new(),
+            None => individuals.to_vec(),
+        }
+    }
+
+    /// Bind `var = value` in `binding` (one answer when compatible, none when
+    /// the variable already holds a different value).
+    fn cq_bind_constant(
+        binding: &QueryBinding,
+        var: &QueryVariable,
+        value: BoundValue,
+    ) -> Result<Vec<QueryBinding>> {
+        match binding.get_binding(var) {
+            Some(existing) => Ok(if *existing == value {
+                vec![binding.clone()]
+            } else {
+                Vec::new()
+            }),
+            None => {
+                let mut merged = binding.clone();
+                merged.variable_bindings.insert(var.clone(), value);
+                Ok(vec![merged])
+            }
+        }
+    }
+
+    /// Compatible insertion into a partial binding (`false` = conflict).
+    fn cq_insert(
+        map: &mut HashMap<QueryVariable, BoundValue>,
+        var: &QueryVariable,
+        value: BoundValue,
+    ) -> bool {
+        match map.get(var) {
+            Some(existing) => *existing == value,
+            None => {
+                map.insert(var.clone(), value);
+                true
+            }
+        }
+    }
+
+    /// Tableau-backed `O ⊨ property(source, target)` probe (budgeted).
+    fn probe_object_assertion(
+        &mut self,
+        property: &ObjectPropertyExpression,
+        source: &Individual,
+        target: &Individual,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<bool> {
+        if *probes >= Self::MAX_GENERAL_PROBE_BUDGET {
+            return Err(Error::reasoning(format!(
+                "conjunctive query needs more than {} entailment probes; narrow the query",
+                Self::MAX_GENERAL_PROBE_BUDGET
+            )));
+        }
+        *probes += 1;
+        let axiom = crate::ontology::Axiom::ObjectPropertyAssertion(
+            crate::ontology::axioms::ObjectPropertyAssertionAxiom {
+                id: 0,
+                source: source.clone(),
+                target: target.clone(),
+                property: property.clone(),
+                annotations: Vec::new(),
+            },
+        );
+        let mut scratch = ReasoningStatistics::new();
+        self.check_entailment(&axiom, ontology_ref, &mut scratch)
+    }
+
+    /// Tableau-backed `O ⊨ property(individual, value)` probe (budgeted).
+    fn probe_data_assertion(
+        &mut self,
+        property: &DataPropertyExpression,
+        individual: &Individual,
+        value: &crate::ontology::Literal,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<bool> {
+        if *probes >= Self::MAX_GENERAL_PROBE_BUDGET {
+            return Err(Error::reasoning(format!(
+                "conjunctive query needs more than {} entailment probes; narrow the query",
+                Self::MAX_GENERAL_PROBE_BUDGET
+            )));
+        }
+        *probes += 1;
+        let axiom = crate::ontology::Axiom::DataPropertyAssertion(
+            crate::ontology::axioms::DataPropertyAssertionAxiom {
+                id: 0,
+                individual: individual.clone(),
+                property: property.clone(),
+                value: value.clone(),
+                annotations: Vec::new(),
+            },
+        );
+        let mut scratch = ReasoningStatistics::new();
+        self.check_entailment(&axiom, ontology_ref, &mut scratch)
+    }
+
+    /// Every literal mentioned by the ontology: the candidate pool for an
+    /// unbound literal variable.  Every literal an ontology can entail on a
+    /// data property must be *mentioned* somewhere (told values, `hasValue`
+    /// / enumerated fillers — a data range alone never mints a value), so the
+    /// pool is complete as soon as no SWRL rule can compute new values; for
+    /// rule-bearing ontologies returns `None`, which makes the caller refuse
+    /// enumeration instead of guessing.
+    fn literal_pool(
+        ontology: &crate::ontology::Ontology,
+    ) -> Result<Option<Vec<crate::ontology::Literal>>> {
+        use crate::ontology::{Axiom, ClassExpression, DataRange, Literal};
+
+        if ontology
+            .axioms()
+            .iter()
+            .any(|axiom| matches!(axiom, Axiom::Rule(_)))
+        {
+            return Ok(None);
+        }
+
+        fn push_literal(pool: &mut Vec<Literal>, literal: &Literal) {
+            if !pool.contains(literal) {
+                pool.push(literal.clone());
+            }
+        }
+
+        fn collect_range(range: &DataRange, pool: &mut Vec<Literal>) {
+            match range {
+                DataRange::Datatype(_) => {}
+                DataRange::DataIntersectionOf(ranges) | DataRange::DataUnionOf(ranges) => {
+                    for inner in ranges {
+                        collect_range(inner, pool);
+                    }
+                }
+                DataRange::DataComplementOf(inner) => collect_range(inner, pool),
+                DataRange::DataOneOf(literals) => {
+                    for literal in literals {
+                        push_literal(pool, literal);
+                    }
+                }
+                DataRange::DatatypeRestriction { restrictions, .. } => {
+                    for restriction in restrictions {
+                        push_literal(pool, &restriction.value);
+                    }
+                }
+            }
+        }
+
+        fn collect_expr(expr: &ClassExpression, pool: &mut Vec<Literal>) {
+            match expr {
+                ClassExpression::Class(_) => {}
+                ClassExpression::ObjectIntersectionOf(operands)
+                | ClassExpression::ObjectUnionOf(operands) => {
+                    for operand in operands {
+                        collect_expr(operand, pool);
+                    }
+                }
+                ClassExpression::ObjectOneOf(_) | ClassExpression::ObjectHasSelf { .. } => {}
+                ClassExpression::ObjectSomeValuesFrom { filler, .. }
+                | ClassExpression::ObjectAllValuesFrom { filler, .. }
+                | ClassExpression::ObjectComplementOf(filler)
+                | ClassExpression::ObjectMinCardinality { filler, .. }
+                | ClassExpression::ObjectMaxCardinality { filler, .. }
+                | ClassExpression::ObjectExactCardinality { filler, .. } => {
+                    collect_expr(filler, pool);
+                }
+                ClassExpression::ObjectHasValue { .. } => {}
+                ClassExpression::DataSomeValuesFrom { filler, .. }
+                | ClassExpression::DataAllValuesFrom { filler, .. }
+                | ClassExpression::DataMinCardinality { filler, .. }
+                | ClassExpression::DataMaxCardinality { filler, .. }
+                | ClassExpression::DataExactCardinality { filler, .. } => {
+                    collect_range(filler, pool);
+                }
+                ClassExpression::DataHasValue { value, .. } => push_literal(pool, value),
+            }
+        }
+
+        let mut pool: Vec<Literal> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(ax) => {
+                    collect_expr(&ax.subclass, &mut pool);
+                    collect_expr(&ax.superclass, &mut pool);
+                }
+                Axiom::EquivalentClasses(ax) => {
+                    for class in &ax.classes {
+                        collect_expr(class, &mut pool);
+                    }
+                }
+                Axiom::DisjointClasses(ax) => {
+                    for class in &ax.classes {
+                        collect_expr(class, &mut pool);
+                    }
+                }
+                Axiom::ClassAssertion(ax) => collect_expr(&ax.class, &mut pool),
+                Axiom::DataPropertyAssertion(ax) => push_literal(&mut pool, &ax.value),
+                Axiom::NegativeDataPropertyAssertion(ax) => push_literal(&mut pool, &ax.value),
+                _ => {}
+            }
+        }
+        Ok(Some(pool))
+    }
+
     /// Classify the ontology (compute class hierarchy).
     ///
     /// When the ontology conforms to the OWL 2 EL profile **and** the
@@ -1865,6 +3555,48 @@ impl Reasoner {
         use crate::profiles::ProfileValidator;
 
         if let Some(ontology) = self.ontology.clone() {
+            // ── Profile-optimised selection (`TableauAlgorithm::ProfileOptimised`) ──
+            // `Traditional` / `Hypertableau` keep the historical behaviour
+            // below bit-for-bit, and `OXIDOWL_HYPER` stays the only switch for
+            // the hypertableau engine (it also governs the general engine a
+            // profile-optimised run falls back to).
+            if self.config.reasoning.tableau_algorithm
+                == crate::config::TableauAlgorithm::ProfileOptimised
+            {
+                use crate::profiles::selection::{self, Selection};
+                let selection = {
+                    let guard = read_lock(&ontology, "classify: profile engine selection")?;
+                    selection::select(&self.config.reasoning, &guard)
+                };
+                match selection {
+                    Selection::Engine { engine, profile } => {
+                        log::info!(
+                            "Profile-optimised selection: {} reasoner (target profile {:?})",
+                            engine.name(),
+                            profile
+                        );
+                        return self.classify_with_profile_engine(engine, &ontology, statistics);
+                    }
+                    Selection::Fallback { reason } => {
+                        log::info!(
+                            "Profile-optimised classification falls back to the general \
+                             engine: {reason}"
+                        );
+                        let result = self.classification_service.classify(
+                            &ontology,
+                            statistics,
+                            &mut self.cache_manager,
+                        )?;
+                        statistics.last_engine = selection::general_engine_name();
+                        return Ok(result);
+                    }
+                    Selection::NotRequested => {
+                        // `select` only reports this when the algorithm is not
+                        // `ProfileOptimised`; keep the historical path below.
+                    }
+                }
+            }
+
             // ── EL profile short-circuit ─────────────────────────────────────
             // Only honour the EL fast path when the configured target profile
             // allows it: an explicit DL/QL/RL target must always run the
@@ -1900,11 +3632,13 @@ impl Reasoner {
                     log::info!(
                         "EL profile detected: using A8 absorption path (deterministic EL fragment)"
                     );
-                    return self.classification_service.classify(
+                    let result = self.classification_service.classify(
                         &ontology,
                         statistics,
                         &mut self.cache_manager,
-                    );
+                    )?;
+                    statistics.last_engine = crate::profiles::selection::general_engine_name();
+                    return Ok(result);
                 }
 
                 log::info!("EL profile detected: using ELReasoner (100x speedup)");
@@ -1951,6 +3685,8 @@ impl Reasoner {
                                 .store_classification(result.clone());
                             self.cache_manager
                                 .store_classification_result(&ontology, result.clone());
+                            statistics.last_engine =
+                                crate::profiles::selection::ProfileEngine::El.name();
                             return Ok(result);
                         }
                         log::warn!(
@@ -1982,13 +3718,149 @@ impl Reasoner {
             }
 
             // ── General tableau classification ───────────────────────────────
-            self.classification_service
-                .classify(&ontology, statistics, &mut self.cache_manager)
+            let result = self.classification_service.classify(
+                &ontology,
+                statistics,
+                &mut self.cache_manager,
+            )?;
+            statistics.last_engine = crate::profiles::selection::general_engine_name();
+            Ok(result)
         } else {
             Err(Error::ontology_parsing(
                 "No ontology loaded for classification",
             ))
         }
+    }
+
+    /// Classification for `TableauAlgorithm::ProfileOptimised` once
+    /// [`crate::profiles::selection::select`] has chosen a specialised
+    /// engine.
+    ///
+    /// Soundness guards, in order:
+    ///
+    /// 1. **Consistency gate.** The profile reasoners cannot publish the
+    ///    ex-falso hierarchy of an inconsistent ontology (nor see
+    ///    clash-derived unsatisfiability), so when the canonical-model proof
+    ///    ([`crate::profiles::selection::admits_trivial_model`]) does not
+    ///    apply the memoised general consistency check settles the question
+    ///    first; an inconsistent ontology is classified by the general
+    ///    engine.
+    /// 2. **Translation coverage** — already enforced by `select`
+    ///    ([`crate::profiles::selection::el_classifiable`] /
+    ///    [`crate::profiles::selection::rl_classifiable`]).
+    /// 3. **Result completeness** — [`finalise_profile_result`] reshapes the
+    ///    answer to the general engine's contract and refuses anything it
+    ///    cannot certify, in which case the general engine classifies
+    ///    instead.
+    fn classify_with_profile_engine(
+        &mut self,
+        engine: crate::profiles::selection::ProfileEngine,
+        ontology: &OntologyRef,
+        statistics: &mut ReasoningStatistics,
+    ) -> Result<ClassificationResult> {
+        use crate::profiles::selection::{
+            ProfileEngine, admits_trivial_model, general_engine_name,
+        };
+
+        // 1. Consistency gate (see the method docs).
+        let trivially_consistent = {
+            let guard = read_lock(ontology, "classify: profile consistency gate")?;
+            admits_trivial_model(&guard)
+        };
+        if !trivially_consistent && !self.is_consistent()? {
+            log::info!(
+                "Profile-optimised classification: ontology is inconsistent; the \
+                 general engine derives the ex-falso hierarchy"
+            );
+            let result = self.classification_service.classify(
+                ontology,
+                statistics,
+                &mut self.cache_manager,
+            )?;
+            statistics.last_engine = general_engine_name();
+            return Ok(result);
+        }
+
+        // 2. Run the specialised reasoner (read-lock scoped exactly like the
+        //    historical EL fast path: the lock is released before `self` is
+        //    mutated and a failure can never leave a half-initialised reasoner
+        //    cached).
+        let start = std::time::Instant::now();
+        let attempt = match engine {
+            ProfileEngine::El => {
+                let ont = read_lock(ontology, "classify: profile EL")?;
+                let mut reasoner =
+                    crate::profiles::el_reasoner::ELReasoner::new(self.config.clone());
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (Some(reasoner), result))
+            }
+            ProfileEngine::Rl => {
+                let ont = read_lock(ontology, "classify: profile RL")?;
+                let mut reasoner =
+                    crate::profiles::rl_reasoner::RLReasoner::new(self.config.clone());
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (None, result))
+            }
+            ProfileEngine::Ql => {
+                let ont = read_lock(ontology, "classify: profile QL")?;
+                let mut reasoner = crate::profiles::ql_reasoner::QLReasoner::new();
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (None, result))
+            }
+        };
+        let elapsed = start.elapsed();
+
+        match attempt {
+            Ok((el_reasoner, mut result)) => {
+                statistics.add_reasoning_time(elapsed);
+                if finalise_profile_result(ontology, &mut result) {
+                    if let Some(el_reasoner) = el_reasoner {
+                        self.el_reasoner = Some(Box::new(el_reasoner));
+                    }
+                    self.classification_service
+                        .store_classification(result.clone());
+                    self.cache_manager
+                        .store_classification_result(ontology, result.clone());
+                    statistics.last_engine = engine.name();
+                    return Ok(result);
+                }
+                log::warn!(
+                    "{} profile classification failed the completeness guard; \
+                     falling back to the general engine",
+                    engine.name()
+                );
+                self.el_reasoner = None;
+            }
+            Err(err) => {
+                statistics.add_reasoning_time(elapsed);
+                // The memory guard abort is not a translation problem: the
+                // general path would only be heavier, so it propagates.
+                if err.is_memory_limit() {
+                    return Err(err);
+                }
+                log::warn!(
+                    "{} profile reasoner failed ({err}); falling back to the general engine",
+                    engine.name()
+                );
+                self.el_reasoner = None;
+            }
+        }
+
+        // 3. Fallback: the general engine (still governed by `OXIDOWL_HYPER`).
+        let result =
+            self.classification_service
+                .classify(ontology, statistics, &mut self.cache_manager)?;
+        statistics.last_engine = general_engine_name();
+        Ok(result)
     }
 
     /// Realize the ontology (compute instance relationships).
@@ -2046,7 +3918,45 @@ impl Reasoner {
         // general check_entailment tableau path.
         match axiom {
             crate::ontology::Axiom::SubClassOf(sa) => {
-                self.is_subclass_of_ontology(&sa.subclass, &sa.superclass, ontology)
+                // The syntactic pass (identity → cached classification → BFS
+                // over the told subsumption index → built-in OWL semantics) is
+                // cheap and complete for what it covers, but it answers `false`
+                // for every subsumption that needs actual reasoning —
+                // cardinality, union/complement, GCI chains. Fall through to
+                // the tableau subsumption oracle so `check-entailment` is a
+                // real semantic test (W3C `cardinality-*`, `dl-901`, …).
+                if self.is_subclass_of_ontology(&sa.subclass, &sa.superclass, ontology)? {
+                    return Ok(true);
+                }
+                // Finite-model pre-check for `C ⊑ owl:Nothing`: a class the
+                // pre-check *proved* empty (or a premise proved inconsistent)
+                // settles the entailment without the subsumption tableau —
+                // this is how W3C `Consistent-but-all-unsat` discharges its
+                // conclusion. The gate keeps the check off every other
+                // subsumption query; `None` falls through as before.
+                if matches!(&sa.superclass, ClassExpression::Class(c) if c.is_nothing())
+                    && let ClassExpression::Class(sub) = &sa.subclass
+                {
+                    let guard = read_lock(ontology, "core: reading ontology for finite pre-check")?;
+                    let decision = crate::core::finite::decide(&guard);
+                    drop(guard);
+                    match decision {
+                        Some(crate::core::finite::Decision::Inconsistent) => return Ok(true),
+                        Some(crate::core::finite::Decision::EmptyClasses(classes))
+                            if classes.iter().any(|iri| iri == &sub.iri) =>
+                        {
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                }
+                self.task_service.check_subsumption_expressions(
+                    &sa.subclass,
+                    &sa.superclass,
+                    ontology,
+                    stats,
+                    &mut self.cache_manager,
+                )
             }
             crate::ontology::Axiom::ClassAssertion(ca) => {
                 self.is_instance_of_ontology(&ca.individual, &ca.class, ontology)
@@ -2358,17 +4268,20 @@ impl Reasoner {
     ///   `max_import_depth` — with the default best-effort configuration:
     ///   base directories are the current working directory plus the importing
     ///   file's directory (when loaded via [`Self::load_ontology_from_file`]),
-    ///   a 10 s HTTP timeout, no import validation, and deduplicated merging of
+    ///   the `[import]` network policy (timeout from `import.import_timeout_secs`;
+    ///   **remote `http(s)` imports denied unless `import.allow_remote_imports`
+    ///   is set to `true`**), no import validation, and deduplicated merging of
     ///   the imported axioms.
-    /// - A missing / unresolvable import logs a `warn` and the ontology is
-    ///   loaded without it: the load itself never fails because of imports.
+    /// - A missing / unresolvable / policy-denied import logs a `warn` and the
+    ///   ontology is loaded without it: the load itself never fails because of
+    ///   imports (best-effort).
     /// - Ontologies declaring no imports (neither a structured `imports` entry
     ///   nor an `owl:imports` annotation) take exactly the previous code path.
     ///
     /// Use [`Reasoner::load_ontology_with_imports`] to supply a custom
     /// [`ImportManagerConfig`] (strict strategy, explicit base directories…).
     pub fn load_ontology(&mut self, ontology: crate::ontology::Ontology) -> Result<()> {
-        let config = Self::default_import_config();
+        let config = self.default_import_config();
         self.load_ontology_with_import_config(ontology, config, None)
     }
 
@@ -2388,10 +4301,17 @@ impl Reasoner {
     }
 
     /// Default import configuration used by [`Reasoner::load_ontology`]:
-    /// best-effort, merging, no validation, depth 10, 10 s timeout, and the
-    /// current working directory as base directory (the importing file's own
-    /// directory is appended by [`Self::load_ontology_with_import_config`]).
-    fn default_import_config() -> ImportManagerConfig {
+    /// best-effort, merging, no validation, depth 10, the reasoner's
+    /// `[import]` network policy (the current working directory as base
+    /// directory is used as well — the importing file's own directory is
+    /// appended by [`Self::load_ontology_with_import_config`]).
+    ///
+    /// The HTTP timeout follows the policy's `import_timeout_secs` (`timeout`
+    /// is `None` here so the configured value applies); with the default
+    /// policy `allow_remote_imports = false`, i.e. **remote `owl:imports` are
+    /// never fetched** — a remote import IRI is skipped with a warning and the
+    /// reason recorded, while `file://`/local imports keep resolving.
+    fn default_import_config(&self) -> ImportManagerConfig {
         let mut base_directories = Vec::with_capacity(2);
         if let Ok(cwd) = std::env::current_dir() {
             base_directories.push(cwd);
@@ -2404,7 +4324,8 @@ impl Reasoner {
             url_mappings: std::collections::HashMap::new(),
             validate_imports: false,
             merge_imports: true,
-            timeout: Some(std::time::Duration::from_secs(10)),
+            timeout: None,
+            import_policy: self.config.import.clone(),
         }
     }
 
@@ -2533,7 +4454,7 @@ impl Reasoner {
         if matches!(format, crate::ontology::OntologyFormat::Auto) {
             let ontology = crate::parsers::parse_file_auto(file_path)?;
             let source_dir = file_path.parent().map(std::path::Path::to_path_buf);
-            let config = Self::default_import_config();
+            let config = self.default_import_config();
             return self.load_ontology_with_import_config(ontology, config, source_dir);
         }
 
@@ -2624,7 +4545,7 @@ impl Reasoner {
         // Resolve the ontology's `owl:imports` closure with the file's own
         // directory as an import base (HermiT `Imports.INCLUDED` parity).
         let source_dir = file_path.parent().map(std::path::Path::to_path_buf);
-        let config = Self::default_import_config();
+        let config = self.default_import_config();
         self.load_ontology_with_import_config(ontology, config, source_dir)
     }
 
@@ -3575,11 +5496,16 @@ impl Reasoner {
     /// Get all inferred superclasses through transitive closure
     fn get_all_inferred_superclasses(
         &self,
-        _class: &ClassExpression,
+        class: &ClassExpression,
         direct_superclasses: Vec<ClassExpression>,
     ) -> Result<Vec<ClassExpression>> {
         let mut all_superclasses = direct_superclasses;
+        // Seed the walk with the class itself: an axiom `class ⊑ D ⊓ F` is
+        // also a source of consequences, and processing `class` is what lets
+        // the intersection decomposition below fire for it (the direct
+        // superclasses it produced are already in the list and dedup out).
         let mut to_process = all_superclasses.clone();
+        to_process.push(class.clone());
         let mut processed = std::collections::HashSet::new();
 
         while let Some(current) = to_process.pop() {
@@ -3599,12 +5525,27 @@ impl Reasoner {
                         && self.classes_equivalent(&subclass_axiom.subclass, &current)?
                     {
                         let superclass = &subclass_axiom.superclass;
-                        if !all_superclasses
-                            .iter()
-                            .any(|c| self.classes_equivalent(c, superclass).unwrap_or(false))
-                        {
-                            all_superclasses.push(superclass.clone());
-                            to_process.push(superclass.clone());
+                        // `current ⊑ D ⊓ F` also entails `current ⊑ D` and
+                        // `current ⊑ F`: the *named* conjuncts of an
+                        // intersection superclass are superclasses too
+                        // (ISSUE "Realisation/query residuals" — a complex
+                        // superclass must deliver its named consequences).
+                        let mut consequences: Vec<&ClassExpression> = vec![superclass];
+                        let mut conjunct_iris: Vec<crate::ontology::IRI> = Vec::new();
+                        Self::named_conjuncts(superclass, &mut conjunct_iris);
+                        let conjuncts: Vec<ClassExpression> = conjunct_iris
+                            .into_iter()
+                            .map(|iri| ClassExpression::Class(crate::ontology::Class { iri }))
+                            .collect();
+                        consequences.extend(conjuncts.iter());
+                        for consequence in consequences {
+                            if !all_superclasses
+                                .iter()
+                                .any(|c| self.classes_equivalent(c, consequence).unwrap_or(false))
+                            {
+                                all_superclasses.push(consequence.clone());
+                                to_process.push(consequence.clone());
+                            }
                         }
                     }
                 }
@@ -4250,6 +6191,203 @@ fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult)
         return false;
     }
 
+    result.ontology_iri = guard.id.ontology_iri.as_ref().map(ToString::to_string);
+
+    let mut object_properties: Vec<String> = signature
+        .object_properties
+        .iter()
+        .map(|p| p.iri.to_string())
+        .collect();
+    object_properties.sort();
+    object_properties.dedup();
+    result.object_properties = object_properties;
+
+    let mut data_properties: Vec<String> = signature
+        .data_properties
+        .iter()
+        .map(|p| p.iri.to_string())
+        .collect();
+    data_properties.sort();
+    data_properties.dedup();
+    result.data_properties = data_properties;
+
+    // GitHub #37: the specialised writer does not materialise the elementary
+    // axiomatic consequences (intersection conjuncts, union arms, `⊤`-GCIs,
+    // role-monotone existentials), so the same projection the general
+    // classification service runs is applied here — and the indexes derived
+    // from the hierarchy are refreshed with it.
+    if crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
+        &mut result.hierarchy,
+        &guard,
+    ) > 0
+    {
+        result.refresh_derived_indexes();
+    }
+
+    true
+}
+
+/// Completeness guard + shape parity for the **profile-optimised** engines.
+///
+/// The general classification service publishes a hierarchy keyed by every
+/// signature class plus `owl:Thing`, derives `unsat` / `equivalents` /
+/// `subsumees` from it and fills the metadata.  The specialised reasoners
+/// answer in their own shape (the RL closure keys complex expressions and
+/// seeds `C ⊑ C` reflexively; the EL writer does not derive the indexes), so
+/// this function:
+///
+/// 1. **refuses** the result when a *told* named subsumption (or its told
+///    closure) is missing — a cheap, sound necessary condition for
+///    completeness that catches any translation/closure gap without running
+///    the general engine;
+/// 2. keeps only named-class keys from `signature ∪ {owl:Thing}` and drops
+///    reflexive `C ⊑ C` entries (semantic no-ops; the general engine only
+///    publishes them as an artefact of its closure);
+/// 3. seeds every signature class and `owl:Thing` that nothing derived
+///    (matching the general engine's key coverage);
+/// 4. derives `unsat` from published `C ⊑ owl:Nothing` edges, `equivalents`
+///    from mutual subsumption and rebuilds `subsumees`;
+/// 5. fills the metadata (`ontology_iri`, object/data property lists).
+///
+/// Returns `false` when the ontology cannot be read or guard 1 fires; the
+/// caller then falls back to the general engine.
+fn finalise_profile_result(ontology: &OntologyRef, result: &mut ClassificationResult) -> bool {
+    use crate::ontology::axioms::Axiom;
+
+    let Ok(guard) = read_lock(ontology, "classify: profile result finalisation") else {
+        return false;
+    };
+    let Ok(signature) = guard.signature() else {
+        return false;
+    };
+
+    let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+        crate::ontology::IRI::owl_thing(),
+    ));
+    let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+        crate::ontology::IRI::owl_nothing(),
+    ));
+    let named_keys: HashSet<ClassExpression> = signature
+        .classes
+        .iter()
+        .cloned()
+        .map(ClassExpression::Class)
+        .chain(std::iter::once(owl_thing.clone()))
+        .collect();
+
+    let is_named = |expr: &ClassExpression| matches!(expr, ClassExpression::Class(_));
+
+    // ── Guard 1: the told named subsumption closure must be published ──────
+    let mut told: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
+    for axiom in guard.axioms() {
+        match axiom {
+            Axiom::SubClassOf(axiom)
+                if is_named(&axiom.subclass) && is_named(&axiom.superclass) =>
+            {
+                told.entry(axiom.subclass.clone())
+                    .or_default()
+                    .insert(axiom.superclass.clone());
+            }
+            Axiom::EquivalentClasses(axiom) => {
+                for (i, lhs) in axiom.classes.iter().enumerate() {
+                    for (j, rhs) in axiom.classes.iter().enumerate() {
+                        if i != j && is_named(lhs) && is_named(rhs) {
+                            told.entry(lhs.clone()).or_default().insert(rhs.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut additions = Vec::new();
+        for (sub, supers) in &told {
+            for known in supers.clone() {
+                if let Some(above) = told.get(&known) {
+                    for transitive in above {
+                        if !supers.contains(transitive) {
+                            additions.push((sub.clone(), transitive.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if additions.is_empty() {
+            break;
+        }
+        for (sub, sup) in additions {
+            told.entry(sub).or_default().insert(sup);
+        }
+    }
+    for (sub, supers) in &told {
+        let published = result.hierarchy.get(sub);
+        if !supers
+            .iter()
+            .all(|sup| published.is_some_and(|p| p.contains(sup)))
+        {
+            log::warn!(
+                "Profile classification is missing a told subsumption of {sub:?} \
+                 (published: {published:?}); falling back to the general engine"
+            );
+            return false;
+        }
+    }
+
+    // ── Shape parity: named keys only, no reflexive entries, full coverage ─
+    let mut hierarchy: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
+    for (sub, sups) in &result.hierarchy {
+        if !named_keys.contains(sub) {
+            continue;
+        }
+        let entry = hierarchy.entry(sub.clone()).or_default();
+        for sup in sups {
+            if sup != sub {
+                entry.insert(sup.clone());
+            }
+        }
+    }
+    for key in &named_keys {
+        hierarchy.entry(key.clone()).or_default();
+    }
+    result.hierarchy = hierarchy;
+
+    // ── Axiomatic projection (GitHub #37), then derived indexes ─────────────
+    // The specialised engines answer with their own closure; the elementary
+    // axiomatic consequences are added here so the general service and the
+    // profile engines publish the same edges for the same axioms.
+    crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
+        &mut result.hierarchy,
+        &guard,
+    );
+
+    // ── Derived indexes (same rules as the general service) ────────────────
+    result.unsat.clear();
+    for (sub, sups) in &result.hierarchy {
+        if sups.contains(&owl_nothing) {
+            result.unsat.insert(sub.clone());
+        }
+    }
+    result.equivalents.clear();
+    for (sub, sups) in &result.hierarchy {
+        for sup in sups {
+            if result.hierarchy.get(sup).is_some_and(|s| s.contains(sub)) {
+                result
+                    .equivalents
+                    .entry(sub.clone())
+                    .or_default()
+                    .insert(sup.clone());
+                result
+                    .equivalents
+                    .entry(sup.clone())
+                    .or_default()
+                    .insert(sub.clone());
+            }
+        }
+    }
+    result.rebuild_subsumees();
+
+    // ── Metadata (shared with the historical EL finaliser) ─────────────────
     result.ontology_iri = guard.id.ontology_iri.as_ref().map(ToString::to_string);
 
     let mut object_properties: Vec<String> = signature

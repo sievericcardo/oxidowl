@@ -54,7 +54,7 @@ impl Fact {
 }
 
 /// `u32` provenance sentinel for an **unattributable** derivation cone
-/// (`docs/HYPERTABLEAU.md` §13.9.2): a conflict that touches this must degrade
+/// (`wiki backend/oxidowl-hypertableau-design` §13.9.2): a conflict that touches this must degrade
 /// to chronological backtracking (`conflict := top`).
 pub(crate) const PROVENANCE_TOP: u32 = u32::MAX;
 
@@ -149,7 +149,7 @@ pub(crate) struct ProvenanceMergeOp {
 }
 
 /// Exact pre-merge delta of [`GroundFactStore::merge_trail`] (design
-/// `docs/HYPERTABLEAU.md` §11.3, invariant U3).
+/// `wiki backend/oxidowl-hypertableau-design` §11.3, invariant U3).
 ///
 /// Only the entries that actually changed are journaled: class/role/data
 /// entries mentioning the source (with their bucket positions), the two
@@ -541,6 +541,23 @@ impl GroundFactStore {
             .unwrap_or_default()
     }
 
+    /// Every role predicate with at least one stored edge (insertion order of
+    /// the hash map — callers that need determinism must sort).
+    ///
+    /// Used by the fragment guard in `HyperTableauEngine::new`: a *told*
+    /// `owl:topObjectProperty` / `owl:bottomObjectProperty` edge is a role
+    /// fact no unary-label or clause scan can see, so the store is the only
+    /// place the direct API can catch it.
+    pub fn role_predicates(&self) -> impl Iterator<Item = &str> {
+        self.role_by_pred.keys().map(String::as_str)
+    }
+
+    /// Every data-property predicate with at least one stored value
+    /// (see [`Self::role_predicates`] for why the guard needs it).
+    pub fn data_predicates(&self) -> impl Iterator<Item = &str> {
+        self.data_by_pred.keys().map(String::as_str)
+    }
+
     /// `(node, value)` pairs for the data predicate.
     #[must_use]
     pub fn data_tuples(&self, predicate: &str) -> &[(NodeId, Literal)] {
@@ -695,7 +712,7 @@ impl GroundFactStore {
     }
 }
 
-/// Journaled merge path (E24 Phase B1, design `docs/HYPERTABLEAU.md` §11.3).
+/// Journaled merge path (E24 Phase B1, design `wiki backend/oxidowl-hypertableau-design` §11.3).
 impl GroundFactStore {
     /// Merge `source` into `target` exactly like [`Self::merge`], but journal
     /// the delta into `trail` so the operation is invertible.
@@ -721,7 +738,7 @@ impl GroundFactStore {
     /// **Journal space** is O(source-mentioning facts + pairs + individual
     /// names) **plus a wholesale capture of both nodes' `class_by_node` sets**
     /// (needed to restore a missing target key exactly), so there is an
-    /// O(|target_classes|) term on top of the source-sized delta.
+    /// `O(|target_classes|)` term on top of the source-sized delta.
     ///
     /// **Forward time is Θ(store), not O(source):** role discovery iterates
     /// every `role_by_pred` bucket, data discovery every `data_by_pred` bucket,
@@ -1589,7 +1606,7 @@ impl GroundFactStore {
 }
 
 /// Raw, index-level undo helpers for the E24 trailing log (design
-/// `docs/HYPERTABLEAU.md` §11 / §10.3, invariants U3/U4).
+/// `wiki backend/oxidowl-hypertableau-design` §11 / §10.3, invariants U3/U4).
 ///
 /// **Trail-only.** These methods deliberately bypass representative
 /// normalisation and dedup bookkeeping: the caller (a `TrailRecord` undo)
@@ -1803,17 +1820,14 @@ impl GroundFactStore {
     /// (`IndividualBound` undo): `Some(old)` re-inserts, `None` removes the
     /// key that the forward bind created.
     pub(crate) fn set_individual_raw(&mut self, name: &str, old: Option<NodeId>) {
-        match old {
-            Some(node) => {
-                self.individual_nodes.insert(name.to_string(), node);
-            }
-            None => {
-                let removed = self.individual_nodes.remove(name);
-                debug_assert!(
-                    removed.is_some(),
-                    "trail: missing individual binding {name:?}"
-                );
-            }
+        if let Some(node) = old {
+            self.individual_nodes.insert(name.to_string(), node);
+        } else {
+            let removed = self.individual_nodes.remove(name);
+            debug_assert!(
+                removed.is_some(),
+                "trail: missing individual binding {name:?}"
+            );
         }
     }
 

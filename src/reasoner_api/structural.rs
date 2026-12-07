@@ -4,7 +4,8 @@
 //! indexed axiom sets. Useful for testing, pre-checks, and fallback.
 
 use super::{
-    IndividualEquality, Node, NodeSet, OWLReasoner, OWLReasonerConfiguration, ReasonerFactory,
+    IndividualEquality, InferenceType, Node, NodeSet, OWLReasoner, OWLReasonerConfiguration,
+    ReasonerFactory,
 };
 use crate::Result;
 use crate::ontology::axioms::Axiom;
@@ -31,6 +32,14 @@ pub struct StructuralReasoner {
     index: AxiomIndex,
     /// Precomputed `SameAs` / `DifferentAs` components (snapshot at construction).
     individual_equality: IndividualEquality,
+    /// Inference types explicitly warmed by [`OWLReasoner::precompute_inferences`].
+    ///
+    /// The structural reasoner answers every advertised type straight from its
+    /// asserted-axiom indexes, so precomputing records the request; keeping the
+    /// set is what makes `precompute_inferences` / `is_precomputed` *consistent*
+    /// (the default trait methods returned `Ok(())` while `is_precomputed`
+    /// always answered `false`).
+    precomputed: std::sync::Mutex<HashSet<InferenceType>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,6 +80,7 @@ impl StructuralReasoner {
             ontology: ontology.clone(),
             index: AxiomIndex::default(),
             individual_equality: IndividualEquality::default(),
+            precomputed: std::sync::Mutex::new(HashSet::new()),
         };
         reasoner.rebuild_index();
         let Ok(guard) = ontology.read() else {
@@ -407,6 +417,42 @@ impl StructuralReasoner {
 impl OWLReasoner for StructuralReasoner {
     fn get_root_ontology(&self) -> OntologyRef {
         self.ontology.clone()
+    }
+
+    /// Warm the requested inference types.
+    ///
+    /// Everything this reasoner advertises in
+    /// [`OWLReasoner::get_precomputable_inference_types`] is answered directly
+    /// from the asserted-axiom indexes, so "precomputing" only has to *record*
+    /// the request — the consistency contract with `is_precomputed` is that a
+    /// successful call is observable afterwards (the default trait methods
+    /// returned `Ok(())` while `is_precomputed` always answered `false`).
+    /// A type this reasoner cannot precompute is rejected loudly instead of
+    /// being silently reported as warm.
+    fn precompute_inferences(&self, inference_types: &[InferenceType]) -> Result<()> {
+        let precomputable = self.get_precomputable_inference_types();
+        for inference_type in inference_types {
+            if !precomputable.contains(inference_type) {
+                return Err(crate::Error::reasoning(format!(
+                    "inference type {inference_type:?} cannot be precomputed by the \
+                     structural reasoner"
+                )));
+            }
+        }
+        let mut warmed = self
+            .precomputed
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        warmed.extend(inference_types.iter().copied());
+        Ok(())
+    }
+
+    fn is_precomputed(&self, inference_type: InferenceType) -> bool {
+        self.precomputed
+            .lock()
+            .is_ok_and(|warmed| warmed.contains(&inference_type))
     }
 
     fn is_consistent(&self) -> Result<bool> {

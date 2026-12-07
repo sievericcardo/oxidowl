@@ -975,26 +975,33 @@ fn semantic_entailment_entailment_checking_supported_coverage() {
     }
 
     // The presence-answered non-logical types are advertised as supported
-    // (`is_entailed` answers them from `Axiom::content_key`).
+    // (`is_entailed` answers them from `Axiom::content_key`, or — for
+    // annotation axioms — vacuously, since OWL 2 gives annotations no formal
+    // semantics).
     assert!(reasoner.is_entailment_checking_supported(&AxiomType::Declaration));
     assert!(reasoner.is_entailment_checking_supported(&AxiomType::AnnotationAssertion));
     assert!(reasoner.is_entailment_checking_supported(&AxiomType::Rule));
 
-    // Annotation axioms that are not assertion-bearing stay unsupported.
-    assert!(!reasoner.is_entailment_checking_supported(&AxiomType::SubAnnotationPropertyOf));
-    assert!(!reasoner.is_entailment_checking_supported(&AxiomType::AnnotationPropertyDomain));
-    assert!(!reasoner.is_entailment_checking_supported(&AxiomType::AnnotationPropertyRange));
+    // The annotation-*schema* axioms are answered the same way (vacuously),
+    // so they are advertised too: `is_entailment_checking_supported` must
+    // agree with what `is_entailed` actually does rather than under-report.
+    assert!(reasoner.is_entailment_checking_supported(&AxiomType::SubAnnotationPropertyOf));
+    assert!(reasoner.is_entailment_checking_supported(&AxiomType::AnnotationPropertyDomain));
+    assert!(reasoner.is_entailment_checking_supported(&AxiomType::AnnotationPropertyRange));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Non-logical axioms: Declaration / AnnotationAssertion / Rule / HasKey
-// (presence-answered — final wave D)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `is_entailed` answers the presence-answered axiom types by *content*
-/// (ignoring the parser-minted id): an equal `Declaration`,
-/// `AnnotationAssertion`, `Rule` or `HasKey` in the ontology is entailed, an
-/// absent one is not.
+/// `is_entailed` on the non-logical axiom types:
+///
+/// * `Declaration` / `Rule` / `HasKey` are answered by *content* (ignoring
+///   the parser-minted id): an equal one asserted in the ontology is
+///   entailed, an absent one is not — except a `Declaration` of OWL 2
+///   **built-in** vocabulary, which every ontology implicitly carries;
+/// * `AnnotationAssertion` is answered **vacuously**: OWL 2 gives annotations
+///   no formal semantics, so every interpretation of `O` satisfies them.
 #[test]
 fn semantic_entailment_non_logical_axioms_are_presence_answered() {
     use oxidowl::ontology::IRI;
@@ -1057,10 +1064,11 @@ fn semantic_entailment_non_logical_axioms_are_presence_answered() {
         );
     }
 
-    // Absent ⇒ not entailed (never a false positive).
+    // Absent ⇒ not entailed (never a false positive). `annotation_absent` is
+    // deliberately *not* in this list — see the vacuous-entailment assertion
+    // below.
     for (axiom, what) in [
         (declaration_absent, "Declaration"),
-        (annotation_absent, "AnnotationAssertion"),
         (
             Axiom::Rule(SWRLRuleAxiom::new(
                 df.next_id(),
@@ -1087,4 +1095,20 @@ fn semantic_entailment_non_logical_axioms_are_presence_answered() {
             "an absent {what} must not be reported as entailed"
         );
     }
+
+    // An *absent* `AnnotationAssertion` is still entailed — **vacuously**.
+    // OWL 2 gives annotations no formal semantics, so every interpretation of
+    // `O` satisfies them; HermiT's `--checkEntailment` answers `true` for an
+    // absent, a re-valued *and* a re-subjected annotation alike. The W3C
+    // corpus depends on exactly that: `WebOnt-miscellaneous-302-Direct`
+    // concludes `a prop "bar"` from a premise asserting only `a prop "foo"`,
+    // `WebOnt-AnnotationProperty-002` changes the value, and
+    // `WebOnt-I4.6-005-Direct` / `-equivalentClass-008-Direct` /
+    // `-sameAs-001` move the annotation's *subject*.
+    assert!(
+        reasoner
+            .is_entailed(&annotation_absent)
+            .expect("is_entailed"),
+        "an absent AnnotationAssertion must be vacuously entailed (annotations carry no semantics)"
+    );
 }

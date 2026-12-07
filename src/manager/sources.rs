@@ -5,7 +5,6 @@
 
 use crate::Result;
 use crate::ontology::{IRI, OntologyFormat};
-use std::io::Read;
 use std::path::PathBuf;
 
 /// A source from which an ontology document can be read.
@@ -61,10 +60,18 @@ impl OntologyDocumentSource for StringDocumentSource {
 }
 
 /// A local file source.
+///
+/// The path is supplied explicitly by the caller.  Attaching
+/// [`FileDocumentSource::with_local_root`] opts the source into the F-08
+/// confinement (service posture); without it the source keeps the default
+/// **local-CLI trust** posture and reads whatever path it was given.
 pub struct FileDocumentSource {
     path: PathBuf,
     document_iri: IRI,
     format: Option<OntologyFormat>,
+    /// Confinement root (F-08): `None` = local-CLI trust, a path = the file
+    /// must canonicalize under it (see [`crate::import::confine_local_path`]).
+    local_root: Option<PathBuf>,
 }
 
 impl FileDocumentSource {
@@ -80,6 +87,7 @@ impl FileDocumentSource {
             path,
             document_iri,
             format,
+            local_root: None,
         })
     }
 
@@ -90,15 +98,33 @@ impl FileDocumentSource {
         self
     }
 
+    /// Confine this source to `root` (F-08, service posture): `read_to_string`
+    /// canonicalizes both sides (resolving `..` and symlinks) and fails with
+    /// a clear error **before** opening the file when the path lands outside
+    /// the root.  Omit this call for the default local-CLI trust posture.
+    #[must_use]
+    pub fn with_local_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.local_root = Some(root.into());
+        self
+    }
+
     /// Get the underlying path.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+
+    /// Run the F-08 confinement gate for this source's path (no-op unless a
+    /// root was attached with [`Self::with_local_root`]).
+    fn confine(&self) -> Result<()> {
+        crate::import::confine_local_path(&self.path, self.local_root.as_deref())
+            .map_err(crate::Error::import_error)
+    }
 }
 
 impl OntologyDocumentSource for FileDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
+        self.confine()?;
         std::fs::read_to_string(&self.path)
             .map_err(|e| crate::Error::io(format!("Failed to read {}: {e}", self.path.display())))
     }
@@ -143,23 +169,23 @@ impl UrlDocumentSource {
 #[cfg(feature = "http-imports")]
 impl OntologyDocumentSource for UrlDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
-        // Use synchronous reqwest for document loading
-        let client = reqwest::blocking::Client::new();
-        let response = client
-            .get(self.url.clone())
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .map_err(|e| crate::Error::network(format!("HTTP request failed: {e}")))?;
-        if !response.status().is_success() {
-            return Err(crate::Error::network(format!(
-                "HTTP {}: {}",
-                response.status().as_u16(),
-                self.url
-            )));
-        }
-        response
-            .text()
-            .map_err(|e| crate::Error::network(format!("Failed to read response body: {e}")))
+        // The URL is supplied explicitly by the caller when constructing this
+        // source, so construction is the opt-in past the default-deny
+        // `allow_remote_imports` gate; every other import-policy guard still
+        // applies: scheme allowlist, hostname/IP validation on every redirect
+        // hop, redirect cap, connect + read timeout and the streaming
+        // response byte cap (see `crate::config::ImportConfig`).
+        let policy = crate::config::ImportConfig {
+            allow_remote_imports: true, // explicit source = opt-in
+            ..crate::config::ImportConfig::default()
+        };
+        let (_content_type, bytes) = crate::import::ImportManager::fetch_url_guarded(
+            &self.url,
+            &policy,
+            std::time::Duration::from_secs(policy.import_timeout_secs),
+            "*/*",
+        )?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn get_document_iri(&self) -> &IRI {
@@ -183,18 +209,30 @@ impl GzipDocumentSource {
             inner: FileDocumentSource::new(path)?,
         })
     }
+
+    /// Confine the underlying file to `root` (F-08, service posture — see
+    /// [`FileDocumentSource::with_local_root`]).
+    #[must_use]
+    pub fn with_local_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.inner = self.inner.with_local_root(root);
+        self
+    }
 }
 
 impl OntologyDocumentSource for GzipDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
+        // F-08: run the same confinement gate as the plain file source
+        // before touching the archive.
+        self.inner.confine()?;
         let compressed = std::fs::read(self.inner.path())
             .map_err(|e| crate::Error::io(format!("Failed to read gzip file: {e}")))?;
         let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
-        let mut content = String::new();
-        decoder
-            .read_to_string(&mut content)
-            .map_err(|e| crate::Error::io(format!("Failed to decompress gzip: {e}")))?;
-        Ok(content)
+        // Decompression-bomb guard: the cap is enforced while decoding, so a
+        // tiny archive that expands past `MAX_DECOMPRESSED_BYTES` fails with
+        // a clear error instead of buffering gigabytes.
+        let bytes = crate::parsers::read_decompressed_capped(&mut decoder, "gzip decompression")?;
+        String::from_utf8(bytes)
+            .map_err(|e| crate::Error::io(format!("gzip output is not UTF-8: {e}")))
     }
 
     fn get_document_iri(&self) -> &IRI {
@@ -233,11 +271,10 @@ impl GzipStringDocumentSource {
 impl OntologyDocumentSource for GzipStringDocumentSource {
     fn read_to_string(&mut self) -> Result<String> {
         let mut decoder = flate2::read::GzDecoder::new(&self.compressed[..]);
-        let mut content = String::new();
-        decoder
-            .read_to_string(&mut content)
-            .map_err(|e| crate::Error::io(format!("Failed to decompress gzip: {e}")))?;
-        Ok(content)
+        // Decompression-bomb guard (see `GzipDocumentSource::read_to_string`).
+        let bytes = crate::parsers::read_decompressed_capped(&mut decoder, "gzip decompression")?;
+        String::from_utf8(bytes)
+            .map_err(|e| crate::Error::io(format!("gzip output is not UTF-8: {e}")))
     }
 
     fn get_document_iri(&self) -> &IRI {

@@ -7,6 +7,7 @@
 pub mod additional_builtins;
 pub mod backward_chaining;
 pub mod boolean_builtins;
+mod builtin_output;
 pub mod builtins;
 pub mod collection_builtins;
 pub mod datetime_builtins;

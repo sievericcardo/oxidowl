@@ -1,11 +1,43 @@
 # Continuous integration for Oxidowl.
 #
-# Runs on pushes to main/master/dev/develop, on pull requests, and on manual
-# dispatch. Tag pushes are intentionally excluded — releases are handled by
-# release.yml.
+# TWO TIERS — policy per the 2026-12-06 CI audit:
+#
+#   * PR tier (push / pull_request / workflow_dispatch) — 4 jobs, every job
+#     capped at `timeout-minutes: 30`, wall-clock target <= 30 minutes and
+#     minimum billed action-minutes:
+#       quality-and-test  fmt + clippy (debug & release) + full workspace test
+#                         + rustdoc, one job so the expensive native build
+#                         (RocksDB via oxigraph) is paid ONCE per run
+#       msrv              Rust 1.88: default + server,sparql
+#       supply-chain      cargo-deny (metadata only, no compilation)
+#       windows-check     best-effort `cargo check` (continue-on-error)
+#     macOS full test, feature-matrix expansion, perf-smoke and the E24
+#     release-trail test are NOT in the PR tier (macOS bills 10x) — they run
+#     from `schedule`/`workflow_dispatch` only, below.
+#
+#   * Nightly depth (schedule / manual) — the heavy jobs, gated with `if:` so
+#     a PR run never pays for them.
+#
+# Runs on pushes to main/master/dev/develop, on pull requests, on manual
+# dispatch, and nightly. Tag pushes are intentionally excluded — releases are
+# handled by release.yml.
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
 # default GITHUB_TOKEN is used.
+#
+# Supply chain (F14): third-party actions are pinned to full commit SHAs
+# with a trailing human-readable version comment. dtolnay/rust-toolchain
+# keeps a version ref on purpose — the ref IS the toolchain selector
+# (SECURITY.md § Supply chain, the single documented exception).
+# The `supply-chain` job enforces this with an inline mutable-ref guard
+# (no scripts/ dependency — scripts/ is git-ignored) that fails on any
+# `uses:` whose ref is not a 40-hex commit SHA.
+#
+# Lockfile: every check/test/clippy/doc step passes `--locked`, so CI fails
+# loudly instead of silently re-resolving a committed Cargo.lock. Excluded
+# deliberately: `cargo fmt` (no dependency resolution), the `cargo install`
+# tool bootstrap and `cargo deny check` (metadata-only, and deny has no
+# build to lock). `cargo kani` (kani.yml) exposes no `--locked` flag.
 
 name: CI
 
@@ -14,64 +46,409 @@ on:
     branches: [main, master, dev, develop]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly depth (UTC), off the :00 mark to avoid the scheduler stampede.
+    - cron: "43 2 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a scheduled nightly depth run because of an unrelated push.
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
 
 jobs:
-  fmt:
-    name: rustfmt
+  # ---------------------------------------------------------------- PR tier
+  quality-and-test:
+    name: quality + test (ubuntu, <=30 min)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # PR-tier budget: hard 30-minute cap (2026-12-06 CI audit).
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          components: rustfmt
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-
-  clippy:
-    name: clippy
-    runs-on: ubuntu-latest
-    # Cold cache must compile RocksDB (via Oxigraph), so allow more than 30m.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
       - name: clippy (lib + bins, warnings are errors)
-        run: cargo clippy --lib --bins -- -D warnings
+        run: cargo clippy --locked --lib --bins -- -D warnings
       # Debug-only clippy hid an unused-in-release tripwire (`seed_count`/`pops`), so release clippy was red while CI stayed green.
       - name: clippy (release profile)
-        run: cargo clippy --release --lib -- -D warnings
+        run: cargo clippy --locked --release --lib -- -D warnings
       - name: clippy (test targets, correctness lints)
-        run: cargo clippy --tests -- -W clippy::correctness
+        run: cargo clippy --locked --tests -- -W clippy::correctness
+      # Minimal build gate: the crate and the CLI must compile with every
+      # default feature off, and the documented minimal test subset for that
+      # configuration is the lib suite (integration tests in tests/ assume the
+      # default feature set, e.g. SHACL needs `sparql-store`). Added with the
+      # `--no-default-features` support fix; see README § Cargo Feature Flags.
+      - name: cargo check + lib tests (--no-default-features)
+        run: |
+          cargo check --locked --no-default-features
+          cargo test --locked --no-default-features --lib
+      # `timeout` is the in-step guard: the job-level 30-minute cap would
+      # otherwise be spent entirely inside one hung test binary. 8 threads keep
+      # the run inside the budget without racing the timing-sensitive tests.
+      - name: Run workspace tests (30-minute budget, in-step guard 1500 s)
+        env:
+          RUST_BACKTRACE: "1"
+        run: timeout 1500 cargo test --locked --workspace --no-fail-fast -- --test-threads=8
+      - name: rustdoc
+        run: cargo doc --locked --no-deps
 
-  test:
-    name: test (${{ matrix.os }})
+  msrv:
+    name: MSRV (1.88) + feature probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - uses: dtolnay/rust-toolchain@1.88  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo check (workspace) on MSRV
+        run: cargo +1.88 check --locked --workspace
+      # server+sparql also compile on the 1.88 MSRV (verified 2026-11-15).
+      # NOT --all-features / NOT ml: candle-core (via `ml`) uses a post-1.88
+      # NEON intrinsic (`stdarch_neon_f16`) and is known-incompatible with 1.88.
+      - name: cargo check (server + sparql) on MSRV
+        run: cargo +1.88 check --locked --workspace --features server,sparql
+      # Feature probes that DO fit the 1.88 budget (the full matrix, incl.
+      # ml/all-features which need a newer toolchain, is nightly-only).
+      - name: cargo check (profiling) on MSRV
+        run: cargo +1.88 check --locked --workspace --features profiling
+
+  supply-chain:
+    # Supply-chain gate (security finding F-05): fail CI on vulnerability/yanked
+    # advisories, wildcard deps, non-allow-listed licences and non-crates.io
+    # sources. Independent of the build jobs: only metadata is resolved, no
+    # compilation, so no native toolchain is needed here.
+    name: supply-chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # F14 mutable-ref guard: every `uses:` in .github/workflows/** must be a
+      # full 40-hex commit SHA plus a trailing version comment, so a mutable ref
+      # (`@v4`, `@v4.2`, `@main`, `@master`, `@latest`, a moving branch, ...) can
+      # never be merged. Inline on purpose: it must not depend on scripts/
+      # (git-ignored) and runs on the fresh checkout above. Sole allow-listed
+      # exception: `dtolnay/rust-toolchain`, whose ref IS the Rust toolchain
+      # selector, not an action release tag (SECURITY.md § Supply chain).
+      - name: "Guard: action refs are full commit SHAs"
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          checked=0
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -f "$f" ] || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+              trimmed=${line#"${line%%[![:space:]]*}"}
+              case "$trimmed" in
+                ''|\#*) continue ;;
+              esac
+              # Compact ALL whitespace out of the line BEFORE matching: valid
+              # YAML also accepts `-  uses:` (extra spaces) and `uses :` (space
+              # before the colon), and both parse as a `uses` entry — matching
+              # only the exact `- uses:` spelling would skip them silently.
+              compact=$(printf '%s' "$trimmed" | tr -d '[:space:]')
+              # Only real YAML entries (`uses:` / `-uses:` after compaction) —
+              # never a `uses:` that merely appears inside this script's own
+              # text (no script line starts with `uses:`/`-uses:` once compacted).
+              ukey='uses:'
+              case "$compact" in
+                "$ukey"*|-"$ukey"*) ;;
+                *) continue ;;
+              esac
+              spec=${compact#*uses:}
+              case "$spec" in
+                *'#'*) has_comment=1; spec=${spec%%#*} ;;
+                *) has_comment=0 ;;
+              esac
+              spec=$(printf '%s' "$spec" | tr -d '[:space:]')
+              [ -n "$spec" ] || continue
+              # Local/composite actions and container actions carry no @ref.
+              case "$spec" in
+                ./*|docker://*) continue ;;
+                *@*) ;;
+                *) echo "::error::$f: unparsable 'uses:' value '$spec'"; fail=1; continue ;;
+              esac
+              action=${spec%@*}
+              ref=${spec##*@}
+              checked=$((checked + 1))
+              if printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+                if [ "$has_comment" -ne 1 ]; then
+                  echo "::error::$f: '$action@$ref' has no trailing version comment"
+                  fail=1
+                fi
+                continue
+              fi
+              # Documented exception (SECURITY.md § Supply chain): the ref
+              # selects the Rust toolchain (1.100.0 / 1.88 / stable / beta / nightly).
+              if [ "$action" = "dtolnay/rust-toolchain" ] && \
+                 printf '%s' "$ref" | grep -Eq '^[0-9]+(\.[0-9]+)*$|^(stable|beta|nightly)$'; then
+                echo "note: $f: $action@$ref — allowed toolchain-selector ref (documented exception)"
+                continue
+              fi
+              echo "::error::$f: mutable ref '$action@$ref' — pin a full 40-hex commit SHA with a trailing '# <tag>' comment"
+              fail=1
+            done < "$f"
+          done
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::guard found no 'uses:' lines — it is broken"
+            exit 1
+          fi
+          echo "checked $checked 'uses:' refs: all 40-hex (or documented dtolnay toolchain-selector exception)"
+          exit "$fail"
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      # F-2 tripwire (entity-expansion DoS): src/parsers/rdf_xml.rs reads the
+      # DocType extent with the `quick-xml-037` alias (`=0.37.5`) so the guard
+      # replays exactly the bytes `oxrdfxml` parses — that only holds while
+      # oxrdfxml resolves quick-xml to the SAME build. A dependency bump that
+      # moves either side (>= 0.41, or a second 0.3x/0.4x line) splits the guard
+      # from the parser and reopens the DoS with no test failing; this step fails
+      # the build instead. Offline-first, always `--locked`, no scripts/ dep.
+      - name: "Guard: oxrdfxml and quick-xml-037 share one quick-xml build"
+        shell: bash
+        run: |
+          set -uo pipefail
+          META="${RUNNER_TEMP:-/tmp}/cargo-metadata-f2.json"
+          # Offline-first: no network is needed when the registry index is already cached;
+          # fall back to a normal --locked run on a cold runner. Never without --locked:
+          # the point of the tripwire is the graph that is actually committed.
+          if ! cargo metadata --format-version 1 --locked --offline > "$META" 2>/dev/null; then
+            echo "note: 'cargo metadata --offline' unavailable (cold registry cache or lock mismatch) — retrying with network, still --locked"
+            if ! cargo metadata --format-version 1 --locked > "$META"; then
+              echo "::error::cargo metadata --locked failed — Cargo.toml and Cargo.lock are out of sync (a dependency bump must update the lock in the same commit). The F-2 DocType tripwire cannot verify the quick-xml build."
+              exit 1
+            fi
+          fi
+          python3 - "$META" <<'PY'
+          import json, re, sys
+
+          TARGET = "0.37.5"  # the build both the DocType guard and oxrdfxml must share
+          msg = lambda text: print(f"::error::{text}")
+
+          try:
+              md = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception as e:  # noqa: BLE001
+              msg(f"F-2 DocType tripwire: cannot read cargo metadata: {e}")
+              sys.exit(1)
+
+          pkgs = md.get("packages", [])
+          by_id = {p["id"]: p for p in pkgs}
+          nodes = {n["id"]: n for n in (md.get("resolve") or {}).get("nodes", [])}
+          errors = []
+
+
+          def ver_tuple(v):
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+          def edges(src, dst):
+              """Resolved versions of package `dst` that `src` depends on directly."""
+              found = []
+              for p in pkgs:
+                  if p["name"] != src:
+                      continue
+                  node = nodes.get(p["id"])
+                  if not node:
+                      continue
+                  for d in node.get("deps", []):
+                      q = by_id.get(d.get("pkg"))
+                      if q and q["name"] == dst:
+                          found.append(q["version"])
+              return sorted(set(found))
+
+
+          # 1 + 3: oxrdfxml must parse with exactly the one shared quick-xml build.
+          ox = edges("oxrdfxml", "quick-xml")
+          if not ox:
+              errors.append(
+                  "F-2 DocType tripwire: oxrdfxml has no quick-xml edge at all — the "
+                  "dependency graph changed shape; re-validate the DocType guard "
+                  "(src/parsers/rdf_xml.rs) before trusting it."
+              )
+          for v in ox:
+              if v == TARGET:
+                  continue
+              kind = (
+                  ">= 0.41" if ver_tuple(v) >= (0, 41)
+                  else "a second 0.3x/0.4x line"
+              )
+              errors.append(
+                  f"F-2 DocType tripwire: oxrdfxml resolves quick-xml to {v} ({kind}), "
+                  f"but the entity-expansion guard reads the DocType extent with "
+                  f"quick-xml-037 = {TARGET} — guard and parser MUST be the same "
+                  f"quick-xml build, otherwise the guard reads a different extent than "
+                  f"oxrdfxml parses and the entity-expansion DoS reopens with no test "
+                  f"failing. Pin oxrdfxml's quick-xml back to {TARGET} (or move the "
+                  f"alias with it and re-run the F-2 fixtures)."
+              )
+          if len(ox) > 1:
+              errors.append(
+                  f"F-2 DocType tripwire: oxrdfxml pulls quick-xml on {len(ox)} lines "
+                  f"({', '.join(ox)}) — a second 0.3x/0.4x line splits the parser from "
+                  f"the DocType guard; exactly one line ({TARGET}) is allowed."
+              )
+
+          # 2: the workspace's direct quick-xml-037 alias must still be pinned to it.
+          root_id = (md.get("resolve") or {}).get("root")
+          root = by_id.get(root_id)
+          if root is None:
+              cand = [p for p in pkgs if any(
+                  d.get("rename") == "quick-xml-037" for d in p.get("dependencies", []))]
+              root = cand[0] if cand else None
+          if root is None:
+              errors.append(
+                  "F-2 DocType tripwire: no workspace package declares the "
+                  "`quick-xml-037` alias — the DocType guard lost its pinned build."
+              )
+          else:
+              aliased = [d for d in root.get("dependencies", [])
+                         if d.get("rename") == "quick-xml-037"]
+              if not aliased:
+                  errors.append(
+                      f"F-2 DocType tripwire: {root['name']} no longer declares the "
+                      f"`quick-xml-037` alias (package = \"quick-xml\", version = "
+                      f"\"={TARGET}\") — src/parsers/rdf_xml.rs cannot pin the DocType "
+                      f"extent build any more."
+                  )
+              for d in aliased:
+                  if d.get("req") != f"={TARGET}":
+                      errors.append(
+                          f"F-2 DocType tripwire: {root['name']} declares "
+                          f"quick-xml-037 {d.get('req')} (expected ={TARGET}) — the "
+                          f"alias must stay on the same build oxrdfxml parses with."
+                      )
+
+          if errors:
+              for e in errors:
+                  msg(e)
+              sys.exit(1)
+
+          print(
+              f"F-2 DocType tripwire OK: oxrdfxml -> quick-xml {'/'.join(ox)} "
+              f"(single line), {root['name']} alias quick-xml-037 ={TARGET}; "
+              f"no >= 0.41 and no second 0.3x/0.4x edge."
+          )
+          PY
+      # Exact version pin (no mutable action tag, no `latest`): deny.toml
+      # validates against the 0.20.x config schema — bump deliberately and
+      # re-run `cargo deny check` locally before changing this line.
+      - name: Install cargo-deny 0.20.2 (pinned)
+        run: cargo install cargo-deny --locked --version 0.20.2
+      - name: cargo deny check (advisories, bans, licenses, sources)
+        # Deliberately NOT --offline: hosted runners have no advisory-DB cache,
+        # and fetching the RustSec DB fresh on every run is the point of the gate.
+        run: cargo deny check advisories bans licenses sources
+
+  windows-check:
+    name: windows check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # best-effort, RocksDB/MSVC: native RocksDB compilation under MSVC can be
+    # slow or flaky on hosted runners. Keep the job visible but non-blocking.
+    # (Pre-existing job — the only `continue-on-error` in the repository.)
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # VS Build Tools (MSVC) and CMake are preinstalled on windows-latest.
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo check (workspace)
+        run: cargo check --locked --workspace
+
+  # --------------------------------------------------- nightly depth only
+  # Everything below is gated to schedule/manual dispatch so a PR run never
+  # pays for it (macOS bills 10x the Linux rate; perf-smoke builds release
+  # binaries for three OSes; the feature matrix needs five cold feature sets).
+
+  nightly-macos-test:
+    name: nightly test (macos)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
+      - name: Install native dependencies (macOS)
+        run: brew install cmake
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Run workspace tests (macOS)
+        env:
+          RUST_BACKTRACE: "1"
+        run: timeout 1500 cargo test --locked --workspace --no-fail-fast
+
+  nightly-feature-matrix:
+    name: nightly feature matrix + E24 trail
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      # NOTE: `--no-default-features` is known-broken and intentionally absent.
+      # ml/all-features need a post-1.88 toolchain, so they live here rather
+      # than in the MSRV job.
+      - name: check (server + sparql)
+        run: cargo check --locked --workspace --features server,sparql
+      - name: check (ml)
+        run: cargo check --locked --workspace --features ml
+      - name: check (profiling)
+        run: cargo check --locked --workspace --features profiling
+      - name: check (all features)
+        run: cargo check --locked --workspace --all-features
+      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
+      # (compiled out in release).
+      - name: E24 trail tests (release)
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --locked --release --lib core::tableau::hyper::trail
+
+  nightly-perf-smoke:
+    # Cross-platform performance parity gate: the same deterministic workloads
+    # must finish under the generous release ceilings of
+    # tests/platform_perf_smoke_tests.rs on macOS, Linux AND Windows, with the
+    # correctness verdict asserted alongside every timing. A ceiling breach or
+    # wrong verdict fails the job (no continue-on-error): this is the gate that
+    # keeps the performance model identical across platforms (direct RSS /
+    # memory APIs per OS, no platform-specific subprocess — see the v3.0.0
+    # profiling pass). Single-threaded so timings do not race the
+    # parallel test runner; rust-cache keeps the release build modest.
+    name: nightly perf-smoke (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
+    # Release build includes RocksDB (oxigraph) cold; 60 min + headroom for
+    # the Windows MSVC release build. Nightly-only, so it does not count
+    # against the PR-tier 30-minute policy.
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -81,102 +458,9 @@ jobs:
         if: runner.os == 'macOS'
         # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
         run: brew install cmake
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests
+      - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: Perf smoke (release, --include-ignored, single-threaded)
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --workspace --no-fail-fast
-      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
-      # (compiled out in release). Linux-only to avoid doubling the release
-      # build across the OS matrix.
-      - name: E24 trail tests (release)
-        if: runner.os == 'Linux'
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test --release --lib core::tableau::hyper::trail
-
-  windows-check:
-    name: windows check
-    runs-on: windows-latest
-    timeout-minutes: 60
-    # best-effort, RocksDB/MSVC: native RocksDB compilation under MSVC can be
-    # slow or flaky on hosted runners. Keep the job visible but non-blocking.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      # VS Build Tools (MSVC) and CMake are preinstalled on windows-latest.
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo check (workspace)
-        run: cargo check --workspace
-
-  conformance:
-    name: conformance suites
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Run conformance / parity / imports / SWRL suites
-        run: >
-          cargo test
-          --test owl2_conformance_suite
-          --test owl2_conformance_extended_tests
-          --test differential_parity_tests
-          --test parity_tests
-          --test imports_closure_tests
-          --test swrl_reasoning_tests
-
-  features:
-    name: feature matrix
-    runs-on: ubuntu-latest
-    # Six check invocations + docs on a cold cache; allow extra headroom.
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      # NOTE: `--no-default-features` is known-broken and intentionally absent.
-      - name: check (default features)
-        run: cargo check --workspace
-      - name: check (server + sparql)
-        run: cargo check --workspace --features server,sparql
-      - name: check (ml)
-        run: cargo check --workspace --features ml
-      - name: check (profiling)
-        run: cargo check --workspace --features profiling
-      - name: check (all features)
-        run: cargo check --workspace --all-features
-      - name: rustdoc
-        run: cargo doc --no-deps
-
-  msrv:
-    name: MSRV (1.88)
-    runs-on: ubuntu-latest
-    # Cold cache must compile RocksDB, so allow more than 30m.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native dependencies (RocksDB/oxigraph build-from-source)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo check (workspace) on MSRV
-        run: cargo check --workspace
-      # server+sparql also compile on the 1.88 MSRV (verified 2026-11-15).
-      # NOT --all-features: candle-core (via `ml`) uses a post-1.88 NEON
-      # intrinsic (`stdarch_neon_f16`) and is known-incompatible with 1.88.
-      - name: cargo check (server + sparql) on MSRV
-        run: cargo +1.88 check --workspace --features server,sparql
+        run: cargo test --locked --release --test platform_perf_smoke_tests -- --include-ignored --test-threads=1

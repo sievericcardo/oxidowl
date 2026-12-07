@@ -97,6 +97,10 @@ enum RuleDisc {
     All(Arc<str>),
     HasValue(Arc<str>),
     HasSelf(Arc<str>),
+    /// Data-property has-value antecedent (`DataHasValue(P, lit)`), keyed by
+    /// the data-property IRI. A separate variant from [`Self::HasValue`] so
+    /// an object- and a data-property IRI can never share a bucket.
+    DataHasValue(Arc<str>),
     MinCard(Arc<str>),
     MaxCard(Arc<str>),
     ExactCard(Arc<str>),
@@ -130,14 +134,21 @@ impl RuleDisc {
             ClassExpression::ObjectExactCardinality { property, .. } => {
                 role_disc_key(property).map_or(RuleDisc::Unsupported, RuleDisc::ExactCard)
             }
-            // Named classes never reach the expression index (they live in the
-            // legacy IRI map); data restrictions and enumerations are out of
-            // scope, so their buckets stay unpopulated.
+            // Handoff C — `DataHasValue` is label-matchable like its object
+            // twin, so it gets its own bucket: without it,
+            // `SubClassOf(DataHasValue(P, v), C)` built no forward rule at
+            // all and `C(a)` was never derived (W3C
+            // `inconsistent-integer-filler`). The remaining data shapes and
+            // enumerations stay out of scope — their buckets remain
+            // unpopulated (`Unsupported` below).
+            ClassExpression::DataHasValue {
+                property: crate::ontology::DataPropertyExpression::DataProperty(p),
+                ..
+            } => RuleDisc::DataHasValue(Arc::from(p.iri.as_str())),
             ClassExpression::Class(_)
             | ClassExpression::ObjectOneOf(_)
             | ClassExpression::DataSomeValuesFrom { .. }
             | ClassExpression::DataAllValuesFrom { .. }
-            | ClassExpression::DataHasValue { .. }
             | ClassExpression::DataMinCardinality { .. }
             | ClassExpression::DataMaxCardinality { .. }
             | ClassExpression::DataExactCardinality { .. } => RuleDisc::Unsupported,
@@ -368,6 +379,19 @@ pub struct Tableau {
     ///    negative assertion's `a ≠ b` consequence), e.g. under `SameIndividual`.
     pub negative_object_assertions: Vec<(String, String, String)>,
 
+    /// Negative data property assertions (F-03): `¬P(a, v)` records.
+    ///
+    /// Stored as `(canonical data-property name, source individual name, literal)` — the
+    /// individual's Display string (the `individual_map` key) and the asserted literal,
+    /// so the records survive node merges exactly like
+    /// [`Self::negative_object_assertions`]. The executor's `RBox` sweep resolves the
+    /// name to the current representative node on every iteration and raises a
+    /// `Clash::Datatype` when a data successor of that node carries an equal literal
+    /// (`DatatypeValidator::literal_values_equal`) for a property that *implies* the
+    /// negated one (sub/equivalent data properties included). Like the object twin the
+    /// list is append-only after load, so it needs no backtracking snapshot.
+    pub negative_data_assertions: Vec<(String, String, crate::ontology::Literal)>,
+
     /// Concrete-domain (datatype) validator (workstream A4).
     ///
     /// Holds the `DatatypeDefinition` axioms of the loaded ontology and provides the
@@ -390,6 +414,32 @@ pub struct Tableau {
     /// executor's bookkeeping counterpart of [`Tableau::label_revision`]
     /// (Phase D skip). Only [`executor::TableauExecutor`] writes it.
     pub(crate) blocking_revision: u64,
+
+    /// Phase D2: fingerprint of the *blocking-relevant* node state as observed
+    /// by the last blocking recomputation (`None` before the first one).
+    ///
+    /// [`Tableau::label_revision`] also bumps when only a `Root`/`Nominal`
+    /// node's labels move — and neither of those can ever be read by a blocking
+    /// decision (they are neither blocker candidates nor blockable, see
+    /// `blocking::may_be_blocker`/`may_be_blocked`). This fingerprint folds
+    /// only what the pairwise scan actually depends on (node count, and for
+    /// every blocker-eligible node its `node_type` + `label_version`), so
+    /// passes whose only input change was a TBox-encoding label can be skipped
+    /// too. Only [`executor::TableauExecutor`] writes it.
+    pub(crate) blocking_content_fingerprint: Option<u64>,
+    /// Search-state memo for the traditional DFS (visited-on-entry).
+    ///
+    /// Nominal-merge choice points can reach the *same* tableau state through
+    /// different decision orders (W3C `WebOnt-description-logic-501/502` revisit
+    /// identical states thousands of times — ~240k backtracks for a 21-node
+    /// tableau). Every state is recorded when a backtrack-apply enters it; a
+    /// re-entry is pruned because a state that is not on the current path has
+    /// already had its subtree exhausted, and one that *is* on the path is a
+    /// cycle — either way re-exploring it cannot change the verdict. Keyed on
+    /// the semantic state (node labels + types, edges, inequalities, identity
+    /// map); queue order is deliberately excluded (it only affects the order
+    /// the same reachable states are enumerated in).
+    pub(crate) visited_states: std::collections::HashSet<u64>,
 
     /// Phase E: per-node `label_version` as of that node's last clause check.
     ///
@@ -416,6 +466,34 @@ pub struct Tableau {
     /// purpose (edge duplicates and clashed nodes can only add roles), so a
     /// stale entry costs one no-op pass, never a missed merge.
     pub multi_successor_roles: HashSet<String, FastBuildHasher>,
+
+    /// **Phase G** — fingerprint of the tableau state the RBox pass
+    /// ([`TableauExecutor::apply_role_rules`](crate::core::tableau::executor::TableauExecutor))
+    /// read the last time it ran to completion, i.e. "the state we already fully
+    /// processed". The pass re-runs whenever the recomputed fingerprint differs;
+    /// an equal one means re-deriving could not produce anything new. Recomputed
+    /// from authoritative state on every call — no incremental maintenance, so it
+    /// cannot desynchronise (see `TableauExecutor::role_pass_fingerprint` for the
+    /// read-set audit behind that claim).
+    pub role_pass_fingerprint: Option<u64>,
+
+    /// **Phase G** — fingerprint of the identity state
+    /// (`individual_map` + every node's `label_version`, i.e. the whole nominal
+    /// labelling) as of the last *clean* evaluation of the ground equality
+    /// constraints (`:- [a == b]`, from `DifferentIndividuals`). `None` means "must
+    /// re-evaluate". Those constraints are a pure function of that state, so an
+    /// unchanged fingerprint can only yield the same answer again; `None` is also
+    /// forced whenever a violation was actually found, so a clash is never masked.
+    pub ground_eq_fingerprint: Option<u64>,
+
+    /// Nodes that already used their *one* post-blocking rule drain
+    /// (`update_blocking`'s pending-gate unblocks a blocked node exactly once,
+    /// so its pre-block queue runs — W3C `dl-035`/`dl-613` — while a cyclic
+    /// `TBox`'s chained work stays blocked and the search keeps its termination
+    /// guarantee — W3C `Consistent-but-all-unsat`/`dl-905` never settled with
+    /// an unconditional unblock). Entries are pruned when nodes are truncated
+    /// (recycled ids) in `attempt_backtrack`.
+    pub block_drain_used: HashSet<NodeId, FastBuildHasher>,
 
     /// `(target node, role)` → number of incoming edges, backing the
     /// predecessor half of [`Tableau::multi_successor_roles`]. Maintained in
@@ -481,6 +559,21 @@ pub enum Choice {
     /// orderings to try; backtracking over this choice retries the alternative survivor.
     FunctionalMerge {
         /// Candidate (survivor, merged-away) node pairs, tried in order
+        candidates: Vec<(NodeId, NodeId)>,
+        /// Index into `candidates` that has been tried
+        tried: usize,
+    },
+
+    /// Multi-member nominal membership choice (F-01, `ObjectOneOf` with n ≥ 2).
+    ///
+    /// `x ∈ {a₁..aₙ}` is the *disjunction* `x = a₁ ∨ … ∨ x = aₙ`, not a conjunction of
+    /// equalities: the NOMINAL rule merges `x` into one member and journals the remaining
+    /// `(survivor, source)` pairs, so a clash under `x = aₖ` retries the next member. Each
+    /// alternative is a genuinely different model — unlike [`Choice::FunctionalMerge`],
+    /// whose two entries are orderings of the *same* equality.
+    NominalMerge {
+        /// Candidate `(member node, merged-away node)` pairs, tried in deterministic
+        /// (member `Display`) order
         candidates: Vec<(NodeId, NodeId)>,
         /// Index into `candidates` that has been tried
         tried: usize,
@@ -596,12 +689,18 @@ impl Tableau {
             inequalities: HashSet::new(),
             merge_log: Vec::new(),
             negative_object_assertions: Vec::new(),
+            negative_data_assertions: Vec::new(),
             datatype_validator: crate::core::reasoner::datatype_validation::DatatypeValidator::new(
             ),
             label_revision: 0,
             blocking_revision: 0,
+            blocking_content_fingerprint: None,
+            visited_states: std::collections::HashSet::new(),
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
+            role_pass_fingerprint: None,
+            ground_eq_fingerprint: None,
+            block_drain_used: HashSet::default(),
             role_predecessor_counts: HashMap::default(),
         }
     }
@@ -609,8 +708,10 @@ impl Tableau {
     /// Phase D: record a change to the blocking inputs (node set or labels).
     ///
     /// [`executor::TableauExecutor::update_blocking`] skips its pairwise
-    /// comparison pass while `label_revision == blocking_revision`; every
-    /// mutation that could change a blocking decision — node creation,
+    /// comparison pass while `label_revision == blocking_revision` (and, when
+    /// only `Root`/`Nominal` labels moved, through the Phase-D2
+    /// `blocking_content_fingerprint`); every mutation that could change a
+    /// blocking decision — node creation,
     /// node truncation, a new concept label, a merge clearing labels, a
     /// backtrack restoring them — must call this. Bumping more often than
     /// strictly necessary is safe (it only costs one extra recomputation);
@@ -632,8 +733,219 @@ impl Tableau {
             inserted
         });
         if inserted {
+            // Dirty-drive the node so `detect_clashes` re-scans it: seeded
+            // labels (superclass-chase targets, ABox seeds added mid-search)
+            // can create a complementary/disjoint pair exactly like a queued
+            // label does, and without this mark the pair stayed latent — the
+            // tableau completed "Satisfiable" with a contradiction already on
+            // the node (W3C `Consistent-but-all-unsat`: the `b ⊓ c` probe
+            // witness on disjoint `b`/`c` never clashed).
+            self.dirty_nodes.push(node_id);
             self.touch_label_revision();
         }
+    }
+
+    /// Companion labels that are semantically entailed by `label` and that
+    /// the expansion machinery cannot derive on its own — one entry per
+    /// *conjunct* the label implies (all of them must be seeded):
+    ///
+    /// * `¬(C₁⊔…⊔Cₙ)  ⇒  ¬C₁, …, ¬Cₙ` — without these an opaque
+    ///   complement-of-union label never clashes with its members: W3C
+    ///   `WebOnt-description-logic-001` (`a ⊑ ¬(b⊔c)` on the `a ⊓ b` OR-branch
+    ///   completed "Satisfiable" with `b` right there);
+    /// * `¬(C₁⊓…⊓Cₙ)  ⇒  ¬C₁⊔…⊔¬Cₙ` — one disjunctive label, expanded by the
+    ///   OR rule with its existing backtracking;
+    /// * `¬¬C          ⇒  C` (double negation);
+    /// * numeric complements: `¬≥n ⇒ ≤(n−1)` (`¬≥0 ⇒ ⊥`), `¬≤n ⇒ ≥(n+1)`,
+    ///   `¬=n ⇒ ≤(n−1)⊔≥(n+1)` (`¬=0 ⇒ ≥1`) — the tableau only expands
+    ///   *positive* cardinalities, so a probe witness like `=1 R.⊤ ⊓ ¬≤1 R.⊤`
+    ///   (the `=1p ⊑ ≤1p` subsumption) needs the translation to clash
+    ///   (W3C `WebOnt-cardinality-001..004`).
+    ///
+    /// Output is transitive: a translated label that is itself negated is
+    /// expanded again (bounded by the expression depth), so the *seed* paths
+    /// — which do not route additions back through the wrapper — are complete
+    /// on their own. The original opaque label is never removed.
+    fn label_translations(label: &ConceptLabel, node_id: NodeId) -> Vec<ConceptLabel> {
+        // Root labels are clash- and clause-exempt TBox encodings; companion
+        // labels there never participate in a clash and only make the root's
+        // (fictional) expansion churn through ∀/∃ companions — W3C
+        // `Consistent-but-all-unsat`'s entailment probes ran away for ever
+        // with companions seeded on the root's GCI conjunctions. The real
+        // derivations happen on ABox/witness nodes, which are unaffected.
+        if node_id == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<ConceptLabel> = Vec::new();
+        let mut stack: Vec<ConceptLabel> = vec![label.clone()];
+        while let Some(current) = stack.pop() {
+            let ConceptLabel::Complex(expr) = &current else {
+                continue;
+            };
+            let ClassExpression::ObjectComplementOf(inner) = expr.as_ref() else {
+                continue;
+            };
+            match inner.as_ref() {
+                ClassExpression::ObjectUnionOf(operands) => {
+                    for op in operands {
+                        let negated = ConceptLabel::Complex(Box::new(
+                            ClassExpression::ObjectComplementOf(Box::new(op.clone())),
+                        ));
+                        // Record AND continue: `¬b`/`¬c` are final companions
+                        // of `¬(b⊔c)` (recorded), while a nested member like
+                        // `¬(x⊔y)` still has to expand further (stacked).
+                        out.push(negated.clone());
+                        stack.push(negated);
+                    }
+                }
+                ClassExpression::ObjectIntersectionOf(operands) => {
+                    out.push(ConceptLabel::Complex(Box::new(
+                        ClassExpression::ObjectUnionOf(
+                            operands
+                                .iter()
+                                .map(|op| ClassExpression::ObjectComplementOf(Box::new(op.clone())))
+                                .collect(),
+                        ),
+                    )));
+                }
+                ClassExpression::ObjectComplementOf(deep) => {
+                    let unnegated = ConceptLabel::Complex(Box::new((**deep).clone()));
+                    out.push(unnegated.clone());
+                    stack.push(unnegated);
+                }
+                // Quantifier duality, one direction only: `¬∃R.C ⇒ ∀R.¬C`
+                // — the negated existential must reach the *existing*
+                // successors, or a witness carrying `C` never clashes with it
+                // (W3C `WebOnt-description-logic-004`: `Unsatisfiable ≡
+                // ¬∃rx3.(c1⊓c2) ⊓ ∃rx3.c1 ⊓ ∃rx4.c2` needed
+                // `∀rx3.¬(c1⊓c2)` on the node before the merged functional
+                // witness could clash). The dual `¬∀R.C ⇒ ∃R.¬C` is
+                // deliberately NOT translated: minting a counter-witness from
+                // a negated universal re-derives itself through the
+                // unfold/propagation cycle on equivalence-heavy inputs (W3C
+                // `WebOnt-miscellaneous-001` grew fresh nodes for ever) and no
+                // corpus fixture needs it — recorded as a residual. Data twin
+                // included; the inner `¬C` resolves through the wrapper when
+                // the produced label is added.
+                ClassExpression::ObjectSomeValuesFrom { property, filler } => out.push(
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectAllValuesFrom {
+                        property: property.clone(),
+                        filler: Box::new(ClassExpression::ObjectComplementOf(Box::new(
+                            (**filler).clone(),
+                        ))),
+                    })),
+                ),
+                ClassExpression::DataSomeValuesFrom { property, filler } => out.push(
+                    ConceptLabel::Complex(Box::new(ClassExpression::DataAllValuesFrom {
+                        property: property.clone(),
+                        filler: crate::ontology::DataRange::DataComplementOf(Box::new(
+                            filler.clone(),
+                        )),
+                    })),
+                ),
+                ClassExpression::ObjectMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    Self::bottom_label()
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectMaxCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality - 1,
+                        filler: filler.clone(),
+                    }))
+                }),
+                ClassExpression::ObjectMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(ConceptLabel::Complex(Box::new(
+                    ClassExpression::ObjectMinCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality + 1,
+                        filler: filler.clone(),
+                    },
+                ))),
+                ClassExpression::DataMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    Self::bottom_label()
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::DataMaxCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality - 1,
+                        filler: filler.clone(),
+                    }))
+                }),
+                ClassExpression::DataMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(ConceptLabel::Complex(Box::new(
+                    ClassExpression::DataMinCardinality {
+                        property: property.clone(),
+                        cardinality: *cardinality + 1,
+                        filler: filler.clone(),
+                    },
+                ))),
+                ClassExpression::ObjectExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => out.push(if *cardinality == 0 {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectMinCardinality {
+                        property: property.clone(),
+                        cardinality: 1,
+                        filler: filler.clone(),
+                    }))
+                } else {
+                    ConceptLabel::Complex(Box::new(ClassExpression::ObjectUnionOf(vec![
+                        ClassExpression::ObjectMaxCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality - 1,
+                            filler: filler.clone(),
+                        },
+                        ClassExpression::ObjectMinCardinality {
+                            property: property.clone(),
+                            cardinality: *cardinality + 1,
+                            filler: filler.clone(),
+                        },
+                    ])))
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The `owl:Nothing` label — the bottom clash marker for a non-Root node
+    /// (used when a negated cardinality is unsatisfiable outright, e.g. `¬≥0`).
+    fn bottom_label() -> ConceptLabel {
+        ConceptLabel::Complex(Box::new(ClassExpression::Class(
+            crate::ontology::Class::new(crate::ontology::IRI::new(
+                crate::ontology::vocabulary::owl::NOTHING,
+            )),
+        )))
+    }
+
+    /// `owl:Thing` as a node label — every *individual* node carries it so
+    /// `⊤ ⊑ φ` GCIs reach `ABox` nodes.
+    ///
+    /// `SubClassOf(owl:Thing, φ)` registers the forward rule
+    /// `owl:Thing → φ` (keyed on this IRI), but no node ever used to carry
+    /// the label, so the rule never fired anywhere: `⊤ ⊑ ≤1 R.⊤` was
+    /// invisible to the traditional tableau and fixtures built on it stayed
+    /// wrongly "consistent" (W3C `WebOnt-description-logic-617/626/630`).
+    /// Root is exempt (it is a clash-exempt `TBox` encoding, and its own
+    /// `Thing ⊓ ¬φ` seeds already provide the label there); data-value nodes
+    /// are literals, not individuals, and never receive it.
+    pub(crate) fn thing_label() -> ConceptLabel {
+        ConceptLabel::Complex(Box::new(ClassExpression::Class(
+            crate::ontology::Class::thing(),
+        )))
     }
 
     /// Iteratively unfold a named class on `node_id` into its transitive
@@ -644,7 +956,7 @@ impl Tableau {
     /// mechanics) so the caller can feed them to [`Self::drain_expression_rules`]
     /// — the walk itself never consults the expression index.
     ///
-    /// This is the ABox counterpart of the TBox clause machinery: a
+    /// This is the `ABox` counterpart of the `TBox` clause machinery: a
     /// `ClassAssertion(A, i)` must make *every* named superclass of `A` (not
     /// just the immediate one) reach the individual's node, otherwise
     /// `A ⊑ B, B ⊑ owl:Nothing, A(i)` stays satisfiable, and a complex target
@@ -679,49 +991,64 @@ impl Tableau {
         while next < pending.len() {
             let expr = pending[next].clone();
             next += 1;
-            match &expr {
-                ClassExpression::Class(super_class) => {
-                    let super_iri = super_class.iri.to_string();
-                    if !visited.insert(super_iri.clone()) {
+            if let ClassExpression::Class(super_class) = &expr {
+                let super_iri = super_class.iri.to_string();
+                if !visited.insert(super_iri.clone()) {
+                    continue;
+                }
+                self.seed_concept(node_id, ConceptLabel::Complex(Box::new(expr.clone())));
+                self.queue_rule_for_concept(node_id, &expr)?;
+                // Chase every complex superclass target transitively, not
+                // only named ones, so `A ⊑ B, B ⊑ ¬C` reaches `¬C` on the
+                // ABox node (E20). Cardinality restrictions are narrowed —
+                // see [`chase_target_allowed`]: inherited `≤n`/`=n` with
+                // `n ≥ 1` stay excluded (the ORE fixture where explicit
+                // anonymous individuals are pairwise non-mergeable made an
+                // inherited bound clash spuriously), while inherited `≥n`
+                // and `≤0`/`=0` are seeded because they can never report a
+                // false clash. The root's own targets are seeded exactly as
+                // before (they are already in `pending`).
+                if let Some(next) = self.concept_unfolding_rules.get(&super_iri) {
+                    pending.extend(
+                        next.iter()
+                            .filter(|target| chase_target_allowed(target))
+                            .cloned(),
+                    );
+                }
+                log::debug!(
+                    "Unfolded concept {:?} to {:?} at node {}",
+                    named_class.iri,
+                    super_iri,
+                    node_id
+                );
+            } else {
+                let complex_label = ConceptLabel::Complex(Box::new(expr.clone()));
+                self.seed_concept(node_id, complex_label.clone());
+                self.queue_rule_for_concept(node_id, &expr)?;
+                // `seed_concept` bypasses the wrapper that normally seeds
+                // the label's semantically-entailed companions (De Morgan
+                // `¬(b⊔c) ⇒ ¬b, ¬c`, numeric complements, …), so the walk
+                // must expand them itself — otherwise an opaque
+                // complement-of-connective target never clashes with the
+                // members already on the node (W3C
+                // `WebOnt-description-logic-001`: the `a ⊓ b` branch of
+                // `Unsatisfiable ≡ (a⊓b)⊔…` completed "Satisfiable").
+                let companions = Self::label_translations(&complex_label, node_id);
+                for companion in companions {
+                    let ConceptLabel::Complex(cexpr) = &companion else {
                         continue;
-                    }
-                    self.seed_concept(node_id, ConceptLabel::Complex(Box::new(expr.clone())));
-                    self.queue_rule_for_concept(node_id, &expr)?;
-                    // Chase every complex superclass target transitively, not
-                    // only named ones, so `A ⊑ B, B ⊑ ¬C` reaches `¬C` on the
-                    // ABox node (E20). Cardinality restrictions are the one
-                    // exception: the ABox treats explicit anonymous individuals
-                    // as distinct successors, so eagerly imposing an inherited
-                    // `≤n` can produce a spurious clash on an otherwise
-                    // consistent ontology (the ORE fixture that motivated the
-                    // original narrowing). The root's own targets are seeded
-                    // exactly as before (they are already in `pending`).
-                    if let Some(next) = self.concept_unfolding_rules.get(&super_iri) {
-                        pending.extend(
-                            next.iter()
-                                .filter(|target| !is_cardinality_restriction(target))
-                                .cloned(),
-                        );
-                    }
-                    log::debug!(
-                        "Unfolded concept {:?} to {:?} at node {}",
-                        named_class.iri,
-                        super_iri,
-                        node_id
-                    );
+                    };
+                    self.seed_concept(node_id, companion.clone());
+                    self.queue_rule_for_concept(node_id, cexpr)?;
+                    seeded_complex.push(companion);
                 }
-                _ => {
-                    let complex_label = ConceptLabel::Complex(Box::new(expr.clone()));
-                    self.seed_concept(node_id, complex_label.clone());
-                    self.queue_rule_for_concept(node_id, &expr)?;
-                    seeded_complex.push(complex_label);
-                    log::debug!(
-                        "Unfolded concept {:?} to {:?} at node {}",
-                        named_class.iri,
-                        expr,
-                        node_id
-                    );
-                }
+                seeded_complex.push(complex_label);
+                log::debug!(
+                    "Unfolded concept {:?} to {:?} at node {}",
+                    named_class.iri,
+                    expr,
+                    node_id
+                );
             }
         }
 
@@ -752,9 +1079,14 @@ impl Tableau {
         {
             self.register_complex_antecedent_rule(ant, con);
         }
+        // Consequent-side data/cardinality shapes stay out of scope (§12.4),
+        // and cardinality *antecedents* belong to the E33 post-saturation
+        // index — but a data antecedent must be able to reach the label-match
+        // index (Handoff C): `DataHasValue(P, v) → C` had no other home and
+        // was silently dropped. `RuleDisc::of` still marks every other data
+        // shape `Unsupported`, so only `DataHasValue` actually registers.
         if is_cardinality_restriction(ant)
             || is_cardinality_restriction(con)
-            || is_data_restriction(ant)
             || is_data_restriction(con)
         {
             return;
@@ -896,26 +1228,23 @@ impl Tableau {
                 }
             }
             ClassExpression::ObjectIntersectionOf(_) if Self::contains_union_operand(sub) => {
-                match Self::distribute_antecedent(sub) {
-                    Some(branches) => {
-                        for branch in branches {
-                            let antecedent = Self::distributed_branch_expression(branch);
-                            self.add_forward_rule(&antecedent, sup);
-                        }
-                        // Preserve the pre-E32 literal-union match: a node may
-                        // carry `Complex(C ⊓ (D₁ ⊔ … ⊔ Dₙ))` or the union as
-                        // its own label, which the distributed rules need not
-                        // observe.
-                        self.add_forward_rule(sub, sup);
+                if let Some(branches) = Self::distribute_antecedent(sub) {
+                    for branch in branches {
+                        let antecedent = Self::distributed_branch_expression(branch);
+                        self.add_forward_rule(&antecedent, sup);
                     }
-                    None => {
-                        log::warn!(
-                            "Declining E32 antecedent distribution for {sub:?}: exceeds the \
-                             {MAX_DISTRIBUTED_ANTECEDENT_BRANCHES}-branch cap; registering the \
-                             literal intersection rule instead"
-                        );
-                        self.add_forward_rule(sub, sup);
-                    }
+                    // Preserve the pre-E32 literal-union match: a node may
+                    // carry `Complex(C ⊓ (D₁ ⊔ … ⊔ Dₙ))` or the union as
+                    // its own label, which the distributed rules need not
+                    // observe.
+                    self.add_forward_rule(sub, sup);
+                } else {
+                    log::warn!(
+                        "Declining E32 antecedent distribution for {sub:?}: exceeds the \
+                         {MAX_DISTRIBUTED_ANTECEDENT_BRANCHES}-branch cap; registering the \
+                         literal intersection rule instead"
+                    );
+                    self.add_forward_rule(sub, sup);
                 }
             }
             _ => self.add_forward_rule(sub, sup),
@@ -1181,7 +1510,11 @@ impl Tableau {
                     .map(|consequents| {
                         consequents
                             .iter()
-                            .filter(|consequent| !is_cardinality_restriction(consequent))
+                            // Same chase rule as `unfold_named_superclasses`:
+                            // inherited `≥n`/`≤0`/`=0` are sound on an ABox
+                            // node, inherited `≤n`/`=n` (n ≥ 1) keep the E20
+                            // exclusion (see `chase_target_allowed`).
+                            .filter(|consequent| chase_target_allowed(consequent))
                             .cloned()
                             .collect()
                     })
@@ -1258,7 +1591,7 @@ impl Tableau {
     /// **Blocking and Root.** Only nodes the completion loop would still expand
     /// (`!node.is_blocked()`, the same predicate that skips rules in
     /// `TableauExecutor::run`) are evaluated, and `Root` is excluded for the
-    /// §12.3.3 reason (its labels are clash-exempt TBox encodings). A blocked
+    /// §12.3.3 reason (its labels are clash-exempt `TBox` encodings). A blocked
     /// node therefore cannot spuriously derive.
     ///
     /// **Termination.** Consequents are a fixed, finite set collected once at
@@ -1357,7 +1690,7 @@ impl Tableau {
     /// - `∃S.D` holds iff some `S`-successor satisfies `D`;
     /// - `≥n S.D` holds iff at least `n` distinct `S`-successors satisfy `D`;
     /// - `{a}` holds iff the node carries the `{a}` nominal label (the form
-    ///   the HasValue / Nominal rules materialise);
+    ///   the `HasValue` / Nominal rules materialise);
     /// - `∃S.{a}` holds iff an `S`-successor carries the `{a}` nominal label.
     ///
     /// Everything else (named classes, complements, universals, …) falls back
@@ -1478,6 +1811,27 @@ impl Tableau {
     pub fn load_ontology(&mut self, ontology: &Ontology) -> Result<()> {
         use crate::dl_clauses::DLClauseGenerator;
 
+        // F-09 — OWL 2 §11 global restrictions: refuse to reason over an
+        // ontology that has no OWL 2 DL interpretation. HermiT raises
+        // `UnsupportedOntologyException` for the same inputs; both OxidOWL
+        // engines and every entry point (consistency, classification probes,
+        // instance/subsumption/entailment witnesses) share this single choke
+        // point, so an illegal RBox can never be silently reasoned over.
+        let violations = crate::validation::owl2_dl::validate_global_role_restrictions(ontology);
+        if !violations.is_empty() {
+            let detail = violations
+                .iter()
+                .map(|v| v.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ontology is not in OWL 2 DL: {} global restriction violation(s): {detail}",
+                    violations.len()
+                ),
+            });
+        }
+
         // Phase C: the RBox cache is derived from `self.ontology`'s axioms —
         // drop it before (re)loading so a caller that reloads axioms into an
         // existing tableau can never observe a stale role-axiom extraction.
@@ -1531,6 +1885,25 @@ impl Tableau {
                         }
                     }
                 }
+                crate::ontology::Axiom::DisjointUnion(du) => {
+                    // F-06 — DisjointUnion coverage: `C ≡ C1 ⊔ … ⊔ Cn` is an
+                    // *equivalence*, not only pairwise disjointness. The
+                    // backwards half `Ci ⊑ C` and the coverage half
+                    // `C ⊑ C1 ⊔ … ⊔ Cn` are both forward rules here; the
+                    // union consequent is applied by the OR rule, which turns
+                    // it into a disjunctive choice point with backtracking on
+                    // the existing trail (exactly like `A ⊑ B ⊔ C`). Pairwise
+                    // disjointness keeps its own seed in `process_axiom`.
+                    self.register_subclass_rule(
+                        &du.class,
+                        &crate::ontology::ClassExpression::ObjectUnionOf(
+                            du.disjoint_classes.clone(),
+                        ),
+                    );
+                    for member in &du.disjoint_classes {
+                        self.register_subclass_rule(member, &du.class);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1553,7 +1926,30 @@ impl Tableau {
 
         let checker = if has_equiv_or_disjoint {
             // Create EquivalenceClosure and DisjointnessMap for enhanced reasoning
-            let eq_closure = EquivalenceClosure::from_ontology(ontology)?;
+            let mut eq_closure = EquivalenceClosure::from_ontology(ontology)?;
+
+            // `⊤ ≡ ⊥` — directly (`EquivalentClasses(owl:Thing,
+            // owl:Nothing)`) or through a chain of equivalences — forces an
+            // empty domain, which OWL 2 forbids, so the ontology is
+            // inconsistent whatever the ABox says. Nothing else can see it:
+            // the operands are only ever *rules* (whose antecedent needs a
+            // carrying node — an empty ABox has none), the clause-candidate
+            // index keys on `Atomic` labels (these are `Complex`), and Root
+            // labels are clash-exempt. W3C `WebOnt-Thing-003` reported
+            // "consistent". The closure is the single place chained operands
+            // meet, so the check lives here — the tableau then short-circuits
+            // on the pre-set state exactly like the initial-clash path below.
+            let thing = equivalence::ConceptId(crate::ontology::vocabulary::owl::THING.to_string());
+            let nothing =
+                equivalence::ConceptId(crate::ontology::vocabulary::owl::NOTHING.to_string());
+            let closure_class = eq_closure.get_equivalence_class(&thing);
+            if closure_class.iter().any(|c| *c == nothing) {
+                log::warn!(
+                    "owl:Thing is equivalent to owl:Nothing — the domain would be empty,                      so the ontology is inconsistent"
+                );
+                self.state = super::TableauState::Unsatisfiable;
+            }
+
             let disj_map = DisjointnessMap::from_ontology(ontology, &eq_closure)?;
             ClauseChecker::with_reasoning_support(clause_set, eq_closure, disj_map)
         } else {
@@ -1603,14 +1999,52 @@ impl Tableau {
         match axiom {
             // Handle EquivalentClasses axioms
             Axiom::EquivalentClasses(equiv) => {
-                // For C1 ≡ C2, add both C1 and C2 to the root
-                // This allows the tableau to check their consistency
-                for class_expr in &equiv.classes {
-                    let concept = ConceptLabel::Complex(Box::new(class_expr.clone()));
-                    self.seed_concept(root_id, concept);
-                    // Queue rules if needed
-                    self.queue_rule_for_concept(root_id, class_expr)?;
+                // `C ≡ {i1,…,in}` forces the members *into* `C` (the
+                // enumeration is exactly C's extent, so each member belongs
+                // to C). The expression index marks `ObjectOneOf`
+                // antecedents unsupported (§12.4) and root seeding is gone,
+                // so without this direct seeding the members never receive a
+                // class label, the surrounding GCIs never fire on them, and
+                // W3C `one=two` completed "Satisfiable" — its AllDifferent
+                // never met a forced merge. The converse direction
+                // (`C`-members ⊆ the enumeration) needs equality reasoning
+                // over every C-instance and is not seeded here.
+                for (oi, operand) in equiv.classes.iter().enumerate() {
+                    let ClassExpression::ObjectOneOf(members) = operand else {
+                        continue;
+                    };
+                    for (oj, other) in equiv.classes.iter().enumerate() {
+                        if oj == oi || matches!(other, ClassExpression::ObjectOneOf(_)) {
+                            continue;
+                        }
+                        for member in members {
+                            let member_id = self.get_or_create_nominal_node(member)?;
+                            self.add_concept_to_node(
+                                member_id,
+                                ConceptLabel::Complex(Box::new(other.clone())),
+                            )?;
+                        }
+                    }
                 }
+                // Equivalence operands are deliberately **not** seeded on the
+                // Root node, and their expansion rules are not queued there.
+                // Root labels are clash- and clause-exempt TBox encodings, so
+                // a `C1 ≡ C2` seed on the root exists only to fire the
+                // operands' rules *at the root* — and those rules treat the
+                // encoding as an assertion: SOME creates real successors of
+                // the root and the inline ALL-propagation copies the root's
+                // `∀R.C` fillers onto them, so a genuine witness carries
+                // constraints no individual asserted. W3C
+                // `WebOnt-I5.2-003/005`: `notA ≡ ∀q.first:Nothing` reached a
+                // real q-successor, unfolded `≥1p ⊓ ≤0p` there and an
+                // *empty-ABox* ontology was reported inconsistent (HermiT:
+                // consistent). The consequences of `C1 ≡ C2` still reach
+                // every real node through the global forward rules built
+                // from the axioms (`concept_unfolding_rules` /
+                // `expression_rules`), which fire wherever an operand is
+                // actually carried. GCI conjunctions (`C ⊓ ¬φ`, the root's
+                // clash-exempt encoding) are seeded by the SubClassOf /
+                // Disjoint* branches and are unaffected.
             }
 
             // Handle DisjointUnion axioms - most important for this test case!
@@ -1734,6 +2168,28 @@ impl Tableau {
                 let concept = ConceptLabel::Complex(Box::new(assertion.class.clone()));
                 self.seed_concept(node_id, concept.clone());
 
+                // Companion labels entailed by the asserted label (De Morgan
+                // `¬(C⊔D)⇒¬C,¬D`, `¬(C⊓D)⇒¬C⊔¬D`, quantifier duality
+                // `¬∃R.C⇒∀R.¬C`, double negation, numeric complements).
+                // `seed_concept` inserts the raw label and bypasses the
+                // `add_concept_to_node` wrapper (line ~2947) that computes these,
+                // so a *bare* `ClassAssertion(¬(B⊔C), x)` / `ClassAssertion(¬∃R.C, x)`
+                // never decomposed — a false-consistent the GCI-encoding fixtures
+                // never hit (their `a ⊑ ¬(b⊔c)` reaches the instance through
+                // `unfold_named_superclasses`, which does apply `label_translations`).
+                // Each companion goes through `add_concept_to_node` — not
+                // `seed_concept` — so its own completion rule is queued: the direct
+                // clash (`¬(B⊔C)` vs a neighbouring `B`) needs only the label present,
+                // but `∀R.¬C` (from `¬∃R.C`) needs the universal rule to push `¬C`
+                // onto the *existing* R-successor before its `C` clashes. That
+                // wrapper recurses into `label_translations` itself (every arm
+                // terminates: each strictly reduces the input's negation depth; the
+                // `¬∀R.C⇒∃R.¬C` arm was removed because it did *not* and looped on
+                // equivalence-heavy inputs), so one level here suffices.
+                for companion in Self::label_translations(&concept, node_id) {
+                    self.add_concept_to_node(node_id, companion)?;
+                }
+
                 // Also add all equivalent classes (if any) - but only if we have equivalence closure
                 // This is an optimization to avoid expensive lookups when not needed.
                 // E26: route the seeds through `seed_concept` so they are drain-eligible;
@@ -1792,6 +2248,7 @@ impl Tableau {
                 let source_id = self.get_or_create_nominal_node(&op_assertion.source)?;
                 let target_id = self.get_or_create_nominal_node(&op_assertion.target)?;
                 let role_name = op_assertion.property.to_string();
+
                 // Idempotent edge addition: re-asserting R(a,b) adds nothing.
                 if !self.nodes[source_id]
                     .role_successors
@@ -1832,6 +2289,32 @@ impl Tableau {
                     ));
                     log::debug!(
                         "NegativeObjectPropertyAssertion: recorded ¬{role_name}({source_id}, {target_id})"
+                    );
+                }
+            }
+
+            // Negative data property assertion: `¬P(a, v)` (F-03).
+            // Recorded here exactly like the object twin. The executor's `RBox`
+            // sweep resolves the individual through `individual_map` on every
+            // iteration and raises `Clash::Datatype` when a data successor of `a`
+            // carries an equal literal for a property implying `P` (sub-properties
+            // included). The compiled DL clause can never fire for this axiom: its
+            // literal argument does not resolve through `resolve_constant`
+            // (individuals / nominal labels only).
+            Axiom::NegativeDataPropertyAssertion(neg) => {
+                let individual_name = neg.individual.to_string();
+                let property_name = neg.property.to_string();
+                if !self.negative_data_assertions.iter().any(|(p, i, v)| {
+                    *p == property_name && *i == individual_name && *v == neg.value
+                }) {
+                    self.negative_data_assertions.push((
+                        property_name.clone(),
+                        individual_name.clone(),
+                        neg.value.clone(),
+                    ));
+                    log::debug!(
+                        "NegativeDataPropertyAssertion: recorded ¬{property_name}({individual_name}, {})",
+                        neg.value
                     );
                 }
             }
@@ -1893,6 +2376,7 @@ impl Tableau {
 
             // Data property assertions (workstream A4).
             Axiom::DataPropertyAssertion(assertion) => {
+                use crate::core::reasoner::datatype_validation::DatatypeValidator;
                 // OWL 2 well-typedness: a literal of a user-defined datatype must belong to
                 // its defining data range (DatatypeDefinition). An ill-typed literal is a
                 // datatype clash. Built-in datatype ill-typedness is left to the datatype
@@ -1937,11 +2421,11 @@ impl Tableau {
                 // `DataValue` label for value-space matching.
                 let node_id = self.get_or_create_nominal_node(&assertion.individual)?;
                 let role_name = assertion.property.to_string();
+
                 // Dedup: an identical `(individual, property, value)` assertion must not
                 // mint a *second* data successor — `≤1 P` and `FunctionalDataProperty(P)`
                 // counting would otherwise see one value as two. Same value-space test and
                 // same dedup the DATATYPE rule already applies for `DataHasValue`.
-                use crate::core::reasoner::datatype_validation::DatatypeValidator;
                 let already_present = self
                     .nodes
                     .get(node_id)
@@ -2262,6 +2746,7 @@ impl Tableau {
         self.inequalities.clear();
         self.merge_log.clear();
         self.negative_object_assertions.clear();
+        self.negative_data_assertions.clear();
         // Phase E: node set dropped — clause-check and multi-successor
         // bookkeeping must not survive a reset.
         self.clause_check_versions.clear();
@@ -2474,6 +2959,22 @@ impl Tableau {
             _ => None,
         };
 
+        // Negated cardinality ≡ its numeric complement (classically exact):
+        // `¬≥n R.C ⇔ ≤(n−1) R.C` and `¬≤n R.C ⇔ ≥(n+1) R.C`. The tableau only
+        // expands *positive* cardinality labels, so without this seed a probe
+        // witness such as `=1 R.⊤ ⊓ ¬≤1 R.⊤` (the `=1p ⊑ ≤1p` subsumption)
+        // never derived `≥2`, never minted the second distinct successor and
+        // never clashed — the subsumption came back "No". W3C
+        // `WebOnt-cardinality-001..004`, `WebOnt-description-logic-901`.
+        // `¬≥0` is unsatisfiable outright (⊥). The translated label is a
+        // *positive* cardinality, so the recursion depth is exactly one.
+        // Semantically-entailed companion labels for negated shapes — see
+        // `Self::label_translations` for the full table (De Morgan, double
+        // negation, numeric complement). Computed for *this* label; each
+        // translated label recurses through the wrapper, so nesting resolves
+        // at runtime, and the seed paths call the same helper directly.
+        let companion_labels = Self::label_translations(&concept, node_id);
+
         let was_new = self.add_concept_to_node_inner(node_id, concept.clone(), true)?;
 
         // §12.3.2 row 2: the inserted complex label starts the drain, and any
@@ -2485,6 +2986,10 @@ impl Tableau {
         let mut seeds: Vec<ConceptLabel> = Vec::new();
         if was_new {
             seeds.push(concept);
+            for translated in companion_labels {
+                // Wrapper recursion: queues the translated label's own rule.
+                self.add_concept_to_node(node_id, translated)?;
+            }
         }
         if let Some(expr) = named_expr {
             seeds.extend(self.unfold_named_superclasses(node_id, &expr)?);
@@ -2520,11 +3025,7 @@ impl Tableau {
         concept: ConceptLabel,
         trail: &mut hyper::trail::Trail,
     ) -> Result<()> {
-        let label_version_old = self
-            .nodes
-            .get(node_id)
-            .map(|node| node.label_version)
-            .unwrap_or(0);
+        let label_version_old = self.nodes.get(node_id).map_or(0, |node| node.label_version);
         let was_new = self
             .nodes
             .get(node_id)
@@ -2601,6 +3102,10 @@ impl Tableau {
         // Label the node with its nominal so clash detection, blocking and merging can
         // identify it. `add_concept_to_node` marks it dirty for clash detection.
         self.add_concept_to_node(id, ConceptLabel::Nominal(key))?;
+        // Every individual carries `owl:Thing` so `⊤ ⊑ φ` GCIs apply to it
+        // (see `Self::thing_label`). Added through the wrapper so the
+        // `owl:Thing → φ` forward rules are walked and queued immediately.
+        self.add_concept_to_node(id, Self::thing_label())?;
         Ok(id)
     }
 
@@ -2692,6 +3197,17 @@ impl Tableau {
                 }
             }
         }
+        // Outgoing half: distinct successors per `(from, role)` straight
+        // from the edge list. The `role_successors` pass above misses a merge
+        // survivor whose index never inherited the merged-away node's
+        // outgoing entries — the functional sweep's gate then stayed shut for
+        // a survivor that genuinely has two successors (W3C
+        // `owl2-rl-rules-fp-differentFrom`). The edge list is redirected by
+        // every merge, so it is the always-correct source.
+        let mut outgoing: std::collections::HashMap<
+            (NodeId, Arc<str>),
+            std::collections::HashSet<NodeId>,
+        > = std::collections::HashMap::new();
         for edge in &self.edges {
             if edge.from >= self.nodes.len() || edge.to >= self.nodes.len() {
                 continue;
@@ -2703,12 +3219,21 @@ impl Tableau {
                 .or_insert(0);
             *count = count.saturating_add(1);
             if *count == 2 {
-                self.multi_successor_roles.insert(role_str);
+                self.multi_successor_roles.insert(role_str.clone());
+            }
+            outgoing
+                .entry((edge.from, Arc::<str>::from(role_str.as_str())))
+                .or_default()
+                .insert(edge.to);
+        }
+        for ((_, role), successors) in &outgoing {
+            if successors.len() >= 2 {
+                self.multi_successor_roles.insert(role.to_string());
             }
         }
     }
 
-    /// Additive trail-aware merge (E24 Phase B2, design `docs/HYPERTABLEAU.md`
+    /// Additive trail-aware merge (E24 Phase B2, design `wiki backend/oxidowl-hypertableau-design`
     /// §11.3): merges `source` into `target` exactly like
     /// [`TableauExecutor::merge_nodes`] and journals the tableau-side delta
     /// into `trail`.
@@ -2790,8 +3315,8 @@ impl Tableau {
     }
 }
 
-/// Cardinality restrictions are deliberately excluded from the transitive ABox
-/// unfolding walk (E20): the ABox treats explicit anonymous individuals as
+/// Cardinality restrictions are deliberately excluded from the transitive `ABox`
+/// unfolding walk (E20): the `ABox` treats explicit anonymous individuals as
 /// distinct successors, so eagerly imposing an inherited `≤n`/`≥n`/`=n` can
 /// produce a spurious clash (the ORE fixture that motivated the original
 /// named-only filter). Every *other* complex superclass target — notably
@@ -2806,6 +3331,44 @@ fn is_cardinality_restriction(expr: &ClassExpression) -> bool {
             | ClassExpression::DataMaxCardinality { .. }
             | ClassExpression::DataExactCardinality { .. }
     )
+}
+
+/// Whether a *transitively* reached (depth ≥ 2) forward-rule target may be
+/// seeded on an `ABox` node by [`Tableau::unfold_named_superclasses`].
+///
+/// E20 narrowed the chase to non-cardinality targets because the `ABox` treats
+/// explicit anonymous individuals as pairwise distinct successors (each gets
+/// its own `Nominal` label, so [`executor::merge_candidates`] refuses to merge
+/// them): inheriting `≤n`/`=n` with `n ≥ 1` onto a node with two such
+/// successors then clashes even though OWL allows those individuals to
+/// coincide — the spurious clash on the ORE fixture that motivated the
+/// narrowing. Two shapes of inherited cardinality target are *sound* and are
+/// therefore let through (W3C `WebOnt-description-logic-601/608/641/642/643/
+/// 644/650` depend on them once root-level cardinality is clash-exempt):
+///
+/// * `≥n` (any `n`) — it only mints fresh successors; it can never clash by
+///   itself, and a clash against an already-present `≤m` with `m < n` is a
+///   genuine `≥n ∧ ≤m` contradiction of the node's own class memberships;
+/// * `≤0` / `=0` — a node with *any* successor for the role genuinely
+///   violates them (merging successors never drops a non-empty count to
+///   zero), so the clash is real regardless of nominal distinctness.
+///
+/// `≤n`/`=n` with `n ≥ 1` keep the E20 exclusion (the ORE spurious-clash
+/// case). Root-level targets never pass through this filter — they are seeded
+/// unfiltered as the walk's own `pending`.
+fn chase_target_allowed(target: &ClassExpression) -> bool {
+    if !is_cardinality_restriction(target) {
+        return true;
+    }
+    match target {
+        ClassExpression::ObjectMinCardinality { .. }
+        | ClassExpression::DataMinCardinality { .. } => true,
+        ClassExpression::ObjectMaxCardinality { cardinality, .. }
+        | ClassExpression::DataMaxCardinality { cardinality, .. }
+        | ClassExpression::ObjectExactCardinality { cardinality, .. }
+        | ClassExpression::DataExactCardinality { cardinality, .. } => *cardinality == 0,
+        _ => unreachable!("guarded by is_cardinality_restriction above"),
+    }
 }
 
 impl std::fmt::Debug for Tableau {

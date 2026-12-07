@@ -10,6 +10,107 @@ pub struct SyntaxValidator {
     strict_mode: bool,
 }
 
+/// Strip `<!DOCTYPE …>` (including its internal `[ … ]` subset with
+/// `<!ENTITY …>` declarations), other `<!…>` markup declarations, and
+/// `<![CDATA[…]]>` sections from XML content so the tag-balance checker only
+/// sees real elements. W3C payloads carry their own DTD; treating `<!ENTITY`
+/// as an open tag produced a bogus `Unclosed XML tags: !ENTITY …`
+/// rejection (W3C corpus: 4 UNSUPPORTED cases). Comments are passed through
+/// for the caller's own comment state machine.
+fn strip_markup_declarations(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let is_comment = chars[i] == '<'
+            && i + 3 < chars.len()
+            && chars[i + 1] == '!'
+            && chars[i + 2] == '-'
+            && chars[i + 3] == '-';
+        let is_cdata =
+            chars[i] == '<' && chars[i..].iter().take(9).collect::<String>() == "<![CDATA[";
+        let is_decl = chars[i] == '<'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '!'
+            && !is_comment
+            && !is_cdata;
+
+        if is_comment || !is_decl {
+            if is_cdata {
+                // Skip the CDATA section entirely.
+                i += 9;
+                while i < chars.len() {
+                    if chars[i] == ']'
+                        && i + 2 < chars.len()
+                        && chars[i + 1] == ']'
+                        && chars[i + 2] == '>'
+                    {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        // Markup declaration: skip to the matching `>`, honouring quoted
+        // attribute/entity values and the DOCTYPE internal-subset brackets.
+        i += 2;
+        let mut quote: Option<char> = None;
+        let mut depth = 0i32;
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '>' if depth <= 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Position of the first `<` that starts an IRI in `line`.
+///
+/// Returns `None` when the line has no single `<`: both `<` of a `<<` marker
+/// (RDF-star quoted triple, RDF 1.2 triple term `<<(` … `)>>`) belong to the
+/// marker, not to an IRI — so a statement like `:s :p <<( :a :b "x" )>> .`
+/// must not be mistaken for a malformed IRI containing spaces (and deeply
+/// nested markers must reach the depth-capped parser instead of dying in
+/// validation).
+fn find_iri_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                i += 2; // `<<` marker — skip both characters
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl SyntaxValidator {
     /// Create a new validator with default settings (strict)
     #[must_use]
@@ -65,8 +166,10 @@ impl SyntaxValidator {
                 continue;
             }
 
-            // Check for malformed IRIs (unclosed angle brackets)
-            if let Some(open_pos) = trimmed.find('<')
+            // Check for malformed IRIs (unclosed angle brackets).
+            // `<<(` / `>>` (RDF 1.2 triple terms, RDF-star quoted triples)
+            // are *not* IRI delimiters: only a single `<` starts an IRI.
+            if let Some(open_pos) = find_iri_start(trimmed)
                 && !trimmed[open_pos..].contains('>')
             {
                 // Check if it continues on next line
@@ -79,7 +182,7 @@ impl SyntaxValidator {
             }
 
             // Check for invalid IRI characters in angle brackets
-            if let Some(start) = trimmed.find('<')
+            if let Some(start) = find_iri_start(trimmed)
                 && let Some(end_pos) = trimmed[start..].find('>')
             {
                 let iri_content = &trimmed[start + 1..start + end_pos];
@@ -160,6 +263,21 @@ impl SyntaxValidator {
             // Semicolon (;) means same subject, new predicate-object pair
             // Comma (,) means same subject and predicate, new object
             // Dot (.) terminates the statement completely
+
+            // Statement terminators for multi-line bracket/collection
+            // statements written at column 0: `] .`, `) .`, `] ;`, or a lone
+            // `.` line. They close a statement opened by an earlier line and
+            // must clear the pending-termination state — the continuation
+            // skip below would otherwise leave it stuck and reject the whole
+            // (legal) document with "File ends with unterminated statement".
+            if trimmed == "."
+                || ((trimmed.starts_with(']') || trimmed.starts_with(')'))
+                    && (trimmed.ends_with('.') || trimmed.ends_with(';') || trimmed.ends_with(',')))
+            {
+                expecting_end = false;
+                previous_was_object = !trimmed.ends_with('.');
+                continue;
+            }
 
             // Skip validation for lines that are clearly continuations:
             // - Indented lines (spaces or tabs at start)
@@ -820,7 +938,8 @@ impl SyntaxValidator {
         let mut is_closing = false;
         let mut is_processing_instruction = false;
 
-        for ch in trimmed.chars() {
+        let stripped = strip_markup_declarations(trimmed);
+        for ch in stripped.chars() {
             if in_comment {
                 // Consume everything until the "-->" comment terminator.
                 current_tag.push(ch);
@@ -980,35 +1099,74 @@ impl SyntaxValidator {
             ));
         }
 
-        // Check for owl:unionOf with only one class
+        // Member counting for `owl:unionOf` / `owl:oneOf` /
+        // `owl:propertyChainAxiom` (W3C corpus conformance). The previous
+        // heuristics only counted `Start` events with a few specific names,
+        // so self-closing members (`<owl:Thing rdf:about="…"/>` — the normal
+        // RDF/XML form) were invisible and legal payloads were rejected
+        // before reasoning. They also rejected a 1-member `owl:unionOf`,
+        // which OWL 2 accepts (it is semantically that class; the RDF
+        // mapper's `union_of` normalizes it). Now: count every member
+        // element (Start *or* Empty) at the outer nesting level, reject only
+        // provably empty lists, and always allow `rdf:resource`-referenced
+        // lists whose members live elsewhere in the graph.
         if content.contains("owl:unionOf") {
             use quick_xml::{Reader, events::Event};
             let mut reader = Reader::from_str(content);
             let mut in_union = false;
-            let mut union_class_count = 0;
+            let mut union_depth = 0usize;
+            let mut union_member_count = 0usize;
+            let mut union_external = false;
 
             loop {
                 match reader.read_event() {
                     Ok(Event::Start(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:unionOf" {
-                            in_union = true;
-                            union_class_count = 0;
-                        } else if in_union && name == "owl:Class" {
-                            union_class_count += 1;
+                            if in_union {
+                                union_depth += 1;
+                            } else {
+                                in_union = true;
+                                union_depth = 0;
+                                union_member_count = 0;
+                                union_external = e
+                                    .attributes()
+                                    .flatten()
+                                    .any(|a| a.key.as_ref().ends_with("resource"));
+                            }
+                        } else if in_union && union_depth == 0 {
+                            union_member_count += 1;
+                        }
+                    }
+                    Ok(Event::Empty(ref e)) => {
+                        let name = e.name().as_ref().to_string();
+                        if name == "owl:unionOf" {
+                            let external = e
+                                .attributes()
+                                .flatten()
+                                .any(|a| a.key.as_ref().ends_with("resource"));
+                            if !external {
+                                return Err(Error::ontology_parsing(
+                                    "owl:unionOf must contain at least 1 class",
+                                ));
+                            }
+                        } else if in_union && union_depth == 0 {
+                            union_member_count += 1;
                         }
                     }
                     Ok(Event::End(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:unionOf" {
-                            if union_class_count < 2 {
-                                return Err(Error::ontology_parsing(
-                                    "owl:unionOf must contain at least 2 classes",
-                                ));
+                            if union_depth == 0 {
+                                if union_member_count == 0 && !union_external {
+                                    return Err(Error::ontology_parsing(
+                                        "owl:unionOf must contain at least 1 class",
+                                    ));
+                                }
+                                in_union = false;
+                            } else {
+                                union_depth -= 1;
                             }
-                            in_union = false;
                         }
                     }
                     Ok(Event::Eof) => break,
@@ -1022,47 +1180,63 @@ impl SyntaxValidator {
             }
         }
 
-        // Check for owl:oneOf with no individuals
         if content.contains("owl:oneOf") {
             use quick_xml::{Reader, events::Event};
             let mut reader = Reader::from_str(content);
             let mut in_one_of = false;
-            let mut one_of_item_count = 0;
+            let mut one_of_depth = 0usize;
+            let mut one_of_count = 0usize;
+            let mut one_of_external = false;
 
             loop {
                 match reader.read_event() {
                     Ok(Event::Start(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:oneOf" {
-                            in_one_of = true;
-                            one_of_item_count = 0;
-                        } else if in_one_of
-                            && (name == "owl:NamedIndividual" || name.contains("Individual"))
-                        {
-                            one_of_item_count += 1;
+                            if in_one_of {
+                                one_of_depth += 1;
+                            } else {
+                                in_one_of = true;
+                                one_of_depth = 0;
+                                one_of_count = 0;
+                                one_of_external = e
+                                    .attributes()
+                                    .flatten()
+                                    .any(|a| a.key.as_ref().ends_with("resource"));
+                            }
+                        } else if in_one_of && one_of_depth == 0 {
+                            one_of_count += 1;
                         }
                     }
                     Ok(Event::Empty(ref e)) => {
-                        // Handle self-closing tags like <owl:oneOf rdf:parseType="Collection"/>
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:oneOf" {
-                            return Err(Error::ontology_parsing(
-                                "owl:oneOf must contain at least 1 individual",
-                            ));
-                        }
-                    }
-                    Ok(Event::End(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
-                        if name == "owl:oneOf" {
-                            if one_of_item_count == 0 {
+                            let external = e
+                                .attributes()
+                                .flatten()
+                                .any(|a| a.key.as_ref().ends_with("resource"));
+                            if !external {
                                 return Err(Error::ontology_parsing(
                                     "owl:oneOf must contain at least 1 individual",
                                 ));
                             }
-                            in_one_of = false;
+                        } else if in_one_of && one_of_depth == 0 {
+                            one_of_count += 1;
+                        }
+                    }
+                    Ok(Event::End(ref e)) => {
+                        let name = e.name().as_ref().to_string();
+                        if name == "owl:oneOf" {
+                            if one_of_depth == 0 {
+                                if one_of_count == 0 && !one_of_external {
+                                    return Err(Error::ontology_parsing(
+                                        "owl:oneOf must contain at least 1 individual",
+                                    ));
+                                }
+                                in_one_of = false;
+                            } else {
+                                one_of_depth -= 1;
+                            }
                         }
                     }
                     Ok(Event::Eof) => break,
@@ -1090,32 +1264,59 @@ impl SyntaxValidator {
             use quick_xml::{Reader, events::Event};
             let mut reader = Reader::from_str(content);
             let mut in_chain = false;
-            let mut chain_property_count = 0;
+            let mut chain_depth = 0usize;
+            let mut chain_count = 0usize;
+            let mut chain_external = false;
 
             loop {
                 match reader.read_event() {
                     Ok(Event::Start(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:propertyChainAxiom" {
-                            in_chain = true;
-                            chain_property_count = 0;
-                        } else if in_chain
-                            && (name == "owl:ObjectProperty" || name.contains("Property"))
-                        {
-                            chain_property_count += 1;
+                            if in_chain {
+                                chain_depth += 1;
+                            } else {
+                                in_chain = true;
+                                chain_depth = 0;
+                                chain_count = 0;
+                                chain_external = e
+                                    .attributes()
+                                    .flatten()
+                                    .any(|a| a.key.as_ref().ends_with("resource"));
+                            }
+                        } else if in_chain && chain_depth == 0 {
+                            chain_count += 1;
                         }
                     }
-                    Ok(Event::End(ref e)) => {
-                        let name_bytes = e.name();
-                        let name = name_bytes.as_ref().to_string();
+                    Ok(Event::Empty(ref e)) => {
+                        let name = e.name().as_ref().to_string();
                         if name == "owl:propertyChainAxiom" {
-                            if chain_property_count < 2 {
+                            let external = e
+                                .attributes()
+                                .flatten()
+                                .any(|a| a.key.as_ref().ends_with("resource"));
+                            if !external {
                                 return Err(Error::ontology_parsing(
                                     "owl:propertyChainAxiom must contain at least 2 properties",
                                 ));
                             }
-                            in_chain = false;
+                        } else if in_chain && chain_depth == 0 {
+                            chain_count += 1;
+                        }
+                    }
+                    Ok(Event::End(ref e)) => {
+                        let name = e.name().as_ref().to_string();
+                        if name == "owl:propertyChainAxiom" {
+                            if chain_depth == 0 {
+                                if chain_count < 2 && !chain_external {
+                                    return Err(Error::ontology_parsing(
+                                        "owl:propertyChainAxiom must contain at least 2 properties",
+                                    ));
+                                }
+                                in_chain = false;
+                            } else {
+                                chain_depth -= 1;
+                            }
                         }
                     }
                     Ok(Event::Eof) => break,

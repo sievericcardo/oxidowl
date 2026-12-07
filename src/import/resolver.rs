@@ -2,6 +2,10 @@
 //!
 //! This module handles resolving and loading imported ontologies.
 
+use crate::config::ImportConfig;
+use crate::import::confine_local_path;
+#[cfg(feature = "http-imports")]
+use crate::import::{increment_redirect_hops, resolve_and_pin_async, resolve_redirect_target};
 use crate::{Error, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,22 +23,32 @@ pub struct ImportResolver {
     ontology_cache: RwLock<HashMap<String, CachedOntology>>,
     /// Base directories for relative imports
     base_directories: Vec<PathBuf>,
-    /// Whether to allow remote imports
+    /// Whether to allow remote imports (**denied by default**)
     allow_remote: bool,
     /// Import recursion depth limit
     max_depth: usize,
+    /// Import guards: remote-fetch policy (scheme allowlist, host/IP
+    /// blocklist, response byte cap, redirect cap, timeout) **and** the local
+    /// confinement root `import_policy.local_root` (F-08: `None` = local-CLI
+    /// trust, set = every local read must canonicalize under it).  See
+    /// [`ImportConfig`].
+    import_policy: ImportConfig,
 }
 
 impl ImportResolver {
-    /// Create a new import resolver
+    /// Create a new import resolver.
+    ///
+    /// Remote imports are **disabled by default** (default-deny); opt in with
+    /// [`Self::with_config`] + [`ImportResolverConfig::allow_remote`].
     #[must_use]
     pub fn new() -> Self {
         Self {
             iri_mappings: RwLock::new(HashMap::new()),
             ontology_cache: RwLock::new(HashMap::new()),
             base_directories: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))],
-            allow_remote: true,
+            allow_remote: false,
             max_depth: 10,
+            import_policy: ImportConfig::default(),
         }
     }
 
@@ -44,6 +58,7 @@ impl ImportResolver {
         self.base_directories = config.base_directories;
         self.allow_remote = config.allow_remote;
         self.max_depth = config.max_depth;
+        self.import_policy = config.import_policy;
         self
     }
 
@@ -238,29 +253,41 @@ impl ImportResolver {
 
     async fn load_content(&self, resolved: &ResolvedImport) -> Result<String> {
         match resolved.import_type {
-            ImportType::Local => tokio::fs::read_to_string(&resolved.location)
-                .await
-                .map_err(|e| {
+            ImportType::Local => {
+                // F-08: the location is document-controlled (an `owl:imports`
+                // IRI or an IRI mapping), so it is confined before the read.
+                // No-op while `import_policy.local_root` is unset (default =
+                // local-CLI trust); with a root configured it canonicalizes
+                // (resolving `..` and symlinks) and rejects anything outside.
+                confine_local_path(
+                    std::path::Path::new(&resolved.location),
+                    self.import_policy.local_root.as_deref(),
+                )
+                .map_err(|reason| {
                     Error::import_error(format!(
-                        "Failed to read local file {}: {}",
-                        resolved.location, e
+                        "Blocked local import of {}: {reason}",
+                        resolved.location
                     ))
-                }),
-            ImportType::Remote => {
-                #[cfg(feature = "http-imports")]
-                {
-                    let response = reqwest::get(&resolved.location).await.map_err(|e| {
+                })?;
+                tokio::fs::read_to_string(&resolved.location)
+                    .await
+                    .map_err(|e| {
                         Error::import_error(format!(
-                            "HTTP request failed for {}: {}",
-                            resolved.location, e
-                        ))
-                    })?;
-                    response.text().await.map_err(|e| {
-                        Error::import_error(format!(
-                            "Failed to read HTTP response body {}: {}",
+                            "Failed to read local file {}: {}",
                             resolved.location, e
                         ))
                     })
+            }
+            ImportType::Remote => {
+                #[cfg(feature = "http-imports")]
+                {
+                    if !self.allow_remote {
+                        return Err(Error::import_error(format!(
+                            "Remote imports disabled: {}",
+                            resolved.location
+                        )));
+                    }
+                    self.fetch_remote_guarded(&resolved.location).await
                 }
                 #[cfg(not(feature = "http-imports"))]
                 {
@@ -270,6 +297,113 @@ impl ImportResolver {
                     )))
                 }
             }
+        }
+    }
+
+    /// Fetch a remote ontology with the full import-policy guard set:
+    ///
+    /// - configured `reqwest::Client` (connect + read timeout, redirect
+    ///   following **disabled** — redirects are walked manually so every hop
+    ///   is re-validated against scheme allowlist + hostname blocklist +
+    ///   resolved-IP checks);
+    /// - **DNS pinning per hop**: the target host is resolved once with the
+    ///   Tokio resolver, every address is validated, and exactly those
+    ///   addresses are pinned into the client used for that hop
+    ///   (`ResolvedPin::apply` → `ClientBuilder::resolve_to_addrs`), so the
+    ///   connection cannot be re-pointed by a second DNS answer
+    ///   (DNS-rebinding TOCTOU).  TLS SNI / `Host` stay those of the URL;
+    /// - redirect budget from `import_policy.import_max_redirects`;
+    /// - a streaming response byte cap (`import_policy.import_max_bytes`)
+    ///   that aborts the transfer on exceed.
+    ///
+    /// The `allow_remote` gate has already been checked by the caller, so the
+    /// policy's `allow_remote_imports` flag (the same gate, for the shared
+    /// [`ImportConfig`] type) is irrelevant here and ignored.
+    #[cfg(feature = "http-imports")]
+    async fn fetch_remote_guarded(&self, location: &str) -> Result<String> {
+        let policy = &self.import_policy;
+        let url = Url::parse(location)
+            .map_err(|e| Error::import_error(format!("Invalid import URL {location}: {e}")))?;
+        let timeout = std::time::Duration::from_secs(policy.import_timeout_secs.max(1));
+
+        let mut target = url;
+        let mut hops: u32 = 0;
+        loop {
+            // Per-hop validation (scheme, hostname, every resolved IP) *and*
+            // pinning — a public URL redirecting to 127.0.0.1 /
+            // 169.254.169.254 dies here, and a rebind cannot move the
+            // connection because only these addresses are used.
+            let pin = resolve_and_pin_async(&target, policy)
+                .await
+                .map_err(|reason| {
+                    Error::import_error(format!("Blocked remote import of {target}: {reason}"))
+                })?;
+            let client = pin
+                .apply(
+                    reqwest::Client::builder()
+                        .timeout(timeout)
+                        .connect_timeout(timeout)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .user_agent(concat!("oxidowl/", env!("CARGO_PKG_VERSION"))),
+                )
+                .build()
+                .map_err(|e| Error::import_error(format!("Failed to create HTTP client: {e}")))?;
+
+            let mut response = client
+                .get(target.clone())
+                .header(
+                    "Accept",
+                    "application/rdf+xml, text/turtle, application/owl+xml, application/x-turtle, */*",
+                )
+                .send()
+                .await
+                .map_err(|e| Error::import_error(format!("HTTP request failed: {e}")))?;
+
+            let status = response.status();
+            if status.is_redirection() {
+                hops = increment_redirect_hops(hops, policy).map_err(|reason| {
+                    Error::import_error(format!("Redirect from {target} blocked: {reason}"))
+                })?;
+                let location_hdr = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        Error::import_error(format!(
+                            "Redirect from {target} without Location header"
+                        ))
+                    })?
+                    .to_string();
+                target =
+                    resolve_redirect_target(&target, &location_hdr, policy).map_err(|reason| {
+                        Error::import_error(format!("Redirect from {target} blocked: {reason}"))
+                    })?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(Error::import_error(format!(
+                    "HTTP request failed with status: {status}"
+                )));
+            }
+
+            // Streaming byte cap: never buffer more than `import_max_bytes`.
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| Error::import_error(format!("Failed to read response: {e}")))?
+            {
+                if u64::try_from(body.len()).unwrap_or(u64::MAX) + chunk.len() as u64
+                    > policy.import_max_bytes
+                {
+                    return Err(Error::import_error(format!(
+                        "response from {target} exceeds the {}-byte import limit; aborting fetch",
+                        policy.import_max_bytes
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            return Ok(String::from_utf8_lossy(&body).into_owned());
         }
     }
 
@@ -307,18 +441,24 @@ impl Default for ImportResolver {
 pub struct ImportResolverConfig {
     /// Base directories for resolving relative imports
     pub base_directories: Vec<PathBuf>,
-    /// Whether to allow remote imports
+    /// Whether to allow remote imports (**`false` by default**: remote
+    /// `http(s)` imports are denied until explicitly opted into)
     pub allow_remote: bool,
     /// Maximum import depth
     pub max_depth: usize,
+    /// Remote-fetch guards applied when `allow_remote` is enabled: scheme
+    /// allowlist, hostname/IP blocklist (per redirect hop), response byte
+    /// cap, redirect cap and timeout.
+    pub import_policy: ImportConfig,
 }
 
 impl Default for ImportResolverConfig {
     fn default() -> Self {
         Self {
             base_directories: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))],
-            allow_remote: true,
+            allow_remote: false,
             max_depth: 10,
+            import_policy: ImportConfig::default(),
         }
     }
 }

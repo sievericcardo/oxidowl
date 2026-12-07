@@ -10,9 +10,12 @@ use crate::core::{
     inverted_index::ConceptIndex, persistent_collections::ConceptSet,
 };
 use crate::{
-    Error, Result,
+    Result,
     ontology::{ClassExpression, Ontology, indexes::AxiomIndex},
 };
+// `Error` is only constructed by the `parallel`-gated parallel saturation path.
+#[cfg(feature = "parallel")]
+use crate::Error;
 use log::{debug, info, warn};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -525,7 +528,7 @@ impl SaturationEngine {
     /// Compute transitive closure of subsumers.
     ///
     /// Uses regular `HashSet` for transient computation (avoiding persistent
-    /// `im::HashSet` overhead) and returns only the subsumption map so that
+    /// `imbl::HashSet` overhead) and returns only the subsumption map so that
     /// the per-node `all_subsumers` field can remain empty.  This keeps the
     /// peak memory footprint O(N·D) instead of O(N²) for dense hierarchies.
     fn compute_transitive_subsumers(

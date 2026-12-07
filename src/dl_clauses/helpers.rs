@@ -498,7 +498,7 @@ impl HelperMethods for super::generator::DLClauseGenerator {
                 ));
 
                 // FORWARD direction (def:N ⊑ ∃R.C) — the hypertableau M1
-                // `introduce_definition` gap closure (`docs/HYPERTABLEAU.md`
+                // `introduce_definition` gap closure (`wiki backend/oxidowl-hypertableau-design`
                 // §2.1/§2.2). The clause carries a **scope-local existential
                 // head variable** `?e_<clause-id>_0` bound to a fresh
                 // individual per activation:

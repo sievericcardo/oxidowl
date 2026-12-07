@@ -63,10 +63,21 @@ fn hyper_verdict(ont: &Ontology) -> Result<Verdict> {
     })
 }
 
+/// The **traditional** engine explicitly.
+///
+/// Built through the traditional consistency builder directly so the helper
+/// never depends on the ambient `OXIDOWL_HYPER` env; otherwise the
+/// differential assertions below could compare an engine with itself.
 fn traditional_verdict(ont: &Ontology) -> Result<bool> {
-    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
-    reasoner.load_ontology(ont.clone())?;
-    reasoner.is_consistent()
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(ont)?;
+    match tableau.run()? {
+        TableauState::Satisfiable => Ok(true),
+        TableauState::Unsatisfiable => Ok(false),
+        TableauState::Unknown => Err(oxidowl::Error::reasoning(
+            "traditional tableau returned unknown",
+        )),
+    }
 }
 
 /// Strict dual parity + the no-`Unknown` rule. Prints one report line per
@@ -4942,21 +4953,22 @@ fn m3_unsat_lines(result: &ClassificationResult) -> Vec<String> {
     lines
 }
 
-/// Spawn the same test under `OXIDOWL_HYPER=1` and return its stdout.
-fn m3_run_hyper_child(test_name: &str) -> String {
+/// Spawn the same test with `OXIDOWL_HYPER` pinned to `hyper_value` and
+/// return its stdout.
+fn m3_run_pinned_child(test_name: &str, hyper_value: &str) -> String {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .env("OXIDOWL_HYPER", "1")
+        .env("OXIDOWL_HYPER", hyper_value)
         .env(M3_QA_CHILD, "1")
         .arg(test_name)
         .arg("--exact")
         .arg("--nocapture")
         .output()
-        .expect("spawn OXIDOWL_HYPER=1 child process");
+        .expect("spawn pinned-env child process");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
-        "hyper child {test_name} failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        "child {test_name} (OXIDOWL_HYPER={hyper_value}) failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
     stdout
 }
@@ -5138,7 +5150,7 @@ fn m3_phase3_hyper_classification_matches_traditional() -> Result<()> {
     );
     assert_eq!(traditional.counters.real_tableau_budget_exhausted, 0);
 
-    let stdout = m3_run_hyper_child("m3_phase3_hyper_classification_matches_traditional");
+    let stdout = m3_run_pinned_child("m3_phase3_hyper_classification_matches_traditional", "1");
     let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
         .iter()
         .map(|s| (*s).to_string())
@@ -5267,7 +5279,7 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
     let ontology = fixture_m3_decline();
 
     if std::env::var(M3_QA_CHILD).is_ok() {
-        // ── child (OXIDOWL_HYPER=1): probes must decline + fall back ──────
+        // ── child (OXIDOWL_HYPER=1): hyper probes must be decided ──────────
         let start = Instant::now();
         let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
         reasoner.load_ontology(ontology)?;
@@ -5306,7 +5318,10 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
         "the default path must never decline (traditional oracle)"
     );
 
-    let stdout = m3_run_hyper_child("m3_phase3_declined_probe_falls_back_with_correct_hierarchy");
+    let stdout = m3_run_pinned_child(
+        "m3_phase3_declined_probe_falls_back_with_correct_hierarchy",
+        "1",
+    );
     let child_hier: Vec<String> = m3_prefixed(&stdout, "M3HIER|")
         .iter()
         .map(|s| (*s).to_string())
@@ -5324,7 +5339,7 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
         "M3STATS(traditional)|hyper_declines=0|real_tableau_checks={}|ms=?",
         traditional.counters.real_tableau_checks
     );
-    println!("M3STATS(hyper child, declined + fallback)|{child_stats}");
+    println!("M3STATS(hyper child)|{child_stats}");
 
     let declines = m3_stat(&child_stats, "hyper_declines").unwrap_or(0);
     assert_eq!(
@@ -5342,6 +5357,21 @@ fn m3_phase3_declined_probe_falls_back_with_correct_hierarchy() -> Result<()> {
 fn m3_diagnostic_traditional_probe_verdicts_for_parity_fixture() -> Result<()> {
     use oxidowl::cache::{CacheConfig, CacheManager};
     use oxidowl::core::reasoner::{statistics::ReasoningStatistics, tasks::ReasoningTaskService};
+
+    // The diagnostic must exercise the *traditional* oracle; re-exec with
+    // OXIDOWL_HYPER=0 pinned so the label stays honest whatever the ambient
+    // env is (the default is traditional since the 2026-12-01 ruling, but a
+    // pinned child also survives an OXIDOWL_HYPER=1 suite run).
+    if std::env::var(M3_QA_CHILD).is_err() {
+        let stdout = m3_run_pinned_child(
+            "m3_diagnostic_traditional_probe_verdicts_for_parity_fixture",
+            "0",
+        );
+        for line in m3_prefixed(&stdout, "DIAG|") {
+            println!("DIAG|{line}");
+        }
+        return Ok(());
+    }
 
     let df = DF::new();
     let onto_ref = df.onto_ref(fixture_m3_parity());
@@ -5457,7 +5487,10 @@ fn m3_unsatisfiable_snapshot_matches_and_query_gate_identical() -> Result<()> {
         .expect_err("gated on the traditional engine")
         .to_string();
 
-    let stdout = m3_run_hyper_child("m3_unsatisfiable_snapshot_matches_and_query_gate_identical");
+    let stdout = m3_run_pinned_child(
+        "m3_unsatisfiable_snapshot_matches_and_query_gate_identical",
+        "1",
+    );
     let child_instances = m3_prefixed(&stdout, "M3QUERY|instances=")
         .first()
         .map(|s| (*s).to_string())

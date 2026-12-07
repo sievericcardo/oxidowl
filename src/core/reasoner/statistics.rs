@@ -48,6 +48,24 @@ pub struct ReasoningStatistics {
     /// `DeclinePolicy::FallbackToTraditional`.
     /// Always zero in M3 phase 1 (the traditional oracle never declines).
     pub hyper_declines: u64,
+
+    /// Number of `get_types` / `realize` calls whose *bounded type-candidate
+    /// policy* truncated the candidate list (`performance.max_type_candidates`,
+    /// `0` = unlimited).  Every increment is paired with a `warn!` log line,
+    /// so an entailed type dropped by the bound is never lost silently —
+    /// raise the bound (or set it to `0`) when completeness matters more than
+    /// bounding a query on very large ontologies.
+    pub type_candidate_truncations: u64,
+
+    /// Name of the engine that served the **most recent** reasoning run:
+    /// `"traditional"`, `"hypertableau"` (only under `OXIDOWL_HYPER=1`),
+    /// `"el-profile"`, `"rl-profile"` or `"ql-profile"` (the profile
+    /// reasoners behind `TableauAlgorithm::ProfileOptimised`), or `""`
+    /// before any run.
+    ///
+    /// A run served from a memoised cache does not update it (the value keeps
+    /// naming the engine that actually produced the cached answer).
+    pub last_engine: &'static str,
 }
 
 impl ReasoningStatistics {
@@ -118,9 +136,14 @@ impl ReasoningStatistics {
         self.instance_queries += other.instance_queries;
         self.consistency_cache_hits += other.consistency_cache_hits;
         self.hyper_declines += other.hyper_declines;
+        self.type_candidate_truncations += other.type_candidate_truncations;
         // Ratios are not additive: take the most recent observation.
         if other.cache_hit_ratio != 0.0 {
             self.cache_hit_ratio = other.cache_hit_ratio;
+        }
+        // The engine label is not additive: take the most recent run's engine.
+        if !other.last_engine.is_empty() {
+            self.last_engine = other.last_engine;
         }
     }
 

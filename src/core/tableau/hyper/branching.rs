@@ -123,7 +123,12 @@ pub(crate) fn push_branch(
     // §11.4: every choice point is created from a checkpointable state.
     engine.debug_assert_checkpoint_invariants();
     let first = alternatives.remove(0);
-    if !alternatives.is_empty() {
+    if alternatives.is_empty() {
+        // A single surviving alternative is applied directly with no choice
+        // point, exactly like a one-disjunct clause head.
+        engine.current_decision = None;
+        engine.current_prov = premise_prov;
+    } else {
         // Activate before taking the mark: records written before this point
         // could never be undone (design §11.4).
         engine.trail.activate();
@@ -160,11 +165,6 @@ pub(crate) fn push_branch(
         }
         engine.current_decision = Some(id);
         engine.current_prov = activation_prov(premise_prov, Some(id));
-    } else {
-        // A single surviving alternative is applied directly with no choice
-        // point, exactly like a one-disjunct clause head.
-        engine.current_decision = None;
-        engine.current_prov = premise_prov;
     }
     Ok(Some(first))
 }
@@ -523,7 +523,7 @@ fn node_diff(index: usize, live: &TableauNode, snap: &TableauNode) -> Option<Str
                 snap.role_successors
                     .keys()
                     .find(|role| !live.role_successors.contains_key(*role))
-                    .map(|role| role.to_string())
+                    .map(std::string::ToString::to_string)
             });
         return Some(format!(
             "nodes[{index}].role_successors: first diff at role {role:?}"

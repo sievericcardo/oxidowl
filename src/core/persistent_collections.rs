@@ -9,7 +9,7 @@
 //! - **Deduplication**: `ConceptSetPool` ensures identical sets share storage
 
 use crate::{Result, ontology::ClassExpression};
-use im::HashSet as ImHashSet;
+use imbl::HashSet as ImHashSet;
 use std::{
     collections::HashMap as StdHashMap,
     sync::{Arc, RwLock},
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn test_structural_sharing() {
-        // Demonstrate im::HashSet structural sharing
+        // Demonstrate imbl::HashSet structural sharing
         let mut set1 = ConceptSet::new();
         set1.insert(make_concept("A"));
         set1.insert(make_concept("B"));

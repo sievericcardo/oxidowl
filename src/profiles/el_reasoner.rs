@@ -16,10 +16,11 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Instant,
 };
-
+// `Mutex` was only used by the `rayon`-gated concurrent hierarchy builder,
+// which now folds/reduces into per-worker maps (no shared lock).
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
@@ -82,19 +83,42 @@ impl ELReasoner {
         // Step 0: remember every named class of the signature — the
         // classification result must cover all of them (B1), even when the
         // completion engine never derives a subsumption involving them.
+        let signature_start = Instant::now();
         self.signature_classes = ontology.signature()?.classes;
+        log::info!(
+            "EL initialize step 0 (signature): {:?} ({} classes)",
+            signature_start.elapsed(),
+            self.signature_classes.len()
+        );
 
         // Step 1: Normalize ontology to EL normal form
+        let normalize_start = Instant::now();
         self.normalize_ontology(ontology)?;
+        log::info!(
+            "EL initialize step 1 (normalize): {:?} ({} EL axioms)",
+            normalize_start.elapsed(),
+            self.normalized_axioms.len()
+        );
 
         // Step 2: Extract role hierarchy
+        let roles_start = Instant::now();
         self.extract_role_hierarchy()?;
 
         // Step 3: Initialize completion engine
         self.completion_engine
             .initialize(&self.normalized_axioms, &self.role_hierarchy)?;
+        log::info!(
+            "EL initialize steps 2+3 (roles + completion seed): {:?}",
+            roles_start.elapsed()
+        );
 
         self.statistics.initialization_time = start.elapsed();
+        log::info!(
+            "EL initialize: {:?} ({} normalized axioms, {} signature classes)",
+            self.statistics.initialization_time,
+            self.normalized_axioms.len(),
+            self.signature_classes.len()
+        );
         Ok(())
     }
 
@@ -103,10 +127,18 @@ impl ELReasoner {
         let start = Instant::now();
 
         // Apply completion rules until fixpoint
+        let completion_start = Instant::now();
         self.completion_engine.run_to_completion()?;
+        log::info!(
+            "EL phase 1/3 (completion): {:?} ({} inference steps, {} subsumption pairs)",
+            completion_start.elapsed(),
+            self.completion_engine.completion_steps(),
+            self.completion_engine.subsumption_count()
+        );
 
         // Build concept hierarchy from completion results
         // Use concurrent classification if enabled and rayon is available
+        let hierarchy_start = Instant::now();
         #[cfg(feature = "rayon")]
         if self
             .config
@@ -120,12 +152,19 @@ impl ELReasoner {
 
         #[cfg(not(feature = "rayon"))]
         self.build_concept_hierarchy()?;
+        log::info!("EL phase 2/3 (hierarchy): {:?}", hierarchy_start.elapsed());
 
         let classification_time = start.elapsed();
         self.statistics.classification_time = classification_time;
 
         // Convert hierarchy to ClassificationResult format
+        let convert_start = Instant::now();
         let hierarchy_map = self.convert_to_class_expression_hierarchy();
+        log::info!(
+            "EL phase 3/3 (conversion, {} keys): {:?}",
+            hierarchy_map.len(),
+            convert_start.elapsed()
+        );
 
         Ok(ClassificationResult::new(hierarchy_map))
     }
@@ -135,28 +174,31 @@ impl ELReasoner {
     fn build_concept_hierarchy_concurrent(&mut self) -> Result<()> {
         let subsumptions = self.completion_engine.get_all_subsumptions();
 
-        // Group subsumptions by concept to enable parallel processing
-        let subsumption_map = Arc::new(Mutex::new(HashMap::new()));
+        // Group subsumptions by concept in parallel: every rayon worker folds
+        // into its *own* local map and the partial maps are reduced at the
+        // end.  The previous version shared one `Mutex<HashMap>` and locked
+        // it **per subsumption pair** — 375 211 lock acquisitions serialised
+        // behind a single lock (`ore_ont_10008`: 723 ms of a 2.0 s
+        // classification).  Fold/reduce produces exactly the same
+        // `HashMap<ELConcept, HashSet<ELConcept>>` (grouping is order-free),
+        // so the hierarchy — and with it every dumped classification — is
+        // unchanged.
+        let final_map: HashMap<ELConcept, HashSet<ELConcept>> = subsumptions
+            .par_iter()
+            .fold(
+                HashMap::<ELConcept, HashSet<ELConcept>>::new,
+                |mut map, (sub, sup)| {
+                    map.entry(sub.clone()).or_default().insert(sup.clone());
+                    map
+                },
+            )
+            .reduce(HashMap::new, |mut left, right| {
+                for (sub, sups) in right {
+                    left.entry(sub).or_default().extend(sups);
+                }
+                left
+            });
 
-        // Process subsumptions in parallel; silently skip on poisoned lock
-        // (extremely rare — would only occur if a concurrent thread panics)
-        subsumptions.par_iter().for_each(|(sub, sup)| {
-            if let Ok(mut map) = subsumption_map.lock() {
-                map.entry(sub.clone())
-                    .or_insert_with(HashSet::new)
-                    .insert(sup.clone());
-            }
-        });
-
-        // Build hierarchy from the collected subsumptions
-        // `into_inner()` recovers data even from a poisoned mutex
-        let final_map = match Arc::try_unwrap(subsumption_map) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_default(),
-            Err(arc) => arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        };
         self.concept_hierarchy = ConceptHierarchy::from_subsumption_map_already_closed(final_map);
 
         Ok(())
@@ -269,7 +311,17 @@ impl ELReasoner {
     // Private methods
 
     fn normalize_ontology(&mut self, ontology: &Ontology) -> Result<()> {
-        let normalizer = ELNormalizer::new();
+        // Profile-optimised runs get the enhanced translation (equivalences,
+        // domains, role propagation — the axioms the `profiles::selection`
+        // coverage guard assumes are translated); the legacy fast path keeps
+        // the historical translation bit-for-bit.
+        let normalizer = if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            ELNormalizer::profile_optimised()
+        } else {
+            ELNormalizer::new()
+        };
         self.normalized_axioms = normalizer.normalize_axioms(&ontology.axioms)?;
         Ok(())
     }
@@ -471,21 +523,40 @@ impl ELConcept {
     }
 }
 
-/// EL normalizer for converting general axioms to EL normal form
-#[derive(Debug)]
-pub struct ELNormalizer;
+/// OWL 2 EL normal form translator.
+///
+/// `enhanced` selects the **profile-optimised translation** used when the
+/// reasoner is configured with `TableauAlgorithm::ProfileOptimised`
+/// (see `ELReasoner::normalize_ontology`): besides the legacy four
+/// axiom kinds it translates `EquivalentClasses` (pairwise inclusions) and
+/// `ObjectPropertyDomain` (`∃P.⊤ ⊑ D`) and propagates told existentials
+/// along the role hierarchy (`A ⊑ ∃R.C`, `R ⊑ S` ⇒ `A ⊑ ∃S.C`), which is
+/// exactly what the `profiles::selection` coverage guard assumes.
+/// The legacy translation (default) is kept bit-for-bit so the historical
+/// `TableauAlgorithm::Traditional` EL fast path never changes behaviour.
+#[derive(Debug, Clone, Copy)]
+pub struct ELNormalizer {
+    /// Profile-optimised translation (see the type docs).
+    enhanced: bool,
+}
 
 impl Default for ELNormalizer {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
 impl ELNormalizer {
-    /// Create a new normalizer
+    /// Create a new normalizer (legacy translation — four axiom kinds only).
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self { enhanced: false }
+    }
+
+    /// Create the profile-optimised normalizer (see [`ELNormalizer`]).
+    #[must_use]
+    pub fn profile_optimised() -> Self {
+        Self { enhanced: true }
     }
 
     /// Normalize axioms to EL normal form
@@ -541,16 +612,154 @@ impl ELNormalizer {
                         target: target.clone(),
                     });
                 }
+                // ── Profile-optimised translation ────────────────────────────
+                // `A ≡ B ≡ …` is exactly the set of pairwise inclusions
+                // (legacy translation skips the axiom, which loses `A ⊑ B`).
+                Axiom::EquivalentClasses(axiom) if self.enhanced => {
+                    for (i, lhs) in axiom.classes.iter().enumerate() {
+                        for (j, rhs) in axiom.classes.iter().enumerate() {
+                            if i == j {
+                                continue;
+                            }
+                            let el_lhs = self.normalize_class_expression(lhs)?;
+                            let el_rhs = self.normalize_class_expression(rhs)?;
+                            el_axioms.push(ELAxiom::ConceptInclusion {
+                                lhs: el_lhs,
+                                rhs: el_rhs,
+                            });
+                        }
+                    }
+                }
+                // `Domain(P, D)` is exactly `∃P.⊤ ⊑ D` (legacy translation
+                // skips it, which loses `A ⊑ D` for `A ⊑ ∃P.⊤`).
+                Axiom::ObjectPropertyDomain(axiom) if self.enhanced => {
+                    let domain = self.normalize_class_expression(&axiom.domain)?;
+                    let top = ELConcept::Atomic(crate::ontology::Class::new(
+                        crate::ontology::IRI::owl_thing(),
+                    ));
+                    el_axioms.push(ELAxiom::ConceptInclusion {
+                        lhs: ELConcept::Existential {
+                            role: axiom.property.clone(),
+                            filler: Box::new(top),
+                        },
+                        rhs: domain,
+                    });
+                }
                 _ => {
                     // Skip non-EL axioms
                 }
             }
         }
 
+        if self.enhanced {
+            el_axioms = self.propagate_role_existentials(el_axioms, axioms);
+        }
         Ok(el_axioms)
     }
 
-    fn normalize_class_expression(&self, class_expr: &ClassExpression) -> Result<ELConcept> {
+    /// Profile-optimised completeness step: for every told inclusion whose
+    /// right-hand side is an existential `lhs ⊑ ∃R.C`, also record
+    /// `lhs ⊑ ∃S.C` for every `S` with `R ⊑ S` (role hierarchies never
+    /// propagate into existentials by themselves), plus `∃R.C ⊑ ∃R.⊤` when
+    /// the ontology has a domain axiom that can consume it
+    /// (`∃R.⊤ ⊑ D` was translated above).  Both are exact entailments; the
+    /// generic subsumption closure of the completion engine chains them into
+    /// the named-class hierarchy.
+    fn propagate_role_existentials(
+        self,
+        el_axioms: Vec<ELAxiom>,
+        source: &[Axiom],
+    ) -> Vec<ELAxiom> {
+        use std::collections::{HashMap, HashSet};
+
+        // Role-hierarchy closure (`R ⊑ S ⊑ T` …).
+        let mut role_supers: HashMap<ObjectPropertyExpression, HashSet<ObjectPropertyExpression>> =
+            HashMap::new();
+        for axiom in &el_axioms {
+            if let ELAxiom::RoleInclusion {
+                sub_role,
+                super_role,
+            } = axiom
+            {
+                role_supers
+                    .entry(sub_role.clone())
+                    .or_default()
+                    .insert(super_role.clone());
+            }
+        }
+        loop {
+            let mut additions = Vec::new();
+            for (sub, supers) in &role_supers {
+                for known in supers.clone() {
+                    if let Some(above) = role_supers.get(&known) {
+                        for transitive in above {
+                            if !supers.contains(transitive) {
+                                additions.push((sub.clone(), transitive.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if additions.is_empty() {
+                break;
+            }
+            for (sub, sup) in additions {
+                role_supers.entry(sub).or_default().insert(sup);
+            }
+        }
+
+        let has_domain = source
+            .iter()
+            .any(|axiom| matches!(axiom, Axiom::ObjectPropertyDomain(_)));
+        let top = || {
+            ELConcept::Atomic(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_thing(),
+            ))
+        };
+
+        let mut out = el_axioms.clone();
+        for axiom in &el_axioms {
+            if let ELAxiom::ConceptInclusion { lhs, rhs } = axiom
+                && let ELConcept::Existential { role, filler } = rhs
+            {
+                if has_domain {
+                    // `∃R.C ⊑ ∃R.⊤` — makes a `Domain(R, D)` (`∃R.⊤ ⊑ D`)
+                    // reachable from every told `lhs ⊑ ∃R.C`.
+                    out.push(ELAxiom::ConceptInclusion {
+                        lhs: rhs.clone(),
+                        rhs: ELConcept::Existential {
+                            role: role.clone(),
+                            filler: Box::new(top()),
+                        },
+                    });
+                }
+                if let Some(supers) = role_supers.get(role) {
+                    for super_role in supers {
+                        let propagated = ELConcept::Existential {
+                            role: super_role.clone(),
+                            filler: filler.clone(),
+                        };
+                        if has_domain {
+                            out.push(ELAxiom::ConceptInclusion {
+                                lhs: propagated.clone(),
+                                rhs: ELConcept::Existential {
+                                    role: super_role.clone(),
+                                    filler: Box::new(top()),
+                                },
+                            });
+                        }
+                        out.push(ELAxiom::ConceptInclusion {
+                            lhs: lhs.clone(),
+                            rhs: propagated,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn normalize_class_expression(self, class_expr: &ClassExpression) -> Result<ELConcept> {
         match class_expr {
             ClassExpression::Class(class) => Ok(ELConcept::Atomic(class.clone())),
             ClassExpression::ObjectIntersectionOf(classes) => {
@@ -871,9 +1080,13 @@ impl CompletionEngine {
             for rule in &self.rules {
                 let new_inferences = rule.apply(&inference, &mut self.state)?;
                 for new_inf in new_inferences {
-                    let key = new_inf.to_key();
-                    if !self.state.has_inference(&new_inf) && !self.queued.contains(&key) {
-                        self.queued.insert(key);
+                    // Membership first (a clone-free index lookup), then a
+                    // single `insert` that both tests and records the dedup
+                    // key: the old shape cloned the key up front and probed
+                    // `queued` with a separate hash lookup for every
+                    // candidate, on top of the clone the membership test
+                    // needed.
+                    if !self.state.has_inference(&new_inf) && self.queued.insert(new_inf.to_key()) {
                         self.queue.push_back(new_inf);
                     }
                 }
@@ -890,20 +1103,42 @@ impl CompletionEngine {
     pub fn get_all_subsumptions(&self) -> Vec<(ELConcept, ELConcept)> {
         self.state.get_all_subsumptions()
     }
+
+    /// Number of inferences popped from the worklist so far (phase mark).
+    #[must_use]
+    pub fn completion_steps(&self) -> usize {
+        self.completion_steps
+    }
+
+    /// Number of distinct subsumption pairs held by the state (phase mark).
+    #[must_use]
+    pub fn subsumption_count(&self) -> usize {
+        self.state.subsumption_count()
+    }
 }
 
 /// Completion state for EL reasoning
 #[derive(Debug)]
 pub struct CompletionState {
-    /// All computed subsumptions
-    subsumptions: HashSet<(ELConcept, ELConcept)>,
-    /// Index: for each sub-concept, all its super-concepts
+    /// Index: for each sub-concept, all its super-concepts.  This **is** the
+    /// set of computed subsumptions: the pair set it replaces
+    /// (`HashSet<(ELConcept, ELConcept)>`) hashed two deep concepts per
+    /// insert *and* per membership probe, and every probe also cloned both
+    /// operands just to build the lookup tuple (`ore_ont_10008`: 375 211
+    /// worklist steps paying both costs).  [`Self::register_pair`] keeps
+    /// this index and [`Self::sub_by_sup`] in sync exactly where it used to
+    /// keep the pair set in sync.
     sup_by_sub: HashMap<ELConcept, HashSet<ELConcept>>,
     /// Index: for each super-concept, all its sub-concepts
     sub_by_sup: HashMap<ELConcept, HashSet<ELConcept>>,
-    /// Existential fillers for each concept-role pair
-    #[allow(dead_code)]
-    existential_fillers: HashMap<(ELConcept, ObjectPropertyExpression), HashSet<ELConcept>>,
+    /// Index for the existential rule: for every known subsumption whose
+    /// right-hand side is an existential `x ⊑ ∃r.f`, the pair `(x, r)` is
+    /// registered under the filler key `f`.  The rule used to scan *all*
+    /// `subsumptions` for every worklist inference (O(pops × subsumptions) —
+    /// ~100 % of samples on `ore_ont_10008`); the index makes it
+    /// O(matching partners) while producing exactly the same inference set.
+    /// Kept in sync with the pair indexes (see [`Self::register_pair`]).
+    existential_partners: HashMap<ELConcept, Vec<(ELConcept, ObjectPropertyExpression)>>,
     /// Role hierarchy reference
     role_hierarchy: Option<RoleHierarchy>,
 }
@@ -919,10 +1154,9 @@ impl CompletionState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            subsumptions: HashSet::new(),
             sup_by_sub: HashMap::new(),
             sub_by_sup: HashMap::new(),
-            existential_fillers: HashMap::new(),
+            existential_partners: HashMap::new(),
             role_hierarchy: None,
         }
     }
@@ -934,11 +1168,43 @@ impl CompletionState {
         // Initialize with direct subsumptions from axioms
         for axiom in axioms {
             if let ELAxiom::ConceptInclusion { lhs, rhs } = axiom {
-                self.subsumptions.insert((lhs.clone(), rhs.clone()));
+                self.register_pair(lhs.clone(), rhs.clone());
             }
         }
 
         Ok(())
+    }
+
+    /// Insert one subsumption pair and keep every index (including
+    /// [`Self::existential_partners`]) in sync with the pair set.
+    /// Returns `true` when the pair was new.
+    ///
+    /// The by-direction indexes *are* the pair set now (see the field docs),
+    /// and they are filled **eagerly** — a told axiom registered by
+    /// [`Self::initialize`] is immediately visible to the completion rules.
+    /// The rules are monotone, so the least fixpoint (and therefore the
+    /// worklist pop count) is independent of that timing; only the order of
+    /// derivations moves.
+    fn register_pair(&mut self, sub: ELConcept, sup: ELConcept) -> bool {
+        let is_new = self
+            .sup_by_sub
+            .entry(sub.clone())
+            .or_default()
+            .insert(sup.clone());
+        if !is_new {
+            return false;
+        }
+        self.sub_by_sup
+            .entry(sup.clone())
+            .or_default()
+            .insert(sub.clone());
+        if let ELConcept::Existential { role, filler } = &sup {
+            self.existential_partners
+                .entry(filler.as_ref().clone())
+                .or_default()
+                .push((sub, role.clone()));
+        }
+        true
     }
 
     /// Check if an inference is already known
@@ -946,7 +1212,12 @@ impl CompletionState {
     pub fn has_inference(&self, inference: &Inference) -> bool {
         match inference {
             Inference::Subsumption { sub, sup } => {
-                self.subsumptions.contains(&(sub.clone(), sup.clone()))
+                // Index lookup: the pair set this replaced needed both
+                // operands *cloned* to build the lookup tuple, on the hottest
+                // path of the worklist loop.
+                self.sup_by_sub
+                    .get(sub)
+                    .is_some_and(|sups| sups.contains(sup))
             }
         }
     }
@@ -955,14 +1226,24 @@ impl CompletionState {
     pub fn add_inference(&mut self, inference: Inference) {
         match inference {
             Inference::Subsumption { sub, sup } => {
-                self.subsumptions.insert((sub.clone(), sup.clone()));
-                self.sup_by_sub
-                    .entry(sub.clone())
-                    .or_default()
-                    .insert(sup.clone());
-                self.sub_by_sup.entry(sup).or_default().insert(sub);
+                // `register_pair` maintains every index (and is idempotent —
+                // told axioms are already registered by `initialize`).
+                self.register_pair(sub, sup);
             }
         }
+    }
+
+    /// Partners `(x, r)` of known subsumptions `x ⊑ ∃r.f` for filler `f`
+    /// (the existential rule's index lookup — see [`Self::existential_partners`]).
+    #[must_use]
+    pub fn existential_partners_of(
+        &self,
+        filler: &ELConcept,
+    ) -> &[(ELConcept, ObjectPropertyExpression)] {
+        self.existential_partners
+            .get(filler)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Get all super-concepts of a given sub-concept (O(1) lookup)
@@ -984,13 +1265,26 @@ impl CompletionState {
     /// Get all subsumptions
     #[must_use]
     pub fn get_all_subsumptions(&self) -> Vec<(ELConcept, ELConcept)> {
-        self.subsumptions.iter().cloned().collect()
+        // Flattening the by-direction index yields exactly the pair set the
+        // dedicated `HashSet<(ELConcept, ELConcept)>` used to hold.
+        self.sup_by_sub
+            .iter()
+            .flat_map(|(sub, sups)| sups.iter().map(move |sup| (sub.clone(), sup.clone())))
+            .collect()
+    }
+
+    /// Number of distinct subsumption pairs (phase mark).
+    #[must_use]
+    pub fn subsumption_count(&self) -> usize {
+        self.sup_by_sub.values().map(HashSet::len).sum()
     }
 
     /// Check if a subsumption holds
     #[must_use]
     pub fn has_subsumption(&self, sub: &ELConcept, sup: &ELConcept) -> bool {
-        self.subsumptions.contains(&(sub.clone(), sup.clone()))
+        self.sup_by_sub
+            .get(sub)
+            .is_some_and(|sups| sups.contains(sup))
     }
 }
 
@@ -1077,20 +1371,19 @@ impl CompletionRule for ExistentialRule {
             sub: filler_sub,
             sup: parent_filler,
         } = inference;
-        // Look for existential restrictions with this filler
-        for (existing_sub, existing_sup) in &state.subsumptions {
-            if let ELConcept::Existential { role, filler } = existing_sup
-                && filler.as_ref() == filler_sub
-            {
-                // existing_sub ⊑ ∃role.filler_sub, filler_sub ⊑ parent_filler ⟹ existing_sub ⊑ ∃role.parent_filler
-                new_inferences.push(Inference::Subsumption {
-                    sub: existing_sub.clone(),
-                    sup: ELConcept::Existential {
-                        role: role.clone(),
-                        filler: Box::new(parent_filler.clone()),
-                    },
-                });
-            }
+        // Look for existential restrictions whose filler is `filler_sub`.
+        // Indexed lookup (was: a full scan of `state.subsumptions` per
+        // inference — O(pops × subsumptions) and ~100 % of the samples on
+        // `ore_ont_10008`); produces exactly the same inference set.
+        for (existing_sub, role) in state.existential_partners_of(filler_sub) {
+            // existing_sub ⊑ ∃role.filler_sub, filler_sub ⊑ parent_filler ⟹ existing_sub ⊑ ∃role.parent_filler
+            new_inferences.push(Inference::Subsumption {
+                sub: existing_sub.clone(),
+                sup: ELConcept::Existential {
+                    role: role.clone(),
+                    filler: Box::new(parent_filler.clone()),
+                },
+            });
         }
 
         Ok(new_inferences)

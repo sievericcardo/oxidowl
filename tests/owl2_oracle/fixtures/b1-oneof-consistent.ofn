@@ -1,0 +1,8 @@
+Prefix(:=<http://ex.org/>)
+Ontology(<http://ex.org/b1-oneof-consistent>
+Declaration(Class(:C))
+Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) Declaration(NamedIndividual(:i))
+EquivalentClasses(:C ObjectOneOf(:a :b))
+DifferentIndividuals(:a :b)
+ClassAssertion(:C :i)
+)

@@ -1,4 +1,4 @@
-//! ABox / RBox / datatype seeding for the hypertableau engine (design §3.3).
+//! `ABox` / `RBox` / datatype seeding for the hypertableau engine (design §3.3).
 //!
 //! The seed state is the *traditional* [`Tableau`] built by
 //! `Tableau::from_ontology` — that reuses the existing axiom processing
@@ -15,9 +15,9 @@
 //! 3. `DifferentIndividuals` / `SameIndividual` records already materialised
 //!    by the tableau (`inequalities`, nominal merges).
 //!
-//! The **root node is excluded**: it encodes TBox axioms as inert complex
+//! The **root node is excluded**: it encodes `TBox` axioms as inert complex
 //! labels, and the traditional engine deliberately skips it in clash
-//! detection (root clash would fire on TBox encoding artifacts — see
+//! detection (root clash would fire on `TBox` encoding artifacts — see
 //! `TableauExecutor::detect_clashes`).
 
 use super::fact_store::GroundFactStore;
@@ -26,8 +26,8 @@ use crate::core::tableau::node::RoleLabel;
 use crate::core::tableau::{ConceptLabel, NodeType, Tableau};
 use crate::dl_clauses::{DLClauseGenerator, DLClauseSet};
 use crate::ontology::{
-    Axiom, ClassExpression, DataPropertyExpression, DataRange, IRI, ObjectPropertyExpression,
-    Ontology,
+    Axiom, ClassExpression, DataPropertyExpression, DataRange, IRI, Individual,
+    ObjectPropertyExpression, Ontology,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -268,6 +268,19 @@ pub(crate) fn seed(
     tableau.expression_forward_chaining = false;
     tableau.load_ontology(ontology)?;
 
+    // Every named individual of the signature exists in every model (the OWL
+    // direct semantics interprets each individual IRI), so materialise a
+    // nominal node for each one — including *declared-only* individuals no
+    // assertion mentions. Without a node, a `{a,b}` multi-nominal label cannot
+    // merge with `a` during the top-level split (the run would decline
+    // mid-way) and `{a}`/`¬{a}` duality pairs could not be formed. Idempotent:
+    // individuals already given a node by `load_ontology` are returned as-is.
+    for (_, individual) in ontology.individuals() {
+        if matches!(individual, Individual::Named(_)) {
+            tableau.get_or_create_nominal_node(&individual)?;
+        }
+    }
+
     // The same clause generation the tableau's `ClauseChecker` uses — one
     // generator instance also provides the prefix-aware stringification
     // (`iri_to_string`, `class_expression_to_simple_string`).
@@ -311,7 +324,7 @@ pub(crate) fn seed(
             other => other.clone(),
         }
     };
-    for edge in tableau.edges.iter_mut() {
+    for edge in &mut tableau.edges {
         let full = edge.role.to_string();
         edge.role = short(&edge.role);
         // Defensive: a role that never appeared in the signature/class walk
@@ -648,22 +661,25 @@ fn merge_with_clash_check(store: &mut GroundFactStore, target: usize, source: us
 /// Whether a stored data fact violates a declared range is checked through
 /// [`super::heads::data_range_satisfied`]; seeding itself only records the
 /// declarations (see [`store_range_violation`]).
+///
+/// F26: an unknown range propagates as `Err` so the caller records a
+/// **decline** (`engine.unsupported`) instead of silently passing.
 pub(crate) fn store_range_violation(
     validator: &crate::core::reasoner::datatype_validation::DatatypeValidator,
     ranges: &[RangeDecl],
     store: &GroundFactStore,
-) -> Option<String> {
+) -> Result<Option<String>> {
     for decl in ranges {
         let Some(role) = &decl.role else { continue };
         for (node, lit) in store.data_tuples(role) {
-            if !super::heads::data_range_satisfied(validator, ranges, role, lit) {
-                return Some(format!(
+            if !super::heads::data_range_satisfied(validator, ranges, role, lit)? {
+                return Ok(Some(format!(
                     "value {lit} of data property {role} at node {node} is outside its declared range"
-                ));
+                )));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Helper trait surface: `data_property_expression_to_string` lives on the

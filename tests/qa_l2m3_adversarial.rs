@@ -54,10 +54,19 @@ fn hyper_verdict(ont: &Ontology) -> oxidowl::Result<Verdict> {
     })
 }
 
+/// The traditional engine explicitly, built directly so the helper never
+/// depends on the ambient `OXIDOWL_HYPER` env (traditional is the default
+/// since 2026-12-01).
 fn traditional_verdict(ont: &Ontology) -> oxidowl::Result<bool> {
-    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
-    reasoner.load_ontology(ont.clone())?;
-    reasoner.is_consistent()
+    let factory = TableauFactory::new(ReasonerConfig::default())?;
+    let mut tableau = factory.tableau_builder().build_for_consistency(ont)?;
+    match tableau.run()? {
+        TableauState::Satisfiable => Ok(true),
+        TableauState::Unsatisfiable => Ok(false),
+        TableauState::Unknown => Err(oxidowl::Error::reasoning(
+            "traditional tableau returned unknown",
+        )),
+    }
 }
 
 /// hyper must equal `expected` (hard assertion — the E25 layer-2 contract is

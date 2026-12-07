@@ -946,10 +946,16 @@ Ontology(<http://example.org/test>
 /// W3C: `ProfileDetect_004` — OWL 2 DL accepts all constructs including complement.
 #[test]
 fn test_profile_dl_accepts_complement() {
+    // §5.8.1 typing constraints (OWL 2 DL) require the *classes* to be
+    // declared; the named individual `:x` is deliberately left undeclared —
+    // §5.8.1 explicitly exempts individuals ("An IRI I can be used as an
+    // individual in O even if I is not declared").
     ConformanceTestRunner::expect_profile_valid(
         r"
 Prefix(:=<http://example.org/test#>)
 Ontology(<http://example.org/test>
+  Declaration(Class(:A))
+  Declaration(Class(:B))
   SubClassOf(:A ObjectComplementOf(:B))
   ClassAssertion(:A :x)
 )

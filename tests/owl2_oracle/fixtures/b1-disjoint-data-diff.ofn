@@ -1,0 +1,9 @@
+Prefix(:=<http://ex.org/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://ex.org/b1-disjoint-data-diff>
+Declaration(DataProperty(:p)) Declaration(DataProperty(:q))
+Declaration(NamedIndividual(:a))
+DisjointDataProperties(:p :q)
+DataPropertyAssertion(:p :a "1"^^xsd:string)
+DataPropertyAssertion(:q :a "2"^^xsd:string)
+)

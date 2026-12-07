@@ -1,4 +1,4 @@
-# Features
+# OxidOWL v3.0.0 — Features
 
 Oxidowl has been significantly enhanced with improvements that bring it up to competitive standards with major OWL reasoners while adding unique capabilities.
 
@@ -79,9 +79,23 @@ oxidowl --enable-server --server-port 8080 \
         --enable-sparql --sparql-port 8082 \
         ontology.owl
 
-# Bind to all interfaces (for remote access)
+# Bind to all interfaces (for remote access).
+# WARNING: a non-loopback bind FAILS CLOSED unless OXIDOWL_AUTH_TOKEN is set;
+# with the token set, every REST/OWLlink/SPARQL route requires a bearer token.
 oxidowl --enable-server --server-bind 0.0.0.0 --server-port 8080 ontology.owl
 ```
+
+#### Environment variables (`OXIDOWL_*`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OXIDOWL_AUTH_TOKEN` | unset | unset → loopback-only binds; **required for any non-loopback bind** and enables bearer auth on all server routes |
+| `OXIDOWL_ALLOWED_ORIGINS` | unset (no cross-origin grants) | comma-separated CORS origin allowlist — never `*` |
+| `OXIDOWL_SPARQL_QUERY_TIMEOUT_SECS` | `10` | SPARQL query timeout |
+| `OXIDOWL_SPARQL_MAX_ROWS` | `10000` | SPARQL result row cap |
+| `OXIDOWL_HYPER` | unset (= traditional) | `1`/`true` opts into the experimental hypertableau engine |
+
+See `SECURITY.md` for the full security posture.
 
 ### SPARQL Endpoint
 
@@ -194,6 +208,34 @@ let config = ReasonerConfig {
 };
 ```
 
+### Import / local-path posture
+
+The `[import]` section (`oxidowl::config::ImportConfig`) controls how document-declared
+`owl:imports` may reach the network and the filesystem:
+
+```toml
+[import]
+allow_remote_imports = false   # default-deny for http(s) imports (opt in explicitly)
+import_timeout_secs = 30
+import_max_bytes = 16777216    # streaming response cap
+import_max_redirects = 3       # each hop re-validated (scheme/host/IP + DNS pinning)
+local_root = "/srv/ontologies" # optional local-path confinement
+```
+
+- **`allow_remote_imports` (default `false`)** — remote imports are denied before any DNS
+  query or socket; when opted in, every hop is guarded (scheme allowlist, hostname/IP
+  blocklist, DNS pinning against rebinding, manual redirect revalidation, timeout,
+  streaming byte cap).
+- **`local_root` (default unset) — the F-08 decision.**  *Unset* = **local-CLI trust**:
+  a `file://`, absolute or relative path declared by a document is read as-is, which is
+  the historical behaviour and is right for an operator-driven CLI.  *Set* = **service
+  posture**: every local path is canonicalized (resolving `..` and symlinks) and must live
+  under the canonicalized root, otherwise the import fails with a clear error before the
+  file is opened (fail-closed if the root itself cannot be canonicalized).  It applies to
+  `ImportManager`, `ImportResolver`, `OntologyLoader` (import closure + explicit
+  `load_file`/`load_gzip`/`load_xz`) and to `FileDocumentSource::with_local_root` /
+  `GzipDocumentSource::with_local_root`.
+
 ## SHACL Validation
 
 Oxidowl implements the full [W3C SHACL specification](https://www.w3.org/TR/shacl/) — both **SHACL Core** and **SHACL-SPARQL** — backed by the embedded Oxigraph SPARQL store.
@@ -257,7 +299,7 @@ Oxidowl ships specialised reasoners and validators for all four OWL 2 sub-profil
 | OWL 2 EL | Polynomial time | `ELReasoner` — completion-rule saturation |
 | OWL 2 QL | Polynomial query answering | `QLValidator` — conjunctive query rewriting |
 | OWL 2 RL | Polynomial materialisation | `RLReasoner` — forward-chaining materialisation |
-| OWL 2 DL | ExpTime-complete | Default tableau / hypertableau engine |
+| OWL 2 DL | ExpTime-complete | Default traditional tableau (`OXIDOWL_HYPER=1` opts into the hypertableau; `ProfileOptimised` selects EL/RL with guards + fallback) |
 
 ### OWL 2 RL Reasoner
 

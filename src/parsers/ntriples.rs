@@ -308,11 +308,11 @@ impl NTriplesParser {
         Ok(())
     }
 
-    /// Parse an RDF-star line with quoted triples
+    /// Parse an RDF-star/RDF 1.2 line with a quoted triple or triple term
     fn parse_rdfstar_line(&self, statement: &str, ontology: &mut Ontology) -> Result<()> {
-        let (subject, rest) = self.parse_rdfstar_term(statement)?;
-        let (predicate, rest) = self.parse_rdfstar_term(rest.trim())?;
-        let (object, _) = self.parse_rdfstar_term(rest.trim())?;
+        let (subject, rest) = self.parse_rdfstar_term(statement, 0)?;
+        let (predicate, rest) = self.parse_rdfstar_term(rest.trim(), 0)?;
+        let (object, _) = self.parse_rdfstar_term(rest.trim(), 0)?;
 
         // Create and store the RDF-star triple
         let triple = crate::semantics::Triple {
@@ -321,22 +321,47 @@ impl NTriplesParser {
             object,
         };
 
-        // Store RDF-star triples in ontology graph
+        // Store in ontology graph
         let graph = ontology.get_or_create_rdf_graph();
         // Ensure the graph supports RDF-star
         graph.set_rdf_version(crate::semantics::RdfVersion::RDFStar);
-        graph.add_triple(triple);
+
+        // RDF 1.2: an embedded triple in object position of `rdf:reifies` is
+        // a triple term — store the canonical reifying triple
+        // (`reifier rdf:reifies <<s p o>>` with a `TripleTerm` object)
+        // whatever syntax the source used (`<<(` … `)>>` from RDF 1.2
+        // N-Triples, `<< … >>` from RDF-star), so the graph shape is the
+        // same no matter which syntax round-tripped in.
+        use crate::semantics::vocabulary::RDF_REIFIES;
+        let embedded = match &triple.object {
+            RdfTerm::QuotedTriple(inner) | RdfTerm::TripleTerm(inner) => Some((**inner).clone()),
+            _ => None,
+        };
+        if let Some(inner) = embedded
+            && triple.predicate == RdfTerm::Iri(RDF_REIFIES.clone())
+        {
+            graph.add_reifying_triple(triple.subject, inner);
+        } else {
+            graph.add_triple(triple);
+        }
 
         Ok(())
     }
 
-    /// Parse a term that may be a quoted triple (RDF-star)
-    fn parse_rdfstar_term<'a>(&self, input: &'a str) -> Result<(RdfTerm, &'a str)> {
+    /// Parse a term that may be a quoted triple (RDF-star) or triple term
+    /// (RDF 1.2).
+    ///
+    /// `depth` is the current `<<` nesting level (top level = 0); the mutual
+    /// recursion with [`Self::parse_quoted_triple`] is capped at
+    /// [`super::reifies::MAX_QUOTED_TRIPLE_DEPTH`] so untrusted input fails
+    /// with `Error::excessive_quoted_triple_nesting` instead of overflowing
+    /// the stack (security review F-1).
+    fn parse_rdfstar_term<'a>(&self, input: &'a str, depth: usize) -> Result<(RdfTerm, &'a str)> {
         let trimmed = input.trim();
 
         // Check for quoted triple
         if trimmed.starts_with("<<") {
-            return self.parse_quoted_triple(trimmed);
+            return self.parse_quoted_triple(trimmed, depth);
         }
 
         // Otherwise parse as regular term and convert to RdfTerm
@@ -345,27 +370,46 @@ impl NTriplesParser {
         Ok((rdf_term, rest))
     }
 
-    /// Parse a quoted triple << s p o >>
-    fn parse_quoted_triple<'a>(&self, input: &'a str) -> Result<(RdfTerm, &'a str)> {
+    /// Parse a quoted triple `<< s p o >>` (RDF-star) or a triple term
+    /// `<<( s p o )>>` (RDF 1.2). Returns the embedded triple as an
+    /// `RdfTerm::QuotedTriple`; the caller normalizes `rdf:reifies` objects
+    /// into real triple terms.
+    fn parse_quoted_triple<'a>(&self, input: &'a str, depth: usize) -> Result<(RdfTerm, &'a str)> {
+        // Depth cap (F-1): the recursion `parse_quoted_triple` →
+        // `parse_rdfstar_term` → `parse_quoted_triple` has no other base
+        // case for adversarial input like `<< << << … >> >> >>`.
+        if depth >= super::reifies::MAX_QUOTED_TRIPLE_DEPTH {
+            return Err(Error::excessive_quoted_triple_nesting(
+                depth,
+                super::reifies::MAX_QUOTED_TRIPLE_DEPTH,
+            ));
+        }
         if !input.starts_with("<<") {
             return Err(Error::ontology_parsing(
                 "Expected '<<' at start of quoted triple".to_string(),
             ));
         }
 
-        let rest = &input[2..].trim();
+        // RDF 1.2: `<<( … )>>` — strip the opening parenthesis.
+        let after_open = input[2..].trim_start();
+        let rest = after_open
+            .strip_prefix('(')
+            .map_or(after_open, str::trim_start);
 
         // Parse subject
-        let (subject, rest) = self.parse_rdfstar_term(rest)?;
+        let (subject, rest) = self.parse_rdfstar_term(rest, depth + 1)?;
 
         // Parse predicate
-        let (predicate, rest) = self.parse_rdfstar_term(rest.trim())?;
+        let (predicate, rest) = self.parse_rdfstar_term(rest.trim(), depth + 1)?;
 
         // Parse object
-        let (object, rest) = self.parse_rdfstar_term(rest.trim())?;
+        let (object, rest) = self.parse_rdfstar_term(rest.trim(), depth + 1)?;
+
+        // RDF 1.2: optional closing `)` before `>>`.
+        let rest = rest.trim();
+        let rest = rest.strip_prefix(')').map_or(rest, str::trim_start);
 
         // Expect >>
-        let rest = rest.trim();
         if !rest.starts_with(">>") {
             return Err(Error::ontology_parsing(
                 "Expected '>>' at end of quoted triple".to_string(),
@@ -606,6 +650,17 @@ impl NTriplesSerializer {
                 }
                 _ => {}
             }
+        }
+
+        // RDF 1.2: the graph's reifying triples (`reifier rdf:reifies
+        // <<s p o>>`) have no OWL axiom form and are absent from the axiom
+        // walk above — append them in the RDF 1.2 N-Triples triple-term
+        // syntax (`<<( … )>>`) so parse → serialize → parse is lossless.
+        // Empty for graphs without reifying triples: byte-identical output to
+        // before (see the plain-graph control in
+        // `tests/reifies_serialization_tests.rs`).
+        for statement in super::reifies::render_reifying_statements(ontology)? {
+            content.push_str(&statement);
         }
         Ok(content)
     }

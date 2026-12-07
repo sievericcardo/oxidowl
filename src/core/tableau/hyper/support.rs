@@ -18,33 +18,30 @@
 //! which is the logically equivalent per-disjunct reading of a Horn body.
 //!
 //! Object-cardinality pseudo-atoms `≥nR.C` / `≤nR.C` / `=nR.C` are decided by
-//! the **bounded sound increment** when the role is atomic and non-inverse, the
-//! filler is a plain class label or `owl:Thing`, and the bound is in scope:
-//! `≥n` (any n; `≥0` is a no-op), `≤0`, `≤1`, `=0`, `=1`. `≥n` expands in
-//! [`super::heads::expand_label`] (counting live filler-successors, creating
-//! only the missing witnesses, and certifying the counted set pairwise `neq`
-//! at the exact bound); the saturation fixpoint
-//! (`engine::check_cardinality_constraints`) re-checks `≥n` (declining if
-//! merges dropped the live count below the bound — re-expansion is not
-//! implemented) and enforces `≤0`/`≤1`. Body occurrences support only the
-//! shapes [`super::matcher::node_satisfies`] decides exactly: `≥n`, `≤0`, `=0`.
-//! A **negated** cardinality (`¬≥n`, `¬≤n`, `¬=n`) is never the positive
-//! pseudo-atom, so the whole family declines (it used to be enforced with the
-//! wrong polarity).
+//! the **E22 bounded increment** (closed 2026-11-29): `≥n` for any bound
+//! within [`MAX_CARDINALITY_BOUND`] (expands in
+//! [`super::heads::expand_label`] and re-expands at the saturation fixpoint),
+//! `≤n`/`=n` for **any** bound (a complete pairwise merge search over the
+//! excess successors), their negated duals (`¬≥n` → `≤n−1`, `¬≤n` → `≥n+1`,
+//! `¬=n` → `≤n−1 ∨ ≥n+1`), inverse roles (counted through reverse lookups),
+//! nominal/complex fillers (recursive satisfaction) and body-position
+//! occurrences (deferred to the fixpoint as `¬Card ∨ head`). Simple-datatype
+//! data cardinalities (`≥d`/`≤d`/`=d<n>P|D`) are counted the same way;
+//! property chains in a restriction (outside OWL 2 DL) and complex data
+//! ranges decline with a precise reason.
 //!
 //! Everything else is **outside the implemented fragment** and must surface as
 //! [`super::HyperResult::Unknown`] so the factory falls back to the traditional
-//! engine. The current gaps are `≤n`/`=n` for n ≥ 2, a `≤1` with **three or
-//! more** excess successors (the k = 2 equality-disjunction case is decided by
-//! merging the pair at the fixpoint; k ≥ 3 needs combinatorial pair selection),
-//! inverse/chain roles and nominal/complex fillers, every
-//! `DataMinCardinality` / `DataMaxCardinality` / `DataExactCardinality`
-//! (which the clause layer renders as the opaque, inert
-//! `ComplexExpr_<discriminant>` functor), the complement of a union
-//! (`¬(B ⊔ C)`, which is a conjunction and is not split), and empty-bodied
-//! **free-variable** disjunctive clauses (a `⊔` in subclass/equivalence
-//! position: nothing grounds the head variable, so the disjuncts can never be
-//! applied). Grounded free-variable union heads land in later milestones.
+//! engine. The current declines are: a restriction over
+//! `owl:topObjectProperty`/`owl:bottomObjectProperty`, an opaque
+//! `Complex_*`/`ComplexExpr_*` label, a negated composite (`¬∃R.C`,
+//! `¬∀R.C`, `¬(B ⊓ C)`, `¬(B ⊔ C)`, any double negation), a multi-nominal in
+//! a restriction filler, a union/nominal label on an anonymous witness, and
+//! empty-bodied **free-variable** disjunctive clauses (a `⊔` in
+//! subclass/equivalence position with no grounding — the guarded and ground
+//! forms are decided). The full construct-by-construct table lives in
+//! `src/core/tableau/hyper/mod.rs` and is pinned by
+//! `tests/hypertableau_fragment_table_tests.rs`.
 //!
 //! Classification is **positive** (whitelist by shape): a predicate is
 //! supported only when it matches one of the forms above. In particular the
@@ -170,8 +167,12 @@ pub(crate) fn parse_object_cardinality(
     let base = strip_negation(predicate);
     // Negated labels are dualised at the *requirement* layer (`¬≥n` → `≤n−1`,
     // `¬≤n` → `≥n+1`, `¬=n` → `≤n−1 ∨ ≥n+1`); the parser must therefore keep
-    // the polarity instead of rejecting it.
-    let negated = base != predicate;
+    // the polarity instead of rejecting it. Parity of the stripped `¬` run
+    // decides the polarity (`¬¬≥n` is positive) — the label guard declines
+    // double negations before this parser runs, so the parity here is
+    // defence in depth for direct callers.
+    let negations = predicate.chars().take_while(|&c| c == '¬').count();
+    let negated = negations % 2 == 1;
     let mut chars = base.chars();
     let op = match chars.next()? {
         '≥' => CardinalityOp::Ge,
@@ -221,6 +222,11 @@ pub(crate) fn parse_object_cardinality(
 /// (the runtime caller passes the store); the guard pass (`store == None`) is
 /// permissive so the static scan does not reject a resolvable dotted role.
 fn is_supported_cardinality_role(role: &str, store: Option<&GroundFactStore>) -> bool {
+    // `owl:topObjectProperty` / `owl:bottomObjectProperty` are not relations
+    // the counting fragment can enumerate (see `mentions_top_or_bottom_role`).
+    if mentions_top_or_bottom_role(role) {
+        return false;
+    }
     let role = if let Some(inner) = role.strip_prefix("inv(").and_then(|r| r.strip_suffix(')')) {
         inner
     } else {
@@ -244,6 +250,27 @@ fn is_supported_cardinality_role(role: &str, store: Option<&GroundFactStore>) ->
         return store.has_predicate(role);
     }
     true
+}
+
+/// Whether the text mentions `owl:topObjectProperty` / `owl:bottomObjectProperty`.
+///
+/// Used for the two shapes whose semantics the clause set cannot enumerate
+/// (every pair of nodes would have to carry an edge / no pair ever does): a
+/// restriction tail `role.filler`, a bare role predicate of an arity-2 atom,
+/// or a cardinality role segment. Matched by substring on purpose — a role
+/// rendered full-IRI, prefix-short or `inv(…)`-wrapped is caught either way,
+/// and an over-decline on a pathological class IRI that embeds the name is
+/// sound.
+pub(crate) fn mentions_top_or_bottom_role(text: &str) -> bool {
+    text.contains("topObjectProperty") || text.contains("bottomObjectProperty")
+}
+
+/// Whether the text mentions `owl:topDataProperty` / `owl:bottomDataProperty`
+/// (the data twins of [`mentions_top_or_bottom_role`]): `bottomDataProperty`
+/// relates no value, so a told value over it is a real inconsistency, and
+/// `topDataProperty` relates every value (no clause set here enumerates that).
+pub(crate) fn mentions_top_or_bottom_data_role(text: &str) -> bool {
+    text.contains("topDataProperty") || text.contains("bottomDataProperty")
 }
 
 /// A supported cardinality filler.
@@ -311,7 +338,8 @@ pub(crate) fn is_data_cardinality_shaped(predicate: &str) -> bool {
 #[must_use]
 pub(crate) fn parse_data_cardinality(predicate: &str) -> Option<DataCardinality> {
     let base = strip_negation(predicate);
-    let negated = base != predicate;
+    let negations = predicate.chars().take_while(|&c| c == '¬').count();
+    let negated = negations % 2 == 1;
     let mut chars = base.chars();
     let op = match chars.next()? {
         '≥' => CardinalityOp::Ge,
@@ -377,11 +405,14 @@ pub(crate) fn is_chain_role(role: &str) -> bool {
 
 /// `Some(reason)` when `predicate` cannot be used as a **body** class atom.
 ///
-/// Body cardinalities are evaluated by [`matcher::node_satisfies`], which can
-/// only decide the monotone/exact shapes from the current store: `≥n`, `≤0`
-/// and `=0`. `≤1`/`=1` in a body would need the fixpoint equality-disjunction
-/// decision, so they are declined here (the head-position `≤1` runs at the
-/// fixpoint, where the whole branch is known).
+/// Body cardinalities are evaluated by [`matcher::node_satisfies`] for the
+/// monotone/exact shapes decided from the current store (`≥n`, `≤0`, `=0`,
+/// `NotEq`), while `≤1`/`=1`/`≤n`/`=n` and their negated duals are deferred
+/// to the saturation fixpoint pass
+/// ([`super::engine::HyperTableauEngine::process_body_cardinality_clauses`]),
+/// where the exact count semantics run with the same equality-disjunction
+/// decision as the head side. Only shapes neither path can decide (a chain
+/// role, an above-cap bound, a malformed label) are declined here.
 #[must_use]
 pub(crate) fn unsupported_body_predicate(predicate: &str) -> Option<String> {
     if is_cardinality_shaped(predicate) {
@@ -477,13 +508,19 @@ fn cardinality_bound_reason(predicate: &str, n: u32) -> String {
 
 pub(crate) fn cardinality_reason(predicate: &str) -> String {
     let base = strip_negation(predicate);
-    // Give the chain and malformed-role cases a precise reason. Valid labels
-    // never reach this function (the parser accepts every supported shape).
+    // Give the chain, top/bottom and malformed-role cases a precise reason.
+    // Valid labels never reach this function (the parser accepts every
+    // supported shape).
     let tail = base
         .strip_prefix(['≥', '≤', '='])
         .unwrap_or(base)
         .trim_start_matches(|c: char| c.is_ascii_digit());
     let (role, _) = tail.split_once('.').unwrap_or((tail, ""));
+    if mentions_top_or_bottom_role(role) {
+        return format!(
+            "unsupported fragment: cardinality restriction ({predicate}) — the hypertableau engine has no top/bottom role semantics (every pair of nodes would have to carry an edge), so the count cannot be evaluated"
+        );
+    }
     if is_chain_role(role) {
         return format!(
             "unsupported fragment: cardinality restriction ({predicate}) — a property chain role is outside OWL 2 DL in a cardinality restriction (only a simple object property expression or its inverse is allowed)"
@@ -506,6 +543,20 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
     let base = strip_negation(predicate);
     if base.is_empty() {
         return None;
+    }
+
+    // ── Double negation is never evaluated ─────────────────────────────────
+    // `strip_negation` collapses `¬¬X` to `X`, which would make the classifier
+    // accept `¬¬A` as if it were `A` — but the *stored label* stays `¬¬A`:
+    // `node_satisfies` would not match a body `A(x)`, the duality clash check
+    // pairs only one `¬`, and unfolding clauses never fire, so the run could
+    // saturate to `Satisfiable` on an ontology that derives a clash through
+    // `A` (accepted but undecided). The pre-scan already declines a
+    // double-complement axiom; decline the label form too.
+    if predicate.starts_with("¬¬") {
+        return Some(format!(
+            "unsupported fragment: double-negated class label ({predicate}) — only one level of negation is evaluated (the label would be stored inert)"
+        ));
     }
 
     // ── Opaque synthetic labels ────────────────────────────────────────────
@@ -599,6 +650,27 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
             "unsupported fragment: negated ObjectIntersectionOf ({predicate}) — a complement of a conjunction is not evaluated by the engine"
         ));
     }
+    // ── Negated labels: only the shapes the machinery evaluates ────────────
+    // A single `¬` is evaluated for exactly three label families:
+    // * a **plain class** (`¬A`) — the string-duality clash check in
+    //   `heads::add_class` / `seeding::seed_fact_clash`;
+    // * a **single nominal** (`¬{a}`) — same duality;
+    // * an **object/data cardinality** (`¬≥nR.C`) — dualised at the
+    //   requirement layer (handled by the cardinality branch above).
+    // Every other negated label (`¬∃R.C`, `¬∀R.C`, `¬{a,b}`, a negated
+    // composite) is stored but never evaluated: `expand_label` has no
+    // complement case and `node_satisfies` only reads carried labels, so the
+    // run could saturate to `Satisfiable` on a real clash (accepted but
+    // undecided — the defect class this guard exists for). Decline instead.
+    if base != predicate
+        && !is_plain_class_name(base)
+        && !is_single_nominal(base)
+        && !is_data_range_functor(base)
+    {
+        return Some(format!(
+            "unsupported fragment: negated class label ({predicate}) — only a negated plain class, a single nominal or a negated cardinality is evaluated (the complement of a restriction/composite is stored inert)"
+        ));
+    }
     if split_union(predicate).is_some() {
         return None;
     }
@@ -610,7 +682,11 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
 
     // ── Structural pseudo-atoms `expand_label` evaluates ───────────────────
     if let Some(rest) = base.strip_prefix('∃').or_else(|| base.strip_prefix('∀')) {
-        return if has_restriction_shape(rest) {
+        return if mentions_top_or_bottom_role(rest) {
+            Some(format!(
+                "unsupported fragment: restriction over {predicate} — the hypertableau engine has no top/bottom role semantics (every pair of nodes would have to carry an edge), so the label cannot be evaluated"
+            ))
+        } else if has_restriction_shape(rest) {
             None
         } else {
             Some(generic_reason(predicate))
@@ -619,9 +695,19 @@ pub(crate) fn unsupported_class_predicate(predicate: &str) -> Option<String> {
     if base.starts_with('(') && base.ends_with(')') && base.contains('⊓') {
         return None;
     }
-    // Nominal `{a}` — body-matched by `node_satisfies`.
+    // Nominal `{a}` — body-matched by `node_satisfies`. A multi-name nominal
+    // `{a,b,…}` was already accepted (and queued for splitting) by the
+    // `split_union` arm above, so anything else in the `{…}` shape here is
+    // malformed (`{}`, `{a,,b}` with no usable name) and must not be stored
+    // inert.
     if base.starts_with('{') && base.ends_with('}') {
-        return None;
+        return if is_single_nominal(base) {
+            None
+        } else {
+            Some(format!(
+                "unsupported fragment: malformed nominal label ({predicate}) — expected a single name in braces"
+            ))
+        };
     }
 
     // ── Data-range constraint labels `Range(var)` ─────────────────────────
@@ -679,6 +765,18 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
         }
         for atom in &clause.body {
             if atom.arguments.len() != 1 || matcher::is_equality_atom(atom) {
+                // Role/data atoms: a top/bottom object role cannot be
+                // enumerated (no clause may reason over its totality), so a
+                // clause that *mentions* it declines the run.
+                if atom.arguments.len() == 2
+                    && (mentions_top_or_bottom_role(&atom.predicate)
+                        || mentions_top_or_bottom_data_role(&atom.predicate))
+                {
+                    return Some(format!(
+                        "unsupported fragment: clause {} ({clause}) mentions {} — the hypertableau engine has no top/bottom role semantics",
+                        clause.id, atom.predicate
+                    ));
+                }
                 continue;
             }
             // Body cardinalities are evaluated during matching; only the
@@ -689,6 +787,15 @@ pub(crate) fn scan_unsupported(store: &GroundFactStore, clauses: &[DLClause]) ->
         }
         for atom in &clause.head {
             if atom.arguments.len() != 1 || matcher::is_equality_atom(atom) {
+                if atom.arguments.len() == 2
+                    && (mentions_top_or_bottom_role(&atom.predicate)
+                        || mentions_top_or_bottom_data_role(&atom.predicate))
+                {
+                    return Some(format!(
+                        "unsupported fragment: clause {} ({clause}) mentions {} — the hypertableau engine has no top/bottom role semantics",
+                        clause.id, atom.predicate
+                    ));
+                }
                 continue;
             }
             // Negation lives in `is_positive`; `predicate` stays plain (the
@@ -761,6 +868,51 @@ fn strip_negation(mut predicate: &str) -> &str {
     predicate
 }
 
+/// A **plain named-class label**: no operator syntax and no structural
+/// prefix, so the label's meaning is exactly the name (the duality clash
+/// check and label-carrying body matching evaluate it).
+///
+/// Deliberately conservative: a false negative only costs a decline (sound),
+/// a false positive would accept an inert label.
+fn is_plain_class_name(name: &str) -> bool {
+    !name.is_empty()
+        && !has_operator_syntax(name)
+        && !name.starts_with('∃')
+        && !name.starts_with('∀')
+        && !name.starts_with('≥')
+        && !name.starts_with('≤')
+        && name != "atLeast" // unreachable without `(`, kept for clarity
+        && !name.starts_with('{')
+        && !name.contains('⊔')
+        && !name.contains('⊓')
+}
+
+/// A **single-individual nominal** label `{a}` — evaluated by the string
+/// duality clash check (`{a}` vs `¬{a}`) and by `node_satisfies`.
+fn is_single_nominal(label: &str) -> bool {
+    label
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .is_some_and(|inner| !inner.is_empty() && !inner.contains(','))
+}
+
+/// The individual names of a positive nominal label `{a}` / `{a,b,…}`, or
+/// `None` when `label` is not a `{…}` group.
+///
+/// Same convention as `heads::nominal_filler_names`: comma-separated,
+/// whitespace-trimmed, empty names dropped (an IRI containing a comma is a
+/// pre-existing limitation of the `{…}` rendering, shared by both parsers).
+fn nominal_operand_names(label: &str) -> Option<Vec<String>> {
+    let inner = label.strip_prefix('{')?.strip_suffix('}')?;
+    let names: Vec<String> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
 /// Split a positive **top-level** union label into its operands, or `None`
 /// when `predicate` is not a top-level disjunction.
 ///
@@ -774,6 +926,22 @@ pub(crate) fn split_union(predicate: &str) -> Option<Vec<String>> {
     let trimmed = predicate.trim();
     if trimmed.starts_with('¬') {
         return None;
+    }
+    // A positive multi-individual nominal `{a,b,…}` is a disjunction over
+    // which individual the node denotes. Split it into single-name nominals:
+    // each alternative then applies through `heads::add_class`'s nominal head
+    // path (merge with that individual), so the ordinary top-level choice
+    // point decides it exactly like a `⊔` label. A single-name `{a}` is not a
+    // disjunction and is never split.
+    if let Some(names) = nominal_operand_names(trimmed)
+        && names.len() >= 2
+    {
+        return Some(
+            names
+                .into_iter()
+                .map(|name| format!("{{{name}}}"))
+                .collect(),
+        );
     }
     let operands = split_top_level_union(strip_outer_parens(trimmed));
     (operands.len() >= 2).then_some(operands)
@@ -962,7 +1130,6 @@ mod tests {
             "owl:Nothing",
             "def:1",
             "¬A",
-            "¬¬A",
             "∃R.C",
             "∀R.C",
             "(A ⊓ B)",
@@ -972,12 +1139,73 @@ mod tests {
             "(A ⊔ B ⊔ C)",
             "(A ⊔ (B ⊓ C) ⊔ D)",
             "{a}",
+            // A multi-individual nominal is a disjunction the engine splits
+            // into single-name merges at the top level (M2b residual wave).
+            "{a,b}",
         ] {
             assert!(
                 unsupported_class_predicate(predicate).is_none(),
                 "{predicate} must be supported"
             );
         }
+    }
+
+    /// Negated labels outside the evaluated families decline with an
+    /// actionable reason: `expand_label` has no complement case, so the
+    /// label would be stored inert (accepted but undecided).
+    #[test]
+    fn negated_labels_outside_the_evaluated_families_decline() {
+        for (predicate, needle) in [
+            ("¬∃R.C", "negated class label"),
+            ("¬∀R.C", "negated class label"),
+            ("¬{a,b}", "negated class label"),
+            ("¬¬A", "double-negated"),
+            ("¬¬∃R.C", "double-negated"),
+            ("¬Complex_3", "opaque class label"),
+        ] {
+            let reason = unsupported_class_predicate(predicate)
+                .unwrap_or_else(|| panic!("{predicate} must be declined"));
+            assert!(reason.contains(needle), "{predicate}: {reason}");
+        }
+        // The evaluated negated families stay supported: plain class, single
+        // nominal, cardinality duals and the declared data-range form.
+        for predicate in ["¬A", "¬{a}", "¬≥2R.C", "¬≤1R.C", "¬=1R.C", "¬xsd:int(X1)"] {
+            assert!(
+                unsupported_class_predicate(predicate).is_none(),
+                "{predicate} is evaluated and must stay supported"
+            );
+        }
+    }
+
+    /// The multi-nominal split yields single-name operands (the alternatives
+    /// the top-level pre-pass branches over); a single name is not split.
+    #[test]
+    fn multi_nominal_labels_split_into_single_name_alternatives() {
+        assert_eq!(
+            split_union("{a,b}"),
+            Some(vec!["{a}".to_string(), "{b}".to_string()])
+        );
+        assert_eq!(
+            split_union("{a,b,c}"),
+            Some(vec![
+                "{a}".to_string(),
+                "{b}".to_string(),
+                "{c}".to_string()
+            ])
+        );
+        assert_eq!(
+            split_union("{a}"),
+            None,
+            "a single nominal is not a disjunction"
+        );
+        assert_eq!(
+            split_union("¬{a,b}"),
+            None,
+            "a negated nominal is not split"
+        );
+        // Malformed groups fall through to the nominal arm, which declines.
+        let reason = unsupported_class_predicate("{}").expect("{} must decline");
+        assert!(reason.contains("malformed nominal"), "{reason}");
     }
 
     #[test]

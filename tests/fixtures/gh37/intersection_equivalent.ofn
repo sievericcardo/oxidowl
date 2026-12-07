@@ -1,0 +1,10 @@
+Prefix(:=<http://ontology.dumontierlab.com/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Ontology(
+Declaration(Class(:BarGraph))
+Declaration(Class(:LineBarGraph))
+Declaration(Class(:LineGraph))
+EquivalentClasses(:LineBarGraph ObjectIntersectionOf(:BarGraph :LineGraph))
+)

@@ -21,8 +21,59 @@
 //! comparison) instead of `format!("{:?}", …).contains("…Blocking")`, which
 //! rendered the strategy *and its signature cache* on every pass.
 //!
-//! # Phase E — fast hashing, two-pointer subset, blocker candidacy
+//! # Phase F — incremental signature: assessed, **not shipped** (2026-12-05)
 //!
+//! The residual ORE hotspot after the clause-gen size-gate is
+//! `update_blocking → refresh_all → NodeSignature::build` (clone + hash + sort
+//! per rebuild). Parallelising the rebuild (see [`refresh_all`]) bought nothing
+//! because `update_blocking` typically sees **one stale node per call**, so there
+//! is no data parallelism. The remaining candidate was to maintain the signature
+//! **incrementally on every label mutation** instead of rebuilding it.
+//!
+//! **Decision: not implemented — the hook set cannot be made safe.** Evidence:
+//!
+//! * **The mutation set is not closed.** `TableauNode::concepts` is `pub`
+//!   (`node.rs`), so exhaustiveness over writers is *not* enforced by the type
+//!   system — there are **11 write sites** across `mod.rs`, `executor.rs`,
+//!   `node.rs`, `hyper/trail.rs` and `semantics/owl2.rs`, and any future code
+//!   could add one without maintaining a parallel signature (nor bumping
+//!   `label_version`).
+//! * **Two hooks cannot be delta-maintained at all:** the backtracking
+//!   snapshot restore does a *wholesale replacement* —
+//!   `mod.rs:3255 target.concepts = rec.target_concepts` and
+//!   `mod.rs:3263 source.concepts = rec.source_concepts` — replacing the entire
+//!   set atomically. A per-atom incremental structure cannot follow that without
+//!   also stashing/restoring its own signature inside the same record, i.e. a
+//!   cross-layer change into the snapshot encoding shared by the traditional
+//!   backtrack path *and* the E24 trail oracle. `executor.rs:1969`
+//!   (`source_node.concepts.clear()`) and the E24 trail's
+//!   `concepts.insert/remove` (`hyper/trail.rs:461,487`) have the same problem:
+//!   they would each need signature-undo records co-located with the label undo
+//!   records.
+//! * **The debug oracle cannot certify the release build.** Comparing the
+//!   incremental signature against `NodeSignature::of_node` only validates the
+//!   paths a given test run exercises; a missed writer on an unexercised path
+//!   silently yields a stale signature → wrong subset/successor tests →
+//!   **wrong verdict** (the highest-severity outcome in this workstream), and
+//!   `#[cfg(debug_assertions)]` means the oracle does not exist in release.
+//!   The current design has strictly fewer invariants to break: one
+//!   (`label_version` bumped by `touch_labels`), with the signature *recomputed
+//!   from the authoritative `concepts` set* whenever it moves.
+//! * **The gain is unmeasured.** The samples attribute the cost to both the
+//!   clone *and* `sort_unstable_by_key`; a delta avoids re-cloning unchanged
+//!   labels and the full re-sort but still must hash every live label, and no
+//!   profile yet isolates the split — while ORE 10008/10006/14543 remained
+//!   over 600 s *after* clause-gen was already fixed, so the expansion headroom is
+//!   unproven.
+//!
+//! Ship with the ORE throughput residual documented rather than risk a wrong
+//! verdict. A future attempt should start by making `concepts` non-`pub` (a
+//! single mutation API that bumps `label_version` *and* maintains the
+//! signature), and by making the snapshot/trail records carry the signature —
+//! after which the debug oracle becomes an exhaustive-by-construction check.
+
+//! # Phase E — fast hashing, two-pointer subset, blocker candidacy
+
 //! 1. **Deterministic fast hashing.** [`concept_sort_key`] and the
 //!    [`SignatureCache`] map now use [`FastHasher`](crate::core::fast_hash)
 //!    (seedless FNV-1a) instead of `SipHash`. The digest is a pure function of
@@ -278,23 +329,31 @@ struct SignatureCache {
     entries: HashMap<NodeId, (u64, NodeSignature), FastBuildHasher>,
     /// Debug counter: total signature recomputations over the checker's life.
     recomputations: u64,
+    /// High-water mark of `node_count`; entries only ever need pruning when the
+    /// node array *shrank* (backtracking truncation), so `prune` skips the
+    /// O(capacity) `retain` on the overwhelmingly common grow/same case.
+    max_seen: usize,
 }
 
 impl SignatureCache {
     /// Drop entries for node ids that no longer exist (backtracking truncation).
+    /// A no-op unless the node array actually shrank since the last call.
     fn prune(&mut self, node_count: usize) {
+        if node_count >= self.max_seen {
+            if node_count > self.max_seen {
+                self.max_seen = node_count;
+            }
+            return;
+        }
+        self.max_seen = node_count;
         self.entries.retain(|&id, _| id < node_count);
     }
 
-    /// Recompute the node's signature only when its `label_version` changed.
-    fn refresh(&mut self, node: &TableauNode) {
+    /// Whether the cached signature is missing or stale for this label version.
+    fn needs_refresh(&self, node: &TableauNode) -> bool {
         match self.entries.get(&node.id) {
-            Some((v, _)) if *v == node.label_version => {}
-            _ => {
-                self.entries
-                    .insert(node.id, (node.label_version, NodeSignature::of_node(node)));
-                self.recomputations = self.recomputations.saturating_add(1);
-            }
+            Some((v, _)) => *v != node.label_version,
+            None => true,
         }
     }
 
@@ -344,12 +403,119 @@ fn signature_vec(cache: &SignatureCache, node: &TableauNode) -> Vec<ConceptLabel
         .collect()
 }
 
+/// Temporary F4 profiling: whether rebuild stats collection is enabled
+/// (`OXIDOWL_F4_STATS=1`). Checked once per process.
+fn f4_stats_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXIDOWL_F4_STATS").is_ok_and(|v| v == "1"))
+}
+
+/// Temporary F4 profiling counters: `node id → (rebuilds, labels re-hashed)`.
+fn f4_stats() -> &'static std::sync::Mutex<std::collections::HashMap<usize, (u64, u64)>> {
+    use std::sync::OnceLock;
+    static STATS: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, (u64, u64)>>> =
+        OnceLock::new();
+    STATS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Temporary F4 profiling: record one signature rebuild for `node`.
+fn f4_record_rebuild(node: &TableauNode) {
+    if let Ok(mut map) = f4_stats().lock() {
+        let entry = map.entry(node.id).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += node.concepts.len() as u64;
+    }
+}
+
+/// Temporary F4 profiling: print the per-node rebuild table (sorted by
+/// re-hashed labels) to stderr. Only meaningful when `OXIDOWL_F4_STATS=1`.
+pub fn f4_dump_rebuild_stats() {
+    let Ok(map) = f4_stats().lock() else {
+        return;
+    };
+    let mut rows: Vec<(u64, u64, usize)> = map
+        .iter()
+        .map(|(&id, &(rebuilds, labels))| (labels, rebuilds, id))
+        .collect();
+    rows.sort_unstable_by_key(|(labels, _, _)| std::cmp::Reverse(*labels));
+    let total_labels: u64 = rows.iter().map(|r| r.0).sum();
+    let total_rebuilds: u64 = rows.iter().map(|r| r.1).sum();
+    eprintln!(
+        "[F4 stats] {total_rebuilds} rebuilds, {total_labels} label-hashes across {} nodes",
+        rows.len()
+    );
+    for (labels, rebuilds, id) in rows.iter().take(25) {
+        eprintln!("[F4 stats] node {id}: {rebuilds} rebuilds, {labels} label-hashes");
+    }
+}
+
 /// Prune stale ids and (re)compute signatures for every live node so the
 /// decision loop below only ever borrows cached signatures.
+///
+/// # F4 — unread signatures are never rebuilt
+///
+/// Only nodes that may serve as a *blocker candidate* are refreshed
+/// ([`may_be_blocker`]): every signature reader in this module guards its read
+/// with [`may_be_blocked`] (as the blocked node) or [`may_be_blocker`] (as a
+/// candidate), and `may_be_blocked ⇒ may_be_blocker`, so the union of the two
+/// read conditions is exactly `may_be_blocker`. `Root` and `Nominal` nodes
+/// fail both guards and their signatures are therefore *never read* — yet the
+/// TBox-encoding `Root` accumulates the whole ontology's label set (≈45 k
+/// labels in the ORE corpus) and is re-touched on most rule applications, so
+/// rebuilding it dominated the F4 profile: **593,425,739 of 593,425,901
+/// label-hashes (99.99997 %) across 13,003 rebuilds of node 0 alone**, i.e.
+/// ~96 % of total runtime. Skipping it is decision-preserving because no
+/// reader can observe a missing entry: a reader that did slip through would
+/// recompute on the spot via [`signature_of`]'s `Fresh` fallback (correct,
+/// just slower), and a node that later becomes a legitimate candidate
+/// (`node_type` restored on backtracking) has no cached entry, so
+/// [`SignatureCache::needs_refresh`] reports it and it is rebuilt then.
 fn refresh_all(cache: &mut SignatureCache, nodes: &[TableauNode]) {
     cache.prune(nodes.len());
-    for node in nodes {
-        cache.refresh(node);
+
+    // Recompute only the *stale* nodes (label_version changed) that can ever
+    // be read — the Phase-A cache already skips unchanged ones. The expensive
+    // part of a recompute is `NodeSignature::of_node` (clone + hash + sort of
+    // every label); each node's signature depends only on that node's own
+    // labels, so those recomputations are independent and order-independent →
+    // safe to run in parallel under the default `parallel` (rayon) feature.
+    // The results are folded into the map sequentially afterwards (content is
+    // identical regardless of completion order, so verdicts are unchanged).
+    //
+    // `may_be_blocker` first: an O(1) `node_type` test that short-circuits the
+    // `Root`/`Nominal` nodes before the `needs_refresh` hash lookup.
+    let stale: Vec<&TableauNode> = nodes
+        .iter()
+        .filter(|n| may_be_blocker(n))
+        .filter(|n| cache.needs_refresh(n))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    if f4_stats_enabled() {
+        for n in &stale {
+            f4_record_rebuild(n);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    let built: Vec<(NodeId, u64, NodeSignature)> = {
+        use rayon::prelude::*;
+        stale
+            .par_iter()
+            .map(|n| (n.id, n.label_version, NodeSignature::of_node(n)))
+            .collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let built: Vec<(NodeId, u64, NodeSignature)> = stale
+        .iter()
+        .map(|n| (n.id, n.label_version, NodeSignature::of_node(n)))
+        .collect();
+
+    for (id, version, sig) in built {
+        cache.entries.insert(id, (version, sig));
+        cache.recomputations = cache.recomputations.saturating_add(1);
     }
 }
 
@@ -1308,6 +1474,65 @@ mod tests {
         let pair = vec![earlier, later];
         assert_eq!(blocking.is_blocked(&pair[1], &pair), Some(0));
     }
+
+    /// **R3 regression (counter): signatures that can never be read are never
+    /// rebuilt.**
+    ///
+    /// `refresh_all` used to re-hash *every* stale node on every pass. The
+    /// TBox-encoding `Root` accumulates the whole ontology's label set (4 001
+    /// labels on the 2 000-link chain, ≈45 k in the ORE corpus) and is re-touched
+    /// by most rule applications, so its signature dominated the profile — yet
+    /// `may_be_blocked` and `may_be_blocker` both reject `Root`/`Nominal`, so
+    /// *no reader can ever observe it*.
+    ///
+    /// Before the blocker-candidacy filter in `refresh_all` this test rebuilt
+    /// **130** signatures (4 on the first pass + the 2 unread ones on each of
+    /// the 64 label mutations, + 1); after it, exactly **2** on the first pass
+    /// and **3** once an eligible node is actually mutated.
+    #[test]
+    fn unread_root_and_nominal_signatures_are_never_rebuilt() {
+        let mut root = create_test_node(0, vec!["A"]);
+        root.node_type = NodeType::Root;
+        let mut nominal = create_test_node(1, vec!["B"]);
+        nominal.node_type = NodeType::Nominal;
+        let earlier = create_test_node(2, vec!["A"]);
+        let later = create_test_node(3, vec!["A", "B"]);
+        let mut nodes = vec![root, nominal, earlier, later];
+
+        let mut blocking = AnywhereBlocking::new();
+        for i in 0..64 {
+            // Re-touch the Root/Nominal labels exactly like rule applications do.
+            nodes[0].add_concept(ConceptLabel::Atomic(format!("R{i}")));
+            nodes[1].add_concept(ConceptLabel::Atomic(format!("N{i}")));
+            blocking.update_blocking(&mut nodes).unwrap();
+        }
+        assert_eq!(
+            blocking.signature_recomputations(),
+            2,
+            "only the two blocker-eligible nodes may ever be hashed (once each, on \
+             the first pass); {} rebuilds means an unread signature was rebuilt",
+            blocking.signature_recomputations()
+        );
+        assert_eq!(
+            nodes[3].blocking_info.blocker,
+            Some(2),
+            "{{A}} ⊆ {{A,B}} — node 2 must still block node 3"
+        );
+
+        // The cache is not dead: an eligible node's own label change *is* seen.
+        nodes[3].add_concept(ConceptLabel::Atomic("Z".to_string()));
+        blocking.update_blocking(&mut nodes).unwrap();
+        assert_eq!(
+            blocking.signature_recomputations(),
+            3,
+            "the mutated eligible node must be re-hashed exactly once"
+        );
+        assert_eq!(
+            nodes[3].blocking_info.blocker,
+            Some(2),
+            "{{A}} ⊆ {{A,B,Z}} — blocking decisions survive the refresh"
+        );
+    }
 }
 
 /// Hash-based blocker candidate index for O(1) blocker lookup
@@ -1479,8 +1704,17 @@ impl BlockingChecker for IndexedAnywhereBlocking {
         refresh_all(&mut self.cache, nodes);
 
         // Rebuild index (kept for the `BlockerCandidateIndex` API/tests).
+        // F4: index only legitimate blocker candidates — `Root`/`Nominal` nodes
+        // can never block (`may_be_blocker`), `first_blocker` skips them, and
+        // their signatures are no longer refreshed (see `refresh_all`), so
+        // `signature_vec` would rebuild them on the spot every pass. The index
+        // field is private and unused by `is_blocked`, so excluding them is
+        // unobservable outside this file.
         self.index.clear();
         for node in nodes.iter() {
+            if !may_be_blocker(node) {
+                continue;
+            }
             let signature = signature_vec(&self.cache, node);
             self.index.index_node(node.id, signature);
         }

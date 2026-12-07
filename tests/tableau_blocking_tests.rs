@@ -387,6 +387,69 @@ fn strongly_cyclic_terminates_within_timeout() -> Result<()> {
     Ok(())
 }
 
+/// **F37 bounded no-hang regression (NOT ignored).**
+///
+/// **F37 (2026-12-04) is fixed** — the four verdict-specific cyclic tests above
+/// are *not* ignored and now pass: `existential_obligations_covered` lets a
+/// cyclic witness whose blocker already discharged the same `∃` stay blocked
+/// (chain stops → `Satisfiable`), while a `dl-035` witness whose blocker has not
+/// is *not* blocked and its pending rule fires. The per-node "drain" that used to
+/// un-block blocked nodes (letting every chain node expand once) is gone, and the
+/// recursive `mirrors_pair` bisimulation — which livelocked in
+/// `update_blocking → blocker_is_valid → blocker_mirrors_successors` on
+/// 2026-12-04 — is reverted (must not return).
+///
+/// This test is the standing **no-hang watchdog**: whatever blocking does, the
+/// reasoner must *return*. It runs on a worker thread awaited by a hard
+/// `recv_timeout`, so a livelock **fails** rather than hangs the harness, and the
+/// generous 30 s bound (20× the configured 1.5 s budget) cannot false-fail a
+/// slow-but-terminating run.
+#[test]
+fn cyclic_blocking_returns_within_hard_bound() -> Result<()> {
+    let a = cls("http://example.org/A");
+    let onto = ontology(vec![
+        subclass(a.clone(), some("http://example.org/R", a.clone())),
+        assert_class("http://example.org/a", a),
+    ]);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // Budget the tableau itself, but the *hard* timeout is the receiver's.
+        let outcome = (|| -> Result<TableauState> {
+            let mut tableau = build_tableau(BlockingStrategy::Anywhere, onto, 1500)?;
+            tableau.expand()
+        })();
+        let _ = tx.send(outcome);
+    });
+
+    let hard_bound = Duration::from_secs(30);
+    match rx.recv_timeout(hard_bound) {
+        Ok(Ok(state)) => {
+            // Returned a verdict or `Unknown` — termination holds.
+            assert!(
+                matches!(
+                    state,
+                    TableauState::Satisfiable | TableauState::Unsatisfiable | TableauState::Unknown
+                ),
+                "expand() must resolve to a defined state, got {state:?}"
+            );
+            let _ = worker.join();
+        }
+        Ok(Err(e)) => {
+            let _ = worker.join();
+            return Err(e);
+        }
+        Err(_) => {
+            // Deliberately no join: the worker is livelocked; fail fast.
+            panic!(
+                "cyclic blocking did not return within {hard_bound:?} — livelock in \
+                 update_blocking/blocker_mirrors_successors (F37 termination regression)"
+            );
+        }
+    }
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Phase A: cached signatures must not change blocking semantics
 // ──────────────────────────────────────────────────────────────────────────────
@@ -514,5 +577,137 @@ fn blockers_are_never_root_or_nominal_nodes() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// R3 — the pathological subclass chain must not rebuild unread signatures
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// `C0 ⊑ C1 ⊑ … ⊑ C{n}` plus `x : C0…C{types-1}` — the R3 fixture.
+///
+/// The TBox-encoding `Root` accumulates every chain label (n+1 labels) and is
+/// re-touched by most rule applications, while the tableau holds **no**
+/// blocker-candidate node at all (only `Root` + one `Nominal`), so no signature
+/// can ever be read.
+fn subclass_chain_ontology(n_chain: usize, n_types: usize) -> Ontology {
+    let cls = |i: usize| {
+        ClassExpression::Class(Class::new(IRI::new(&format!(
+            "http://bench.example.org/chain{n_chain}/C{i}"
+        ))))
+    };
+    let mut onto = Ontology::new();
+    for i in 0..n_chain {
+        onto.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id: i as u64,
+            subclass: cls(i),
+            superclass: cls(i + 1),
+            annotations: vec![],
+        }));
+    }
+    let x = Individual::Named(NamedIndividual {
+        iri: IRI::new("http://bench.example.org/chain/x"),
+    });
+    for i in 0..n_types {
+        onto.add_axiom(Axiom::ClassAssertion(ClassAssertionAxiom {
+            id: (n_chain + i) as u64,
+            class: cls(i),
+            individual: x.clone(),
+            annotations: vec![],
+        }));
+    }
+    onto
+}
+
+/// **R3 regression (counter + timing bound).**
+///
+/// The 2 000-link chain is the pathological fixture behind the documented
+/// "first-query consistency tableau ≈ 8–10 s debug" residual. Measured A/B on
+/// the same machine (debug):
+///
+/// | | `signature_recomputations` | label-hashes | `is_consistent` |
+/// |---|---|---|---|
+/// | before the blocker-candidacy filter | 7 500 (node 0 = Root) | 42 515 012 | **9.93 s** (n=4000: 39.9 s ⇒ clean n²) |
+/// | after (F4) | **0** | **0** | **0.72 s** (n=4000: 2.49 s) |
+///
+/// Both lines fail the assertions below: the counter is deterministic (the
+/// fixture has no blocker-candidate node, so *zero* signatures may be hashed)
+/// and the 4 s debug bound sits well under the 9.93 s quadratic cost while
+/// leaving ≈5× headroom over the measured 0.72 s.
+#[test]
+fn subclass_chain_consistency_rebuilds_no_signatures() -> Result<()> {
+    let onto = subclass_chain_ontology(2000, 30);
+    let mut tableau = build_tableau(BlockingStrategy::Anywhere, onto, 120_000)?;
+
+    let start = std::time::Instant::now();
+    let state = tableau.expand()?;
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        state,
+        TableauState::Satisfiable,
+        "the chain fixture is satisfiable"
+    );
+
+    let stats = tableau.statistics();
+    assert_eq!(
+        stats.signature_recomputations, 0,
+        "no node in this fixture may serve as a blocker candidate (only Root + one \
+         Nominal), so rebuilding {} signature(s) means an unread signature was hashed \
+         again — the O(n²) R3 cost",
+        stats.signature_recomputations
+    );
+
+    let bound = if cfg!(debug_assertions) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(2)
+    };
+    assert!(
+        elapsed < bound,
+        "the {elapsed:?} consistency tableau on a 2000-link chain exceeds the {bound:?} \
+         bound (pre-F4: 9.93 s debug — quadratic signature rebuild)"
+    );
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Single-threaded hot path — the iteration counters (documented residual)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// The documented residual ("the tableau is effectively single-threaded; 429
+/// static-node expansion iterations on `tosemServices`") is now **measurable in
+/// tree** through `TableauStatistics::{expansion_iterations, blocking_passes,
+/// blocking_skips}`.
+///
+/// On this fixture every loop turn after the first only re-touches `Root`
+/// labels (the chain's TBox encoding) and pops one rule — the node/edge shape
+/// never moves — so the blocking-content gate (Phase D2) must short-circuit the
+/// O(n²) pairwise pass on (almost) every turn instead of paying it 500 times.
+/// Before the gate: `blocking_passes = 501`, `blocking_skips = 0`.
+#[test]
+fn tbox_label_churn_short_circuits_blocking_passes() -> Result<()> {
+    let onto = subclass_chain_ontology(500, 30);
+    let mut tableau = build_tableau(BlockingStrategy::Anywhere, onto, 60_000)?;
+    let state = tableau.expand()?;
+    assert_eq!(state, TableauState::Satisfiable);
+
+    let stats = tableau.statistics();
+    assert!(
+        stats.expansion_iterations > 400,
+        "expected one loop turn per chain link, got {}",
+        stats.expansion_iterations
+    );
+    assert!(
+        stats.blocking_skips > 400,
+        "TBox-only label churn must be short-circuited, got {} skips / {} passes",
+        stats.blocking_skips,
+        stats.blocking_passes
+    );
+    assert!(
+        stats.blocking_passes < 100,
+        "the pairwise blocking pass must not run once per iteration: {} passes",
+        stats.blocking_passes
+    );
     Ok(())
 }

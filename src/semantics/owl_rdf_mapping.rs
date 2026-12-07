@@ -145,11 +145,33 @@ pub fn axiom_to_triples(axiom: &Axiom, counter: &mut BlankNodeCounter) -> Vec<Tr
             pairwise_triples(&a.classes, &OWL_EQUIVALENT_CLASS, counter, &mut out);
             out
         }
-        // ── Pairwise: DisjointClasses ───────────────────────────────────
+        // ── DisjointClasses ─────────────────────────────────────────────
+        // n-ary (>= 3 operands) uses the OWL 2 RDF mapping's canonical
+        // `owl:AllDisjointClasses` + `owl:members` form (F-16), so the n-ary
+        // axiom survives an RDF round-trip instead of shattering into
+        // pairwise `owl:disjointWith` triples; 2-ary keeps the pairwise form.
         Axiom::DisjointClasses(a) => {
-            let mut out = Vec::new();
-            pairwise_triples(&a.classes, &OWL_DISJOINT_WITH, counter, &mut out);
-            out
+            if a.classes.len() >= 3 {
+                let mut out = Vec::new();
+                let members: Vec<RdfTerm> = a
+                    .classes
+                    .iter()
+                    .map(|ce| class_expression_to_term(ce, counter, &mut out))
+                    .collect();
+                let list_node = build_rdf_list(&members, counter, &mut out);
+                let bnode = counter.fresh();
+                out.push(triple(
+                    bnode.clone(),
+                    iri_term(&RDF_TYPE),
+                    iri_term(&OWL_ALL_DISJOINT_CLASSES),
+                ));
+                out.push(triple(bnode, iri_term(&OWL_MEMBERS), list_node));
+                out
+            } else {
+                let mut out = Vec::new();
+                pairwise_triples(&a.classes, &OWL_DISJOINT_WITH, counter, &mut out);
+                out
+            }
         }
         // ── Pairwise: SameIndividual ────────────────────────────────────
         Axiom::SameIndividual(a) => pairwise_individuals(&a.individuals, &OWL_SAME_AS),
@@ -347,12 +369,22 @@ pub fn axiom_to_triples(axiom: &Axiom, counter: &mut BlankNodeCounter) -> Vec<Tr
             triples
         }
         // ── DatatypeDefinition ──────────────────────────────────────────
+        // Emit BOTH the `rdf:type rdfs:Datatype` marker and the defining
+        // range via `owl:equivalentDatatype` (F-17: the body used to be
+        // dropped, so a round-trip lost the definition).
         Axiom::DatatypeDefinition(a) => {
-            vec![triple(
+            let mut out = vec![triple(
                 iri_term_from_str(&format!("{}", a.datatype)),
                 iri_term(&RDF_TYPE),
                 iri_term(&RDFS_DATATYPE),
-            )]
+            )];
+            let range_term = data_range_to_term(&a.data_range, counter, &mut out);
+            out.push(triple(
+                iri_term_from_str(&format!("{}", a.datatype)),
+                iri_term(&OWL_EQUIVALENT_DATATYPE),
+                range_term,
+            ));
+            out
         }
         // ── SWRL Rule ───────────────────────────────────────────────────
         Axiom::Rule(_) => {
@@ -1021,6 +1053,13 @@ static OWL_PROPERTY_DISJOINT_WITH: LazyLock<url::Url> = LazyLock::new(|| {
 });
 static OWL_DISJOINT_UNION_OF: LazyLock<url::Url> =
     LazyLock::new(|| url::Url::parse("http://www.w3.org/2002/07/owl#disjointUnionOf").unwrap());
+// F-16/F-17: n-ary disjointness and datatype definitions in RDF form.
+static OWL_ALL_DISJOINT_CLASSES: LazyLock<url::Url> =
+    LazyLock::new(|| url::Url::parse("http://www.w3.org/2002/07/owl#AllDisjointClasses").unwrap());
+static OWL_MEMBERS: LazyLock<url::Url> =
+    LazyLock::new(|| url::Url::parse("http://www.w3.org/2002/07/owl#members").unwrap());
+static OWL_EQUIVALENT_DATATYPE: LazyLock<url::Url> =
+    LazyLock::new(|| url::Url::parse("http://www.w3.org/2002/07/owl#equivalentDatatype").unwrap());
 static OWL_HAS_KEY: LazyLock<url::Url> =
     LazyLock::new(|| url::Url::parse("http://www.w3.org/2002/07/owl#hasKey").unwrap());
 static OWL_NEGATIVE_PROPERTY_ASSERTION: LazyLock<url::Url> = LazyLock::new(|| {

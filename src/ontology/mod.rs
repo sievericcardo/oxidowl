@@ -1079,13 +1079,18 @@ impl Ontology {
         let builtin_set: std::collections::HashSet<&str> =
             BUILTIN_ANNOTATION_PROPS.iter().copied().collect();
 
+        // Membership of `props` tracked in a set: the linear scan below was
+        // O(assertions × props) on annotation-heavy ontologies.
+        let mut seen: std::collections::HashSet<IRI> =
+            props.iter().map(|p| p.iri.clone()).collect();
+
         // Scan AnnotationAssertion axioms and add built-in properties that are used
         for a in &self.axioms {
             if let axioms::Axiom::AnnotationAssertion(ax) = a {
                 let iri_str = ax.property.iri.as_str();
                 if builtin_set.contains(iri_str) {
                     let iri = ax.property.iri.clone();
-                    if !props.iter().any(|p| p.iri == iri) {
+                    if seen.insert(iri.clone()) {
                         props.push(AnnotationProperty { iri });
                     }
                 }
@@ -1115,15 +1120,83 @@ impl Ontology {
     pub fn signature(&self) -> Result<Signature> {
         // ── Local extraction helpers ────────────────────────────────────────
 
-        fn push_class(classes: &mut Vec<concepts::Class>, class: concepts::Class) {
-            if !classes.iter().any(|c| c.iri == class.iri) {
-                classes.push(class);
+        /// Order-preserving de-duplicating collection backing `signature()`.
+        ///
+        /// Membership used to be a linear scan over the accumulated `Vec`
+        /// (`iter().any(...)` / `Vec::contains`), i.e. O(n²) over the 25k–165k
+        /// classes of the large ORE ontologies — seconds per call, twice per
+        /// classification. The `HashSet` applies exactly the same membership
+        /// predicate (`T: PartialEq` ↔ `T: Eq + Hash` on the same fields), while
+        /// the `Vec` keeps **first-insertion order**, so the returned
+        /// `Signature` is identical element-for-element, in order.
+        struct SeenVec<T> {
+            items: Vec<T>,
+            seen: std::collections::HashSet<T>,
+        }
+
+        impl<T: Eq + std::hash::Hash + Clone> SeenVec<T> {
+            fn new() -> Self {
+                Self {
+                    items: Vec::new(),
+                    seen: std::collections::HashSet::new(),
+                }
             }
+
+            /// Append `value` unless an equal value was already collected.
+            ///
+            /// The membership check (`contains`, no clone on the hot hit
+            /// path) comes first; the clone only happens on a genuine insert.
+            fn push(&mut self, value: T) {
+                if !self.seen.contains(&value) {
+                    self.seen.insert(value.clone());
+                    self.items.push(value);
+                }
+            }
+        }
+
+        /// Mirrors [`Signature`] while it is being built; every field keeps
+        /// first-insertion order (see [`SeenVec`]). Unwrapped into the public
+        /// `Signature` once the axiom scan is done.
+        struct SignatureBuilder {
+            classes: SeenVec<concepts::Class>,
+            object_properties: SeenVec<ObjectProperty>,
+            data_properties: SeenVec<DataProperty>,
+            individuals: SeenVec<individuals::Individual>,
+            annotation_properties: SeenVec<AnnotationProperty>,
+            datatypes: SeenVec<Datatype>,
+        }
+
+        impl SignatureBuilder {
+            fn new() -> Self {
+                Self {
+                    classes: SeenVec::new(),
+                    object_properties: SeenVec::new(),
+                    data_properties: SeenVec::new(),
+                    individuals: SeenVec::new(),
+                    annotation_properties: SeenVec::new(),
+                    datatypes: SeenVec::new(),
+                }
+            }
+
+            fn build(self) -> Signature {
+                Signature {
+                    classes: self.classes.items,
+                    object_properties: self.object_properties.items,
+                    data_properties: self.data_properties.items,
+                    individuals: self.individuals.items,
+                    annotation_properties: self.annotation_properties.items,
+                    datatypes: self.datatypes.items,
+                }
+            }
+        }
+
+        fn push_class(classes: &mut SeenVec<concepts::Class>, class: concepts::Class) {
+            classes.push(class);
         }
 
         fn extract_classes_from_expression(
             expr: &concepts::ClassExpression,
-            classes: &mut Vec<concepts::Class>,
+            classes: &mut SeenVec<concepts::Class>,
         ) {
             match expr {
                 concepts::ClassExpression::Class(class) => push_class(classes, class.clone()),
@@ -1166,7 +1239,7 @@ impl Ontology {
         // (CR-008 MAJOR #2).
         fn extract_individuals_from_expression(
             expr: &concepts::ClassExpression,
-            inds: &mut Vec<individuals::Individual>,
+            inds: &mut SeenVec<individuals::Individual>,
         ) {
             match expr {
                 concepts::ClassExpression::ObjectOneOf(members) => {
@@ -1209,22 +1282,20 @@ impl Ontology {
         /// nominal individuals are never dropped (CR-008 MAJOR #2).
         fn extract_from_class_expression(
             expr: &concepts::ClassExpression,
-            classes: &mut Vec<concepts::Class>,
-            inds: &mut Vec<individuals::Individual>,
+            classes: &mut SeenVec<concepts::Class>,
+            inds: &mut SeenVec<individuals::Individual>,
         ) {
             extract_classes_from_expression(expr, classes);
             extract_individuals_from_expression(expr, inds);
         }
 
-        fn push_object_property(props: &mut Vec<ObjectProperty>, prop: ObjectProperty) {
-            if !props.iter().any(|p| p.iri == prop.iri) {
-                props.push(prop);
-            }
+        fn push_object_property(props: &mut SeenVec<ObjectProperty>, prop: ObjectProperty) {
+            props.push(prop);
         }
 
         fn extract_object_property_expression(
             expr: &ObjectPropertyExpression,
-            props: &mut Vec<ObjectProperty>,
+            props: &mut SeenVec<ObjectProperty>,
         ) {
             match expr {
                 ObjectPropertyExpression::ObjectProperty(prop) => {
@@ -1241,15 +1312,13 @@ impl Ontology {
             }
         }
 
-        fn push_data_property(props: &mut Vec<DataProperty>, prop: DataProperty) {
-            if !props.iter().any(|p| p.iri == prop.iri) {
-                props.push(prop);
-            }
+        fn push_data_property(props: &mut SeenVec<DataProperty>, prop: DataProperty) {
+            props.push(prop);
         }
 
         fn extract_data_property_expression(
             expr: &DataPropertyExpression,
-            props: &mut Vec<DataProperty>,
+            props: &mut SeenVec<DataProperty>,
         ) {
             match expr {
                 DataPropertyExpression::DataProperty(prop) => {
@@ -1260,26 +1329,22 @@ impl Ontology {
 
         fn extract_individual(
             ind: &individuals::Individual,
-            inds: &mut Vec<individuals::Individual>,
+            inds: &mut SeenVec<individuals::Individual>,
         ) {
-            if !inds.contains(ind) {
-                inds.push(ind.clone());
-            }
+            inds.push(ind.clone());
         }
 
-        fn push_datatype(dts: &mut Vec<Datatype>, iri: &IRI) {
-            if !dts.iter().any(|d| d.iri == *iri) {
-                dts.push(Datatype { iri: iri.clone() });
-            }
+        fn push_datatype(dts: &mut SeenVec<Datatype>, iri: &IRI) {
+            dts.push(Datatype { iri: iri.clone() });
         }
 
-        fn extract_literal(lit: &Literal, dts: &mut Vec<Datatype>) {
+        fn extract_literal(lit: &Literal, dts: &mut SeenVec<Datatype>) {
             if let Some(url) = &lit.datatype {
                 push_datatype(dts, &IRI::new(url.as_str()));
             }
         }
 
-        fn extract_data_range(range: &DataRange, dts: &mut Vec<Datatype>) {
+        fn extract_data_range(range: &DataRange, dts: &mut SeenVec<Datatype>) {
             match range {
                 DataRange::Datatype(iri) => push_datatype(dts, iri),
                 DataRange::DataIntersectionOf(ranges) | DataRange::DataUnionOf(ranges) => {
@@ -1307,11 +1372,11 @@ impl Ontology {
 
         fn extract_swrl_atom(
             atom: &axioms::SWRLAtom,
-            classes: &mut Vec<concepts::Class>,
-            obj_props: &mut Vec<ObjectProperty>,
-            data_props: &mut Vec<DataProperty>,
-            dts: &mut Vec<Datatype>,
-            inds: &mut Vec<individuals::Individual>,
+            classes: &mut SeenVec<concepts::Class>,
+            obj_props: &mut SeenVec<ObjectProperty>,
+            data_props: &mut SeenVec<DataProperty>,
+            dts: &mut SeenVec<Datatype>,
+            inds: &mut SeenVec<individuals::Individual>,
         ) {
             match atom {
                 axioms::SWRLAtom::ClassAtom {
@@ -1377,13 +1442,14 @@ impl Ontology {
             }
         }
 
-        fn push_annotation_property(props: &mut Vec<AnnotationProperty>, prop: AnnotationProperty) {
-            if !props.iter().any(|p| p.iri == prop.iri) {
-                props.push(prop);
-            }
+        fn push_annotation_property(
+            props: &mut SeenVec<AnnotationProperty>,
+            prop: AnnotationProperty,
+        ) {
+            props.push(prop);
         }
 
-        let mut signature = Signature::new();
+        let mut signature = SignatureBuilder::new();
 
         log::debug!("Computing signature from {} axioms", self.axioms.len());
 
@@ -1738,6 +1804,10 @@ impl Ontology {
         }
 
         // ── OWL API v5 compatibility extras ─────────────────────────────────
+        // Unwrap the order-preserving builder into the public `Signature`
+        // (first-insertion order preserved element-for-element).
+        let mut signature = signature.build();
+
         // `owl:topObjectProperty` is part of the object-property signature
         // whenever the ontology uses any object property.
         if !signature.object_properties.is_empty()
@@ -1763,31 +1833,68 @@ impl Ontology {
     }
 
     /// Load an ontology from a file using horned-owl for robust parsing
+    ///
+    /// Dispatches on the file extension: OWL Functional Syntax (`.ofn`,
+    /// `.func`, `.functional`) goes through horned-owl's OFN reader, every
+    /// other extension through its RDF reader. An RDF parse that horned-owl
+    /// reports as *incomplete* (content it could not map to OWL) is an error:
+    /// silently returning a partial ontology would be data loss. The
+    /// horned-owl → oxidowl conversion itself is verified statement-by-
+    /// statement by [`crate::adapter::HornedOwlAdapter::convert_basic_ontology`].
     pub fn from_file_with_horned_owl<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         use horned_owl::io::{ParserConfiguration, RDFParserConfiguration};
         use horned_owl::model::{Build, RcAnnotatedComponent, RcStr};
         use std::fs::File;
         use std::io::{BufReader, Read};
 
-        let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
-        let mut reader = BufReader::new(file);
-        // horned-owl 4.0: the config now carries the interning `Build`, and
-        // `read` is generic over the annotation-component type, so both must
-        // be specified explicitly (mirroring the previous concrete return
-        // type `ConcreteRcRDFOntology`).
-        let config = RDFParserConfiguration::from(ParserConfiguration::new(Build::new_rc()));
-
-        // Use horned-owl's RDF parser for all file types (most compatible)
-        let result = horned_owl::io::rdf::reader::read::<RcStr, RcAnnotatedComponent, _, _>(
-            &mut reader,
-            config,
-        )
-        .map_err(|e| Error::ontology_parsing(format!("Horned-owl parsing error: {e}")))?;
-
-        // Convert the horned-owl ontology to oxidowl ontology using enhanced adapter
+        let extension = path
+            .as_ref()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_lowercase);
         let mut adapter = crate::adapter::HornedOwlAdapter::new();
-        let mut ontology =
-            adapter.convert_basic_ontology::<RcStr, RcAnnotatedComponent, _>(&result.0)?;
+
+        let mut ontology = if let Some("ofn" | "func" | "functional") = extension.as_deref() {
+            let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
+            let mut reader = BufReader::new(file);
+            let config = ParserConfiguration::new(Build::new_rc());
+            let (set, _prefixes) = horned_owl::io::ofn::reader::read::<
+                RcStr,
+                _,
+                horned_owl::ontology::set::SetOntology<RcStr>,
+                _,
+            >(&mut reader, config)
+            .map_err(|e| Error::ontology_parsing(format!("Horned-owl OFN parsing error: {e}")))?;
+            adapter.convert_basic_ontology::<RcStr, RcStr, _>(&set)?
+        } else {
+            let file = File::open(path.as_ref()).map_err(|e| Error::io(e.to_string()))?;
+            let mut reader = BufReader::new(file);
+            // horned-owl 4.0: the config now carries the interning `Build`, and
+            // `read` is generic over the annotation-component type, so both must
+            // be specified explicitly (mirroring the previous concrete return
+            // type `ConcreteRcRDFOntology`).
+            let config = RDFParserConfiguration::from(ParserConfiguration::new(Build::new_rc()));
+
+            // Use horned-owl's RDF parser for all file types (most compatible)
+            let result = horned_owl::io::rdf::reader::read::<RcStr, RcAnnotatedComponent, _, _>(
+                &mut reader,
+                config,
+            )
+            .map_err(|e| Error::ontology_parsing(format!("Horned-owl parsing error: {e}")))?;
+
+            // Horned-owl reports the triples/expressions it could not map
+            // to OWL; consuming them silently would return a partial
+            // ontology, so the incomplete parse fails loudly instead.
+            if !result.1.is_complete() {
+                return Err(Error::ontology_parsing(format!(
+                    "horned-owl could not fully parse {}: the file contains content \
+                     that does not map to OWL",
+                    path.as_ref().display()
+                )));
+            }
+
+            adapter.convert_basic_ontology::<RcStr, RcAnnotatedComponent, _>(&result.0)?
+        };
 
         // Try to extract ontology IRI from the file by re-reading it
         // This is a workaround since horned-owl's API is complex

@@ -94,10 +94,8 @@ pub fn match_clause(clause: &DLClause, store: &GroundFactStore) -> Vec<Binding> 
 fn atom_selectivity(atom: &DLAtom) -> u8 {
     if is_equality_atom(atom) {
         2
-    } else if atom.arguments.len() == 1 {
-        0
     } else {
-        1
+        u8::from(atom.arguments.len() != 1)
     }
 }
 
@@ -338,16 +336,15 @@ fn extend_binary(
 /// (a repeated variable such as `R(X1, X1)` is a same-node join, never an
 /// overwrite).
 fn bind_or_check(binding: &mut Binding, var: &str, term: Term) -> bool {
-    match binding.get(var) {
-        Some(existing) => *existing == term,
-        None => {
-            binding.insert(var.to_string(), term);
-            true
-        }
+    if let Some(existing) = binding.get(var) {
+        *existing == term
+    } else {
+        binding.insert(var.to_string(), term);
+        true
     }
 }
 
-/// E25 premise provenance of one activation (`docs/HYPERTABLEAU.md` §13.9.2).
+/// E25 premise provenance of one activation (`wiki backend/oxidowl-hypertableau-design` §13.9.2).
 ///
 /// `prov` is the maximum decision id over the store facts that grounded the
 /// body; `degraded` is the conservative fallback: any premise this helper

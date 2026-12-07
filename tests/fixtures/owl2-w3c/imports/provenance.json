@@ -1,0 +1,18 @@
+{
+  "schema": "oxidowl.w3c-imports.v1",
+  "note": "Vendored `owl:imports` support ontologies for the W3C DL acceptance set. The harness (1) rewrites a registered import IRI to a local `file://` URI pointing at a per-task, comment-stripped copy staged in the run's temp dir (the byte-exact file here is never modified — oxidowl's RDF/XML parser rejects `<...>` inside comments, e.g. the W3C copyright header's `<http://...>` URL), and, for RDF/XML payloads, (2) retargets the payload's `owl:Ontology` subject to oxidowl's preservation fallback `urn:oxidowl:ontology` so the rdf-family mapper records `owl:imports` at all (see `src/parsers/rdf_to_owl.rs` — the normal subject arm no-ops owl:imports). The import closure must still be fetched, parsed and merged by the oxidowl CLI itself; remote imports stay denied (security default). Each file is sha256-verified against this registry before every run (drift -> exit 2).",
+  "files": [
+    {
+      "iri": "http://www.w3.org/2002/03owlt/imports/support011-A",
+      "path": "support011-A.rdf",
+      "source_url": "http://www.w3.org/2002/03owlt/imports/support011-A",
+      "resolved_url": "https://www.w3.org/2002/03owlt/imports/support011-A",
+      "retrieved_at": "2026-12-02T14:45:00Z",
+      "sha256": "f92a919635e21ad412662c5544a1a9003652a3c8a09ae25620fc2e29a72a2572",
+      "bytes": 885,
+      "used_by": ["WebOnt-imports-011"],
+      "extension_note": "Named .rdf (the upstream CVS $Id is support011-A.rdf,v): oxidowl's import resolver picks the parser by local file extension, and `.owl` selects the OWL/XML parser, which rejects this RDF/XML document with 'This appears to be an RDF/XML file, not OWL/XML'.",
+      "cross_check": "RDF payload byte-identical to the inline test:rdfXmlInputOntology copy of WebOnt-imports-011-import-support011-A in all.rdf (download adds only the W3C copyright comment header)"
+    }
+  ]
+}

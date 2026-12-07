@@ -75,6 +75,19 @@ pub struct ClauseChecker {
     /// when the answer was "none".
     role_constraint_ids: Vec<usize>,
 
+    /// Positions of the **ground equality constraint** clauses: an empty head whose
+    /// body consists solely of positive, argument-less `[a == b]` atoms — the
+    /// `DifferentIndividuals` compilation (`axiom_compilers.rs`).
+    ///
+    /// **Phase G:** these depend on *node identity only*, never on the edge set, so
+    /// classifying them as role constraints (which they were, via the
+    /// `arguments.is_empty() && predicate.starts_with('[')` arm of
+    /// [`Self::clause_has_binary_atom`]) forced the tableau-level role pass — the one
+    /// that rebuilds the edge/label fact base **every expansion iteration** — to run
+    /// once per `DifferentIndividuals` pair. They are evaluated by the dedicated
+    /// [`Self::check_ground_equality_constraints`] instead.
+    ground_equality_constraint_ids: Vec<usize>,
+
     /// Configuration for optimizations
     config: ClauseCheckerConfig,
 }
@@ -149,6 +162,9 @@ impl ClauseChecker {
 
         // Phase C: precompute the role-constraint clause positions once.
         let role_constraint_ids = Self::compute_role_constraint_ids(&working_clauses);
+        // Phase G: ground equality constraints (`:- [a == b]`) get their own set.
+        let ground_equality_constraint_ids =
+            Self::compute_ground_equality_constraint_ids(&working_clauses);
 
         Self {
             clauses: working_clauses,
@@ -159,6 +175,7 @@ impl ClauseChecker {
             check_cache,
             change_tracker,
             role_constraint_ids,
+            ground_equality_constraint_ids,
             config,
         }
     }
@@ -216,6 +233,9 @@ impl ClauseChecker {
 
         // Phase C: precompute the role-constraint clause positions once.
         let role_constraint_ids = Self::compute_role_constraint_ids(&working_clauses);
+        // Phase G: ground equality constraints (`:- [a == b]`) get their own set.
+        let ground_equality_constraint_ids =
+            Self::compute_ground_equality_constraint_ids(&working_clauses);
 
         Self {
             clauses: working_clauses,
@@ -226,6 +246,7 @@ impl ClauseChecker {
             check_cache,
             change_tracker,
             role_constraint_ids,
+            ground_equality_constraint_ids,
             config,
         }
     }
@@ -282,6 +303,9 @@ impl ClauseChecker {
 
         // Phase C: precompute the role-constraint clause positions once.
         let role_constraint_ids = Self::compute_role_constraint_ids(&working_clauses);
+        // Phase G: ground equality constraints (`:- [a == b]`) get their own set.
+        let ground_equality_constraint_ids =
+            Self::compute_ground_equality_constraint_ids(&working_clauses);
 
         Self {
             clauses: working_clauses,
@@ -292,6 +316,7 @@ impl ClauseChecker {
             check_cache,
             change_tracker,
             role_constraint_ids,
+            ground_equality_constraint_ids,
             config,
         }
     }
@@ -970,9 +995,61 @@ impl ClauseChecker {
             .deterministic_clauses
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.head.is_empty() && Self::clause_has_binary_atom(c))
+            // Phase G: ground equality constraints are routed to their own checker —
+            // they never look at the edge set, so keeping them here would make every
+            // `DifferentIndividuals` pair pay the tableau-level fact-base rebuild on
+            // every expansion iteration (measured at 98% of `…-miscellaneous-001`).
+            .filter(|(_, c)| {
+                c.head.is_empty()
+                    && Self::clause_has_binary_atom(c)
+                    && !Self::is_ground_equality_constraint(c)
+            })
             .map(|(id, _)| id)
             .collect()
+    }
+
+    /// Whether `clause` is a **ground equality constraint**: an empty head whose body is
+    /// nothing but positive, argument-less `[a == b]` atoms.
+    ///
+    /// Exactly the shape `compile_different_individuals_axiom` emits
+    /// (`:- [a == b]`). Two things keep this narrow on purpose:
+    ///
+    /// * `arguments.is_empty()` — a bracket predicate *with* an argument is handled by
+    ///   the unary-atom branch of `role_body_at_index` **before** the equality branch,
+    ///   so it is not an identity constraint;
+    /// * `is_positive` — a negative atom (`not([a == b])`, the `DifferentIndividualsAtom`
+    ///   guard) satisfies when the two resolve *apart*, and moving it here would change
+    ///   which violation fires first. Those clauses keep the generic path untouched.
+    ///
+    /// Mixed bodies (equality + role/concept atoms) are likewise left alone: with no
+    /// argument-less atom binding a substitution, a body of only such atoms is decided
+    /// atom-by-atom, which is what the dedicated path exploits — anything else would
+    /// need the generic search.
+    fn is_ground_equality_constraint(clause: &DLClause) -> bool {
+        clause.head.is_empty()
+            && !clause.body.is_empty()
+            && clause
+                .body
+                .iter()
+                .all(|a| a.is_positive && a.arguments.is_empty() && a.predicate.starts_with('['))
+    }
+
+    fn compute_ground_equality_constraint_ids(clauses: &DLClauseSet) -> Vec<usize> {
+        clauses
+            .deterministic_clauses
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| Self::is_ground_equality_constraint(c))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Positions of the ground equality constraints — see
+    /// [`Tableau::ground_eq_fingerprint`](super::Tableau::ground_eq_fingerprint)
+    /// for how the executor gates the path that checks them.
+    #[must_use]
+    pub fn ground_equality_constraint_ids(&self) -> &[usize] {
+        &self.ground_equality_constraint_ids
     }
 
     /// The deterministic clauses that act as role-level constraints: empty head (a
@@ -998,6 +1075,179 @@ impl ClauseChecker {
             .collect()
     }
 
+    /// Split a ground equality atom (`[a == b]`) into its trimmed operands.
+    ///
+    /// Mirrors the parsing done inline by `role_body_at_index` so both paths read the
+    /// predicate byte-identically.
+    fn parse_equality_operands(atom: &DLAtom) -> Option<(&str, &str)> {
+        let pred = atom.predicate.as_str();
+        if !pred.starts_with('[') || !pred.ends_with(']') {
+            return None;
+        }
+        let inner = &pred[1..pred.len() - 1];
+        let eq = inner.find("==")?;
+        let left = inner[..eq].trim();
+        let right = inner[eq + 2..].trim();
+        if left.is_empty() || right.is_empty() {
+            return None;
+        }
+        Some((left, right))
+    }
+
+    /// Clause operands that start with an uppercase letter are *variables*; against the
+    /// empty substitution every clause starts with, `subst.get(name)` is `None`, so the
+    /// atom cannot hold. Kept identical to `role_body_at_index`'s check.
+    fn is_clause_variable(name: &str) -> bool {
+        name.chars().next().is_some_and(char::is_uppercase)
+    }
+
+    /// **Phase G** — check the ground equality constraints (`:- [a == b]`, the
+    /// `DifferentIndividuals` compilation) without touching the edge set.
+    ///
+    /// Equivalent to the tableau-level body search for a body of positive, argument-less
+    /// equality atoms — such a body never binds a substitution, so it is decided
+    /// atom-by-atom: the constraint fires iff *every* atom resolves to the **same** node
+    /// for both operands.
+    ///
+    /// What makes this fast (and why it matters): `individual_map` is keyed by
+    /// `Individual::to_string()` while clauses carry the prefix-shortened
+    /// `iri_to_string` form, so the map lookup misses and [`resolve_constant`] falls back
+    /// to scanning *every node's every label* with **two `format!` allocations per
+    /// label**. Doing that per operand per clause on every expansion iteration turned a
+    /// 946-pair `AllDifferent` into a timeout (98 % of the profile). This path resolves
+    /// each distinct constant **once per call**: a map hit is taken as-is, everything
+    /// else is settled by a *single* scan over the nominal labels that probes each label
+    /// itself and every suffix following a `/` or `#` — the exact predicate
+    /// `resolve_constant` implements, minus the allocations — against the set of
+    /// constants still pending.
+    #[must_use]
+    pub fn check_ground_equality_constraints(
+        &self,
+        tableau: &super::Tableau,
+    ) -> Option<ClauseViolation> {
+        if self.ground_equality_constraint_ids.is_empty() {
+            return None;
+        }
+
+        // 1. Map the distinct constants: `individual_map` answers directly, the rest go
+        //    pending for the one scan below.
+        let mut resolved: HashMap<&str, Option<NodeId>> = HashMap::new();
+        let mut pending: HashSet<&str> = HashSet::new();
+        for &id in &self.ground_equality_constraint_ids {
+            let clause = &self.clauses.deterministic_clauses[id];
+            for atom in &clause.body {
+                let Some((left, right)) = Self::parse_equality_operands(atom) else {
+                    continue;
+                };
+                for operand in [left, right] {
+                    if Self::is_clause_variable(operand) {
+                        continue;
+                    }
+                    if resolved.contains_key(operand) || pending.contains(operand) {
+                        continue;
+                    }
+                    if let Some(&id) = tableau.individual_map.get(operand) {
+                        resolved.insert(operand, Some(id));
+                    } else {
+                        pending.insert(operand);
+                    }
+                }
+            }
+        }
+
+        // 2. One allocation-free scan settles every pending constant. First node in
+        //    node order wins — same tie-break as `resolve_constant`.
+        if !pending.is_empty() {
+            for (i, n) in tableau.nodes.iter().enumerate() {
+                if n.node_type == crate::core::tableau::node::NodeType::Root {
+                    continue;
+                }
+                for c in &n.concepts {
+                    let ConceptLabel::Nominal(nom) = c else {
+                        continue;
+                    };
+                    // `nom == name || nom.ends_with("/name") || nom.ends_with("#name")`
+                    // expressed as: the label itself plus every suffix after a separator.
+                    let candidates = std::iter::once(nom.as_str()).chain(
+                        nom.char_indices()
+                            .filter(|(_, ch)| *ch == '/' || *ch == '#')
+                            // both separators are single-byte ASCII, so `pos + 1`
+                            // is always a char boundary
+                            .map(|(pos, _)| &nom[pos + 1..]),
+                    );
+                    for cand in candidates {
+                        if pending.contains(cand) && !resolved.contains_key(cand) {
+                            resolved.insert(cand, Some(i));
+                        }
+                    }
+                }
+                if pending.iter().all(|name| resolved.contains_key(name)) {
+                    break; // every constant found — later nodes cannot win
+                }
+            }
+            // Constants absent from every nominal label resolve to `None`, permanently
+            // for this pass (a clause mentioning an unknown constant cannot fire).
+            for name in pending {
+                resolved.entry(name).or_insert(None);
+            }
+        }
+
+        // 3. The constraint is violated iff its whole body holds.
+        for &id in &self.ground_equality_constraint_ids {
+            let clause = &self.clauses.deterministic_clauses[id];
+            let body_holds = clause.body.iter().all(|atom| {
+                let Some((left, right)) = Self::parse_equality_operands(atom) else {
+                    return false;
+                };
+                let (l, r) = (
+                    Self::resolve_operand(left, &resolved),
+                    Self::resolve_operand(right, &resolved),
+                );
+                match (l, r) {
+                    (Some(a), Some(b)) => (a == b) == atom.is_positive,
+                    _ => false,
+                }
+            });
+            if !body_holds {
+                continue;
+            }
+            log::warn!(
+                "Role constraint clause violated at tableau level: {}",
+                clause.id
+            );
+            let violating_concepts: Vec<String> = clause
+                .body
+                .iter()
+                .map(|atom| atom.predicate.clone())
+                .collect();
+            return Some(ClauseViolation {
+                clause: clause.clone(),
+                violating_concepts,
+                explanation: format!(
+                    "role constraint clause violated: all body atoms {} are satisfied, deriving ⊥",
+                    clause
+                        .body
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                // Ground bodies never bind a substitution, so the generic path would
+                // report `subst.values().next()…unwrap_or(0)` — i.e. 0 — here too.
+                node_id: 0,
+            });
+        }
+        None
+    }
+
+    /// Pre-resolved lookup for one operand (see [`Self::check_ground_equality_constraints`]).
+    fn resolve_operand(name: &str, resolved: &HashMap<&str, Option<NodeId>>) -> Option<NodeId> {
+        if Self::is_clause_variable(name) {
+            return None;
+        }
+        resolved.get(name).copied().flatten()
+    }
+
     /// Check role-level *constraint* clauses (empty head, at least one binary atom in the
     /// body) against the current tableau edge set.
     ///
@@ -1012,6 +1262,16 @@ impl ClauseChecker {
     /// `None`. Head-bearing role clauses are *not* checked here: they derive new facts and
     /// are applied by the executor's `RBox` rule pass.
     ///
+    /// **Phase G — ground equality constraints were split out.** `DifferentIndividuals`
+    /// compiles to `:- [a == b]`, which used to qualify as a "binary atom" (empty
+    /// `arguments`, `[`-prefixed predicate) and therefore land here — forcing this
+    /// function's edge/label fact-base rebuild and a body search over every pair on
+    /// every expansion iteration. Those clauses are identity constraints, not role
+    /// constraints, and are now checked by
+    /// [`Self::check_ground_equality_constraints`] (called above, before the
+    /// `role_constraint_ids` early-bail so they still fire when no role constraint
+    /// exists at all).
+    ///
     /// **Phase E — deliberately NOT label-version-gated.** Unlike the per-node
     /// [`Self::check_node`] path (gated via `Tableau::clause_check_versions`),
     /// this tableau-level check depends on the **edge set** as well as on node
@@ -1025,6 +1285,12 @@ impl ClauseChecker {
         &self,
         tableau: &super::Tableau,
     ) -> Option<ClauseViolation> {
+        // Phase G: the ground equality constraints (`:- [a == b]`) are evaluated by
+        // [`Self::check_ground_equality_constraints`] and are *not* re-entered here —
+        // the executor gates that path on [`Tableau::ground_eq_fingerprint`] because
+        // it is a pure function of identity state and otherwise costs ~180 µs per
+        // expansion iteration (measured 11 s of the `…-miscellaneous-001` run).
+
         // Phase C: the executor calls this on **every** expansion iteration;
         // bail out before allocating anything when there is nothing to check
         // (the common case — most ontologies have no role-constraint clause).
@@ -1276,22 +1542,46 @@ fn super_properties_of(ontology: &crate::ontology::Ontology) -> HashMap<String, 
 /// `individual_map` lookup is tried first and a local-name suffix match on nominal labels is
 /// used as a fallback. `None` means the constant is unknown to the tableau (a clause body
 /// mentioning it cannot be satisfied).
+///
+/// **F-01 fix:** the Root node is skipped in the label scan. Root labels are TBox-encoding
+/// artifacts (`EquivalentClasses` seeds every operand — including `ObjectOneOf(a…)` — on
+/// root), so a scan that matched them resolved *every* constant to node 0 and made
+/// constraints such as `:- [a == b]` (from `DifferentIndividuals`) fire spuriously.
 fn resolve_constant(tableau: &super::Tableau, name: &str) -> Option<NodeId> {
     if let Some(&id) = tableau.individual_map.get(name) {
         return Some(id);
     }
     for (i, n) in tableau.nodes.iter().enumerate() {
+        if n.node_type == crate::core::tableau::node::NodeType::Root {
+            continue;
+        }
         for c in &n.concepts {
+            // Same predicate as `nom.ends_with(&format!("/{name}")) ||
+            // nom.ends_with(&format!("#{name}"))`, but allocation-free: a suffix match
+            // plus a check that the byte before it is a path/fragment separator.
+            // (The `format!`s used to allocate two Strings *per label scanned* on
+            // this fallback — the hot frame of the `AllDifferent` timeout.)
             if let ConceptLabel::Nominal(nom) = c
-                && (nom == name
-                    || nom.ends_with(&format!("/{name}"))
-                    || nom.ends_with(&format!("#{name}")))
+                && (nom == name || nominal_has_local_name(nom, name))
             {
                 return Some(i);
             }
         }
     }
     None
+}
+
+/// Whether `nom` equals `name` or ends with `/name` or `#name` — the exact
+/// condition the former `format!`-based fallback in [`resolve_constant`] checked,
+/// without allocating.
+fn nominal_has_local_name(nom: &str, name: &str) -> bool {
+    if name.is_empty() || nom.len() <= name.len() || !nom.ends_with(name) {
+        return false;
+    }
+    // `ends_with` matched, so the suffix starts on a char boundary; reading the
+    // preceding byte (rather than slicing) can never panic on a multi-byte name.
+    let before = nom.as_bytes()[nom.len() - name.len() - 1];
+    before == b'/' || before == b'#'
 }
 
 /// Extend `subst` by binding `arg` to `node`, or verify consistency when already bound.
@@ -1418,8 +1708,13 @@ fn role_body_at_index(
         } else {
             resolve_constant(tableau, &right)
         };
+        // F-05b: honour the atom's polarity. A positive atom (`[a == b]`) holds when
+        // both operands resolve to the same node; a negative atom (`not([a == b])`,
+        // the guard a `DifferentIndividualsAtom` body compiles to) holds when they
+        // resolve to *different* nodes. Unresolved operands satisfy neither polarity —
+        // a guard must never fire on unknowns.
         if let (Some(l), Some(r)) = (left_node, right_node)
-            && l == r
+            && (l == r) == atom.is_positive
         {
             return role_body_at_index(tableau, edges, node_atomics, supers, body, idx + 1, subst);
         }

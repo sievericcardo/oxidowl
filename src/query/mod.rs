@@ -183,6 +183,10 @@ impl QueryService {
     ///
     /// Returns a [`ShaclValidationReport`](crate::validation::shacl::ShaclValidationReport)
     /// describing every constraint violation found.
+    ///
+    /// SHACL evaluation runs on the in-process SPARQL store, so the method is
+    /// available only with the `sparql-store` feature.
+    #[cfg(feature = "sparql-store")]
     pub fn validate_shacl(
         &self,
         shapes_turtle: &str,

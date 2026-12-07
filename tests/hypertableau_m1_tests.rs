@@ -12,22 +12,22 @@
 //! 2. **Clause model** — `introduce_definition` now emits the forward
 //!    existential clause with a scope-local `?e_…` head variable that never
 //!    appears in the body; the backward clause is retained.
-//! 3. **Factory env switch** — the default stays traditional; `OXIDOWL_HYPER=1`
-//!    selects the hypertableau engine (verified in a child process so the
-//!    process-wide environment of the main test run is never mutated).
+//! 3. **Factory env switch** — the default is the traditional engine;
+//!    `OXIDOWL_HYPER=1` selects the hypertableau engine (verified in a
+//!    child process so the process-wide environment of the main test run is
+//!    never mutated).
 //! 4. **Fragment guard** — disjunctive input yields `Unknown` (M1 is
 //!    Horn-only), and cyclic existential TBoxes terminate with fresh-only
 //!    witnesses.
 
 use oxidowl::Result;
-use oxidowl::config::{ReasonerConfig, ReasoningConfig, TableauAlgorithm};
-use oxidowl::core::reasoner::Reasoner;
+use oxidowl::config::ReasonerConfig;
 use oxidowl::core::reasoner::TableauFactory;
+use oxidowl::core::tableau::TableauState;
 use oxidowl::core::tableau::hyper::{HyperResult, HyperTableauEngine};
 use oxidowl::dl_clauses::{DLClause, DLClauseGenerator};
 use oxidowl::ontology::{Ontology, OntologyFormat};
 use oxidowl::parsers::parse_str;
-use std::time::Duration;
 
 const HDR: &str = "Prefix(:=<http://ex.org/>) \
                    Prefix(owl:=<http://www.w3.org/2002/07/owl#>) \
@@ -44,18 +44,20 @@ fn parse(body: &str) -> Ontology {
 }
 
 /// The traditional engine's verdict (the reference oracle for M1).
+///
+/// Built directly instead of relying on `TableauAlgorithm`/the env
+/// predicate, so the reference never depends on the ambient environment.
 fn traditional_verdict(onto: &Ontology) -> bool {
-    let config = ReasonerConfig {
-        reasoning: ReasoningConfig {
-            tableau_algorithm: TableauAlgorithm::Traditional,
-            timeout: Some(Duration::from_millis(20_000)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut reasoner = Reasoner::new(config).expect("reasoner");
-    reasoner.load_ontology(onto.clone()).expect("load");
-    reasoner.is_consistent().expect("is_consistent")
+    let factory = TableauFactory::new(ReasonerConfig::default()).expect("factory");
+    let mut tableau = factory
+        .tableau_builder()
+        .build_for_consistency(onto)
+        .expect("build traditional consistency tableau");
+    match tableau.run().expect("run traditional consistency tableau") {
+        TableauState::Satisfiable => true,
+        TableauState::Unsatisfiable => false,
+        TableauState::Unknown => panic!("traditional tableau returned unknown"),
+    }
 }
 
 /// The hypertableau engine's verdict (panics on `Unknown`).
@@ -963,9 +965,10 @@ fn disjunctive_input_is_decided_not_unknown() {
 /// process, so the main test run never mutates its process-wide environment.
 const ENV_CHILD: &str = "OXIDOWL_M1_ENV_CHILD";
 
-/// Default factory behaviour is the traditional engine; `OXIDOWL_HYPER=1`
-/// selects the hypertableau engine (verified in a child process — env vars
-/// are process-global and the suite runs multi-threaded).
+/// Default factory behaviour is the traditional engine (owner ruling
+/// 2026-12-01); `OXIDOWL_HYPER=1` selects the hypertableau engine (verified
+/// in child processes — env vars are process-global and the suite runs
+/// multi-threaded).
 #[test]
 fn factory_env_switch_default_traditional_hyper_opt_in() -> Result<()> {
     let onto = parse(
@@ -992,6 +995,10 @@ fn factory_env_switch_default_traditional_hyper_opt_in() -> Result<()> {
     }
 
     // Default run: traditional, no env involved.
+    assert!(
+        std::env::var("OXIDOWL_HYPER").is_err(),
+        "the default measurement must run without OXIDOWL_HYPER"
+    );
     let runner = factory.create_for_consistency(&onto)?;
     assert_eq!(
         runner.engine_name(),
@@ -1038,8 +1045,8 @@ fn factory_explicit_hyper_constructor_agrees_with_engine() -> Result<()> {
 }
 
 /// The explicit hyper constructor now accepts non-Horn (disjunctive) input and
-/// decides it, while the default factory path still selects the traditional
-/// engine.
+/// decides it, while the default factory path (no `OXIDOWL_HYPER`) still
+/// selects the traditional engine.
 #[test]
 fn factory_hyper_constructor_decides_non_horn() -> Result<()> {
     let onto = parse(

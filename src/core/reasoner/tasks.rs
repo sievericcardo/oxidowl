@@ -9,6 +9,7 @@ use crate::{
     core::{
         lock_helpers::read_lock,
         reasoner::{
+            datatype_validation::DatatypeValidator,
             statistics::ReasoningStatistics,
             subsumption_oracle::{
                 DeclinePolicy, ProbeBudget, ProbeStats, ProbeVerdict, SubsumptionOracle,
@@ -19,8 +20,9 @@ use crate::{
     },
     ontology::{
         Axiom, ClassAssertionAxiom, ClassExpression, DataPropertyAssertionAxiom,
-        DataPropertyExpression, DifferentIndividualsAxiom, Individual,
-        ObjectPropertyAssertionAxiom, ObjectPropertyExpression, OntologyRef, SameIndividualAxiom,
+        DataPropertyExpression, DifferentIndividualsAxiom, Individual, Literal,
+        ObjectPropertyAssertionAxiom, ObjectPropertyExpression, ObjectPropertyRangeAxiom,
+        OntologyRef, SameIndividualAxiom,
     },
 };
 use log::{debug, info};
@@ -207,13 +209,37 @@ impl ReasoningTaskService {
         Ok(result)
     }
 
-    /// Check if a class is satisfiable
+    /// Check if a class is satisfiable (unbounded — every caller except the
+    /// F-32 sweep wants the full tableau).
     pub fn check_satisfiability(
         &self,
         class_iri: &str,
         ontology: &OntologyRef,
         statistics: &mut ReasoningStatistics,
         cache: &mut CacheManager,
+    ) -> Result<bool> {
+        self.check_satisfiability_with_deadline(class_iri, ontology, statistics, cache, None)
+    }
+
+    /// Check if a class is satisfiable, aborting the tableau after `deadline`.
+    ///
+    /// `Some(d)` makes the *traditional* build carry `TableauConfig::timeout`,
+    /// which the executor checks on every expansion iteration and turns into
+    /// `TableauState::Unknown` → `Err`. That is the bound the F-32
+    /// unsatisfiable-class sweep needs: an aborted probe is **incomplete, never
+    /// wrong** — the caller leaves the class unflagged, so a
+    /// `C ⊑ owl:Nothing` edge can still only come from a proven verdict.
+    ///
+    /// The typed oracle path is left untouched: `ProbeBudget::deadline` is
+    /// what the hyper engine honours there (and the traditional oracle has
+    /// always ignored it — pre-existing, documented on the field).
+    pub fn check_satisfiability_with_deadline(
+        &self,
+        class_iri: &str,
+        ontology: &OntologyRef,
+        statistics: &mut ReasoningStatistics,
+        cache: &mut CacheManager,
+        deadline: Option<std::time::Duration>,
     ) -> Result<bool> {
         let start_time = Instant::now();
         statistics.increment_satisfiability_checks();
@@ -271,10 +297,31 @@ impl ReasoningTaskService {
         } else {
             // No typed expression for the oracle: preserve the legacy string path
             // verbatim so unparseable inputs behave exactly as before M3.
-            let tableau = self
-                .tableau_factory
-                .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?;
-            self.run_tableau_satisfiability_check(tableau, statistics)?
+            let build_start = Instant::now();
+            let tableau = if let Some(budget) = deadline {
+                // Budgeted probe (F-32 sweep). The executor polls
+                // `TableauConfig::timeout` inside its expansion loop and flips to
+                // `Unknown`, which `run_tableau_satisfiability_check` turns into
+                // `Err`. Same builder, same witness — only the abort bound differs.
+                let mut built = self
+                    .tableau_factory
+                    .tableau_builder()
+                    .build_for_satisfiability(&ontology_guard, class_iri)?;
+                built.config.timeout = Some(budget);
+                debug!("satisfiability probe budgeted at {budget:?} for {class_iri:?}");
+                TableauAlgorithmInstance::new(built)
+            } else {
+                self.tableau_factory
+                    .create_algorithm_for_satisfiability(&ontology_guard, class_iri)?
+            };
+            let build_elapsed = build_start.elapsed();
+            let run_start = Instant::now();
+            let verdict = self.run_tableau_satisfiability_check(tableau, statistics)?;
+            debug!(
+                "satisfiability probe {class_iri:?}: build {build_elapsed:?} / run {:?}",
+                run_start.elapsed()
+            );
+            verdict
         };
 
         // Cache the result
@@ -309,6 +356,16 @@ impl ReasoningTaskService {
         }
 
         let ontology_guard = read_lock(ontology, "tasks: reading ontology for instance check")?;
+
+        // Told data-value witness: `n` pairwise distinct values already sit in
+        // the ABox, so `≥n P.D` (or `∃P.D`) holds regardless of what the
+        // tableau does with data successors. Cheap, purely syntactic and only
+        // ever answers `true` where the entailment is already provable.
+        if self.told_data_witnesses_instance(individual, class_expr, &ontology_guard) {
+            let reasoning_time = start_time.elapsed();
+            statistics.add_reasoning_time(reasoning_time);
+            return Ok(true);
+        }
 
         let oracle = self.subsumption_oracle()?;
         let verdict = oracle.instance_of(&ontology_guard, individual, class_expr)?;
@@ -359,6 +416,12 @@ impl ReasoningTaskService {
 
         // The oracle answers over the *unabsorbed* ontology (the caller's `T`),
         // never an absorbed/rewritten clause set (docs/HYPERTABLEAU.md §14.1.5).
+        //
+        // `A ⊑ B` iff `A ⊓ ¬B` is unsatisfiable — the probe itself is shaped,
+        // unfolded and put in negation normal form by
+        // `TableauBuilder::build_for_subsumption_typed` (see
+        // `TableauBuilder::normalise_probe`), so this call site stays a plain
+        // reduction.
         let oracle = self.subsumption_oracle()?;
         let verdict = oracle.subsumes(&ontology_guard, subclass, superclass)?;
         let mut probe_stats = oracle.take_probe_stats();
@@ -402,6 +465,31 @@ impl ReasoningTaskService {
         // axiom type even when the axiom is absent.
         if ontology_guard.axioms.contains(axiom) {
             return Ok(true);
+        }
+        // Content fast path (ids are parser-minted from a process-wide
+        // counter, so a conclusion re-parsed from its own file never compares
+        // equal via `PartialEq`). For the presence-answered types — a user-IRI
+        // `Declaration`, an SWRL `Rule` — content equality *is* the semantics;
+        // for annotation axioms it is only an optimisation, since
+        // `check_property_axiom_entailment` answers those vacuously anyway
+        // (OWL 2 gives annotations no formal semantics).
+        if matches!(
+            axiom,
+            Axiom::Declaration(_)
+                | Axiom::AnnotationAssertion(_)
+                | Axiom::SubAnnotationPropertyOf(_)
+                | Axiom::AnnotationPropertyDomain(_)
+                | Axiom::AnnotationPropertyRange(_)
+                | Axiom::Rule(_)
+        ) {
+            let want = axiom.content_key();
+            if ontology_guard
+                .axioms
+                .iter()
+                .any(|a| a.content_key() == want)
+            {
+                return Ok(true);
+            }
         }
         drop(ontology_guard);
 
@@ -494,6 +582,89 @@ impl ReasoningTaskService {
                     }
                 }
                 Ok(true)
+            }
+            // F-07: O ⊨ DisjointClasses([C1..Cn]) iff every pair Cᵢ ⊓ Cⱼ is
+            // unsatisfiable — reduced to the existing witness-consistency
+            // oracle (`O ∪ {w : Cᵢ ⊓ Cⱼ}` inconsistent), one run per pair.
+            // An inconsistent premise makes every pair clash, i.e. entails the
+            // axiom vacuously — correct.
+            Axiom::DisjointClasses(disjoint) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DisjointClasses entailment",
+                )?;
+                for i in 0..disjoint.classes.len() {
+                    for j in (i + 1)..disjoint.classes.len() {
+                        // Counting clash first: two classes that force more
+                        // distinct `P`-values than an upper bound allows make
+                        // their intersection unsatisfiable without asking the
+                        // tableau, which does not count data successors
+                        // (`WebOnt-I5.21-002`).
+                        if self.data_value_conflict(
+                            &guard,
+                            &disjoint.classes[i],
+                            &disjoint.classes[j],
+                        ) {
+                            continue;
+                        }
+                        let intersection = ClassExpression::ObjectIntersectionOf(vec![
+                            disjoint.classes[i].clone(),
+                            disjoint.classes[j].clone(),
+                        ]);
+                        let witness = self.class_assertion(self.fresh_individual(), intersection);
+                        if !self.is_inconsistent_with(&guard, &[witness])? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            // F-07: O ⊨ DisjointUnion(C, [C1..Cn]) iff (1) every pair of
+            // members is disjoint (same reduction as above), (2) each member
+            // is a subclass of C, and (3) the coverage half C ⊑ C1 ⊔ … ⊔ Cn —
+            // probed as `C ⊓ ¬C1 ⊓ … ⊓ ¬Cn` being unsatisfiable, which needs
+            // the F-06 disjunctive coverage to clash on every branch.
+            Axiom::DisjointUnion(union) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DisjointUnion entailment",
+                )?;
+                let members = &union.disjoint_classes;
+                for i in 0..members.len() {
+                    for j in (i + 1)..members.len() {
+                        let intersection = ClassExpression::ObjectIntersectionOf(vec![
+                            members[i].clone(),
+                            members[j].clone(),
+                        ]);
+                        let witness = self.class_assertion(self.fresh_individual(), intersection);
+                        if !self.is_inconsistent_with(&guard, &[witness])? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                // Membership half: every Ci ⊑ C.
+                for member in members {
+                    if !self.check_subsumption_expressions(
+                        member,
+                        &union.class,
+                        ontology,
+                        statistics,
+                        cache,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                // Coverage half: C ⊓ ¬C1 ⊓ … ⊓ ¬Cn must be unsatisfiable.
+                let mut operands = Vec::with_capacity(members.len() + 1);
+                operands.push(union.class.clone());
+                for member in members {
+                    operands.push(ClassExpression::ObjectComplementOf(Box::new(
+                        member.clone(),
+                    )));
+                }
+                let coverage_probe = ClassExpression::ObjectIntersectionOf(operands);
+                let witness = self.class_assertion(self.fresh_individual(), coverage_probe);
+                Ok(self.is_inconsistent_with(&guard, &[witness])?)
             }
             _ => self.check_property_axiom_entailment(axiom, ontology),
         }
@@ -602,9 +773,68 @@ impl ReasoningTaskService {
             Axiom::NegativeDataPropertyAssertion(a) => {
                 self.entails_negative_data_property_assertion(a, ontology)
             }
-            // HasKey / annotations / declarations / SWRL / DatatypeDefinition:
-            // no clean semantic closure test (HasKey's key-derived equalities are
-            // already materialised by A5 and surfaced through SameIndividual).
+            // ── Non-logical axioms ─────────────────────────────────────────
+            //
+            // A `Declaration` of OWL 2 *built-in* vocabulary is entailed by
+            // every ontology: `owl:Thing`, `owl:Nothing` and the RDF/RDFS/OWL
+            // vocabulary are in the signature of every OWL 2 ontology by
+            // definition, so no support in `O` is required. HermiT agrees
+            // (`empty ⊨ Declaration(owl:Thing)` = `true`), and the W3C
+            // `Declaration` conclusions of `I5.2-002`, `I5.24-003` and
+            // `Consistent-but-all-unsat` are exactly these built-ins.
+            Axiom::Declaration(d) => {
+                if Self::entity_is_builtin(&d.entity) {
+                    return Ok(true);
+                }
+                // User IRIs: content presence (ids are parser-minted, so an
+                // equal declaration re-parsed from its own file still counts).
+                let guard =
+                    read_lock(ontology, "tasks: reading ontology for declaration presence")?;
+                let want = axiom.content_key();
+                Ok(guard.axioms.iter().any(|a| a.content_key() == want))
+            }
+            // Annotation axioms are *vacuously* entailed: OWL 2 gives
+            // annotations no formal semantics, so every interpretation of `O`
+            // satisfies them. HermiT's `--checkEntailment` agrees — it answers
+            // `true` for an absent, re-valued or re-subjected annotation — and
+            // the W3C corpus relies on it: `WebOnt-miscellaneous-302-Direct`
+            // concludes `a prop "bar"` from a premise that only asserts
+            // `a prop "foo"`, and `WebOnt-I4.6-005-Direct` /
+            // `-equivalentClass-008-Direct` / `-sameAs-001` move the *subject*
+            // of the annotation.
+            Axiom::AnnotationAssertion(_)
+            | Axiom::SubAnnotationPropertyOf(_)
+            | Axiom::AnnotationPropertyDomain(_)
+            | Axiom::AnnotationPropertyRange(_) => Ok(true),
+            // SWRL rules *do* have semantics (OWL 2 RL), so they keep content
+            // presence: an equal rule in `O` is entailed, an absent one is not.
+            Axiom::Rule(_) => {
+                let guard = read_lock(ontology, "tasks: reading ontology for rule presence")?;
+                let want = axiom.content_key();
+                Ok(guard.axioms.iter().any(|a| a.content_key() == want))
+            }
+            // F-11: a DatatypeDefinition is entailed iff the identical
+            // defining range is already present; a *stronger* definition
+            // (one whose range implies this one) is future work — start with
+            // content presence and say so in the debug log.
+            Axiom::DatatypeDefinition(_) => {
+                let guard = read_lock(
+                    ontology,
+                    "tasks: reading ontology for DatatypeDefinition entailment",
+                )?;
+                let want = axiom.content_key();
+                let present = guard.axioms.iter().any(|a| a.content_key() == want);
+                if !present {
+                    debug!(
+                        "DatatypeDefinition not entailed: only identical defining ranges \
+                         are recognised (no range-implyment check yet): {axiom:?}"
+                    );
+                }
+                Ok(present)
+            }
+            // HasKey / other non-logical axioms: no clean semantic closure test
+            // (HasKey's key-derived equalities are already materialised by A5
+            // and surfaced through SameIndividual).
             _ => Ok(false),
         }
     }
@@ -660,6 +890,18 @@ impl ReasoningTaskService {
         Ok(!tableau.is_satisfiable())
     }
 
+    /// [`Self::is_inconsistent_with`] against an [`OntologyRef`], so the
+    /// reasoner-level entry points can run the same exact reduction without
+    /// duplicating the lock handling.
+    pub(crate) fn inconsistent_with_witnesses(
+        &self,
+        ontology: &OntologyRef,
+        witnesses: &[Axiom],
+    ) -> Result<bool> {
+        let guard = read_lock(ontology, "tasks: reading ontology for witness consistency")?;
+        self.is_inconsistent_with(&guard, witnesses)
+    }
+
     /// Build an `ObjectPropertyAssertion` witness axiom.
     fn object_assertion(
         &self,
@@ -705,6 +947,35 @@ impl ReasoningTaskService {
     }
 
     // ── Top / bottom property markers ────────────────────────────────────────
+
+    /// Whether `entity` names OWL 2 *built-in* vocabulary — the RDF, RDFS and
+    /// OWL namespaces (plus XSD datatypes), which are in the signature of every
+    /// OWL 2 ontology by definition and therefore always declared.
+    ///
+    /// Used by the `Declaration` entailment arm: a conclusion declaring
+    /// `owl:Thing` / `owl:Nothing` is entailed even when `O` never mentions
+    /// them (`HermiT`: `empty ⊨ Declaration(owl:Thing)` = `true`). Declarations
+    /// of *user* IRIs are not covered here — they stay answered by content
+    /// presence, which is the sound (never-false-positive) direction.
+    fn entity_is_builtin(entity: &crate::ontology::axioms::Entity) -> bool {
+        const BUILTIN: &[&str] = &[
+            "http://www.w3.org/2002/07/owl#",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+            "http://www.w3.org/2000/01/rdf-schema#",
+            "http://www.w3.org/2001/XMLSchema#",
+        ];
+        let iri: &crate::ontology::IRI = match entity {
+            crate::ontology::axioms::Entity::Class(iri)
+            | crate::ontology::axioms::Entity::ObjectProperty(iri)
+            | crate::ontology::axioms::Entity::DataProperty(iri)
+            | crate::ontology::axioms::Entity::AnnotationProperty(iri)
+            | crate::ontology::axioms::Entity::NamedIndividual(iri)
+            | crate::ontology::axioms::Entity::Datatype(iri) => iri,
+        };
+        BUILTIN
+            .iter()
+            .any(|prefix| iri.as_str().starts_with(prefix))
+    }
 
     fn is_top_object_property(prop: &ObjectPropertyExpression) -> bool {
         matches!(
@@ -1058,9 +1329,16 @@ impl ReasoningTaskService {
         })
     }
 
-    /// `O ⊨ ObjectPropertyDomain(R,C)`: run the tableau over `O ∪ {w:∃R.⊤}`; every
-    /// R-edge source (including the witness `w`) must be labelled `C`. The `RBox`
-    /// domain rule materialises `C` on `w` iff the domain is entailed.
+    /// `O ⊨ ObjectPropertyDomain(R,C)`: no model may have an `R`-edge whose
+    /// source escapes `C`, i.e. `O ∪ {w : ∃R.⊤, w : ¬C}` must be
+    /// inconsistent.
+    ///
+    /// The previous form inspected *one* completed model for a `C` label on
+    /// the witness — a model the tableau is free to build without the
+    /// constraint being visible, so it could not see a source the ontology
+    /// only forces indirectly (W3C `WebOnt-SymmetricProperty-002`, where the
+    /// source is pinned by inverse-functionality against a nominal range).
+    /// The consistency reduction is exact instead of one-model.
     fn entails_object_domain(
         &self,
         property: &ObjectPropertyExpression,
@@ -1070,23 +1348,15 @@ impl ReasoningTaskService {
         if Self::is_owl_thing(domain) || Self::is_bottom_object_property(property) {
             return Ok(true);
         }
-        let guard = read_lock(
-            ontology,
-            "tasks: reading ontology for object-domain entailment",
-        )?;
         let w = self.fresh_individual();
-        let some = ClassExpression::some_values_from(property.clone(), ClassExpression::thing());
-        let witness = self.class_assertion(w.clone(), some);
-        let tableau = self.run_witness_tableau(&guard, &[witness])?;
-        if !tableau.is_satisfiable() {
-            return Ok(true);
-        }
-        let snapshot = tableau.snapshot();
-        let result = match snapshot.node_of(&w) {
-            Some(n) => tableau.node_labeled_as(n, domain),
-            None => false,
-        };
-        Ok(result)
+        let witnesses = [
+            self.class_assertion(
+                w.clone(),
+                ClassExpression::some_values_from(property.clone(), ClassExpression::thing()),
+            ),
+            self.class_assertion(w, ClassExpression::complement_of(domain.clone())),
+        ];
+        self.inconsistent_with_witnesses(ontology, &witnesses)
     }
 
     /// `O ⊨ ObjectPropertyRange(R,C)`: run the tableau over `O ∪ {x:∃R.{w}}`; the
@@ -1260,8 +1530,14 @@ impl ReasoningTaskService {
         Ok(false)
     }
 
-    /// `O ⊨ DataPropertyRange(P,R)`: some ancestor `P'` of `P` has an asserted
-    /// `DataPropertyRange(P', R)`.
+    /// `O ⊨ DataPropertyRange(P,R)`: the ranges asserted for `P` (and for every
+    /// sub-property of `P`) imply `R`.
+    ///
+    /// A value of a `P`-edge must satisfy *all* asserted ranges, so they are
+    /// intersected first and the intersection is then checked against `R` by
+    /// [`Self::data_ranges_imply`]. The pre-existing exact-match fast path is
+    /// kept; the new check can only turn a `false` into a `true`, never the
+    /// other way round.
     fn entails_data_range(
         &self,
         property: &DataPropertyExpression,
@@ -1275,15 +1551,122 @@ impl ReasoningTaskService {
             ontology,
             "tasks: reading ontology for data-range entailment",
         )?;
+        let mut asserted = Vec::new();
         for axiom in guard.axioms() {
             if let Axiom::DataPropertyRange(a) = axiom
                 && self.is_sub_data_property(&guard, property, &a.property)
-                && &a.range == range
             {
-                return Ok(true);
+                if &a.range == range {
+                    return Ok(true);
+                }
+                asserted.push(a.range.clone());
             }
         }
-        Ok(false)
+        Ok(Self::data_ranges_imply(&asserted, range))
+    }
+
+    /// Whether `D₁ ∩ … ∩ Dₙ ⊑ D` holds, decided exactly for named XSD
+    /// **integer** datatypes.
+    ///
+    /// Every operand is mapped to its exact value space as an interval over ℤ
+    /// (`None` = unbounded); the asserted ranges are intersected by taking the
+    /// greatest lower / least upper bound, and the result must sit inside the
+    /// concluded interval. All these value spaces are subsets of ℤ, so interval
+    /// inclusion *is* value-space inclusion and the answer is exact. Any
+    /// operand outside the table — `xsd:decimal` (its space contains
+    /// fractions, so the ℤ argument breaks), strings, `owl:real`, a
+    /// restricted/union/one-of range — makes the function answer `false`,
+    /// which is the sound direction.
+    ///
+    /// Covers W3C `WebOnt-I5.8-006` (`byte ⊑ short`), `-008`
+    /// (`short ∩ unsignedInt = unsignedShort`) and `-009`
+    /// (`nonNegativeInteger ∩ nonPositiveInteger = {0} ⊑ short`), while the
+    /// negative control `-007` stays `false` because `short ⊄ unsignedByte`.
+    fn data_ranges_imply(
+        asserted: &[crate::ontology::DataRange],
+        concluded: &crate::ontology::DataRange,
+    ) -> bool {
+        /// `rdfs:Literal` is the top data range: every value space sits in it.
+        const RDFS_LITERAL: &str = "http://www.w3.org/2000/01/rdf-schema#Literal";
+        if matches!(
+            concluded,
+            crate::ontology::DataRange::Datatype(iri) if iri.as_str() == RDFS_LITERAL
+        ) {
+            return true;
+        }
+        let Some((concluded_lo, concluded_hi)) = Self::xsd_integer_interval(concluded) else {
+            return false;
+        };
+        // Lower bound of the intersection (`None` = −∞), upper bound (`None` = +∞).
+        let mut lo: Option<i128> = None;
+        let mut hi: Option<i128> = None;
+        for range in asserted {
+            let Some((r_lo, r_hi)) = Self::xsd_integer_interval(range) else {
+                return false;
+            };
+            lo = match (lo, r_lo) {
+                (None, other) | (other, None) => other,
+                (Some(a), Some(b)) => Some(a.max(b)),
+            };
+            hi = match (hi, r_hi) {
+                (None, other) | (other, None) => other,
+                (Some(a), Some(b)) => Some(a.min(b)),
+            };
+        }
+        // An empty intersection is a subset of every range.
+        if let (Some(a), Some(b)) = (lo, hi)
+            && a > b
+        {
+            return true;
+        }
+        // `concluded_lo ≤ lo` and `hi ≤ concluded_hi`, with the `None` bounds
+        // read as −∞ (lower) and +∞ (upper).
+        let lower_ok = match (concluded_lo, lo) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(c), Some(l)) => c <= l,
+        };
+        let upper_ok = match (concluded_hi, hi) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(c), Some(h)) => h <= c,
+        };
+        lower_ok && upper_ok
+    }
+
+    /// Exact value space of a named XSD **integer** datatype as
+    /// `(lower, upper)` with `None` marking an unbounded side.
+    ///
+    /// `None` as a whole means "not one of those datatypes" — the caller must
+    /// then decline to prove anything (see [`Self::data_ranges_imply`]).
+    fn xsd_integer_interval(
+        range: &crate::ontology::DataRange,
+    ) -> Option<(Option<i128>, Option<i128>)> {
+        const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+        let crate::ontology::DataRange::Datatype(iri) = range else {
+            return None;
+        };
+        // `xsd:decimal` is deliberately absent: its value space contains
+        // fractions, so interval arithmetic over ℤ would no longer be exact.
+        Some(match iri.as_str().strip_prefix(XSD)? {
+            "byte" => (Some(-128), Some(127)),
+            "short" => (Some(-32_768), Some(32_767)),
+            "int" => (Some(-2_147_483_648), Some(2_147_483_647)),
+            "long" => (
+                Some(-9_223_372_036_854_775_808),
+                Some(9_223_372_036_854_775_807),
+            ),
+            "unsignedByte" => (Some(0), Some(255)),
+            "unsignedShort" => (Some(0), Some(65_535)),
+            "unsignedInt" => (Some(0), Some(4_294_967_295)),
+            "unsignedLong" => (Some(0), Some(18_446_744_073_709_551_615)),
+            "positiveInteger" => (Some(1), None),
+            "nonNegativeInteger" => (Some(0), None),
+            "nonPositiveInteger" => (None, Some(0)),
+            "negativeInteger" => (None, Some(-1)),
+            "integer" => (None, None),
+            _ => return None,
+        })
     }
 
     /// `O ⊨ FunctionalDataProperty(P)`: some ancestor `P'` of `P` is asserted
@@ -1368,8 +1751,24 @@ impl ReasoningTaskService {
         Ok(true)
     }
 
-    /// `O ⊨ ObjectPropertyAssertion(R,a,b)`: the completed tableau has an
-    /// `R`-edge between `a`'s and `b`'s nodes.
+    /// `O ⊨ ObjectPropertyAssertion(R,a,b)`.
+    ///
+    /// A *conclusion* may contain blank nodes — in an entailment check they are
+    /// existentially quantified — and an individual that only occurs in a
+    /// `Declaration` has no `ABox` node of its own. Both are handled here:
+    ///
+    /// * `R(s, _:b)` → `O ⊨ ∃x.R(s,x)` ⇔ `O ∪ {s : ∀R.⊥}` is inconsistent;
+    /// * `R(_:b, t)` → `O ⊨ ∃x.R(x,t)` ⇔ `O ∪ {t : ∀R⁻.⊥}` is inconsistent;
+    /// * `R(_:b₁, _:b₂)` → `O ⊨ ∃x∃y.R(x,y)` ⇔ `O ∪ {range(R, ⊥)}` is
+    ///   inconsistent (`range(R, ⊥)` forces `R` to have no edge at all);
+    /// * both named → the completed tableau must carry the `R`-edge, after
+    ///   materialising both endpoints so a declared-only individual gets a
+    ///   node (W3C `New-Feature-ReflexiveProperty-001` only *declares*
+    ///   `:Peter`, yet the reflexive rule must still see it).
+    ///
+    /// The endpoint materialisation adds `x : owl:Thing`, which every model of
+    /// `O` already satisfies (every individual name denotes a domain element),
+    /// so it cannot change the answer.
     fn entails_object_property_assertion(
         &self,
         assertion: &ObjectPropertyAssertionAxiom,
@@ -1379,7 +1778,56 @@ impl ReasoningTaskService {
             ontology,
             "tasks: reading ontology for object-assertion entailment",
         )?;
-        let tableau = self.run_witness_tableau(&guard, &[])?;
+        match (&assertion.source, &assertion.target) {
+            (Individual::Named(_), Individual::Anonymous(_)) => {
+                let no_successor = ClassExpression::all_values_from(
+                    assertion.property.clone(),
+                    ClassExpression::nothing(),
+                );
+                return self.is_inconsistent_with(
+                    &guard,
+                    &[self.class_assertion(assertion.source.clone(), no_successor)],
+                );
+            }
+            (Individual::Anonymous(_), Individual::Named(_)) => {
+                let Some(inverse) = Self::inverse_of(&assertion.property) else {
+                    return Ok(false); // a chain has no inverse: undecided, answer conservatively
+                };
+                let no_predecessor =
+                    ClassExpression::all_values_from(inverse, ClassExpression::nothing());
+                return self.is_inconsistent_with(
+                    &guard,
+                    &[self.class_assertion(assertion.target.clone(), no_predecessor)],
+                );
+            }
+            (Individual::Anonymous(_), Individual::Anonymous(_)) => {
+                let r_is_empty = Axiom::ObjectPropertyRange(ObjectPropertyRangeAxiom {
+                    id: 0,
+                    property: assertion.property.clone(),
+                    range: ClassExpression::nothing(),
+                    annotations: Vec::new(),
+                });
+                return self.is_inconsistent_with(&guard, &[r_is_empty]);
+            }
+            _ => {}
+        }
+        // Role-inclusion shortcut: a told assertion whose role is *below* the
+        // queried role settles the probe without a tableau — directly,
+        // flipped (`P ⊑ inverse(Q)` ⇒ told `P(a,b)` satisfies `Q(b,a)`),
+        // through equivalents, inverse declarations or symmetry.  Every
+        // role-inclusion edge is entailed in any ontology, so this can only
+        // ever return `true`; the tableau below keeps deciding everything
+        // else (chains, transitive roles, derived edges).  The tableau's own
+        // `RBox` pass does not project `P ⊑ inverse(Q)` onto the materialised
+        // edge set, which is why the QL-wave probes saw false negatives here.
+        if self.told_role_inclusion_entails(&guard, assertion) {
+            return Ok(true);
+        }
+        let endpoints = [
+            self.class_assertion(assertion.source.clone(), ClassExpression::thing()),
+            self.class_assertion(assertion.target.clone(), ClassExpression::thing()),
+        ];
+        let tableau = self.run_witness_tableau(&guard, &endpoints)?;
         if !tableau.is_satisfiable() {
             return Ok(true);
         }
@@ -1394,6 +1842,73 @@ impl ReasoningTaskService {
         Ok(result)
     }
 
+    /// Whether a **told** object-property assertion already entails the
+    /// queried one through the role-inclusion closure alone (see the shortcut
+    /// in [`Self::entails_object_property_assertion`]).
+    ///
+    /// The closure is the shared dual-closed role closure of
+    /// [`crate::profiles::ql_reasoner::inclusion_closures`]: reflexive over
+    /// `SubObjectPropertyOf` / `EquivalentObjectProperties` /
+    /// `InverseObjectProperties` / `SymmetricObjectProperty`, with every edge
+    /// closed under duality (`P ⊑ Q` also gives `P⁻ ⊑ Q⁻`).  A told pair
+    /// `(u, v)` satisfies the query `(s, t)` when its node reaches the query
+    /// node with `(s, t) == (u, v)`, or reaches the *dual* of the query node
+    /// with the pair flipped — which is exactly the `P ⊑ inv(Q)` case.
+    /// A failure (chains in exotic positions, …) declines conservatively and
+    /// the tableau decides.
+    fn told_role_inclusion_entails(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        assertion: &ObjectPropertyAssertionAxiom,
+    ) -> bool {
+        use crate::profiles::ql_reasoner::{inclusion_closures, query_role_node};
+
+        type RoleNode = (String, bool);
+        let Ok(query) = query_role_node(&assertion.property) else {
+            return false; // property chain: no node, no shortcut
+        };
+        let Ok(closures) = inclusion_closures(ontology) else {
+            return false;
+        };
+        let flip = |node: &RoleNode| (node.0.clone(), !node.1);
+        for axiom in ontology.axioms() {
+            if let Axiom::ObjectPropertyAssertion(told) = axiom {
+                let Ok(node) = query_role_node(&told.property) else {
+                    continue;
+                };
+                let below = |to: &RoleNode| {
+                    node == *to
+                        || closures
+                            .roles
+                            .get(&node)
+                            .is_some_and(|reached| reached.contains(to))
+                };
+                let pair_as_written =
+                    told.source == assertion.source && told.target == assertion.target;
+                let pair_flipped =
+                    told.source == assertion.target && told.target == assertion.source;
+                if (pair_as_written && below(&query)) || (pair_flipped && below(&flip(&query))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The inverse of a (possibly already inverted) named object property;
+    /// `None` for a property chain, which has no inverse expression.
+    fn inverse_of(property: &ObjectPropertyExpression) -> Option<ObjectPropertyExpression> {
+        match property {
+            ObjectPropertyExpression::ObjectProperty(p) => {
+                Some(ObjectPropertyExpression::InverseObjectProperty(p.clone()))
+            }
+            ObjectPropertyExpression::InverseObjectProperty(p) => {
+                Some(ObjectPropertyExpression::ObjectProperty(p.clone()))
+            }
+            ObjectPropertyExpression::PropertyChain(_) => None,
+        }
+    }
+
     /// `O ⊨ DataPropertyAssertion(P,a,v)`: the completed tableau has a `P`-edge
     /// from `a`'s node to a data successor whose value equals `v`.
     fn entails_data_property_assertion(
@@ -1405,6 +1920,17 @@ impl ReasoningTaskService {
             ontology,
             "tasks: reading ontology for data-assertion entailment",
         )?;
+        // Singleton-range witness: when the enumerated ranges asserted for `P`
+        // collapse to one value, every `P`-value in every model equals it, so
+        // a single forced `P`-value on `a` settles the assertion. The tableau
+        // enforces a range on *told* values but never on the value it mints
+        // for an existential, which is why `WebOnt-oneOf-004` needs this.
+        if let Some(only) = self.forced_singleton_value(&guard, &assertion.property)
+            && DatatypeValidator::literal_values_equal(&only, &assertion.value)
+            && self.forces_some_data_value(&guard, &assertion.individual, &assertion.property)
+        {
+            return Ok(true);
+        }
         let tableau = self.run_witness_tableau(&guard, &[])?;
         if !tableau.is_satisfiable() {
             return Ok(true);
@@ -1467,6 +1993,372 @@ impl ReasoningTaskService {
             return Ok(false);
         };
         Ok(!snapshot.has_data_edge_value(n, &assertion.property.to_string(), &assertion.value))
+    }
+
+    // ── Syntactic data-value witnesses ─────────────────────────────────────
+    //
+    // The tableau collapses the data successors of one `(individual,
+    // property)` pair into a single node however many distinct literals the
+    // ABox tells — `DataMaxCardinality(1)` over two told values is still
+    // reported satisfiable — and it never constrains the value it mints for a
+    // data existential against the asserted `DataOneOf` ranges. The helpers
+    // below are *purely syntactic* consequences of the asserted axioms: each
+    // one is a valid OWL entailment on its own, so they can only ever answer
+    // `true` where the tableau was already obliged to. They cover exactly the
+    // three W3C shapes that were failing on those gaps —
+    // `New-Feature-DataQCR-001` (told values witness a `≥n`), `WebOnt-I5.21-002`
+    // (two classes force more distinct values than an upper bound allows) and
+    // `WebOnt-oneOf-004` (intersected enumerations pin the value).
+
+    /// Whether `a` and `b` are *provably* different data values.
+    ///
+    /// Deliberately conservative: only literals sharing an effective datatype
+    /// (an absent datatype is `xsd:string`, and neither side may carry a
+    /// language tag unless both do) are compared, and then through the
+    /// codebase's exact value-space oracle. Everything else answers `false`,
+    /// i.e. "might denote the same value".
+    fn definitely_distinct_literals(a: &Literal, b: &Literal) -> bool {
+        const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+        if a.language.is_some() || b.language.is_some() {
+            return a.language.is_some()
+                && b.language.is_some()
+                && !DatatypeValidator::literal_values_equal(a, b);
+        }
+        let same_datatype = match (&a.datatype, &b.datatype) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x == y,
+            (None, Some(y)) | (Some(y), None) => y.as_str() == XSD_STRING,
+        };
+        same_datatype && !DatatypeValidator::literal_values_equal(a, b)
+    }
+
+    /// A **lower** bound on how many distinct values a slice of literals
+    /// contains: each literal either joins the cluster of a representative it
+    /// is not provably different from, or becomes a new representative.
+    ///
+    /// Representatives are pairwise provably distinct, so the cluster count can
+    /// never exceed the true number of distinct values — exactly the direction
+    /// a "there are at least `k` of them" argument needs.
+    fn distinct_literal_count(literals: &[&Literal]) -> usize {
+        let mut representatives: Vec<&Literal> = Vec::new();
+        for literal in literals {
+            if !representatives
+                .iter()
+                .any(|r| !Self::definitely_distinct_literals(r, literal))
+            {
+                representatives.push(literal);
+            }
+        }
+        representatives.len()
+    }
+
+    /// Class expressions reachable from `class` through told `SubClassOf` and
+    /// `EquivalentClasses` edges, `class` itself included.
+    ///
+    /// Only *named* classes are expanded — an anonymous operand is a leaf of
+    /// the told subsumption graph, though it is still returned so callers can
+    /// inspect its own shape.
+    fn subclass_closure(
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<ClassExpression> {
+        let mut reached: Vec<ClassExpression> = Vec::new();
+        let mut stack: Vec<ClassExpression> = vec![class.clone()];
+        while let Some(current) = stack.pop() {
+            if reached.contains(&current) {
+                continue;
+            }
+            reached.push(current.clone());
+            if !matches!(&current, ClassExpression::Class(_)) {
+                continue;
+            }
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::SubClassOf(a) if a.subclass == current => {
+                        stack.push(a.superclass.clone());
+                    }
+                    Axiom::EquivalentClasses(a) => {
+                        if let Some(pos) = a.classes.iter().position(|c| c == &current) {
+                            for (i, c) in a.classes.iter().enumerate() {
+                                if i != pos {
+                                    stack.push(c.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reached
+    }
+
+    /// Whether `expression` forces its instances to carry at least one
+    /// `property`-value (a `≥1`, an existential or a `hasValue` on that
+    /// property).
+    fn requires_data_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        expression: &ClassExpression,
+        property: &DataPropertyExpression,
+    ) -> bool {
+        let required = match expression {
+            ClassExpression::DataMinCardinality {
+                property: p,
+                cardinality,
+                ..
+            } if *cardinality >= 1 => p,
+            ClassExpression::DataSomeValuesFrom { property: p, .. } => p,
+            ClassExpression::DataHasValue { property: p, .. } => p,
+            _ => return false,
+        };
+        required == property || self.is_sub_data_property(ontology, required, property)
+    }
+
+    /// Whether `O` forces `individual` to have at least one `property`-value:
+    /// a told assertion (directly or through a sub-property), or a class the
+    /// individual belongs to — told or inherited — that requires one.
+    fn forces_some_data_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        individual: &Individual,
+        property: &DataPropertyExpression,
+    ) -> bool {
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::DataPropertyAssertion(a)
+                    if a.individual == *individual
+                        && (a.property == *property
+                            || self.is_sub_data_property(ontology, &a.property, property)) =>
+                {
+                    return true;
+                }
+                Axiom::ClassAssertion(a) if a.individual == *individual => {
+                    for reached in Self::subclass_closure(ontology, &a.class) {
+                        if self.requires_data_value(ontology, &reached, property) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The `(data property, literal)` pairs that every instance of `class` is
+    /// forced to satisfy — a `DataHasValue` reachable through the told
+    /// subsumption closure.
+    fn forced_data_values(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<(DataPropertyExpression, Literal)> {
+        Self::subclass_closure(ontology, class)
+            .into_iter()
+            .filter_map(|reached| match reached {
+                ClassExpression::DataHasValue { property, value } => Some((property, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `(data property, upper bound, filler)` triples that every instance
+    /// of `class` must respect — a `DataMaxCardinality` or `DataExactCardinality`
+    /// reachable through the told subsumption closure. `DataExactCardinality`
+    /// contributes its `≤n` half, which is all a counting clash needs.
+    fn forced_data_upper_bounds(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        class: &ClassExpression,
+    ) -> Vec<(DataPropertyExpression, u32, crate::ontology::DataRange)> {
+        Self::subclass_closure(ontology, class)
+            .into_iter()
+            .filter_map(|reached| match reached {
+                ClassExpression::DataMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                }
+                | ClassExpression::DataExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } => Some((property, cardinality, filler)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `C₁ ⊓ C₂` is unsatisfiable because the two classes force more
+    /// *distinct* `P`-values onto a shared instance than an upper bound in
+    /// their subsumption closure permits.
+    ///
+    /// W3C `WebOnt-I5.21-002`: every `Reptile` has exactly one `family-name`
+    /// value, while `Amphisbaenidae` forces `"Amphisbaenidae"` and `Agamidae`
+    /// forces `"Agamidae"` — two provably different literals — so no individual
+    /// can be both. Each bound is applied on its own to the union of the two
+    /// forced-value sets, which is sound because an instance of `C₁ ⊓ C₂` is an
+    /// instance of each side and therefore carries *both* sets.
+    fn data_value_conflict(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        left: &ClassExpression,
+        right: &ClassExpression,
+    ) -> bool {
+        let left_values = self.forced_data_values(ontology, left);
+        let right_values = self.forced_data_values(ontology, right);
+        let bounds = self
+            .forced_data_upper_bounds(ontology, left)
+            .into_iter()
+            .chain(self.forced_data_upper_bounds(ontology, right));
+        let validator = DatatypeValidator::new();
+        for (property, bound, filler) in bounds {
+            // The bound only counts the values that actually lie in its
+            // filler; a filler the validator declines is simply skipped, which
+            // keeps the answer on the `false` side.
+            let values: Vec<&Literal> = left_values
+                .iter()
+                .chain(right_values.iter())
+                .filter(|(p, _)| *p == property)
+                .filter(|(_, lit)| {
+                    validator
+                        .literal_satisfies_data_range(lit, &filler)
+                        .unwrap_or(false)
+                })
+                .map(|(_, lit)| lit)
+                .collect();
+            if Self::distinct_literal_count(&values) > bound as usize {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Told `property`-values of `individual` that lie in `filler`: asserted
+    /// `DataPropertyAssertion`s for `property` or any sub-property, plus
+    /// `DataHasValue` constraints on a class the individual belongs to.
+    fn told_data_values(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        individual: &Individual,
+        property: &DataPropertyExpression,
+        filler: &crate::ontology::DataRange,
+    ) -> Vec<Literal> {
+        let validator = DatatypeValidator::new();
+        let mut values: Vec<Literal> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::DataPropertyAssertion(a)
+                    if a.individual == *individual
+                        && (a.property == *property
+                            || self.is_sub_data_property(ontology, &a.property, property)) =>
+                {
+                    values.push(a.value.clone());
+                }
+                Axiom::ClassAssertion(a) if a.individual == *individual => {
+                    for (p, lit) in self.forced_data_values(ontology, &a.class) {
+                        if p == *property || self.is_sub_data_property(ontology, &p, property) {
+                            values.push(lit);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        values.retain(|lit| {
+            validator
+                .literal_satisfies_data_range(lit, filler)
+                .unwrap_or(false)
+        });
+        values
+    }
+
+    /// Whether the *told* `ABox` already witnesses `individual ∈ class` for the
+    /// data-cardinality / data-existential shapes: `n` pairwise distinct told
+    /// values inside the filler settle `≥n P.D` outright.
+    ///
+    /// W3C `New-Feature-DataQCR-001` concludes `Meg : ≥2 hasName.xsd:string`
+    /// from two told, provably different names; the tableau never counts them,
+    /// but the `ABox` alone proves the entailment.
+    pub fn told_data_witnesses_instance(
+        &self,
+        individual: &Individual,
+        class: &ClassExpression,
+        ontology: &crate::ontology::Ontology,
+    ) -> bool {
+        let (property, needed, filler) = match class {
+            ClassExpression::DataMinCardinality {
+                property,
+                cardinality,
+                filler,
+            } => (
+                property,
+                usize::try_from(*cardinality).unwrap_or(usize::MAX),
+                filler,
+            ),
+            ClassExpression::DataSomeValuesFrom { property, filler } => (property, 1, filler),
+            _ => return false,
+        };
+        if needed == 0 {
+            return true; // `≥0 P.D` holds unconditionally
+        }
+        let values = self.told_data_values(ontology, individual, property, filler);
+        let borrowed: Vec<&Literal> = values.iter().collect();
+        Self::distinct_literal_count(&borrowed) >= needed
+    }
+
+    /// The single literal every `property`-value must equal, when the
+    /// `DataOneOf` ranges asserted for `property` (or a super-property)
+    /// intersect in exactly one value.
+    ///
+    /// Non-enumeration ranges are ignored, which only *widens* the computed
+    /// intersection, so a singleton answer stays sound. `None` means "no such
+    /// enumeration" or "not a singleton" — never a negative answer.
+    ///
+    /// W3C `WebOnt-oneOf-004` concludes `p(i,"4")` from `range p {1,2,3,4}` ∧
+    /// `range p {4,5,6}` ∧ `i : ≥1 p.⊤`: the intersection is `{4}`, so the
+    /// value the tableau mints for `i` has no other choice.
+    fn forced_singleton_value(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        property: &DataPropertyExpression,
+    ) -> Option<Literal> {
+        let mut intersection: Option<Vec<Literal>> = None;
+        for axiom in ontology.axioms() {
+            let Axiom::DataPropertyRange(a) = axiom else {
+                continue;
+            };
+            // A range only constrains `property` when `property` is below it.
+            if !self.is_sub_data_property(ontology, property, &a.property) {
+                continue;
+            }
+            let crate::ontology::DataRange::DataOneOf(literals) = &a.range else {
+                continue;
+            };
+            intersection = Some(match intersection {
+                None => literals.clone(),
+                Some(current) => current
+                    .into_iter()
+                    .filter(|lit| {
+                        literals
+                            .iter()
+                            .any(|other| DatatypeValidator::literal_values_equal(lit, other))
+                    })
+                    .collect(),
+            });
+        }
+        let remaining = intersection?;
+        let mut distinct: Vec<&Literal> = Vec::new();
+        for literal in &remaining {
+            if !distinct
+                .iter()
+                .any(|r| !Self::definitely_distinct_literals(r, literal))
+            {
+                distinct.push(literal);
+            }
+        }
+        (distinct.len() == 1).then(|| distinct[0].clone())
     }
 
     // Legacy helpers below this point

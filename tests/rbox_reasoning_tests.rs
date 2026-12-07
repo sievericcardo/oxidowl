@@ -537,8 +537,11 @@ fn rbox_has_key_merges_individuals() -> Result<()> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Non-simple interplay: cardinality restriction on a transitive (non-simple) property
-// must not crash the reasoner. Full non-simple rejection is the DL validator's job (B3).
+// Non-simple interplay: a cardinality restriction on a transitive
+// (non-simple) property is an OWL 2 §11.2 violation. Since F-09 the reasoner
+// *refuses* such an ontology with a clear error (HermiT rejects the same
+// fixture: "Non-simple property … appears in the cardinality restriction")
+// instead of reasoning over it — and, as before, it must never crash or hang.
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -555,18 +558,21 @@ fn rbox_cardinality_on_transitive_property_does_not_crash() -> Result<()> {
     df.auto_declare(&mut ont);
 
     let r2 = reasoner_for(ont.clone())?;
-    // The reasoner must terminate and return a Boolean — either is acceptable for A5,
-    // the important property is that it does not crash or time out.
-    let _ = r2.is_consistent()?;
-
-    let mut tableau = build_tableau(ont, 5000)?;
-    let state = tableau.expand()?;
+    // F-09: refuse with a clear OWL 2 DL error — never a silent boolean,
+    // never a crash or a timeout.
+    let err = r2
+        .is_consistent()
+        .expect_err("a non-simple role in a cardinality restriction must be refused (F-09)");
     assert!(
-        matches!(
-            state,
-            TableauState::Satisfiable | TableauState::Unsatisfiable
-        ),
-        "reasoner must not crash on a cardinality restriction over a non-simple property"
+        err.to_string().contains("OWL 2 DL"),
+        "the refusal must name the OWL 2 DL restriction, got: {err}"
+    );
+
+    // The direct tableau path hits the same load-time gate.
+    let build = build_tableau(ont, 5000);
+    assert!(
+        build.is_err(),
+        "Tableau construction must refuse the non-DL ontology (F-09 load gate)"
     );
     Ok(())
 }

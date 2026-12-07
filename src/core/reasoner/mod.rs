@@ -22,7 +22,12 @@ pub mod explanation;
 pub mod hypertableau_adapter;
 #[cfg(feature = "sparql-store")]
 pub mod oxigraph_store;
+#[cfg(feature = "parallel")]
 pub mod parallel_classification;
+// The parallel expander drives the DashMap-backed cycle detector, so it needs
+// both `parallel` (rayon) and `cache` (dashmap); it has no unconditional
+// consumers, so the two-feature gate is safe in every feature combination.
+#[cfg(all(feature = "parallel", feature = "cache"))]
 pub mod parallel_tableau;
 pub mod property_hierarchy;
 pub mod queries;
@@ -37,6 +42,10 @@ pub mod tbox_rules;
 // Re-export the main types for backwards compatibility
 // This allows existing code to continue using the same import paths
 pub use self::abox_rules::abox_classification_rules;
+#[cfg(feature = "parallel")]
+pub use self::parallel_classification::{
+    ParallelClassificationScheduler, SubsumptionResult, SubsumptionTask,
+};
 #[cfg(feature = "sparql-store")]
 pub use self::tbox_rules::extract_owl_rules_from_tbox;
 pub use self::{
@@ -46,9 +55,6 @@ pub use self::{
     datatype_validation::DatatypeValidator,
     explanation::ExplanationService,
     hypertableau_adapter::HypertableauRunner,
-    parallel_classification::{
-        ParallelClassificationScheduler, SubsumptionResult, SubsumptionTask,
-    },
     queries::{OwllinkRequest, QueryProcessor, SparqlQuery, TriplePattern},
     results::{
         ClassificationResult, PropertyClassificationResult, RealisationResult, ReasoningResult,

@@ -427,6 +427,9 @@ fn test_import_resolution_strict() {
         validate_imports: false,
         merge_imports: false,
         timeout: Some(std::time::Duration::from_secs(5)),
+        // Remote fetches stay default-denied (the `urn:` import under test
+        // never reaches the network either way).
+        ..ImportManagerConfig::default()
     };
     let import_manager = ImportManager::new(config);
 
@@ -604,6 +607,9 @@ fn test_import_resolution_skip_strategy() {
         validate_imports: false,
         merge_imports: false,
         timeout: None,
+        // Remote fetches stay default-denied (the `urn:` import under test
+        // never reaches the network either way).
+        ..ImportManagerConfig::default()
     };
     let import_manager = ImportManager::new(config);
 

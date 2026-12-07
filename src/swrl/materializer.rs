@@ -8,9 +8,12 @@
 //! # Semantics
 //!
 //! 1. **Fact collection** — `ClassAssertion`, `ObjectPropertyAssertion`,
-//!    `DataPropertyAssertion`, `SameIndividual` (union-find) and
-//!    `DifferentIndividuals` axioms are indexed, together with every rule
-//!    ([`Axiom::Rule`]) in the ontology.
+//!    `DataPropertyAssertion`, `SameIndividual` (union-find),
+//!    `DifferentIndividuals` and the *negative* object/data property
+//!    assertions are indexed, together with every rule ([`Axiom::Rule`])
+//!    in the ontology.  Individuals mentioned only by a negative assertion
+//!    still join the `ABox` domain (they are named individuals, so e.g.
+//!    `owl:Thing(?x)` may bind them).
 //! 2. **Cheap asserted closures** — named/named `SubClassOf` and
 //!    `EquivalentClasses` give the class-superclass closure;
 //!    `SubObjectPropertyOf`, `EquivalentObjectProperties` and
@@ -18,43 +21,77 @@
 //!    closure (a property expression is normalised to `(base IRI, polarity)`,
 //!    so `inv(P)` is handled without duplicating the fact index);
 //!    `SubDataPropertyOf` / `EquivalentDataProperties` give the data-property
-//!    closure.  The closures are asserted-only: no tableau reasoning is used.
-//! 3. **Body matching** — every rule body is matched by backtracking over the
-//!    body atoms *in order*, producing variable bindings.  See
-//!    [`SwrlMaterializer`] for the per-atom rules and their limits.
-//! 4. **Head instantiation** — grounded head atoms become assertion axioms with
+//!    closure.  `SubObjectPropertyOf` axioms whose sub-property is an
+//!    `ObjectPropertyChain` are collected as **chain rules** used both when a
+//!    body atom is itself a chain predicate and when a named body predicate
+//!    must see chain-entailed paths.  The closures are asserted-only: no
+//!    tableau reasoning is used.
+//! 3. **Role characteristics on the fact index** — `SymmetricObjectProperty`,
+//!    `TransitiveObjectProperty`, `ObjectPropertyDomain`/`Range` and
+//!    `DataPropertyDomain` consequences are applied *inside the fact index*
+//!    as facts are inserted (worklist-driven, so rule-derived assertions are
+//!    closed too): rules then match against entailed reverse edges,
+//!    transitive paths and domain/range class memberships.  These
+//!    consequences are a **matching view only** — they are never emitted
+//!    into `derived_axioms` (the tableau derives them independently for
+//!    entailment queries).
+//! 4. **Body matching** — every rule body is matched by sweeping the body
+//!    atoms in order until the binding set reaches a fixpoint (bounded by
+//!    `MAX_BODY_PASSES`).  An atom whose inputs are not yet bound *defers*
+//!    — the binding passes through and the atom is retried on a later
+//!    sweep — so a built-in may appear before the atoms that bind its
+//!    inputs.  A final strict pass drops every binding on which some atom
+//!    never succeeded, so a deferred filter can never be silently ignored.
+//!    See [`SwrlMaterializer`] for the per-atom rules and their limits.
+//! 5. **Head instantiation** — grounded head atoms become assertion axioms with
 //!    fresh axiom ids and empty annotations.  Anonymous individuals are never
-//!    emitted (DL-safety).
-//! 5. **Fixpoint** — new facts are deduplicated by [`Axiom::content_key`]
-//!    (axiom ids ignored), folded into the indexes and re-matched until no new
-//!    fact appears or `max_iterations` rounds have run, so materialization
-//!    always terminates (even for cyclic rules such as `A → B`, `B → A`).
+//!    bound or emitted (DL-safety, see the limitations below).
+//! 6. **Fixpoint** — new facts are deduplicated by [`Axiom::content_key`]
+//!    (axiom ids ignored), folded into the indexes (including the role
+//!    characteristic closures) and re-matched until no new fact appears or
+//!    `max_iterations` rounds have run, so materialization always terminates
+//!    (even for cyclic rules such as `A → B`, `B → A`).
 //!
-//! # Deliberate limitations (v1)
+//! # Deliberate limitations
 //!
 //! * **Complex class predicates** (anything but `ClassExpression::Class`)
 //!   match an asserted class only by *exact structural equality* — the
 //!   asserted closure is deliberately name-only, so e.g. a body atom
 //!   `∃R.C(?x)` never fires against a merely asserted `C`-style fact.
-//! * **Property chains**, `SymmetricObjectProperty`, `TransitiveObjectProperty`,
-//!   domain/range and cardinality consequences are *not* applied while
-//!   matching; only the asserted sub-/equivalence closure is used.
-//! * **Built-in atoms are filters only**: they succeed iff the registered
-//!   builtin returns `SWRLValue::Boolean(true)`.  There is no output-mode
-//!   binding, so a built-in atom whose arguments are still unbound skips the
-//!   whole rule instance (put the binding atoms *before* the built-in in the
-//!   body).  An unknown built-in logs a warning and skips the instance too —
-//!   never an error.  Built-in arguments are converted with
-//!   [`literal_to_swrl_value`].
+//!   Closing this needs tableau-level entailment (or existential witness
+//!   generation, which is not DL-safe) and is out of scope for the
+//!   asserted-only matcher.
+//! * **Cardinality and `DisjointUnion` consequences** are not applied while
+//!   matching (they need counting/conflict reasoning).
+//! * **Built-in atoms**: deterministic built-ins with an output slot
+//!   (argument 0) bind their output — see [`crate::swrl::builtin_output`]
+//!   for the exact list and contract — while comparisons and every other
+//!   registered built-in stay *filters*: they succeed iff the registered
+//!   builtin returns `SWRLValue::Boolean(true)`.  A filter whose inputs are
+//!   unbound defers during the sweep and fails the strict pass if the
+//!   inputs never bind.  An unknown built-in is a **failing filter** with a
+//!   warning (logged once per materialization run) — never an error.
+//!   Built-in arguments are converted with [`literal_to_swrl_value`].
 //! * **`DataRangeAtom`** is a filter evaluated with
 //!   [`DatatypeValidator::literal_satisfies_data_range`]; an unbound variable
 //!   cannot be enumerated, so the instance is skipped.
-//! * **DL-safety**: only named individuals are ever bound or emitted, and a
-//!   rule that is not [`SWRLRule::is_safe`] (a head variable absent from the
-//!   body) is skipped entirely with a warning — such a rule can never produce
-//!   a fact.
-//! * `NegativeObjectPropertyAssertion` / `NegativeDataPropertyAssertion` are
-//!   not derived (they are not rule-head materialisations in v1).
+//! * **DL-safety**: only named individuals are ever bound or emitted.
+//!   Anonymous individuals are excluded from body matching *and* head
+//!   emission — DL-safe rules range over named individuals only (the
+//!   HermiT-compatible choice), so an `ABox` fact about an anonymous
+//!   individual never fires a rule.  A rule that is not
+//!   [`SWRLRule::is_safe`] (a head variable absent from the body — a
+//!   built-in atom counts as a body atom, so a variable bound by an
+//!   output-mode built-in *is* safe) is skipped entirely with a warning.
+//! * `NegativeObjectPropertyAssertion` / `NegativeDataPropertyAssertion`
+//!   are **not derivable as heads**: [`SWRLAtom`] is a positive-atom model
+//!   (class/property/data/sameAs/differentFrom/built-in/data-range) with no
+//!   negative atom variant, so a negative assertion cannot be written as a
+//!   rule head at all.  The assertions themselves are indexed (their
+//!   individuals join the `ABox` domain; their triples are recorded for
+//!   diagnostics) but are never used to *enable* a match: a positive body
+//!   atom matches entailed positive facts only, and under a consistent
+//!   ontology a recorded negative never changes a positive match.
 
 use crate::Result;
 use crate::core::reasoner::datatype_validation::DatatypeValidator;
@@ -67,6 +104,7 @@ use crate::ontology::{
         DifferentIndividualsAxiom, ObjectPropertyAssertionAxiom, SameIndividualAxiom,
     },
 };
+use crate::swrl::builtin_output::{output_builtin, swrl_value_to_literal, values_equivalent};
 use crate::swrl::builtins::{SWRLBuiltInRegistry, SWRLValue};
 use log::{debug, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -77,6 +115,18 @@ const DEFAULT_MAX_ITERATIONS: usize = 1000;
 /// Safety cap for the union-find root walk (the structure is acyclic by
 /// construction; this only guards against a corrupted parent map).
 const UNION_FIND_MAX_STEPS: u32 = 1_000_000;
+
+/// Maximum number of body sweeps per rule instance.  One sweep applies
+/// every body atom once; `body.len()` sweeps suffice to propagate bindings
+/// along any atom chain, so 64 is a generous safety bound.  Reaching it
+/// logs a warning and falls back to the strict pass (sound: the result is
+/// merely incomplete).
+const MAX_BODY_PASSES: usize = 64;
+
+/// Cap on the number of paths enumerated for one property-chain body atom.
+/// Truncation is sound (it only loses candidate bindings); the cap guards
+/// against combinatorial blow-up on dense fact bases.
+const MAX_CHAIN_PATHS: usize = 10_000;
 
 /// DL-safe SWRL forward-chaining materializer.
 ///
@@ -158,11 +208,28 @@ impl SwrlMaterializer {
             return Ok(SwrlMaterialization::default());
         }
 
-        let mut facts = FactBase::from_ontology(ontology);
         let closures = Closures::from_ontology(ontology);
+        let mut facts = FactBase::from_ontology(ontology, &closures);
         let mut validator = DatatypeValidator::new();
         validator.register_ontology_datatypes(ontology);
         let registry = SWRLBuiltInRegistry::new();
+
+        // Unknown built-ins are failing filters: warn once per IRI per run
+        // instead of once per rule instance and sweep.
+        let mut unknown_logged: HashSet<String> = HashSet::new();
+        for rule in &rules {
+            for atom in &rule.body {
+                if let SWRLAtom::BuiltInAtom { predicate, .. } = atom
+                    && !registry.is_registered(predicate)
+                    && unknown_logged.insert(predicate.to_string())
+                {
+                    warn!(
+                        "unknown SWRL built-in {predicate} — failing filter, \
+                         rule instances using it are skipped"
+                    );
+                }
+            }
+        }
 
         let mut derived: Vec<Axiom> = Vec::new();
         let mut applications = 0usize;
@@ -193,17 +260,19 @@ impl SwrlMaterializer {
             applications += round_applications;
             iterations += 1;
             for axiom in &round_facts {
-                facts.insert(axiom);
+                facts.insert(axiom, &closures);
             }
             derived.extend(round_facts);
         }
 
         debug!(
-            "SWRL materialization: {} rule(s), {} application(s), {} iteration(s), {} new axiom(s)",
+            "SWRL materialization: {} rule(s), {} application(s), {} iteration(s), \
+             {} new axiom(s), {} recorded negative assertion(s)",
             rules.len(),
             applications,
             iterations,
-            derived.len()
+            derived.len(),
+            facts.negative_assertion_count()
         );
 
         Ok(SwrlMaterialization {
@@ -406,20 +475,40 @@ impl UnionFind {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Indexed `ABox` facts of one materialization run.
+///
+/// The index is a *matching view*: alongside the asserted assertions it
+/// carries the consequences of the TBox's role characteristics
+/// (symmetric/transitive edges, domain/range class memberships), derived
+/// eagerly by [`FactBase::add_edge`] whenever a new edge appears — asserted
+/// or produced by a rule head in a later fixpoint round.
 #[derive(Debug, Default)]
 struct FactBase {
-    /// Named asserted class IRI → individuals asserted in exactly that class.
+    /// Named class IRI → individuals known to be in that class (asserted
+    /// class assertions plus named domain/range consequences).
     class_by_iri: HashMap<IRI, Vec<Individual>>,
-    /// Complex asserted class expressions → individuals.  Only matched by
-    /// exact structural equality against a complex body predicate.
+    /// Complex class expressions → individuals.  Only matched by exact
+    /// structural equality against a complex body predicate; also receives
+    /// complex domain/range consequences (entailed memberships).
     class_by_expr: Vec<(ClassExpression, Individual)>,
     /// Normalised object-property edges: base property IRI → `(source, target)`.
     /// An assertion with an inverse property expression has its endpoints
-    /// swapped, so every stored edge reads `base(source, target)`.
+    /// swapped, so every stored edge reads `base(source, target)`.  Holds
+    /// asserted edges *and* the symmetric/transitive consequences derived
+    /// while matching.
     obj_edges: HashMap<IRI, Vec<(Individual, Individual)>>,
     /// Data-property assertions: base property IRI → `(individual, literal)`.
     data_facts: HashMap<IRI, Vec<(Individual, Literal)>>,
-    /// Every named individual known to the `ABox` (body matching / `owl:Thing`).
+    /// Negative object-property assertions, recorded per base property with
+    /// the same endpoint normalisation as positive edges.  Recorded for
+    /// diagnostics and future use only: a positive body atom never matches
+    /// through them (see the module docs).
+    neg_obj_edges: HashMap<IRI, Vec<(Individual, Individual)>>,
+    /// Negative data-property assertions (same recording policy as
+    /// [`Self::neg_obj_edges`]).
+    neg_data_facts: HashMap<IRI, Vec<(Individual, Literal)>>,
+    /// Every named individual known to the `ABox` — including individuals
+    /// that only occur in negative, `sameAs` or `differentFrom` axioms
+    /// (body matching / `owl:Thing`).
     individuals: HashSet<Individual>,
     /// Equivalence classes induced by `SameIndividual`.
     same: UnionFind,
@@ -429,46 +518,75 @@ struct FactBase {
     /// Content keys of every fact axiom already present (asserted *or*
     /// previously derived) — the deduplication set.
     known: HashSet<String>,
+    /// `SymmetricObjectProperty` expressions `(base, polarity)`.
+    symmetric: Vec<(IRI, bool)>,
+    /// `TransitiveObjectProperty` expressions `(base, polarity)`.
+    transitive: Vec<(IRI, bool)>,
+    /// `ObjectPropertyDomain` as `((base, polarity), class)`.
+    obj_domain: Vec<((IRI, bool), ClassExpression)>,
+    /// `ObjectPropertyRange` as `((base, polarity), class)`.
+    obj_range: Vec<((IRI, bool), ClassExpression)>,
+    /// `DataPropertyDomain` as `(property, class)` (data properties have no
+    /// inverse expression, so no polarity is needed).
+    data_domain: Vec<(IRI, ClassExpression)>,
 }
 
 impl FactBase {
-    /// Index every assertion axiom of `ontology` (rules and `TBox` axioms are
-    /// handled by [`Closures`]).
-    fn from_ontology(ontology: &Ontology) -> Self {
+    /// Index every assertion axiom of `ontology` and collect the role
+    /// characteristics used while inserting edges (rules and the class/
+    /// property *hierarchy* closures are handled by [`Closures`]).
+    fn from_ontology(ontology: &Ontology, closures: &Closures) -> Self {
         let mut base = Self::default();
         for axiom in ontology.axioms() {
-            if matches!(
-                axiom,
+            match axiom {
                 Axiom::ClassAssertion(_)
-                    | Axiom::ObjectPropertyAssertion(_)
-                    | Axiom::DataPropertyAssertion(_)
-                    | Axiom::SameIndividual(_)
-                    | Axiom::DifferentIndividuals(_)
-            ) {
-                base.insert(axiom);
+                | Axiom::ObjectPropertyAssertion(_)
+                | Axiom::DataPropertyAssertion(_)
+                | Axiom::SameIndividual(_)
+                | Axiom::DifferentIndividuals(_)
+                | Axiom::NegativeObjectPropertyAssertion(_)
+                | Axiom::NegativeDataPropertyAssertion(_) => base.insert(axiom, closures),
+                Axiom::SymmetricObjectProperty(assertion) => {
+                    if let Some(node) = normalise_property(&assertion.property) {
+                        base.symmetric.push(node);
+                    }
+                }
+                Axiom::TransitiveObjectProperty(assertion) => {
+                    if let Some(node) = normalise_property(&assertion.property) {
+                        base.transitive.push(node);
+                    }
+                }
+                Axiom::ObjectPropertyDomain(assertion) => {
+                    if let Some(node) = normalise_property(&assertion.property) {
+                        base.obj_domain.push((node, assertion.domain.clone()));
+                    }
+                }
+                Axiom::ObjectPropertyRange(assertion) => {
+                    if let Some(node) = normalise_property(&assertion.property) {
+                        base.obj_range.push((node, assertion.range.clone()));
+                    }
+                }
+                Axiom::DataPropertyDomain(assertion) => {
+                    let DataPropertyExpression::DataProperty(property) = &assertion.property;
+                    base.data_domain
+                        .push((property.iri.clone(), assertion.domain.clone()));
+                }
+                _ => {}
             }
         }
         base
     }
 
-    /// Add one fact axiom to the index (idempotent by content key).
-    fn insert(&mut self, axiom: &Axiom) {
+    /// Add one fact axiom to the index (idempotent by content key), then
+    /// apply the role characteristics to everything it derives.
+    fn insert(&mut self, axiom: &Axiom, closures: &Closures) {
         self.known.insert(axiom.content_key());
         match axiom {
             Axiom::ClassAssertion(assertion) => {
                 let Some(individual) = named(&assertion.individual) else {
                     return;
                 };
-                self.individuals.insert(individual.clone());
-                match &assertion.class {
-                    ClassExpression::Class(class) => {
-                        self.class_by_iri
-                            .entry(class.iri.clone())
-                            .or_default()
-                            .push(individual);
-                    }
-                    other => self.class_by_expr.push((other.clone(), individual)),
-                }
+                self.push_class_fact(&assertion.class, individual);
             }
             Axiom::ObjectPropertyAssertion(assertion) => {
                 let Some(source) = named(&assertion.source) else {
@@ -477,16 +595,19 @@ impl FactBase {
                 let Some(target) = named(&assertion.target) else {
                     return;
                 };
-                self.individuals.insert(source.clone());
-                self.individuals.insert(target.clone());
                 if let Some((iri, positive)) = normalise_property(&assertion.property) {
-                    // `inv(P)(s, t)` is stored as `P(t, s)`.
-                    let edge = if positive {
+                    // `inv(P)(s, t)` is stored as `P(t, s)`; `positive`
+                    // records the assertion's own polarity for the role
+                    // characteristic gates below.
+                    let (u, v) = if positive {
                         (source, target)
                     } else {
                         (target, source)
                     };
-                    self.obj_edges.entry(iri).or_default().push(edge);
+                    self.add_edge(iri, positive, u, v, closures);
+                } else {
+                    self.individuals.insert(source);
+                    self.individuals.insert(target);
                 }
             }
             Axiom::DataPropertyAssertion(assertion) => {
@@ -498,7 +619,17 @@ impl FactBase {
                 self.data_facts
                     .entry(property.iri.clone())
                     .or_default()
-                    .push((individual, assertion.value.clone()));
+                    .push((individual.clone(), assertion.value.clone()));
+                // `DataPropertyDomain`: `R(x, v) ⇒ D(x)`.
+                let domains: Vec<ClassExpression> = self
+                    .data_domain
+                    .iter()
+                    .filter(|(prop, _)| closures.is_data_sub(&property.iri, prop))
+                    .map(|(_, class)| class.clone())
+                    .collect();
+                for class in &domains {
+                    self.push_class_fact(class, individual.clone());
+                }
             }
             Axiom::SameIndividual(assertion) => {
                 let mut members: Vec<Individual> = Vec::new();
@@ -526,8 +657,192 @@ impl FactBase {
                     }
                 }
             }
+            Axiom::NegativeObjectPropertyAssertion(assertion) => {
+                // The individuals join the ABox domain (they are named
+                // individuals of the ontology, so `owl:Thing(?x)` may bind
+                // them); the negated triple itself never enables a match.
+                let Some(source) = named(&assertion.source) else {
+                    return;
+                };
+                let Some(target) = named(&assertion.target) else {
+                    return;
+                };
+                self.individuals.insert(source.clone());
+                self.individuals.insert(target.clone());
+                if let Some((iri, positive)) = normalise_property(&assertion.property) {
+                    let (u, v) = if positive {
+                        (source, target)
+                    } else {
+                        (target, source)
+                    };
+                    self.neg_obj_edges.entry(iri).or_default().push((u, v));
+                }
+            }
+            Axiom::NegativeDataPropertyAssertion(assertion) => {
+                let Some(individual) = named(&assertion.individual) else {
+                    return;
+                };
+                self.individuals.insert(individual.clone());
+                let DataPropertyExpression::DataProperty(property) = &assertion.property;
+                self.neg_data_facts
+                    .entry(property.iri.clone())
+                    .or_default()
+                    .push((individual, assertion.value.clone()));
+            }
             _ => {}
         }
+    }
+
+    /// Add one normalised object-property edge and derive every role
+    /// characteristic consequence of it, transitively (a worklist: derived
+    /// edges are re-processed until nothing new appears).
+    ///
+    /// * `iri` — the IRI the edge is stored under (edges always read
+    ///   `iri(u, v)`);
+    /// * `positive` — whether the *assertion's* property expression is
+    ///   `iri` (true) or `inv(iri)` (false); it selects which argument of
+    ///   the assertion the domain/range applies to and gates the
+    ///   characteristic axioms through the property closure;
+    /// * `(u, v)` — the stored endpoints.
+    fn add_edge(
+        &mut self,
+        iri: IRI,
+        positive: bool,
+        u: Individual,
+        v: Individual,
+        closures: &Closures,
+    ) {
+        let mut queue: VecDeque<(IRI, bool, Individual, Individual)> = VecDeque::new();
+        queue.push_back((iri, positive, u, v));
+        while let Some((iri, positive, u, v)) = queue.pop_front() {
+            // Idempotence: only genuinely new edges derive consequences,
+            // which also bounds the worklist.
+            {
+                let stored = self.obj_edges.entry(iri.clone()).or_default();
+                if stored.contains(&(u.clone(), v.clone())) {
+                    continue;
+                }
+                stored.push((u.clone(), v.clone()));
+            }
+            self.individuals.insert(u.clone());
+            self.individuals.insert(v.clone());
+
+            // The assertion's property expression reads `iri(u, v)` or
+            // `inv(iri)(u, v)`; its first/second argument is therefore
+            // `(u, v)` when positive and `(v, u)` otherwise.
+            let (first, second) = if positive {
+                (u.clone(), v.clone())
+            } else {
+                (v.clone(), u.clone())
+            };
+
+            let mut new_edges: Vec<(IRI, Individual, Individual)> = Vec::new();
+            let mut new_classes: Vec<(ClassExpression, Individual)> = Vec::new();
+
+            // SymmetricObjectProperty: `expr ⊑ E` and `E(first, second)`
+            // give `E(second, first)`.
+            for (sym_iri, sym_pos) in &self.symmetric {
+                if assertion_reaches(closures, &iri, positive, sym_iri, *sym_pos) {
+                    let (s, t) = if *sym_pos {
+                        (second.clone(), first.clone())
+                    } else {
+                        (first.clone(), second.clone())
+                    };
+                    new_edges.push((sym_iri.clone(), s, t));
+                }
+            }
+
+            // TransitiveObjectProperty: `expr ⊑ E` gives `E(first, second)`;
+            // join it with every stored edge that reads `E`:
+            // `E(a, first)` and `E(second, b)` extend it to `E(a, second)`
+            // and `E(first, b)`.
+            for (trans_iri, trans_pos) in &self.transitive {
+                if !assertion_reaches(closures, &iri, positive, trans_iri, *trans_pos) {
+                    continue;
+                }
+                let mut joins: Vec<(Individual, Individual)> = Vec::new();
+                for (p0, edges) in &self.obj_edges {
+                    if !closures.obj_reaches(p0, trans_iri, *trans_pos) {
+                        continue;
+                    }
+                    for (a, b) in edges {
+                        if b == &first {
+                            joins.push((a.clone(), second.clone()));
+                        }
+                        if a == &second {
+                            joins.push((first.clone(), b.clone()));
+                        }
+                    }
+                }
+                for (join_first, join_second) in joins {
+                    let (s, t) = if *trans_pos {
+                        (join_first, join_second)
+                    } else {
+                        (join_second, join_first)
+                    };
+                    new_edges.push((trans_iri.clone(), s, t));
+                }
+            }
+
+            // ObjectPropertyDomain / ObjectPropertyRange: `expr ⊑ D` gives
+            // `D(first)`; `expr ⊑ R` gives `R(second)`.
+            for ((domain_iri, domain_pos), class) in &self.obj_domain {
+                if assertion_reaches(closures, &iri, positive, domain_iri, *domain_pos) {
+                    new_classes.push((class.clone(), first.clone()));
+                }
+            }
+            for ((range_iri, range_pos), class) in &self.obj_range {
+                if assertion_reaches(closures, &iri, positive, range_iri, *range_pos) {
+                    new_classes.push((class.clone(), second.clone()));
+                }
+            }
+
+            for (class, individual) in new_classes {
+                self.push_class_fact(&class, individual);
+            }
+            for (derived_iri, s, t) in new_edges {
+                // Derived edges are stored as positive assertions of their
+                // own base IRI, so `positive = true` for their turn on the
+                // worklist.
+                queue.push_back((derived_iri, true, s, t));
+            }
+        }
+    }
+
+    /// Add a (possibly derived) class membership to the matching view.
+    /// Named classes go to the named index, complex expressions to the
+    /// structural index; duplicates are dropped so repeated derivations
+    /// cannot grow the index across fixpoint rounds.
+    fn push_class_fact(&mut self, class: &ClassExpression, individual: Individual) {
+        match class {
+            ClassExpression::Class(named_class) => {
+                let members = self
+                    .class_by_iri
+                    .entry(named_class.iri.clone())
+                    .or_default();
+                if !members.contains(&individual) {
+                    members.push(individual.clone());
+                }
+            }
+            other => {
+                if !self
+                    .class_by_expr
+                    .iter()
+                    .any(|(expr, ind)| expr == other && ind == &individual)
+                {
+                    self.class_by_expr.push((other.clone(), individual.clone()));
+                }
+            }
+        }
+        self.individuals.insert(individual);
+    }
+
+    /// Number of recorded negative assertions — reported in the run's
+    /// debug summary (the triples themselves never enable a match).
+    #[must_use]
+    fn negative_assertion_count(&self) -> usize {
+        self.neg_obj_edges.values().map(Vec::len).sum::<usize>()
+            + self.neg_data_facts.values().map(Vec::len).sum::<usize>()
     }
 
     /// Whether `a` and `b` are known to be the same individual.
@@ -576,12 +891,31 @@ fn push_unique(out: &mut Vec<Individual>, seen: &mut HashSet<Individual>, indivi
 }
 
 /// Normalise an object-property expression to `(base IRI, positive?)`.
-/// Returns `None` for property chains (unsupported in v1).
+/// Returns `None` for property chains (they are collected separately as
+/// [`Closures::chains`]; they can never be a *super*-property).
 fn normalise_property(property: &ObjectPropertyExpression) -> Option<(IRI, bool)> {
     match property {
         ObjectPropertyExpression::ObjectProperty(prop) => Some((prop.iri.clone(), true)),
         ObjectPropertyExpression::InverseObjectProperty(prop) => Some((prop.iri.clone(), false)),
         ObjectPropertyExpression::PropertyChain(_) => None,
+    }
+}
+
+/// Whether the assertion `(base, positive)` is a sub-property of the signed
+/// target `(target, target_positive)`.  The signed closure is anchored at
+/// the positive base, so an inverse assertion asks the mirrored question
+/// (`inv(base) ⊑ E` ⇔ `base ⊑ inv(E)`).
+fn assertion_reaches(
+    closures: &Closures,
+    base: &IRI,
+    positive: bool,
+    target: &IRI,
+    target_positive: bool,
+) -> bool {
+    if positive {
+        closures.obj_reaches(base, target, target_positive)
+    } else {
+        closures.obj_reaches(base, target, !target_positive)
     }
 }
 
@@ -602,6 +936,11 @@ struct Closures {
     obj_super: HashMap<IRI, HashSet<(IRI, bool)>>,
     /// Named data property IRI → super-property IRIs (reflexive + transitive).
     data_super: HashMap<IRI, HashSet<IRI>>,
+    /// Property-chain rules from `SubObjectPropertyOf(ObjectPropertyChain(…),
+    /// super)`: signed chain elements → the signed super-property node.
+    /// Used when a body atom *is* a chain predicate (match its paths) and
+    /// when a named body predicate must see chain-entailed paths.
+    chains: Vec<(Vec<(IRI, bool)>, (IRI, bool))>,
 }
 
 impl Closures {
@@ -610,6 +949,7 @@ impl Closures {
         let mut obj_edges: HashMap<(IRI, bool), HashSet<(IRI, bool)>> = HashMap::new();
         let mut obj_nodes: HashSet<(IRI, bool)> = HashSet::new();
         let mut data_edges: HashMap<IRI, HashSet<IRI>> = HashMap::new();
+        let mut chains: Vec<(Vec<(IRI, bool)>, (IRI, bool))> = Vec::new();
 
         for axiom in ontology.axioms() {
             match axiom {
@@ -644,7 +984,19 @@ impl Closures {
                     }
                 }
                 Axiom::SubObjectPropertyOf(axiom) => {
-                    if let (Some(sub), Some(sup)) = (
+                    if let ObjectPropertyExpression::PropertyChain(chain) = &axiom.sub_property {
+                        // `p1 ∘ … ∘ pn ⊑ super` — a chain rule used by body
+                        // matching (both as a chain predicate and as an
+                        // entailment source for the named super-property).
+                        let elements: Option<Vec<(IRI, bool)>> =
+                            chain.iter().map(normalise_property).collect();
+                        if let (Some(elements), Some(super_node)) =
+                            (elements, normalise_property(&axiom.super_property))
+                            && elements.len() >= 2
+                        {
+                            chains.push((elements, super_node));
+                        }
+                    } else if let (Some(sub), Some(sup)) = (
                         normalise_property(&axiom.sub_property),
                         normalise_property(&axiom.super_property),
                     ) {
@@ -738,6 +1090,7 @@ impl Closures {
             class_super: transitive_class_closure(class_edges),
             obj_super: transitive_obj_closure(obj_edges, obj_nodes),
             data_super: transitive_data_closure(data_edges),
+            chains,
         }
     }
 
@@ -768,6 +1121,18 @@ impl Closures {
             .get(from)
             .is_some_and(|reach| reach.contains(&(to.clone(), positive)))
     }
+
+    /// Whether the signed super-property node `super_node` (the right-hand
+    /// side of a chain rule) is a sub-property of the body atom's predicate
+    /// `(base, positive)` — i.e. whether following the chain can satisfy
+    /// the atom.
+    fn super_reaches(&self, super_node: &(IRI, bool), base: &IRI, positive: bool) -> bool {
+        if super_node.1 {
+            self.obj_reaches(&super_node.0, base, positive)
+        } else {
+            self.obj_reaches(&super_node.0, base, !positive)
+        }
+    }
 }
 
 /// `sub ⊑ super`, mirrored as `inv(sub) ⊑ inv(super)` — the signed form of
@@ -778,10 +1143,9 @@ fn add_obj_sub(
     sub: (IRI, bool),
     sup: (IRI, bool),
 ) {
-    let sub_mirror = (sub.0.clone(), !sub.1);
-    let sup_mirror = (sup.0.clone(), !sup.1);
-    add_obj_edge(edges, nodes, sub, sup);
-    add_obj_edge(edges, nodes, sub_mirror, sup_mirror);
+    add_obj_edge(edges, nodes, sub.clone(), sup.clone());
+    // Mirror of the edge: `inv(sub) ⊑ inv(sup)`.
+    add_obj_edge(edges, nodes, (sub.0, !sub.1), (sup.0, !sup.1));
 }
 
 fn add_obj_edge(
@@ -911,52 +1275,203 @@ fn run_round(
     (round_facts, round_applications)
 }
 
+/// Outcome of applying one body atom to one partial binding.
+enum AtomOutcome {
+    /// The atom holds for (at least) these extended bindings.
+    Extended(Vec<Bindings>),
+    /// The atom cannot be evaluated yet: one of its inputs is unbound.
+    /// The binding passes through unchanged and the atom is retried on a
+    /// later sweep; the strict pass turns a persistent defer into a drop.
+    Deferred,
+    /// The atom evaluated and does not hold for this binding (or can never
+    /// hold: unknown built-in, type clash, wrong arity).
+    Failed,
+}
+
+/// State of an individual argument while matching a body atom.
+enum IArgState {
+    /// A constant, or a variable already bound to an individual.
+    Ground(Individual),
+    /// An unbound variable that may be bound by this atom.
+    Unbound,
+    /// The variable is bound to a literal — an individual atom can never
+    /// satisfy it (type clash).
+    Clash,
+}
+
+fn iarg_state(argument: &SWRLIArgument, bindings: &Bindings) -> IArgState {
+    match argument {
+        SWRLIArgument::Individual(individual) => IArgState::Ground(individual.clone()),
+        SWRLIArgument::Variable(variable) => match bindings.get(variable) {
+            None => IArgState::Unbound,
+            Some(BoundValue::Individual(individual)) => IArgState::Ground(individual.clone()),
+            Some(BoundValue::Literal(_)) => IArgState::Clash,
+        },
+    }
+}
+
+/// A stable, order-insensitive key for a binding (used for deduplication
+/// and fixpoint comparison — `Bindings` itself is not `Hash`).
+fn binding_key(binding: &Bindings) -> String {
+    let mut parts: Vec<String> = binding
+        .iter()
+        .map(|(variable, value)| format!("{variable:?}={value:?}"))
+        .collect();
+    parts.sort();
+    parts.join("\u{1}")
+}
+
+/// Whether two binding sets are equal (order-insensitive).
+fn same_bindings(left: &[Bindings], right: &[Bindings]) -> bool {
+    let left_keys: HashSet<String> = left.iter().map(binding_key).collect();
+    let right_keys: HashSet<String> = right.iter().map(binding_key).collect();
+    left_keys == right_keys
+}
+
+/// Append a candidate pair unless already present (dedup + deterministic
+/// accumulation).
+fn push_pair(
+    out: &mut Vec<(Individual, Individual)>,
+    seen: &mut HashSet<(Individual, Individual)>,
+    pair: (Individual, Individual),
+) {
+    if seen.insert(pair.clone()) {
+        out.push(pair);
+    }
+}
+
 impl Matcher<'_> {
-    /// All bindings satisfying `rule.body`, computed by backtracking over the
-    /// body atoms in order.  An empty body yields the single empty binding
-    /// (ground rules fire unconditionally).
+    /// All bindings satisfying `rule.body`.
+    ///
+    /// The body atoms are applied in order and the whole sequence is swept
+    /// again while the binding set changes (bounded by [`MAX_BODY_PASSES`]),
+    /// so a built-in may precede the atoms that bind its inputs and a
+    /// `sameAs`/`differentFrom` atom may precede the atom that grounds one
+    /// side.  An atom that cannot be evaluated yet *defers*: the binding
+    /// passes through unchanged and the atom is retried on the next sweep.
+    /// If the final sweep still contains deferrals, one strict pass drops
+    /// every binding on which some atom never succeeded — a deferred filter
+    /// can therefore never be silently ignored (soundness).
+    ///
+    /// An empty body yields the single empty binding (ground rules fire
+    /// unconditionally).
     fn match_body(&self, rule: &SWRLRule) -> Vec<Bindings> {
+        if rule.body.is_empty() {
+            return vec![Bindings::new()];
+        }
+
         let mut current: Vec<Bindings> = vec![Bindings::new()];
-        for atom in &rule.body {
-            let mut next: Vec<Bindings> = Vec::new();
-            for bindings in &current {
-                self.extend(atom, bindings, &mut next);
-            }
+        let mut deferred_last_pass;
+        let mut passes = 0usize;
+        loop {
+            passes += 1;
+            let (next, deferred) = self.sweep_pass(&rule.body, &current, false);
+            let changed = !same_bindings(&current, &next);
             current = next;
-            if current.is_empty() {
+            deferred_last_pass = deferred;
+            if !changed {
                 break;
             }
+            if passes >= MAX_BODY_PASSES {
+                warn!(
+                    "SWRL body sweep hit the {MAX_BODY_PASSES}-pass bound; \
+                     the result may be incomplete"
+                );
+                deferred_last_pass = true; // still run the strict pass
+                break;
+            }
+        }
+
+        if deferred_last_pass {
+            let (strict, _) = self.sweep_pass(&rule.body, &current, true);
+            current = strict;
         }
         current
     }
 
-    /// Extend one partial binding with every solution of `atom`.
-    fn extend(&self, atom: &SWRLAtom, bindings: &Bindings, out: &mut Vec<Bindings>) {
+    /// One sweep over `body` — every atom applied once, in order, to the
+    /// working set.  Returns the resulting bindings and whether any atom
+    /// deferred (could not be evaluated).  In strict mode a deferred atom
+    /// drops the binding instead of passing it through.
+    fn sweep_pass(
+        &self,
+        body: &[SWRLAtom],
+        input: &[Bindings],
+        strict: bool,
+    ) -> (Vec<Bindings>, bool) {
+        let mut working: Vec<Bindings> = input.to_vec();
+        let mut any_deferred = false;
+        for atom in body {
+            if working.is_empty() {
+                break;
+            }
+            let mut next: Vec<Bindings> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for bindings in std::mem::take(&mut working) {
+                match self.apply_atom(atom, &bindings) {
+                    AtomOutcome::Extended(extensions) => {
+                        for extension in extensions {
+                            if seen.insert(binding_key(&extension)) {
+                                next.push(extension);
+                            }
+                        }
+                    }
+                    AtomOutcome::Deferred if strict => {}
+                    AtomOutcome::Deferred => {
+                        any_deferred = true;
+                        if seen.insert(binding_key(&bindings)) {
+                            next.push(bindings);
+                        }
+                    }
+                    AtomOutcome::Failed => {}
+                }
+            }
+            working = next;
+        }
+        (working, any_deferred)
+    }
+
+    /// Apply one body atom to one partial binding.
+    fn apply_atom(&self, atom: &SWRLAtom, bindings: &Bindings) -> AtomOutcome {
         match atom {
             SWRLAtom::ClassAtom {
                 predicate,
                 argument,
             } => {
-                for candidate in self.class_candidates(predicate) {
-                    self.bind_iarg(argument, &candidate, bindings, out);
-                }
+                let extensions: Vec<Bindings> = self
+                    .class_candidates(predicate)
+                    .iter()
+                    .filter_map(|candidate| self.try_bind_iarg(argument, candidate, bindings))
+                    .collect();
+                Self::outcome(extensions)
             }
             SWRLAtom::ObjectPropertyAtom {
                 predicate,
                 first_argument,
                 second_argument,
-            } => self.extend_object(predicate, first_argument, second_argument, bindings, out),
+            } => Self::outcome(self.object_extensions(
+                predicate,
+                first_argument,
+                second_argument,
+                bindings,
+            )),
             SWRLAtom::DataPropertyAtom {
                 predicate,
                 first_argument,
                 second_argument,
-            } => self.extend_data(predicate, first_argument, second_argument, bindings, out),
+            } => Self::outcome(self.data_extensions(
+                predicate,
+                first_argument,
+                second_argument,
+                bindings,
+            )),
             SWRLAtom::DataRangeAtom {
                 predicate,
                 argument,
             } => {
-                // Filter atom: both a literal constant and a bound variable
-                // can be evaluated; an unbound variable cannot be enumerated.
+                // Filter atom: a literal constant or a bound variable can be
+                // evaluated; an unbound variable defers (a later atom may
+                // bind it) and fails the strict pass if it never does.
                 let literal = match argument {
                     SWRLDArgument::Literal(literal) => Some(literal),
                     SWRLDArgument::Variable(variable) => match bindings.get(variable) {
@@ -964,39 +1479,42 @@ impl Matcher<'_> {
                         _ => None,
                     },
                 };
-                if let Some(literal) = literal
-                    && self
-                        .validator
-                        .literal_satisfies_data_range(literal, predicate)
-                        .unwrap_or(false)
-                {
-                    out.push(bindings.clone());
+                match literal {
+                    None => AtomOutcome::Deferred,
+                    Some(literal) => {
+                        if self
+                            .validator
+                            .literal_satisfies_data_range(literal, predicate)
+                            .unwrap_or(false)
+                        {
+                            AtomOutcome::Extended(vec![bindings.clone()])
+                        } else {
+                            AtomOutcome::Failed
+                        }
+                    }
                 }
             }
             SWRLAtom::SameIndividualAtom {
                 first_argument,
                 second_argument,
-            } => self.extend_same(first_argument, second_argument, bindings, out),
+            } => self.same_outcome(first_argument, second_argument, bindings),
             SWRLAtom::DifferentIndividualsAtom {
                 first_argument,
                 second_argument,
-            } => {
-                let (Some(left), Some(right)) = (
-                    ground_iarg(first_argument, bindings),
-                    ground_iarg(second_argument, bindings),
-                ) else {
-                    // DifferentFrom cannot bind an unbound variable (the
-                    // candidate set is not enumerable in v1).
-                    return;
-                };
-                if self.facts.different(&left, &right) {
-                    out.push(bindings.clone());
-                }
-            }
+            } => self.different_outcome(first_argument, second_argument, bindings),
             SWRLAtom::BuiltInAtom {
                 predicate,
                 arguments,
-            } => self.extend_builtin(predicate, arguments, bindings, out),
+            } => self.builtin_outcome(predicate, arguments, bindings),
+        }
+    }
+
+    /// Collapsed view of a non-empty extension list.
+    fn outcome(extensions: Vec<Bindings>) -> AtomOutcome {
+        if extensions.is_empty() {
+            AtomOutcome::Failed
+        } else {
+            AtomOutcome::Extended(extensions)
         }
     }
 
@@ -1040,229 +1558,459 @@ impl Matcher<'_> {
         candidates
     }
 
-    /// Bind/verify one individual argument against `value`.
-    fn bind_iarg(
+    /// Bind/verify one individual argument against `value`; `None` means
+    /// the argument cannot take `value` (wrong constant, non-equivalent
+    /// binding, or a literal-bound variable).
+    fn try_bind_iarg(
         &self,
         argument: &SWRLIArgument,
         value: &Individual,
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
+    ) -> Option<Bindings> {
         match argument {
-            SWRLIArgument::Individual(constant) => {
-                if self.facts.equivalent(constant, value) {
-                    out.push(bindings.clone());
-                }
-            }
+            SWRLIArgument::Individual(constant) => self
+                .facts
+                .equivalent(constant, value)
+                .then(|| bindings.clone()),
             SWRLIArgument::Variable(variable) => match bindings.get(variable) {
                 None => {
                     let mut extended = bindings.clone();
                     extended.insert(variable.clone(), BoundValue::Individual(value.clone()));
-                    out.push(extended);
+                    Some(extended)
                 }
-                Some(BoundValue::Individual(bound)) => {
-                    if self.facts.equivalent(bound, value) {
-                        out.push(bindings.clone());
-                    }
-                }
+                Some(BoundValue::Individual(bound)) => self
+                    .facts
+                    .equivalent(bound, value)
+                    .then(|| bindings.clone()),
                 // Type clash: an individual atom can never satisfy a
                 // literal-bound variable.
-                Some(BoundValue::Literal(_)) => {}
+                Some(BoundValue::Literal(_)) => None,
             },
         }
     }
 
-    /// Bind/verify one data argument against `value`.
-    fn bind_darg(
+    /// Bind/verify one data argument against `value`; `None` means the
+    /// argument cannot take `value`.
+    fn try_bind_darg(
         &self,
         argument: &SWRLDArgument,
         value: &Literal,
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
+    ) -> Option<Bindings> {
         match argument {
-            SWRLDArgument::Literal(constant) => {
-                if constant == value {
-                    out.push(bindings.clone());
-                }
-            }
+            SWRLDArgument::Literal(constant) => (constant == value).then(|| bindings.clone()),
             SWRLDArgument::Variable(variable) => match bindings.get(variable) {
                 None => {
                     let mut extended = bindings.clone();
                     extended.insert(variable.clone(), BoundValue::Literal(value.clone()));
-                    out.push(extended);
+                    Some(extended)
                 }
-                Some(BoundValue::Literal(bound)) => {
-                    if bound == value {
-                        out.push(bindings.clone());
-                    }
-                }
-                Some(BoundValue::Individual(_)) => {}
+                Some(BoundValue::Literal(bound)) => (bound == value).then(|| bindings.clone()),
+                Some(BoundValue::Individual(_)) => None,
             },
         }
     }
 
-    /// Match an object-property atom against the normalised edge index.
-    ///
-    /// For every asserted edge `p0(s, t)` whose property can reach the atom's
-    /// base property `q` (either directly or as `inv(q)`), the atom's
-    /// arguments are bound to the correspondingly oriented endpoints.
-    fn extend_object(
+    /// Bind an object-property atom over every candidate pair of its
+    /// predicate.
+    fn object_extensions(
         &self,
         predicate: &ObjectPropertyExpression,
         first: &SWRLIArgument,
         second: &SWRLIArgument,
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
-        let (base, atom_positive) = match predicate {
-            ObjectPropertyExpression::ObjectProperty(property) => (property.iri.clone(), true),
-            ObjectPropertyExpression::InverseObjectProperty(property) => {
-                (property.iri.clone(), false)
+    ) -> Vec<Bindings> {
+        let mut out: Vec<Bindings> = Vec::new();
+        for (x, y) in self.object_candidates(predicate) {
+            if let Some(after_first) = self.try_bind_iarg(first, &x, bindings)
+                && let Some(after_second) = self.try_bind_iarg(second, &y, &after_first)
+            {
+                out.push(after_second);
             }
-            // Property chains are not supported as rule predicates in v1.
-            ObjectPropertyExpression::PropertyChain(_) => return,
-        };
+        }
+        out
+    }
 
-        let mut bases: Vec<&IRI> = self.facts.obj_edges.keys().collect();
-        bases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-
-        for p0 in bases {
-            // Orientations of `q(u, v)` that follow from `p0(s, t)`.
-            let mut orientations: Vec<bool> = Vec::new();
-            if self.closures.obj_reaches(p0, &base, true) {
-                orientations.push(false); // q(s, t)
-            }
-            if self.closures.obj_reaches(p0, &base, false) {
-                orientations.push(true); // q(t, s)
-            }
-            if orientations.is_empty() {
-                continue;
-            }
-            for &flipped in &orientations {
-                for (source, target) in &self.facts.obj_edges[p0] {
-                    let (u, v) = if flipped {
-                        (target, source)
-                    } else {
-                        (source, target)
-                    };
-                    // The atom denotes `q(x, y)` (positive) or `q(y, x)`.
-                    let (x, y) = if atom_positive { (u, v) } else { (v, u) };
-                    let mut step: Vec<Bindings> = Vec::new();
-                    self.bind_iarg(first, x, bindings, &mut step);
-                    for partial in &step {
-                        self.bind_iarg(second, y, partial, out);
+    /// Candidate `(x, y)` pairs at which the atom's predicate expression
+    /// holds: asserted *and* role-characteristic-derived edges read
+    /// through the signed super-property closure, chain paths for chain
+    /// predicates, and chain-entailed paths for named predicates whose
+    /// chain rules reach them.
+    fn object_candidates(
+        &self,
+        predicate: &ObjectPropertyExpression,
+    ) -> Vec<(Individual, Individual)> {
+        let mut pairs: Vec<(Individual, Individual)> = Vec::new();
+        let mut seen: HashSet<(Individual, Individual)> = HashSet::new();
+        match predicate {
+            ObjectPropertyExpression::PropertyChain(chain) => {
+                let signed: Option<Vec<(IRI, bool)>> =
+                    chain.iter().map(normalise_property).collect();
+                if let Some(signed) = signed {
+                    for pair in self.chain_paths(&signed) {
+                        push_pair(&mut pairs, &mut seen, pair);
                     }
                 }
+            }
+            ObjectPropertyExpression::ObjectProperty(property) => {
+                self.named_predicate_pairs(&property.iri, true, &mut pairs, &mut seen);
+            }
+            ObjectPropertyExpression::InverseObjectProperty(property) => {
+                self.named_predicate_pairs(&property.iri, false, &mut pairs, &mut seen);
+            }
+        }
+        // Deterministic order regardless of `HashMap` iteration order.
+        pairs.sort_by(|left, right| {
+            (left.0.to_string(), left.1.to_string())
+                .cmp(&(right.0.to_string(), right.1.to_string()))
+        });
+        pairs
+    }
+
+    /// Pairs for a named (or inverse) atom predicate `(base, positive)`.
+    ///
+    /// * **direct** — a stored edge `p0(s, t)` yields `(s, t)` when
+    ///   `p0 ⊑ P` and `(t, s)` when `p0 ⊑ inv(P)`, where `P` is the atom's
+    ///   signed predicate expression;
+    /// * **chain-entailed** — a chain rule `chain ⊑ super` with
+    ///   `super ⊑ P` contributes every path of `chain`.
+    fn named_predicate_pairs(
+        &self,
+        base: &IRI,
+        positive: bool,
+        out: &mut Vec<(Individual, Individual)>,
+        seen: &mut HashSet<(Individual, Individual)>,
+    ) {
+        let mut bases: Vec<&IRI> = self.facts.obj_edges.keys().collect();
+        bases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for p0 in bases {
+            if self.closures.obj_reaches(p0, base, positive) {
+                for (s, t) in &self.facts.obj_edges[p0] {
+                    push_pair(out, seen, (s.clone(), t.clone()));
+                }
+            }
+            if self.closures.obj_reaches(p0, base, !positive) {
+                for (s, t) in &self.facts.obj_edges[p0] {
+                    push_pair(out, seen, (t.clone(), s.clone()));
+                }
+            }
+        }
+
+        for (chain, super_node) in &self.closures.chains {
+            if !self.closures.super_reaches(super_node, base, positive) {
+                continue;
+            }
+            for pair in self.chain_paths(chain) {
+                push_pair(out, seen, pair);
             }
         }
     }
 
-    /// Match a data-property atom against the data assertion index.
-    fn extend_data(
+    /// All `(from, to)` pairs connected by a path following the signed
+    /// chain elements.  Each step follows the same signed-closure rule as
+    /// a named predicate: a stored `p0(s, t)` steps `s → t` when
+    /// `p0 ⊑ element` and `t → s` when `p0 ⊑ inv(element)`.  The joined
+    /// path count is capped by [`MAX_CHAIN_PATHS`] (sound: truncation only
+    /// loses candidate bindings).  Nested chains are not legal OWL 2 and
+    /// yield no paths.
+    fn chain_paths(&self, chain: &[(IRI, bool)]) -> Vec<(Individual, Individual)> {
+        let mut paths: Vec<(Individual, Individual)> = Vec::new();
+        for (index, (base, positive)) in chain.iter().enumerate() {
+            let mut steps: Vec<(Individual, Individual)> = Vec::new();
+            let mut step_seen: HashSet<(Individual, Individual)> = HashSet::new();
+            let mut bases: Vec<&IRI> = self.facts.obj_edges.keys().collect();
+            bases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            for p0 in bases {
+                for (s, t) in &self.facts.obj_edges[p0] {
+                    if self.closures.obj_reaches(p0, base, *positive) {
+                        push_pair(&mut steps, &mut step_seen, (s.clone(), t.clone()));
+                    }
+                    if self.closures.obj_reaches(p0, base, !positive) {
+                        push_pair(&mut steps, &mut step_seen, (t.clone(), s.clone()));
+                    }
+                }
+            }
+            if index == 0 {
+                paths = steps;
+            } else {
+                let mut joined: Vec<(Individual, Individual)> = Vec::new();
+                let mut join_seen: HashSet<(Individual, Individual)> = HashSet::new();
+                'join: for (from, middle) in &paths {
+                    for (next, to) in &steps {
+                        if middle == next {
+                            push_pair(&mut joined, &mut join_seen, (from.clone(), to.clone()));
+                            if joined.len() >= MAX_CHAIN_PATHS {
+                                break 'join;
+                            }
+                        }
+                    }
+                }
+                paths = joined;
+            }
+            if paths.is_empty() {
+                break;
+            }
+        }
+        paths
+    }
+
+    /// Bind a data-property atom against the data assertion index.
+    fn data_extensions(
         &self,
         predicate: &DataPropertyExpression,
         first: &SWRLIArgument,
         second: &SWRLDArgument,
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
+    ) -> Vec<Bindings> {
         let DataPropertyExpression::DataProperty(property) = predicate;
         let mut bases: Vec<&IRI> = self.facts.data_facts.keys().collect();
         bases.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
+        let mut out: Vec<Bindings> = Vec::new();
         for p0 in bases {
             if !self.closures.is_data_sub(p0, &property.iri) {
                 continue;
             }
             for (individual, literal) in &self.facts.data_facts[p0] {
-                let mut step: Vec<Bindings> = Vec::new();
-                self.bind_iarg(first, individual, bindings, &mut step);
-                for partial in &step {
-                    self.bind_darg(second, literal, partial, out);
+                if let Some(after_first) = self.try_bind_iarg(first, individual, bindings)
+                    && let Some(after_second) = self.try_bind_darg(second, literal, &after_first)
+                {
+                    out.push(after_second);
                 }
             }
         }
+        out
     }
 
-    /// Match a `sameAs` atom through the union-find.  With one side already
-    /// ground the other (unbound) variable is bound to every known member of
-    /// the equivalence class; with neither side ground the atom cannot start a
-    /// match.
-    fn extend_same(
+    /// Match a `sameAs` atom through the union-find.  With one side ground
+    /// the other (unbound) variable is bound to every known member of the
+    /// equivalence class; with neither side ground the atom defers (a later
+    /// atom may ground one side) and a literal-bound variable is a type
+    /// clash.
+    fn same_outcome(
         &self,
         first: &SWRLIArgument,
         second: &SWRLIArgument,
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
-        let left = ground_iarg(first, bindings);
-        let right = ground_iarg(second, bindings);
-        match (left, right) {
-            (Some(left), Some(right)) => {
+    ) -> AtomOutcome {
+        match (iarg_state(first, bindings), iarg_state(second, bindings)) {
+            (IArgState::Clash, _) | (_, IArgState::Clash) => AtomOutcome::Failed,
+            (IArgState::Ground(left), IArgState::Ground(right)) => {
                 if self.facts.equivalent(&left, &right) {
-                    out.push(bindings.clone());
+                    AtomOutcome::Extended(vec![bindings.clone()])
+                } else {
+                    AtomOutcome::Failed
                 }
             }
-            (Some(left), None) => {
-                if let SWRLIArgument::Variable(variable) = second {
-                    for member in self.facts.same_as_members(&left) {
-                        let mut extended = bindings.clone();
-                        extended.insert(variable.clone(), BoundValue::Individual(member));
-                        out.push(extended);
-                    }
-                }
+            (IArgState::Ground(ground), IArgState::Unbound) => {
+                self.bind_same_members(second, &ground, bindings)
             }
-            (None, Some(right)) => {
-                if let SWRLIArgument::Variable(variable) = first {
-                    for member in self.facts.same_as_members(&right) {
-                        let mut extended = bindings.clone();
-                        extended.insert(variable.clone(), BoundValue::Individual(member));
-                        out.push(extended);
-                    }
-                }
+            (IArgState::Unbound, IArgState::Ground(ground)) => {
+                self.bind_same_members(first, &ground, bindings)
             }
-            (None, None) => {}
+            (IArgState::Unbound, IArgState::Unbound) => AtomOutcome::Deferred,
         }
     }
 
-    /// Evaluate a built-in atom as a filter (see the module documentation
-    /// for the output-mode limitation).
-    fn extend_builtin(
+    /// Bind an unbound `sameAs` argument to every member of `ground`'s
+    /// equivalence class (always at least `ground` itself).
+    fn bind_same_members(
+        &self,
+        argument: &SWRLIArgument,
+        ground: &Individual,
+        bindings: &Bindings,
+    ) -> AtomOutcome {
+        let SWRLIArgument::Variable(variable) = argument else {
+            // Unreachable: a constant argument is always `Ground`.
+            return AtomOutcome::Failed;
+        };
+        let extensions = self
+            .facts
+            .same_as_members(ground)
+            .into_iter()
+            .map(|member| {
+                let mut extended = bindings.clone();
+                extended.insert(variable.clone(), BoundValue::Individual(member));
+                extended
+            })
+            .collect();
+        Self::outcome(extensions)
+    }
+
+    /// Match a `differentFrom` atom.  Both sides ground → the explicit
+    /// `DifferentIndividuals` facts (normalised through the union-find);
+    /// exactly one side ground → the other variable binds to every named
+    /// individual *known to be different* from it — the differentFrom facts
+    /// are the sound candidate source (absence of knowledge is not
+    /// difference, so the full individual set is never enumerated);
+    /// neither side ground → defer.
+    fn different_outcome(
+        &self,
+        first: &SWRLIArgument,
+        second: &SWRLIArgument,
+        bindings: &Bindings,
+    ) -> AtomOutcome {
+        match (iarg_state(first, bindings), iarg_state(second, bindings)) {
+            (IArgState::Clash, _) | (_, IArgState::Clash) => AtomOutcome::Failed,
+            (IArgState::Ground(left), IArgState::Ground(right)) => {
+                if self.facts.different(&left, &right) {
+                    AtomOutcome::Extended(vec![bindings.clone()])
+                } else {
+                    AtomOutcome::Failed
+                }
+            }
+            (IArgState::Ground(ground), IArgState::Unbound) => {
+                self.bind_different_candidates(second, &ground, bindings)
+            }
+            (IArgState::Unbound, IArgState::Ground(ground)) => {
+                self.bind_different_candidates(first, &ground, bindings)
+            }
+            (IArgState::Unbound, IArgState::Unbound) => AtomOutcome::Deferred,
+        }
+    }
+
+    /// Bind an unbound `differentFrom` argument to every named individual
+    /// explicitly known to differ from `ground`.
+    fn bind_different_candidates(
+        &self,
+        argument: &SWRLIArgument,
+        ground: &Individual,
+        bindings: &Bindings,
+    ) -> AtomOutcome {
+        let SWRLIArgument::Variable(variable) = argument else {
+            // Unreachable: a constant argument is always `Ground`.
+            return AtomOutcome::Failed;
+        };
+        let mut candidates: Vec<&Individual> = self.facts.individuals.iter().collect();
+        candidates.sort_by_key(|individual| individual.to_string());
+        let mut extensions: Vec<Bindings> = Vec::new();
+        for candidate in candidates {
+            if self.facts.different(ground, candidate) {
+                let mut extended = bindings.clone();
+                extended.insert(variable.clone(), BoundValue::Individual(candidate.clone()));
+                extensions.push(extended);
+            }
+        }
+        Self::outcome(extensions)
+    }
+
+    /// Evaluate a built-in atom (see the module documentation and
+    /// [`crate::swrl::builtin_output`] for the exact contract).
+    ///
+    /// * registered + output-first shape with bound inputs → compute the
+    ///   value: bind it to the unbound output variable, or check it against
+    ///   a ground/bound output argument;
+    /// * registered + every argument bound → filter (the registry decides
+    ///   for predicates; output-capable built-ins in their legacy
+    ///   input-only shape compute a value that has no slot to go to and
+    ///   therefore fail, as before);
+    /// * registered with unbound inputs → *defer*: the binding passes
+    ///   through and the atom is retried by a later sweep; if the inputs
+    ///   never bind, the strict pass drops the instance;
+    /// * unknown → failing filter (warned once per run by `materialize`).
+    fn builtin_outcome(
         &self,
         predicate: &IRI,
         arguments: &[SWRLDArgument],
         bindings: &Bindings,
-        out: &mut Vec<Bindings>,
-    ) {
+    ) -> AtomOutcome {
         if !self.registry.is_registered(predicate) {
-            warn!("unknown SWRL built-in {predicate}; skipping rule instance");
-            return;
+            debug!("unregistered SWRL built-in {predicate} treated as a failing filter");
+            return AtomOutcome::Failed;
         }
 
-        let mut values: Vec<SWRLValue> = Vec::with_capacity(arguments.len());
+        let mut values: Vec<Option<SWRLValue>> = Vec::with_capacity(arguments.len());
         for argument in arguments {
-            match argument {
-                SWRLDArgument::Literal(literal) => values.push(literal_to_swrl_value(literal)),
+            values.push(match argument {
+                SWRLDArgument::Literal(literal) => Some(literal_to_swrl_value(literal)),
                 SWRLDArgument::Variable(variable) => match bindings.get(variable) {
                     Some(BoundValue::Individual(individual)) => {
-                        values.push(SWRLValue::Individual(individual.clone()));
+                        Some(SWRLValue::Individual(individual.clone()))
                     }
-                    Some(BoundValue::Literal(literal)) => {
-                        values.push(literal_to_swrl_value(literal));
-                    }
-                    // No output-mode binding in v1: an unbound argument makes
-                    // the whole rule instance a no-op.
-                    None => return,
+                    Some(BoundValue::Literal(literal)) => Some(literal_to_swrl_value(literal)),
+                    None => None,
                 },
-            }
+            });
         }
 
+        let spec = output_builtin(predicate);
+
+        // Output-first shape: inputs are arguments `1..`; they must all be
+        // bound before the value can be computed, but the output slot may
+        // be the unbound variable this atom binds.
+        if let Some(spec) = spec.filter(|spec| spec.has_output_slot(arguments.len())) {
+            if values[1..].iter().any(Option::is_none) {
+                return AtomOutcome::Deferred;
+            }
+            let inputs: Vec<SWRLValue> = values[1..].iter().flatten().cloned().collect();
+            let computed = match spec.compute(&inputs) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!("SWRL built-in {predicate} failed: {error}; skipping rule instance");
+                    return AtomOutcome::Failed;
+                }
+            };
+            return match (&arguments[0], values[0].as_ref()) {
+                (SWRLDArgument::Variable(variable), None) => {
+                    let Some(literal) = swrl_value_to_literal(&computed) else {
+                        warn!(
+                            "SWRL built-in {predicate} produced a value with no XSD lexical \
+                             form; skipping rule instance"
+                        );
+                        return AtomOutcome::Failed;
+                    };
+                    let mut extended = bindings.clone();
+                    extended.insert(variable.clone(), BoundValue::Literal(literal));
+                    AtomOutcome::Extended(vec![extended])
+                }
+                (_, Some(bound)) => {
+                    // Ground output argument: the atom is a check.
+                    if values_equivalent(&computed, bound) {
+                        AtomOutcome::Extended(vec![bindings.clone()])
+                    } else {
+                        AtomOutcome::Failed
+                    }
+                }
+                // Unreachable: a literal argument always resolves.
+                (_, None) => AtomOutcome::Failed,
+            };
+        }
+
+        // Any other unbound argument: the atom cannot be evaluated yet.
+        if values.iter().any(Option::is_none) {
+            return AtomOutcome::Deferred;
+        }
+        let values: Vec<SWRLValue> = values.into_iter().flatten().collect();
+
+        if let Some(spec) = spec {
+            // Legacy input-only shape (no output slot): never binds.
+            if spec.is_input_only_shape(arguments.len()) {
+                return match spec.compute(&values) {
+                    // A computed value with no slot to bind it to: the
+                    // atom cannot filter on it — legacy skip behaviour.
+                    Ok(_) => AtomOutcome::Failed,
+                    Err(error) => {
+                        warn!("SWRL built-in {predicate} failed: {error}; skipping rule instance");
+                        AtomOutcome::Failed
+                    }
+                };
+            }
+            warn!(
+                "SWRL built-in {predicate} called with {} arguments; skipping rule instance",
+                arguments.len()
+            );
+            return AtomOutcome::Failed;
+        }
+
+        // Pure filter: the registry decides (the Boolean must hold).
         match self.registry.execute(predicate, &values) {
-            Ok(SWRLValue::Boolean(true)) => out.push(bindings.clone()),
-            Ok(_) => {}
+            Ok(SWRLValue::Boolean(true)) => AtomOutcome::Extended(vec![bindings.clone()]),
+            Ok(SWRLValue::Boolean(false)) => AtomOutcome::Failed,
+            // Value-returning built-in without an output slot: legacy skip.
+            Ok(_) => AtomOutcome::Failed,
             Err(error) => {
                 warn!("SWRL built-in {predicate} failed: {error}; skipping rule instance");
+                AtomOutcome::Failed
             }
         }
     }
@@ -1638,5 +2386,194 @@ mod tests {
             .derived_axioms
             .iter()
             .all(|axiom| !matches!(axiom, Axiom::ClassAssertion(a) if a.class == class("http://ex.org/A"))));
+    }
+
+    fn obj(name: &str) -> ObjectPropertyExpression {
+        ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+            iri: IRI::new(name),
+        })
+    }
+
+    #[test]
+    fn closures_collect_property_chain_rules() {
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SubObjectPropertyOf(
+            crate::ontology::axioms::SubObjectPropertyOfAxiom {
+                id: 1,
+                sub_property: ObjectPropertyExpression::PropertyChain(vec![
+                    obj("http://ex.org/p1"),
+                    ObjectPropertyExpression::InverseObjectProperty(ObjectProperty {
+                        iri: IRI::new("http://ex.org/p2"),
+                    }),
+                ]),
+                super_property: obj("http://ex.org/q"),
+                annotations: Vec::new(),
+            },
+        ));
+        // A plain (non-chain) inclusion must stay in the hierarchy closure.
+        ontology.add_axiom(Axiom::SubObjectPropertyOf(
+            crate::ontology::axioms::SubObjectPropertyOfAxiom {
+                id: 2,
+                sub_property: obj("http://ex.org/r"),
+                super_property: obj("http://ex.org/q"),
+                annotations: Vec::new(),
+            },
+        ));
+
+        let closures = Closures::from_ontology(&ontology);
+        assert_eq!(
+            closures.chains,
+            vec![(
+                vec![
+                    (IRI::new("http://ex.org/p1"), true),
+                    (IRI::new("http://ex.org/p2"), false)
+                ],
+                (IRI::new("http://ex.org/q"), true)
+            )]
+        );
+        assert!(
+            closures.obj_reaches(
+                &IRI::new("http://ex.org/r"),
+                &IRI::new("http://ex.org/q"),
+                true
+            ),
+            "non-chain inclusions still feed the signed closure"
+        );
+        assert!(closures.super_reaches(
+            &(IRI::new("http://ex.org/q"), true),
+            &IRI::new("http://ex.org/q"),
+            true
+        ));
+    }
+
+    #[test]
+    fn role_characteristics_derive_edges_and_class_memberships() {
+        let alice = named_ind("http://ex.org/alice");
+        let bob = named_ind("http://ex.org/bob");
+        let carol = named_ind("http://ex.org/carol");
+
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::SymmetricObjectProperty(
+            crate::ontology::axioms::SymmetricObjectPropertyAxiom {
+                id: 1,
+                property: obj("http://ex.org/neighbour"),
+                annotations: Vec::new(),
+            },
+        ));
+        ontology.add_axiom(Axiom::TransitiveObjectProperty(
+            crate::ontology::axioms::TransitiveObjectPropertyAxiom {
+                id: 2,
+                property: obj("http://ex.org/ancestor"),
+                annotations: Vec::new(),
+            },
+        ));
+        ontology.add_axiom(Axiom::ObjectPropertyDomain(
+            crate::ontology::axioms::ObjectPropertyDomainAxiom {
+                id: 3,
+                property: obj("http://ex.org/ancestor"),
+                domain: class("http://ex.org/Person"),
+                annotations: Vec::new(),
+            },
+        ));
+        for (id, source, target) in [(10u64, &alice, &bob), (11, &bob, &carol)] {
+            ontology.add_axiom(Axiom::ObjectPropertyAssertion(
+                ObjectPropertyAssertionAxiom {
+                    id,
+                    source: source.clone(),
+                    target: target.clone(),
+                    property: obj("http://ex.org/ancestor"),
+                    annotations: Vec::new(),
+                },
+            ));
+        }
+        ontology.add_axiom(Axiom::ObjectPropertyAssertion(
+            ObjectPropertyAssertionAxiom {
+                id: 12,
+                source: alice.clone(),
+                target: bob.clone(),
+                property: obj("http://ex.org/neighbour"),
+                annotations: Vec::new(),
+            },
+        ));
+
+        let closures = Closures::from_ontology(&ontology);
+        let facts = FactBase::from_ontology(&ontology, &closures);
+
+        let neighbour = IRI::new("http://ex.org/neighbour");
+        assert!(
+            facts.obj_edges[&neighbour].contains(&(bob.clone(), alice.clone())),
+            "symmetric reverse edge must be derived: {:?}",
+            facts.obj_edges[&neighbour]
+        );
+
+        let ancestor = IRI::new("http://ex.org/ancestor");
+        assert!(
+            facts.obj_edges[&ancestor].contains(&(alice.clone(), carol.clone())),
+            "transitive join must be derived: {:?}",
+            facts.obj_edges[&ancestor]
+        );
+
+        let person = IRI::new("http://ex.org/Person");
+        let members = facts.class_by_iri.get(&person).expect("domain class");
+        assert!(
+            members.contains(&alice) && members.contains(&bob),
+            "the domain must type both ancestor sources, got {members:?}"
+        );
+        assert!(
+            !members.contains(&carol),
+            "carol never starts an ancestor edge, got {members:?}"
+        );
+    }
+
+    #[test]
+    fn negative_assertions_register_individuals_but_never_positive_edges() {
+        let alice = named_ind("http://ex.org/alice");
+        let bob = named_ind("http://ex.org/bob");
+
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(Axiom::NegativeObjectPropertyAssertion(
+            crate::ontology::axioms::NegativeObjectPropertyAssertionAxiom {
+                id: 1,
+                source: alice.clone(),
+                target: bob.clone(),
+                property: obj("http://ex.org/spouse"),
+                annotations: Vec::new(),
+            },
+        ));
+        let rule = SWRLRule::new(
+            vec![class_atom(
+                class("http://ex.org/Known"),
+                SWRLIArgument::Variable(var("http://ex.org/x")),
+            )],
+            vec![SWRLAtom::ObjectPropertyAtom {
+                predicate: obj("http://ex.org/spouse"),
+                first_argument: SWRLIArgument::Variable(var("http://ex.org/x")),
+                second_argument: SWRLIArgument::Variable(var("http://ex.org/y")),
+            }],
+        );
+        ontology.add_axiom(Axiom::Rule(SWRLRuleAxiom::new(2, rule)));
+
+        let closures = Closures::from_ontology(&ontology);
+        let facts = FactBase::from_ontology(&ontology, &closures);
+        assert!(
+            facts.individuals.contains(&alice) && facts.individuals.contains(&bob),
+            "negative-assertion individuals join the ABox domain"
+        );
+        assert!(
+            facts
+                .obj_edges
+                .get(&IRI::new("http://ex.org/spouse"))
+                .is_none(),
+            "a negated triple must never become a positive matching edge"
+        );
+        assert_eq!(facts.negative_assertion_count(), 1);
+
+        let result = SwrlMaterializer::new()
+            .materialize(&ontology)
+            .expect("materialization");
+        assert!(
+            result.derived_axioms.is_empty(),
+            "the positive body atom must not match the negated triple"
+        );
     }
 }

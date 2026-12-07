@@ -3,7 +3,13 @@
 //! This module implements the OWLlink protocol for reasoner communication.
 //! OWLlink is a standard protocol for accessing OWL reasoners.
 
-use crate::{Error, Result, ontology::ClassExpression, reasoning::ReasoningService};
+use crate::{
+    Error, Result,
+    ontology::ClassExpression,
+    reasoning::ReasoningService,
+    server::security::{self, api_error, status_for_error, within},
+    server_guards::{MAX_OWLLINK_XML_DEPTH, SecurityConfig},
+};
 use quick_xml::{de::from_str, se::to_string};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
@@ -20,57 +26,95 @@ pub struct OWLlinkServer {
     reasoning_service: Arc<ReasoningService>,
     /// Active knowledge bases
     knowledge_bases: Arc<tokio::sync::RwLock<HashMap<String, KnowledgeBase>>>,
+    /// Security posture (auth token, CORS origins, limits, timeouts)
+    security: SecurityConfig,
 }
 
 impl OWLlinkServer {
-    /// Create a new OWLlink server
+    /// Create a new OWLlink server (default security posture: loopback-only,
+    /// no authentication token — see [`SecurityConfig`]).
     pub fn new(port: u16, bind_address: String, reasoning_service: Arc<ReasoningService>) -> Self {
         Self {
             port,
             bind_address,
             reasoning_service,
             knowledge_bases: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            security: SecurityConfig::default(),
         }
+    }
+
+    /// Override the security configuration (auth token, CORS origins, limits,
+    /// timeouts).
+    #[must_use]
+    pub fn with_security(mut self, security: SecurityConfig) -> Self {
+        self.security = security;
+        self
     }
 
     /// Start the OWLlink server
     pub async fn start(self) -> Result<OWLlinkServerHandle> {
+        // Fail closed: a non-loopback bind without a token refuses to start.
+        self.security.ensure_bind_address(&self.bind_address)?;
+
+        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
+            .parse()
+            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
+        let log_message = format!(
+            "OWLlink server started on {}:{}",
+            self.bind_address, self.port
+        );
+
+        let routes = self.into_routes();
+
+        let server_task = tokio::spawn(warp::serve(routes).run(addr));
+
+        tracing::info!("{}", log_message);
+
+        Ok(OWLlinkServerHandle { task: server_task })
+    }
+
+    /// Build the complete route stack: authentication → routes (with body
+    /// size limit and request timeout) → CORS → rejection handling.
+    ///
+    /// Consumes the server; used by [`Self::start`] and by filter-level tests.
+    pub fn into_routes(
+        self,
+    ) -> impl warp::Filter<Extract = (impl Reply + Send,), Error = std::convert::Infallible>
+    + Send
+    + Clone
+    + 'static {
+        let security = self.security;
+        let body_limit = security.max_request_size;
+        let request_timeout = security.request_timeout;
+        let auth = security.auth_filter();
+        let cors = security.cors();
+
         let reasoning_service = self.reasoning_service.clone();
         let knowledge_bases = self.knowledge_bases.clone();
 
         // OWLlink request handler
         let owllink_handler = warp::path("owllink")
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::bytes())
             .and(warp::any().map(move || reasoning_service.clone()))
             .and(warp::any().map(move || knowledge_bases.clone()))
-            .and_then(handle_owllink_request);
+            .and_then(move |body, rsvc, kbs| {
+                within(request_timeout, handle_owllink_request(body, rsvc, kbs))
+            });
 
         // Health check endpoint
-        let health = warp::path("health")
-            .and(warp::get())
-            .map(|| warp::reply::json(&serde_json::json!({"status": "ok", "protocol": "OWLlink"})));
+        let health = warp::path("health").and(warp::get()).and_then(move || {
+            within(request_timeout, async move {
+                Ok::<_, warp::Rejection>(warp::reply::json(
+                    &serde_json::json!({"status": "ok", "protocol": "OWLlink"}),
+                ))
+            })
+        });
 
-        let routes = owllink_handler.or(health).with(
-            warp::cors()
-                .allow_any_origin()
-                .allow_headers(vec!["content-type"])
-                .allow_methods(vec!["POST", "GET"]),
-        );
-
-        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
-            .parse()
-            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
-
-        let server_task = tokio::spawn(warp::serve(routes).run(addr));
-
-        tracing::info!(
-            "OWLlink server started on {}:{}",
-            self.bind_address,
-            self.port
-        );
-
-        Ok(OWLlinkServerHandle { task: server_task })
+        auth.and(owllink_handler.or(health))
+            .with(cors)
+            .recover(handle_owllink_rejection)
     }
 }
 
@@ -260,32 +304,106 @@ async fn handle_owllink_request(
     reasoning_service: Arc<ReasoningService>,
     knowledge_bases: Arc<tokio::sync::RwLock<HashMap<String, KnowledgeBase>>>,
 ) -> std::result::Result<impl Reply, warp::Rejection> {
-    let request_xml = String::from_utf8(body.to_vec())
-        .map_err(|e| warp::reject::custom(OWLlinkError(format!("Invalid UTF-8: {}", e))))?;
+    let request_xml = String::from_utf8(body.to_vec()).map_err(|e| {
+        api_error(
+            warp::http::StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "The request document is not valid UTF-8.",
+            e,
+        )
+    })?;
 
-    tracing::debug!("Received OWLlink request: {}", request_xml);
+    // Nesting guard before deserialisation (stack-exhaustion protection);
+    // size is already capped by the route's content-length limit.
+    let depth = crate::server_guards::max_xml_depth(&request_xml);
+    if depth > MAX_OWLLINK_XML_DEPTH {
+        tracing::warn!(
+            depth,
+            max = MAX_OWLLINK_XML_DEPTH,
+            "OWLlink request rejected: XML nesting too deep"
+        );
+        return Err(api_error(
+            warp::http::StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "The request document is too deeply nested.",
+            format!("xml nesting depth {depth} exceeds {MAX_OWLLINK_XML_DEPTH}"),
+        ));
+    }
+
+    tracing::debug!("Received OWLlink request");
 
     // Parse OWLlink request
-    let request: OWLlinkRequest = from_str(&request_xml)
-        .map_err(|e| warp::reject::custom(OWLlinkError(format!("XML parse error: {}", e))))?;
+    let request: OWLlinkRequest = from_str(&request_xml).map_err(|e| {
+        api_error(
+            warp::http::StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "The request document could not be parsed.",
+            e,
+        )
+    })?;
 
     // Process request
     let response = process_owllink_request(request, reasoning_service, knowledge_bases)
         .await
-        .map_err(|e| warp::reject::custom(OWLlinkError(e.to_string())))?;
+        .map_err(|e| {
+            let (code, message) = crate::server_guards::public_error(&e);
+            api_error(status_for_error(&e), code, message, &e)
+        })?;
 
     // Serialize response to XML
     let response_xml = to_string(&response).map_err(|e| {
-        warp::reject::custom(OWLlinkError(format!("XML serialization error: {}", e)))
+        api_error(
+            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "An internal error occurred.",
+            e,
+        )
     })?;
 
-    tracing::debug!("Sending OWLlink response: {}", response_xml);
+    tracing::debug!("Sending OWLlink response");
 
     Ok(warp::reply::with_header(
         response_xml,
         "content-type",
         "application/xml",
     ))
+}
+
+/// Handle OWLlink rejections with a stable coded XML error body.
+async fn handle_owllink_rejection(
+    err: warp::Rejection,
+) -> std::result::Result<impl Reply, std::convert::Infallible> {
+    let info = security::classify(&err);
+    security::log_rejection(&err, &info);
+
+    // Built directly (no serialiser in the failure path): stable, minimal and
+    // guaranteed to render, carrying only the machine code and generic message.
+    let xml = format!(
+        "<Response><Error error=\"{}\" message=\"{}\"/></Response>",
+        escape_xml_attribute(info.code),
+        escape_xml_attribute(info.message),
+    );
+
+    Ok(warp::reply::with_status(
+        warp::reply::with_header(xml, "content-type", "application/xml"),
+        info.status,
+    ))
+}
+
+/// Escape a value for use inside a double-quoted XML attribute.
+fn escape_xml_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Process an OWLlink request
@@ -580,9 +698,3 @@ fn parse_individual(iri: &str) -> Result<crate::ontology::Individual> {
     use crate::ontology::{IRI, Individual, NamedIndividual};
     Ok(Individual::Named(NamedIndividual { iri: IRI::new(iri) }))
 }
-
-/// OWLlink error for warp rejection
-#[derive(Debug)]
-struct OWLlinkError(String);
-
-impl warp::reject::Reject for OWLlinkError {}

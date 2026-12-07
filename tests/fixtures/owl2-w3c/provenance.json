@@ -1,0 +1,8 @@
+{
+  "url": "https://www.w3.org/2009/11/owl-test/all.rdf",
+  "retrieved_at": "2026-12-01T00:05:57Z",
+  "sha256": "5383f1ddf4cf2f03703a2f886f41d4e5bc375633a1cfa94a03254fd89330f8bb",
+  "bytes": 3093215,
+  "lines": 63756,
+  "notes": "Official W3C OWL 2 test-suite manifest (single RDF/XML document, inline fs*/rdfXml* ontology payloads). Keep byte-identical; the harness refuses to run if bytes/lines drift from this record (truncation guard). sha256 is verified by scripts/w3c/run_w3c.sh before every full run."
+}

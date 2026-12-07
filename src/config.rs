@@ -6,7 +6,11 @@
 use crate::{Error, Result};
 use enumset::{EnumSet, EnumSetType};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Features that can be enabled in reasoning
 #[derive(EnumSetType, Debug, Serialize, Deserialize)]
@@ -62,6 +66,97 @@ pub enum PerformanceFeature {
     PersistentCollections,
 }
 
+/// Import / remote-fetch network policy — the `[import]` config section.
+///
+/// This is the SSRF defence-in-depth policy for `owl:imports` resolution and
+/// every other document-controlled HTTP(S) fetch:
+///
+/// - **Remote imports are denied by default** (`allow_remote_imports = false`).
+///   With the default config an `http(s)` `owl:imports` IRI is *never* fetched
+///   (no DNS query, no socket): it is skipped with a warning and the reason is
+///   recorded, while `file://`/local imports keep working.  Opt in with
+///   `allow_remote_imports = true` (config) or by calling an explicit
+///   fetch API directly.
+/// - When remote imports are enabled, every request **and every redirect hop**
+///   is validated: the URL scheme must be `http`/`https` **and** listed in
+///   `import_allowed_schemes`; the host must not be `localhost` / `*.local` /
+///   `*.internal`; and **every** resolved IP address must not be loopback,
+///   RFC1918 private, link-local (`169.254.0.0/16`, `fe80::/10`),
+///   unique-local (`fc00::/7`), unspecified, multicast or an IPv4-mapped
+///   private address (cloud-metadata endpoints such as `169.254.169.254` are
+///   rejected).
+/// - `import_timeout_secs` bounds connect + read time, `import_max_bytes`
+///   aborts a streaming response that exceeds the cap, and
+///   `import_max_redirects` caps (manual, re-validated) redirect hops.
+///
+/// `#[serde(default)]` (container level): a config file without an `[import]`
+/// section, or missing individual keys, falls back to `ImportConfig::default()`
+/// — legacy configs keep parsing unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportConfig {
+    /// Whether `owl:imports` may open network connections at all.
+    /// Default `false` (default-deny remote imports).
+    pub allow_remote_imports: bool,
+    /// Connect + read timeout for remote import fetches, in seconds.
+    /// Default 30.
+    pub import_timeout_secs: u64,
+    /// Maximum number of response bytes read for a remote import before the
+    /// fetch is aborted (streaming cap — the body is never buffered past this
+    /// limit). Default 16 MiB.
+    pub import_max_bytes: u64,
+    /// Maximum number of redirect hops; each hop is re-validated against this
+    /// policy (scheme + host + resolved IPs) before being followed.
+    /// Default 3.
+    pub import_max_redirects: u32,
+    /// URL schemes permitted for remote imports (case-insensitive).
+    /// Default `["https", "http"]`; `file` is handled separately as a local
+    /// path and must not be listed here.
+    pub import_allowed_schemes: Vec<String>,
+    /// Optional root directory that **every** local (`file://`, absolute or
+    /// relative) import path must canonicalize under.  Default `None`.
+    ///
+    /// # Posture decision (backlog F-08)
+    ///
+    /// - **`None` (default) = local-CLI trust.**  This is the historical
+    ///   behaviour and stays the default: a document's `owl:imports` may name
+    ///   any path the process can read (the operator runs `OxidOWL` locally and
+    ///   controls the files).  Nothing is confined, nothing is rewritten.
+    /// - **Set it for service deployments.**  With a root configured, every
+    ///   local path is canonicalized (resolving `..` components *and*
+    ///   symlinks) and must live **under** the canonicalized root; anything
+    ///   else is rejected with a clear error before the file is opened.  The
+    ///   root itself is canonicalized fail-closed, so a missing/unreadable
+    ///   root refuses local imports instead of silently widening the window.
+    ///
+    /// ```toml
+    /// [import]
+    /// local_root = "/srv/ontologies"   # service posture; omit for CLI trust
+    /// ```
+    ///
+    /// Applied on every local read path: `ImportManager` file resolution,
+    /// the async `ImportResolver`, `OntologyLoader` (import closure and its
+    /// explicit `load_file`/`load_gzip`/`load_xz` entry points) and
+    /// `FileDocumentSource`/`GzipDocumentSource` when a root is attached.
+    pub local_root: Option<PathBuf>,
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            allow_remote_imports: false,
+            import_timeout_secs: 30,
+            import_max_bytes: 16 * 1024 * 1024, // 16 MiB
+            import_max_redirects: 3,
+            import_allowed_schemes: vec!["https".to_string(), "http".to_string()],
+            // F-08: `None` = local-CLI trust (no confinement).  Service
+            // deployments set `local_root` to confine every local import
+            // path under one canonicalized directory.
+            local_root: None,
+        }
+    }
+}
+
 /// Main configuration structure for Oxidowl
 ///
 /// `#[serde(default)]` (container level): any missing section/field is filled
@@ -82,6 +177,9 @@ pub struct ReasonerConfig {
     pub logging: LoggingConfig,
     /// Performance tuning parameters
     pub performance: PerformanceConfig,
+    /// Import / remote-fetch network policy (`[import]` section).
+    /// Remote `owl:imports` are **denied by default**; see [`ImportConfig`].
+    pub import: ImportConfig,
 }
 
 /// Configuration for core reasoning tasks
@@ -91,7 +189,10 @@ pub struct ReasonerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningConfig {
-    /// Tableau algorithm type to use
+    /// Engine-selection strategy: `Traditional` (default, historical
+    /// behaviour), `Hypertableau` (one-time warning only; `OXIDOWL_HYPER`
+    /// stays the hyper switch) or `ProfileOptimised` (specialised OWL 2 EL/RL
+    /// profile reasoner with sound fallback).  See [`TableauAlgorithm`].
     pub tableau_algorithm: TableauAlgorithm,
     /// Blocking strategy for the tableau algorithm
     pub blocking_strategy: BlockingStrategy,
@@ -119,7 +220,15 @@ pub struct ReasoningConfig {
     pub dump_clauses: bool,
     /// Clause dump file path
     pub clause_dump_file: Option<String>,
-    /// Target OWL profile for optimization
+    /// Target OWL profile for optimization.
+    ///
+    /// Under `TableauAlgorithm::ProfileOptimised` it selects which profile
+    /// reasoner may run: `Auto` auto-detects (EL first, then RL, then QL),
+    /// `EL`/`RL`/`QL` pin one specialised engine (the QL engine answers
+    /// conjunctive queries by rewriting and falls back per ontology/query)
+    /// and `DL` opts out of the specialised engines entirely.
+    /// Under `Traditional` it keeps its historical role (an explicit
+    /// `DL`/`QL`/`RL` target disables the automatic EL fast path).
     pub target_profile: OWLProfile,
     /// Enable absorption + dependency-graph (Elgot-style) classification
     /// (workstream A8).  When enabled, deterministic GCIs are discharged by
@@ -146,26 +255,56 @@ impl ReasoningConfig {
     }
 }
 
-/// Tableau algorithm types
+/// Tableau algorithm options stored in `ReasoningConfig::tableau_algorithm`.
 ///
-/// All three options are currently served by the **traditional tableau
-/// engine**: [`crate::core::reasoner::TableauFactory`] builds a
-/// `TraditionalTableauRunner` for consistency, subsumption and
-/// satisfiability checks regardless of this setting. The hypertableau
-/// adapter is experimental (it seeds only concept names, so it cannot
-/// detect ABox inconsistency) and is retained for future work; selecting it
-/// logs a one-time warning and delegates to the traditional engine so the
-/// answers stay sound.
+/// The field selects the **engine-selection strategy** (it never rewrites
+/// `OXIDOWL_HYPER`, which stays the only switch for the hypertableau
+/// engine):
+///
+/// * [`Self::Traditional`] — the default: the general classification service
+///   plus the historical automatic OWL 2 EL fast path when `target_profile`
+///   is `Auto`/`EL`.  Unchanged behaviour.
+/// * [`Self::Hypertableau`] — unchanged: only the one-time delegation
+///   warning fires and the experimental hypertableau adapter (which cannot
+///   seed `ABoxes`) still delegates every check to the traditional engine;
+///   the real hypertableau engine is selected with `OXIDOWL_HYPER=1`.
+/// * [`Self::ProfileOptimised`] — **profile-optimised engine selection**
+///   (`crate::profiles::selection`): the matching specialised profile
+///   reasoner (OWL 2 EL, RL or QL — chosen from `target_profile` or by
+///   auto-detection) classifies the ontology when it *conforms* to the
+///   profile **and** every axiom is covered by that reasoner, with a sound
+///   completeness guard (told-subsumption check + consistency gate) and an
+///   automatic fallback to the general engine otherwise.  The OWL 2 QL
+///   engine additionally answers conjunctive queries by rewriting them into
+///   unions of told queries (`Reasoner::answer_conjunctive_query`), falling
+///   back per query when the query lies outside the supported QL fragment;
+///   non-conforming ontologies fall back entirely.  The engine that actually
+///   ran is reported in
+///   [`crate::core::reasoner::statistics::ReasoningStatistics::last_engine`]
+///   (`"traditional"`, `"hypertableau"`, `"el-profile"`, `"rl-profile"`,
+///   `"ql-profile"`).
+///
+/// Selectable from a TOML config file (`--config`), e.g.:
+///
+/// ```toml
+/// [reasoning]
+/// tableau_algorithm = "ProfileOptimised"   # or "Traditional" / "Hypertableau"
+/// target_profile = "Auto"                  # Auto | EL | QL | RL | DL
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableauAlgorithm {
-    /// Traditional tableau algorithm
+    /// Traditional tableau algorithm — the default value of this field: the
+    /// general engine plus the historical automatic EL fast path (see the
+    /// enum docs).
     Traditional,
-    /// Experimental hypertableau option — currently **delegates to the
-    /// traditional engine** (the adapter is retained but not used for
-    /// reasoning; see the enum docs).
+    /// Experimental hypertableau option — **does not switch engines**: it
+    /// only affects the one-time delegation warning, and every check is
+    /// still served by the traditional engine (see the enum docs). The real
+    /// hypertableau engine is selected with `OXIDOWL_HYPER=1`.
     Hypertableau,
-    /// Profile-optimized option — currently also served by the traditional
-    /// engine.
+    /// Profile-optimised option — selects the specialised OWL 2 EL / RL
+    /// profile reasoner when the ontology conforms and is fully covered by
+    /// it, otherwise the general engine (see the enum docs).
     ProfileOptimised,
 }
 
@@ -415,7 +554,85 @@ pub struct PerformanceConfig {
     pub gc_threshold: f64,
     /// Maximum classification parallelism (concurrent subsumption tests)
     pub max_parallel_classification_tasks: Option<usize>,
+    /// Per-probe deadline for the F-32 unsatisfiable-class sweep, in
+    /// milliseconds.  `0` disables it (a probe then runs unbounded, which is
+    /// the pre-F4 behaviour).
+    ///
+    /// The *effective* deadline of a probe is the smaller of this budget and
+    /// what is left of [`Self::max_real_tableau_time_ms`], so the sweep's own
+    /// time cap bounds the probe in flight — not only the gaps between
+    /// probes.
+    ///
+    /// The sweep's contract is *incomplete but never wrong*: a probe that
+    /// cannot decide within this budget aborts as `Unknown` and the class is
+    /// simply **left unflagged** — a `C ⊑ owl:Nothing` edge is only ever
+    /// published from a proven `Unsatisfiable` verdict.  Raise it (or set `0`)
+    /// when completeness of the unsatisfiable-class list matters more than
+    /// bounding a classification run; see README *Known Limitations*,
+    /// "budgeted unsat sweep".
+    pub unsat_sweep_probe_deadline_ms: u64,
+    /// Total wall-clock budget for the whole F-32 unsatisfiable-class sweep,
+    /// in milliseconds.  `0` disables it.
+    ///
+    /// In practice the pre-existing 250 ms *inter-probe* budget usually binds
+    /// first (it stops the sweep after any probe that already overran), so
+    /// this is the outer bound for configurations that raise that budget.
+    pub unsat_sweep_total_deadline_ms: u64,
+    /// Cap on the **full-tableau probes** the phase-3 fallback and the F-32
+    /// unsatisfiable-class sweep may run per classification (was the
+    /// compile-time `512` in `ClassificationService::new`).  `0` = unlimited.
+    ///
+    /// The cap is a completeness/performance trade, not a speed preset: it
+    /// bounds how long one classification can spend in real-tableau probes
+    /// on a very large ontology.  When it truncates, the sweep **signals**
+    /// the truncation (`counters.bottom_sweep_truncated` + a `warn!` naming
+    /// this key) and the classes beyond the budget keep their pre-existing,
+    /// unflagged taxonomy row — *incomplete, never wrong*: only a proven
+    /// `Unsatisfiable` verdict ever becomes a `C ⊑ owl:Nothing` edge.
+    pub max_real_tableau_checks: usize,
+    /// Total wall-clock budget for the **full-tableau probes** of the
+    /// phase-3 fallback / F-32 sweep, in milliseconds (was the
+    /// compile-time `250 ms` in `ClassificationService::new`).  `0` =
+    /// unlimited.
+    ///
+    /// Same contract as [`Self::max_real_tableau_checks`]: an aborted or
+    /// skipped probe leaves the class unflagged and the truncation is
+    /// recorded, never silently dropped.  The budget is checked between
+    /// probes **and** bounds the probe in flight — a probe may not start with
+    /// less than the budget left, and its effective deadline is the smaller
+    /// of this budget and [`Self::unsat_sweep_probe_deadline_ms`].  Raise it
+    /// together with [`Self::unsat_sweep_total_deadline_ms`] when
+    /// completeness of the unsatisfiable-class list matters more than
+    /// bounding a run.
+    pub max_real_tableau_time_ms: u64,
+    /// Explicit bound of the **bounded type-candidate policy** used by
+    /// `Reasoner::get_types` and realisation: at most this many *derived
+    /// candidate classes* (the named operands of complex `EquivalentClasses`
+    /// definitions plus the named heads of complex GCIs —
+    /// `SubClassOf(∃R.C, D)`, `SubClassOf(A ⊓ B, D)`, …) are checked against
+    /// one individual per call.  `0` = unlimited.
+    ///
+    /// The bound is a completeness/performance trade: when it truncates the
+    /// candidate list, the query **signals** the truncation instead of
+    /// dropping the remaining entailed types silently — a `warn!` log line
+    /// plus [`crate::core::reasoner::statistics::ReasoningStatistics::type_candidate_truncations`]
+    /// in `Reasoner::get_statistics()`.  Raise the value (or set `0`) when
+    /// completeness of the type list matters more than bounding a query on
+    /// very large ontologies; see README *Known Limitations*,
+    /// "bounded type-candidate policy".
+    pub max_type_candidates: usize,
 }
+
+/// Default per-probe deadline for the F-32 sweep (5 s).
+pub const DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS: u64 = 5_000;
+/// Default total budget for the F-32 sweep (60 s).
+pub const DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS: u64 = 60_000;
+/// Default cap on full-tableau probes per classification (512 checks).
+pub const DEFAULT_MAX_REAL_TABLEAU_CHECKS: usize = 512;
+/// Default total budget for those probes (250 ms).
+pub const DEFAULT_MAX_REAL_TABLEAU_TIME_MS: u64 = 250;
+/// Default bound of the bounded type-candidate policy (`0` = unlimited).
+pub const DEFAULT_MAX_TYPE_CANDIDATES: usize = 1024;
 
 impl PerformanceConfig {
     /// Check if a specific feature is enabled
@@ -555,6 +772,11 @@ impl Default for PerformanceConfig {
             memory_pool_size_mb: profile.memory_pool_size_mb(),
             gc_threshold: 0.75,
             max_parallel_classification_tasks: Some(profile.max_parallel_classification_tasks()),
+            unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
+            unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
+            max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
+            max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
+            max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
         }
     }
 }
@@ -570,6 +792,56 @@ impl PerformanceConfig {
             memory_pool_size_mb: profile.memory_pool_size_mb(),
             gc_threshold: 0.75,
             max_parallel_classification_tasks: Some(profile.max_parallel_classification_tasks()),
+            // The sweep budget is a correctness/completeness trade, not a
+            // speed knob: every profile gets the same default.
+            unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
+            unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
+            // Same reasoning: the type-candidate bound is a completeness
+            // trade with a loud truncation signal, not a speed preset.
+            max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
+            // The real-tableau caps bound one classification run on a large
+            // ontology; they are a completeness trade with a loud
+            // truncation signal, so every profile gets the same default.
+            max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
+            max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
+        }
+    }
+
+    /// Per-probe deadline of the F-32 unsatisfiable-class sweep, or `None`
+    /// when the budget is disabled (`0`).
+    #[must_use]
+    pub fn unsat_sweep_probe_deadline(&self) -> Option<std::time::Duration> {
+        (self.unsat_sweep_probe_deadline_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.unsat_sweep_probe_deadline_ms))
+    }
+
+    /// Total budget of the F-32 unsatisfiable-class sweep, or `None` when the
+    /// budget is disabled (`0`).
+    #[must_use]
+    pub fn unsat_sweep_total_deadline(&self) -> Option<std::time::Duration> {
+        (self.unsat_sweep_total_deadline_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.unsat_sweep_total_deadline_ms))
+    }
+
+    /// Effective cap on the full-tableau probes of the phase-3 fallback /
+    /// F-32 sweep (`performance.max_real_tableau_checks`; `0` = unlimited).
+    #[must_use]
+    pub fn real_tableau_check_limit(&self) -> usize {
+        if self.max_real_tableau_checks == 0 {
+            usize::MAX
+        } else {
+            self.max_real_tableau_checks
+        }
+    }
+
+    /// Effective total budget for those probes
+    /// (`performance.max_real_tableau_time_ms`; `0` = unlimited).
+    #[must_use]
+    pub fn real_tableau_time_limit(&self) -> std::time::Duration {
+        if self.max_real_tableau_time_ms == 0 {
+            std::time::Duration::MAX
+        } else {
+            std::time::Duration::from_millis(self.max_real_tableau_time_ms)
         }
     }
 
@@ -717,6 +989,7 @@ impl Default for ReasonerConfig {
                 max_log_files: 5,
             },
             performance: PerformanceConfig::default(),
+            import: ImportConfig::default(),
         }
     }
 }
@@ -774,6 +1047,28 @@ impl ReasonerConfig {
         // `None`) means "unlimited", the documented escape hatch for the
         // enforced RSS guard (`crate::performance::MemoryGuard`).
 
+        // Validate the real-tableau probe budget.  `max_real_tableau_time_ms
+        // = 0` is the documented "unlimited" escape hatch (like
+        // `max_memory_mb = 0` above) and is never rejected: it maps to *no
+        // deadline* (`checked_add` → `None` at both classification deadline
+        // sites), not to a deadline value.  Every non-zero value must be
+        // usable as an `Instant` deadline — a value that cannot be
+        // represented is rejected here, at config-load time, instead of
+        // letting `classify()` overflow later (security review F-3).
+        if self.performance.max_real_tableau_time_ms != 0
+            && std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(
+                    self.performance.max_real_tableau_time_ms,
+                ))
+                .is_none()
+        {
+            return Err(Error::config(
+                "performance.max_real_tableau_time_ms is too large to represent as a \
+                 deadline; use a smaller value or 0 (unlimited)"
+                    .to_string(),
+            ));
+        }
+
         // Validate cache settings
         if self.cache.max_cache_size_mb == 0 {
             return Err(Error::config(
@@ -790,6 +1085,31 @@ impl ReasonerConfig {
 
         if self.server.request_timeout.as_secs() == 0 {
             return Err(Error::config("Request timeout cannot be zero".to_string()));
+        }
+
+        // Validate the import / remote-fetch network policy
+        if self.import.import_timeout_secs == 0 {
+            return Err(Error::config("Import timeout cannot be zero".to_string()));
+        }
+        if self.import.import_max_bytes == 0 {
+            return Err(Error::config(
+                "Import maximum response size cannot be zero".to_string(),
+            ));
+        }
+        if self.import.import_allowed_schemes.is_empty() {
+            return Err(Error::config(
+                "import.import_allowed_schemes cannot be empty".to_string(),
+            ));
+        }
+        if self
+            .import
+            .local_root
+            .as_ref()
+            .is_some_and(|root| root.as_os_str().is_empty())
+        {
+            return Err(Error::config(
+                "import.local_root cannot be empty when set".to_string(),
+            ));
         }
 
         Ok(())

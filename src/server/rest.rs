@@ -4,7 +4,7 @@
 
 use crate::{
     Error, Result, explanation::ExplanationService, ontology::ClassExpression,
-    reasoning::ReasoningService,
+    reasoning::ReasoningService, server::security::within, server_guards::SecurityConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
@@ -21,10 +21,13 @@ pub struct RestApiServer {
     reasoning_service: Arc<ReasoningService>,
     /// Explanation service
     explanation_service: Arc<ExplanationService>,
+    /// Security posture (auth token, CORS origins, limits, timeouts)
+    security: SecurityConfig,
 }
 
 impl RestApiServer {
-    /// Create a new REST API server
+    /// Create a new REST API server (default security posture: loopback-only,
+    /// no authentication token — see [`SecurityConfig`]).
     pub fn new(
         port: u16,
         bind_address: String,
@@ -36,11 +39,57 @@ impl RestApiServer {
             bind_address,
             reasoning_service,
             explanation_service,
+            security: SecurityConfig::default(),
         }
+    }
+
+    /// Override the security configuration (auth token, CORS origins, body
+    /// size limit, request timeout).
+    #[must_use]
+    pub fn with_security(mut self, security: SecurityConfig) -> Self {
+        self.security = security;
+        self
     }
 
     /// Start the REST API server
     pub async fn start(self) -> Result<RestApiServerHandle> {
+        // Fail closed: a non-loopback bind without a token refuses to start.
+        self.security.ensure_bind_address(&self.bind_address)?;
+
+        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
+            .parse()
+            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
+        let log_message = format!(
+            "REST API server started on {}:{}",
+            self.bind_address, self.port
+        );
+
+        let routes = self.into_routes();
+
+        let server_task = tokio::spawn(warp::serve(routes).run(addr));
+
+        tracing::info!("{}", log_message);
+
+        Ok(RestApiServerHandle { task: server_task })
+    }
+
+    /// Build the complete route stack: authentication → routes (with body
+    /// size limits and request timeouts) → CORS → rejection handling.
+    ///
+    /// Consumes the server; used by [`Self::start`] and by filter-level tests.
+    pub fn into_routes(
+        self,
+    ) -> impl warp::Filter<Extract = (impl Reply + Send,), Error = std::convert::Infallible>
+    + Send
+    + Clone
+    + 'static {
+        let security = self.security;
+        let body_limit = security.max_request_size;
+        let request_timeout = security.request_timeout;
+        // Applied to *every* request before any route is matched.
+        let auth = security.auth_filter();
+        let cors = security.cors();
+
         let explanation_service = self.explanation_service.clone();
         // Dedicated clone for SHACL routes (avoids multiple-move issue for other routes)
         let shacl_service = self.reasoning_service.clone();
@@ -49,13 +98,20 @@ impl RestApiServer {
         let api = warp::path("api").and(warp::path("v1"));
 
         // Health check
-        let health = api.and(warp::path("health")).and(warp::get()).map(|| {
-            warp::reply::json(&ApiResponse::success(serde_json::json!({
-                "status": "healthy",
-                "version": env!("CARGO_PKG_VERSION"),
-                "timestamp": chrono::Utc::now().to_rfc3339()
-            })))
-        });
+        let health = api
+            .and(warp::path("health"))
+            .and(warp::get())
+            .and_then(move || {
+                within(request_timeout, async move {
+                    Ok::<_, warp::Rejection>(warp::reply::json(&ApiResponse::success(
+                        serde_json::json!({
+                            "status": "healthy",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "timestamp": chrono::Utc::now().to_rfc3339()
+                        }),
+                    )))
+                })
+            });
 
         // Reasoner status
         let status_service = self.reasoning_service.clone();
@@ -63,7 +119,7 @@ impl RestApiServer {
             .and(warp::path("status"))
             .and(warp::get())
             .and(warp::any().map(move || status_service.clone()))
-            .and_then(get_reasoner_status);
+            .and_then(move |svc| within(request_timeout, get_reasoner_status(svc)));
 
         // Consistency check
         let consistency_service = self.reasoning_service.clone();
@@ -71,25 +127,27 @@ impl RestApiServer {
             .and(warp::path("consistency"))
             .and(warp::get())
             .and(warp::any().map(move || consistency_service.clone()))
-            .and_then(check_consistency);
+            .and_then(move |svc| within(request_timeout, check_consistency(svc)));
 
         // Satisfiability check
         let satisfiability_service = self.reasoning_service.clone();
         let satisfiability = api
             .and(warp::path("satisfiability"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || satisfiability_service.clone()))
-            .and_then(check_satisfiability);
+            .and_then(move |req, svc| within(request_timeout, check_satisfiability(req, svc)));
 
         // Subsumption check
         let subsumption_service = self.reasoning_service.clone();
         let subsumption = api
             .and(warp::path("subsumption"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || subsumption_service.clone()))
-            .and_then(check_subsumption);
+            .and_then(move |req, svc| within(request_timeout, check_subsumption(req, svc)));
 
         // Classification
         let classification_service = self.reasoning_service.clone();
@@ -97,51 +155,56 @@ impl RestApiServer {
             .and(warp::path("classify"))
             .and(warp::post())
             .and(warp::any().map(move || classification_service.clone()))
-            .and_then(classify_ontology);
+            .and_then(move |svc| within(request_timeout, classify_ontology(svc)));
 
         // Query subclasses
         let subclasses_service = self.reasoning_service.clone();
         let subclasses = api
             .and(warp::path("subclasses"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || subclasses_service.clone()))
-            .and_then(get_subclasses);
+            .and_then(move |req, svc| within(request_timeout, get_subclasses(req, svc)));
 
         // Query superclasses
         let superclasses_service = self.reasoning_service.clone();
         let superclasses = api
             .and(warp::path("superclasses"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || superclasses_service.clone()))
-            .and_then(get_superclasses);
+            .and_then(move |req, svc| within(request_timeout, get_superclasses(req, svc)));
 
         // Query instances
         let instances_service = self.reasoning_service.clone();
         let instances = api
             .and(warp::path("instances"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || instances_service.clone()))
-            .and_then(get_instances);
+            .and_then(move |req, svc| within(request_timeout, get_instances(req, svc)));
 
         // Explain inference
         let explain = api
             .and(warp::path("explain"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || explanation_service.clone()))
-            .and_then(explain_inference);
+            .and_then(move |req, svc| within(request_timeout, explain_inference(req, svc)));
 
         // Load ontology
         let load_ontology_service = self.reasoning_service.clone();
         let load_ontology = api
             .and(warp::path("ontology"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || load_ontology_service.clone()))
-            .and_then(load_ontology_endpoint);
+            .and_then(move |req, svc| within(request_timeout, load_ontology_endpoint(req, svc)));
 
         // Dedicated clones for new Phase 5 routes (closure capture).
         let types_service = self.reasoning_service.clone();
@@ -154,50 +217,65 @@ impl RestApiServer {
         let types_endpoint = api
             .and(warp::path("types"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || types_service.clone()))
-            .and_then(get_types_endpoint);
+            .and_then(move |req, svc| within(request_timeout, get_types_endpoint(req, svc)));
 
         // Same individuals — POST /api/v1/same-individuals
         let same_individuals = api
             .and(warp::path("same-individuals"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || same_service.clone()))
-            .and_then(get_same_individuals_endpoint);
+            .and_then(move |req, svc| {
+                within(request_timeout, get_same_individuals_endpoint(req, svc))
+            });
 
         // Different individuals — POST /api/v1/different-individuals
         let different_individuals = api
             .and(warp::path("different-individuals"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || different_service.clone()))
-            .and_then(get_different_individuals_endpoint);
+            .and_then(move |req, svc| {
+                within(
+                    request_timeout,
+                    get_different_individuals_endpoint(req, svc),
+                )
+            });
 
         // Equivalent classes — POST /api/v1/equivalent-classes
         let equivalent_classes = api
             .and(warp::path("equivalent-classes"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || equiv_service.clone()))
-            .and_then(get_equivalent_classes_endpoint);
+            .and_then(move |req, svc| {
+                within(request_timeout, get_equivalent_classes_endpoint(req, svc))
+            });
 
         // Entailment check — POST /api/v1/entailment
         let entailment = api
             .and(warp::path("entailment"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || entailment_service.clone()))
-            .and_then(check_entailment_endpoint);
+            .and_then(move |req, svc| within(request_timeout, check_entailment_endpoint(req, svc)));
 
         // SHACL validation — POST /api/v1/shacl/validate
         let shacl_validate = api
             .and(warp::path("shacl"))
             .and(warp::path("validate"))
             .and(warp::post())
+            .and(warp::body::content_length_limit(body_limit))
             .and(warp::body::json())
             .and(warp::any().map(move || shacl_service.clone()))
-            .and_then(validate_shacl_endpoint);
+            .and_then(move |req, svc| within(request_timeout, validate_shacl_endpoint(req, svc)));
 
         // Ontology RDF export — GET /api/v1/ontology/export
         // Returns the currently loaded ontology serialized as Turtle with
@@ -208,7 +286,7 @@ impl RestApiServer {
             .and(warp::path("export"))
             .and(warp::get())
             .and(warp::any().map(move || export_service.clone()))
-            .and_then(export_ontology_endpoint);
+            .and_then(move |svc| within(request_timeout, export_ontology_endpoint(svc)));
 
         let routes = health
             .or(status)
@@ -227,28 +305,9 @@ impl RestApiServer {
             .or(equivalent_classes)
             .or(entailment)
             .or(shacl_validate)
-            .or(ontology_export)
-            .with(
-                warp::cors()
-                    .allow_any_origin()
-                    .allow_headers(vec!["content-type"])
-                    .allow_methods(vec!["GET", "POST"]),
-            )
-            .recover(handle_rejection);
+            .or(ontology_export);
 
-        let addr: SocketAddr = format!("{}:{}", self.bind_address, self.port)
-            .parse()
-            .map_err(|e| Error::config(format!("Invalid server address: {}", e)))?;
-
-        let server_task = tokio::spawn(warp::serve(routes).run(addr));
-
-        tracing::info!(
-            "REST API server started on {}:{}",
-            self.bind_address,
-            self.port
-        );
-
-        Ok(RestApiServerHandle { task: server_task })
+        auth.and(routes).with(cors).recover(handle_rejection)
     }
 }
 
@@ -272,6 +331,9 @@ pub struct ApiResponse<T> {
     pub success: bool,
     pub data: Option<T>,
     pub error: Option<String>,
+    /// Stable machine-readable error code (error responses only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub timestamp: String,
 }
 
@@ -281,6 +343,7 @@ impl<T> ApiResponse<T> {
             success: true,
             data: Some(data),
             error: None,
+            code: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -290,8 +353,28 @@ impl<T> ApiResponse<T> {
             success: false,
             data: None,
             error: Some(error),
+            code: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
         }
+    }
+
+    /// Error response with a stable machine code and a generic message.
+    pub fn error_code(code: &str, message: &str) -> Self {
+        Self {
+            success: false,
+            data: None,
+            error: Some(message.to_string()),
+            code: Some(code.to_string()),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// Sanitised error response for an internal failure: stable code plus a
+    /// generic message; the full error is logged server-side only (F-07).
+    pub fn failure(err: &Error) -> Self {
+        let (code, message) = crate::server_guards::public_error(err);
+        tracing::warn!(code, error = %err, "request handler failed");
+        Self::error_code(code, message)
     }
 }
 
@@ -424,7 +507,7 @@ async fn check_consistency(
                 "consistent": is_consistent
             }),
         ))),
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -435,7 +518,7 @@ async fn check_satisfiability(
     // Parse class expression
     let class_expr = match parse_class_expression(&request.class_expression) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     match reasoning_service.is_satisfiable(&class_expr).await {
@@ -445,7 +528,7 @@ async fn check_satisfiability(
                 "class_expression": request.class_expression
             }),
         ))),
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -456,12 +539,12 @@ async fn check_subsumption(
     // Parse class expressions
     let sub_expr = match parse_class_expression(&request.sub_class) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     let super_expr = match parse_class_expression(&request.super_class) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     match reasoning_service
@@ -475,7 +558,7 @@ async fn check_subsumption(
                 "super_class": request.super_class
             }),
         ))),
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -496,7 +579,7 @@ async fn classify_ontology(
             };
             Ok(warp::reply::json(&ApiResponse::success(response)))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -506,7 +589,7 @@ async fn get_subclasses(
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let class_expr = match parse_class_expression(&request.class_expression) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     match reasoning_service
@@ -525,7 +608,7 @@ async fn get_subclasses(
                 }),
             )))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -535,7 +618,7 @@ async fn get_superclasses(
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let class_expr = match parse_class_expression(&request.class_expression) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     match reasoning_service
@@ -556,7 +639,7 @@ async fn get_superclasses(
                 }),
             )))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -566,7 +649,7 @@ async fn get_instances(
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let class_expr = match parse_class_expression(&request.class_expression) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
 
     match reasoning_service
@@ -587,7 +670,7 @@ async fn get_instances(
                 }),
             )))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -634,7 +717,7 @@ async fn validate_shacl_endpoint(
                 "report": report,
             }),
         ))),
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -660,7 +743,7 @@ async fn get_types_endpoint(
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let ind = match individual_from_iri(&request.individual) {
         Ok(ind) => ind,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
     match reasoning_service
         .get_types(&ind, request.direct.unwrap_or(false))
@@ -676,7 +759,7 @@ async fn get_types_endpoint(
                 }),
             )))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -713,7 +796,7 @@ async fn get_equivalent_classes_endpoint(
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let class_expr = match parse_class_expression(&request.class_expression) {
         Ok(expr) => expr,
-        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => return Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     };
     match reasoning_service.get_equivalent_classes(&class_expr).await {
         Ok(equiv) => {
@@ -725,7 +808,7 @@ async fn get_equivalent_classes_endpoint(
                 }),
             )))
         }
-        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::error(e.to_string()))),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<()>::failure(&e))),
     }
 }
 
@@ -747,33 +830,18 @@ async fn check_entailment_endpoint(
 }
 
 /// Handle warp rejections
+///
+/// Every response carries a stable machine `code` plus a generic message;
+/// rejection details are logged server-side and never serialised.
 async fn handle_rejection(
     err: warp::Rejection,
 ) -> std::result::Result<impl Reply, std::convert::Infallible> {
-    let code;
-    let message;
+    let info = crate::server::security::classify(&err);
+    crate::server::security::log_rejection(&err, &info);
 
-    if err.is_not_found() {
-        code = warp::http::StatusCode::NOT_FOUND;
-        message = "NOT_FOUND";
-    } else if err
-        .find::<warp::filters::body::BodyDeserializeError>()
-        .is_some()
-    {
-        code = warp::http::StatusCode::BAD_REQUEST;
-        message = "BAD_REQUEST";
-    } else if err.find::<warp::reject::MethodNotAllowed>().is_some() {
-        code = warp::http::StatusCode::METHOD_NOT_ALLOWED;
-        message = "METHOD_NOT_ALLOWED";
-    } else {
-        eprintln!("unhandled rejection: {:?}", err);
-        code = warp::http::StatusCode::INTERNAL_SERVER_ERROR;
-        message = "UNHANDLED_REJECTION";
-    }
+    let json = warp::reply::json(&ApiResponse::<()>::error_code(info.code, info.message));
 
-    let json = warp::reply::json(&ApiResponse::<()>::error(message.to_string()));
-
-    Ok(warp::reply::with_status(json, code))
+    Ok(warp::reply::with_status(json, info.status))
 }
 
 /// Export the loaded ontology as Turtle.
@@ -790,10 +858,11 @@ async fn export_ontology_endpoint(
             "text/turtle; version=1.2",
         )),
         Err(e) => {
-            // Return an error body still labelled as Turtle so the Content-Type
-            // is consistent; the body starts with `# Error:` to signal failure.
+            // Keep the body valid Turtle comments; log details server-side so
+            // internal paths/parser state never reach the response (F-07).
+            tracing::warn!(error = %e, "ontology export failed");
             Ok(warp::reply::with_header(
-                format!("# Error: {e}\n"),
+                "# Error: ontology export failed\n".to_string(),
                 "Content-Type",
                 "text/turtle; version=1.2",
             ))

@@ -1,0 +1,12 @@
+Prefix(:=<http://example.org/oracle/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(<http://example.org/oracle/entail-not>
+
+Declaration(Class(:A))
+Declaration(Class(:C))
+
+# C :- A is NOT entailed by entail-premise.ofn (only A :- B :- C)
+SubClassOf(:C :A)
+
+)

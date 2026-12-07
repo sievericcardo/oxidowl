@@ -12,7 +12,9 @@ pub mod actor;
 pub mod incremental;
 // Konclude-inspired preprocessing pipeline
 pub mod preprocessing;
-// Multi-level tableau caching
+// Multi-level tableau caching (DashMap-backed; gated with the `cache` feature
+// that provides the `dashmap` dependency)
+#[cfg(feature = "cache")]
 pub mod cache;
 // Datatype value space handlers
 pub mod datatypes;
@@ -431,6 +433,10 @@ impl ReasoningService {
     }
 
     /// Validate the loaded ontology against a SHACL shapes graph.
+    ///
+    /// SHACL evaluation runs on the in-process SPARQL store, so the method is
+    /// available only with the `sparql-store` feature.
+    #[cfg(feature = "sparql-store")]
     pub fn validate_shacl(
         &self,
         shapes_turtle: &str,

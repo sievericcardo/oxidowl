@@ -171,12 +171,144 @@ pub fn parse(content: &str) -> Result<Ontology> {
         None
     };
 
-    // Parse declarations and axioms
+    // F-12: versionIRI attribute (previously written by the serializer but
+    // never read back — silent loss on round-trip).
+    if let Some(version) = root.attribute("versionIRI") {
+        let resolved = resolve_iri(version, base_iri.as_ref())
+            .map_or_else(|_| IRI::new(version), |u| IRI::new(u.as_str()));
+        ontology.id.version_iri = Some(resolved);
+    }
+
+    // Parse declarations and axioms (and ontology-level Import / Annotation
+    // children, handled by the dispatch in `parse_axiom_element`).
     for child in root.children().filter(roxmltree::Node::is_element) {
         parse_axiom_element(&child, &mut ontology, &base_iri)?;
     }
 
     Ok(ontology)
+}
+
+/// Element children of an axiom/expression element **excluding** `<Annotation>`
+/// children: OWL 2 XML places axiom annotations first inside the axiom
+/// element, so count-based parsers (e.g. "`SubClassOf` must have exactly 2
+/// children") must not see them. The annotations themselves are collected
+/// separately by [`parse_axiom_annotations`].
+fn is_content_child(node: &roxmltree::Node) -> bool {
+    node.is_element() && node.tag_name().name() != "Annotation"
+}
+
+/// Collect the `<Annotation>` children of an axiom element (F-12).
+fn parse_axiom_annotations(
+    element: &roxmltree::Node,
+    base_iri: &Option<url::Url>,
+) -> Result<Vec<crate::ontology::Annotation>> {
+    let mut annotations = Vec::new();
+    for child in element.children() {
+        if child.is_element() && child.tag_name().name() == "Annotation" {
+            annotations.push(parse_annotation(&child, base_iri)?);
+        }
+    }
+    Ok(annotations)
+}
+
+/// Parse a single `<Annotation>` element:
+/// `<Annotation><AnnotationProperty IRI="…"/>value</Annotation>` where value is
+/// `<IRI>…</IRI>`, `<Literal …/>` or `<AnonymousIndividual nodeID="…"/>`.
+fn parse_annotation(
+    element: &roxmltree::Node,
+    base_iri: &Option<url::Url>,
+) -> Result<crate::ontology::Annotation> {
+    let mut property: Option<crate::ontology::AnnotationProperty> = None;
+    let mut value: Option<crate::ontology::AnnotationValue> = None;
+    for child in element.children().filter(roxmltree::Node::is_element) {
+        match child.tag_name().name() {
+            "AnnotationProperty" => {
+                let iri = child
+                    .attribute("IRI")
+                    .ok_or_else(|| Error::io("AnnotationProperty missing IRI attribute"))?;
+                property = Some(crate::ontology::AnnotationProperty {
+                    iri: resolve_iri(iri, base_iri.as_ref())
+                        .map_or_else(|_| IRI::new(iri), |u| IRI::new(u.as_str())),
+                });
+            }
+            "IRI" => {
+                let text = child.text().unwrap_or("").trim();
+                value = Some(crate::ontology::AnnotationValue::IRI(IRI::new(text)));
+            }
+            "Literal" => {
+                value = Some(crate::ontology::AnnotationValue::Literal(
+                    parse_literal_element(&child)?,
+                ));
+            }
+            "AnonymousIndividual" => {
+                let node_id = child
+                    .attribute("nodeID")
+                    .ok_or_else(|| Error::io("AnonymousIndividual missing nodeID attribute"))?;
+                value = Some(crate::ontology::AnnotationValue::AnonymousIndividual(
+                    crate::ontology::AnonymousIndividual {
+                        id: node_id.to_string(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    let property = property.ok_or_else(|| Error::io("Annotation missing AnnotationProperty"))?;
+    let value = value.ok_or_else(|| Error::io("Annotation missing value"))?;
+    Ok(crate::ontology::Annotation {
+        property,
+        value,
+        annotations: Vec::new(),
+    })
+}
+
+/// Attach parsed axiom annotations to the freshly built axiom (F-12).
+/// `Declaration` carries no annotation field in this model, so declaration
+/// annotations are dropped (documented model limitation).
+fn attach_annotations(axiom: &mut Axiom, annotations: Vec<crate::ontology::Annotation>) {
+    if annotations.is_empty() {
+        return;
+    }
+    match axiom {
+        Axiom::SubClassOf(a) => a.annotations = annotations,
+        Axiom::EquivalentClasses(a) => a.annotations = annotations,
+        Axiom::DisjointClasses(a) => a.annotations = annotations,
+        Axiom::DisjointUnion(a) => a.annotations = annotations,
+        Axiom::SubObjectPropertyOf(a) => a.annotations = annotations,
+        Axiom::EquivalentObjectProperties(a) => a.annotations = annotations,
+        Axiom::DisjointObjectProperties(a) => a.annotations = annotations,
+        Axiom::InverseObjectProperties(a) => a.annotations = annotations,
+        Axiom::ObjectPropertyDomain(a) => a.annotations = annotations,
+        Axiom::ObjectPropertyRange(a) => a.annotations = annotations,
+        Axiom::FunctionalObjectProperty(a) => a.annotations = annotations,
+        Axiom::InverseFunctionalObjectProperty(a) => a.annotations = annotations,
+        Axiom::ReflexiveObjectProperty(a) => a.annotations = annotations,
+        Axiom::IrreflexiveObjectProperty(a) => a.annotations = annotations,
+        Axiom::SymmetricObjectProperty(a) => a.annotations = annotations,
+        Axiom::AsymmetricObjectProperty(a) => a.annotations = annotations,
+        Axiom::TransitiveObjectProperty(a) => a.annotations = annotations,
+        Axiom::SubDataPropertyOf(a) => a.annotations = annotations,
+        Axiom::EquivalentDataProperties(a) => a.annotations = annotations,
+        Axiom::DisjointDataProperties(a) => a.annotations = annotations,
+        Axiom::DataPropertyDomain(a) => a.annotations = annotations,
+        Axiom::DataPropertyRange(a) => a.annotations = annotations,
+        Axiom::FunctionalDataProperty(a) => a.annotations = annotations,
+        Axiom::SameIndividual(a) => a.annotations = annotations,
+        Axiom::DifferentIndividuals(a) => a.annotations = annotations,
+        Axiom::ClassAssertion(a) => a.annotations = annotations,
+        Axiom::ObjectPropertyAssertion(a) => a.annotations = annotations,
+        Axiom::DataPropertyAssertion(a) => a.annotations = annotations,
+        Axiom::NegativeObjectPropertyAssertion(a) => a.annotations = annotations,
+        Axiom::NegativeDataPropertyAssertion(a) => a.annotations = annotations,
+        Axiom::AnnotationAssertion(a) => a.annotations = annotations,
+        Axiom::SubAnnotationPropertyOf(a) => a.annotations = annotations,
+        Axiom::AnnotationPropertyDomain(a) => a.annotations = annotations,
+        Axiom::AnnotationPropertyRange(a) => a.annotations = annotations,
+        Axiom::Rule(a) => a.annotations = annotations,
+        Axiom::HasKey(a) => a.annotations = annotations,
+        Axiom::DatatypeDefinition(a) => a.annotations = annotations,
+        Axiom::Declaration(_) => {}
+    }
 }
 
 /// Parse a single axiom element (used for both full ontologies and fragments)
@@ -185,189 +317,86 @@ fn parse_axiom_element(
     ontology: &mut Ontology,
     base_iri: &Option<url::Url>,
 ) -> Result<()> {
+    // F-12: ontology-level children that are not axioms.
     match element.tag_name().name() {
-        "Declaration" => {
-            if let Ok(axiom) = parse_declaration(element) {
-                ontology.add_axiom(axiom);
+        "Import" => {
+            let text = element.text().unwrap_or("").trim();
+            if !text.is_empty() {
+                let iri = resolve_iri(text, base_iri.as_ref())
+                    .map_or_else(|_| IRI::new(text), |u| IRI::new(u.as_str()));
+                ontology.imports.push(crate::ontology::ImportsDeclaration {
+                    imported_ontology_iri: iri,
+                });
             }
+            return Ok(());
         }
-        "SubClassOf" => {
-            if let Ok(axiom) = parse_subclass_of(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
+        "Annotation" => {
+            // Direct `<Annotation>` child of `<Ontology>` = ontology annotation.
+            ontology
+                .annotations
+                .push(parse_annotation(element, base_iri)?);
+            return Ok(());
         }
-        "DisjointUnion" => {
-            if let Ok(axiom) = parse_disjoint_union(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "EquivalentClasses" => {
-            if let Ok(axiom) = parse_equivalent_classes(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "DisjointClasses" => {
-            println!("DEBUG: Found DisjointClasses in XML");
-            if let Ok(axiom) = parse_disjoint_classes(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "ClassAssertion" => {
-            if let Ok(axiom) = parse_class_assertion(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "ObjectPropertyAssertion" => {
-            if let Ok(axiom) = parse_object_property_assertion(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "SubObjectPropertyOf" => {
-            if let Ok(axiom) = parse_sub_object_property_of(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "EquivalentObjectProperties" => {
-            if let Ok(axiom) = parse_equivalent_object_properties(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "DisjointObjectProperties" => {
-            if let Ok(axiom) = parse_disjoint_object_properties(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "SubDataPropertyOf" => {
-            println!("DEBUG: Found SubDataPropertyOf in XML");
-            if let Ok(axiom) = parse_sub_data_property_of(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "EquivalentDataProperties" => {
-            if let Ok(axiom) = parse_equivalent_data_properties(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "DisjointDataProperties" => {
-            if let Ok(axiom) = parse_disjoint_data_properties(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "FunctionalObjectProperty" => {
-            if let Ok(axiom) = parse_functional_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "InverseFunctionalObjectProperty" => {
-            println!("DEBUG: Found InverseFunctionalObjectProperty in XML");
-            if let Ok(axiom) = parse_inverse_functional_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "FunctionalDataProperty" => {
-            println!("DEBUG: Found FunctionalDataProperty in XML");
-            if let Ok(axiom) = parse_functional_data_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "ObjectPropertyDomain" => {
-            println!("DEBUG: Found ObjectPropertyDomain in XML");
-            if let Ok(axiom) = parse_object_property_domain(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "ObjectPropertyRange" => {
-            println!("DEBUG: Found ObjectPropertyRange in XML");
-            if let Ok(axiom) = parse_object_property_range(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "DataPropertyDomain" => {
-            println!("DEBUG: Found DataPropertyDomain in XML");
-            if let Ok(axiom) = parse_data_property_domain(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "DataPropertyRange" => {
-            println!("DEBUG: Found DataPropertyRange in XML");
-            if let Ok(axiom) = parse_data_property_range(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "TransitiveObjectProperty" => {
-            println!("DEBUG: Found TransitiveObjectProperty in XML");
-            match parse_transitive_object_property(element) {
-                Ok(axiom) => {
-                    println!("DEBUG: Successfully parsed TransitiveObjectProperty axiom");
-                    ontology.add_axiom(axiom);
-                    println!("DEBUG: Added TransitiveObjectProperty axiom to ontology");
-                }
-                Err(e) => {
-                    println!("DEBUG: Failed to parse TransitiveObjectProperty: {e:?}");
-                }
-            }
-        }
-        "SymmetricObjectProperty" => {
-            println!("DEBUG: Found SymmetricObjectProperty in XML");
-            if let Ok(axiom) = parse_symmetric_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "ReflexiveObjectProperty" => {
-            println!("DEBUG: Found ReflexiveObjectProperty in XML");
-            if let Ok(axiom) = parse_reflexive_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "IrreflexiveObjectProperty" => {
-            println!("DEBUG: Found IrreflexiveObjectProperty in XML");
-            if let Ok(axiom) = parse_irreflexive_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "AsymmetricObjectProperty" => {
-            println!("DEBUG: Found AsymmetricObjectProperty in XML");
-            if let Ok(axiom) = parse_asymmetric_object_property(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "InverseObjectProperties" => {
-            println!("DEBUG: Found InverseObjectProperties in XML");
-            if let Ok(axiom) = parse_inverse_object_properties(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "SameIndividual" => {
-            println!("DEBUG: Found SameIndividual in XML");
-            if let Ok(axiom) = parse_same_individual(element) {
-                println!("DEBUG: Successfully parsed SameIndividual axiom");
-                ontology.add_axiom(axiom);
-                println!("DEBUG: Added SameIndividual axiom to ontology");
-            }
-        }
-        "DifferentIndividuals" => {
-            println!("DEBUG: Found DifferentIndividuals in XML");
-            if let Ok(axiom) = parse_different_individuals(element) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        "HasKey" => {
-            if let Ok(axiom) = parse_has_key(element, base_iri.as_ref()) {
-                ontology.add_axiom(axiom);
-            }
-        }
-        _ => {
-            // Skip unknown elements or log warning
-        }
+        _ => {}
     }
 
+    // F-12: parse errors propagate (they were previously swallowed by
+    // `if let Ok(...)`, which silently dropped malformed axioms).
+    let mut axiom = match element.tag_name().name() {
+        "Declaration" => parse_declaration(element)?,
+        "SubClassOf" => parse_subclass_of(element, base_iri.as_ref())?,
+        "DisjointUnion" => parse_disjoint_union(element, base_iri.as_ref())?,
+        "EquivalentClasses" => parse_equivalent_classes(element, base_iri.as_ref())?,
+        "DisjointClasses" => parse_disjoint_classes(element, base_iri.as_ref())?,
+        "ClassAssertion" => parse_class_assertion(element, base_iri.as_ref())?,
+        "ObjectPropertyAssertion" => parse_object_property_assertion(element)?,
+        "DataPropertyAssertion" => parse_data_property_assertion(element)?,
+        "SubObjectPropertyOf" => parse_sub_object_property_of(element)?,
+        "EquivalentObjectProperties" => parse_equivalent_object_properties(element)?,
+        "DisjointObjectProperties" => parse_disjoint_object_properties(element)?,
+        "SubDataPropertyOf" => parse_sub_data_property_of(element)?,
+        "EquivalentDataProperties" => parse_equivalent_data_properties(element)?,
+        "DisjointDataProperties" => parse_disjoint_data_properties(element)?,
+        "FunctionalObjectProperty" => parse_functional_object_property(element)?,
+        "InverseFunctionalObjectProperty" => parse_inverse_functional_object_property(element)?,
+        "FunctionalDataProperty" => parse_functional_data_property(element)?,
+        "ObjectPropertyDomain" => parse_object_property_domain(element)?,
+        "ObjectPropertyRange" => parse_object_property_range(element)?,
+        "DataPropertyDomain" => parse_data_property_domain(element)?,
+        "DataPropertyRange" => parse_data_property_range(element)?,
+        "TransitiveObjectProperty" => parse_transitive_object_property(element)?,
+        "SymmetricObjectProperty" => parse_symmetric_object_property(element)?,
+        "ReflexiveObjectProperty" => parse_reflexive_object_property(element)?,
+        "IrreflexiveObjectProperty" => parse_irreflexive_object_property(element)?,
+        "AsymmetricObjectProperty" => parse_asymmetric_object_property(element)?,
+        "InverseObjectProperties" => parse_inverse_object_properties(element)?,
+        "SameIndividual" => parse_same_individual(element)?,
+        "DifferentIndividuals" => parse_different_individuals(element)?,
+        "HasKey" => parse_has_key(element, base_iri.as_ref())?,
+        // F-04: negative assertions (OWL 2 XML).
+        "NegativeObjectPropertyAssertion" => parse_negative_object_property_assertion(element)?,
+        "NegativeDataPropertyAssertion" => parse_negative_data_property_assertion(element)?,
+        // F-12: axioms previously dropped by the `_ => {}` arm.
+        "AnnotationAssertion" => parse_annotation_assertion(element, base_iri.as_ref())?,
+        "SubAnnotationPropertyOf" => parse_sub_annotation_property_of(element)?,
+        "AnnotationPropertyDomain" => parse_annotation_property_domain(element, base_iri.as_ref())?,
+        "AnnotationPropertyRange" => parse_annotation_property_range(element, base_iri.as_ref())?,
+        "DatatypeDefinition" => parse_datatype_definition(element, base_iri.as_ref())?,
+        "DLSafeRule" | "Rule" => parse_dl_safe_rule(element, base_iri.as_ref())?,
+        other => {
+            log::debug!("owl_xml: skipping unknown element {other}");
+            return Ok(());
+        }
+    };
+    attach_annotations(&mut axiom, parse_axiom_annotations(element, base_iri)?);
+    ontology.add_axiom(axiom);
     Ok(())
 }
 
 /// Parse a Declaration element
 fn parse_declaration(element: &roxmltree::Node) -> Result<Axiom> {
     // Find the entity being declared
-    for child in element.children().filter(roxmltree::Node::is_element) {
+    for child in element.children().filter(is_content_child) {
         match child.tag_name().name() {
             "Class" => {
                 if let Some(iri) = child.attribute("IRI") {
@@ -401,6 +430,25 @@ fn parse_declaration(element: &roxmltree::Node) -> Result<Axiom> {
                     }));
                 }
             }
+            // F-12: the writer emits these two entity kinds; the reader used
+            // to fail with "Invalid Declaration element" (swallowed by the
+            // old `if let Ok` dispatch → silent loss).
+            "AnnotationProperty" => {
+                if let Some(iri) = child.attribute("IRI") {
+                    return Ok(Axiom::Declaration(DeclarationAxiom {
+                        id: generate_axiom_id(),
+                        entity: Entity::AnnotationProperty(IRI::new(iri)),
+                    }));
+                }
+            }
+            "Datatype" => {
+                if let Some(iri) = child.attribute("IRI") {
+                    return Ok(Axiom::Declaration(DeclarationAxiom {
+                        id: generate_axiom_id(),
+                        entity: Entity::Datatype(IRI::new(iri)),
+                    }));
+                }
+            }
             _ => {}
         }
     }
@@ -410,10 +458,7 @@ fn parse_declaration(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `SubClassOf` element
 fn parse_subclass_of(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "SubClassOf must have exactly 2 children".to_string(),
@@ -438,7 +483,7 @@ fn parse_equivalent_classes(
 ) -> Result<Axiom> {
     let mut class_expressions = Vec::new();
 
-    for child in element.children().filter(roxmltree::Node::is_element) {
+    for child in element.children().filter(is_content_child) {
         let expr = parse_class_expression(&child, base_iri)?;
         class_expressions.push(expr);
     }
@@ -462,7 +507,7 @@ fn parse_equivalent_classes(
 fn parse_disjoint_classes(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
     let mut class_expressions = Vec::new();
 
-    for child in element.children().filter(roxmltree::Node::is_element) {
+    for child in element.children().filter(is_content_child) {
         let expr = parse_class_expression(&child, base_iri)?;
         class_expressions.push(expr);
     }
@@ -484,10 +529,7 @@ fn parse_disjoint_classes(element: &roxmltree::Node, base_iri: Option<&url::Url>
 
 /// Parse a `DisjointUnion` element
 fn parse_disjoint_union(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.len() < 2 {
         return Err(Error::io(
@@ -516,10 +558,7 @@ fn parse_disjoint_union(element: &roxmltree::Node, base_iri: Option<&url::Url>) 
 
 /// Parse a `ClassAssertion` element
 fn parse_class_assertion(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "ClassAssertion must have exactly 2 children".to_string(),
@@ -541,10 +580,7 @@ fn parse_class_assertion(element: &roxmltree::Node, base_iri: Option<&url::Url>)
 
 /// Parse an `ObjectPropertyAssertion` element
 fn parse_object_property_assertion(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 3 {
         return Err(Error::io(
             "ObjectPropertyAssertion must have exactly 3 children".to_string(),
@@ -568,17 +604,29 @@ fn parse_object_property_assertion(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `SubObjectPropertyOf` element
 fn parse_sub_object_property_of(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "SubObjectPropertyOf must have exactly 2 children".to_string(),
         ));
     }
 
-    let sub_property = parse_object_property_expression(&children[0])?;
+    // F-12: the sub position may be an `ObjectPropertyChain` (property chain
+    // inclusion) or an `ObjectInverseOf`.
+    let sub_property = if children[0].tag_name().name() == "ObjectPropertyChain" {
+        let mut chain = Vec::new();
+        for child in children[0].children().filter(is_content_child) {
+            chain.push(parse_object_property_expression(&child)?);
+        }
+        if chain.len() < 2 {
+            return Err(Error::io(
+                "ObjectPropertyChain must have at least 2 properties".to_string(),
+            ));
+        }
+        crate::ontology::ObjectPropertyExpression::PropertyChain(chain)
+    } else {
+        parse_object_property_expression(&children[0])?
+    };
     let super_property = parse_object_property_expression(&children[1])?;
 
     Ok(Axiom::SubObjectPropertyOf(
@@ -593,10 +641,7 @@ fn parse_sub_object_property_of(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `SubDataPropertyOf` element
 fn parse_sub_data_property_of(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "SubDataPropertyOf must have exactly 2 children".to_string(),
@@ -618,10 +663,7 @@ fn parse_sub_data_property_of(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse an `EquivalentObjectProperties` element
 fn parse_equivalent_object_properties(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.len() < 2 {
         return Err(Error::io(
@@ -645,10 +687,7 @@ fn parse_equivalent_object_properties(element: &roxmltree::Node) -> Result<Axiom
 
 /// Parse a `DisjointObjectProperties` element
 fn parse_disjoint_object_properties(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.len() < 2 {
         return Err(Error::io(
@@ -672,10 +711,7 @@ fn parse_disjoint_object_properties(element: &roxmltree::Node) -> Result<Axiom> 
 
 /// Parse an `EquivalentDataProperties` element
 fn parse_equivalent_data_properties(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.len() < 2 {
         return Err(Error::io(
@@ -699,10 +735,7 @@ fn parse_equivalent_data_properties(element: &roxmltree::Node) -> Result<Axiom> 
 
 /// Parse a `DisjointDataProperties` element
 fn parse_disjoint_data_properties(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.len() < 2 {
         return Err(Error::io(
@@ -726,10 +759,7 @@ fn parse_disjoint_data_properties(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `FunctionalObjectProperty` element
 fn parse_functional_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "FunctionalObjectProperty must have exactly 1 child".to_string(),
@@ -749,10 +779,7 @@ fn parse_functional_object_property(element: &roxmltree::Node) -> Result<Axiom> 
 
 /// Parse an `InverseFunctionalObjectProperty` element
 fn parse_inverse_functional_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "InverseFunctionalObjectProperty must have exactly 1 child".to_string(),
@@ -772,10 +799,7 @@ fn parse_inverse_functional_object_property(element: &roxmltree::Node) -> Result
 
 /// Parse a `HasKey` element
 fn parse_has_key(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
 
     if children.is_empty() {
         return Err(Error::io("HasKey must have at least a class".to_string()));
@@ -823,10 +847,7 @@ fn parse_has_key(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Resu
 
 /// Parse a `TransitiveObjectProperty` element
 fn parse_transitive_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "TransitiveObjectProperty must have exactly 1 child".to_string(),
@@ -846,10 +867,7 @@ fn parse_transitive_object_property(element: &roxmltree::Node) -> Result<Axiom> 
 
 /// Parse a `SymmetricObjectProperty` element
 fn parse_symmetric_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "SymmetricObjectProperty must have exactly 1 child".to_string(),
@@ -869,10 +887,7 @@ fn parse_symmetric_object_property(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `ReflexiveObjectProperty` element
 fn parse_reflexive_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "ReflexiveObjectProperty must have exactly 1 child".to_string(),
@@ -892,10 +907,7 @@ fn parse_reflexive_object_property(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `IrreflexiveObjectProperty` element
 fn parse_irreflexive_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "IrreflexiveObjectProperty must have exactly 1 child".to_string(),
@@ -915,10 +927,7 @@ fn parse_irreflexive_object_property(element: &roxmltree::Node) -> Result<Axiom>
 
 /// Parse a `AsymmetricObjectProperty` element
 fn parse_asymmetric_object_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "AsymmetricObjectProperty must have exactly 1 child".to_string(),
@@ -938,10 +947,7 @@ fn parse_asymmetric_object_property(element: &roxmltree::Node) -> Result<Axiom> 
 
 /// Parse a `InverseObjectProperties` element
 fn parse_inverse_object_properties(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "InverseObjectProperties must have exactly 2 children".to_string(),
@@ -963,10 +969,7 @@ fn parse_inverse_object_properties(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `SameIndividual` element
 fn parse_same_individual(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() < 2 {
         return Err(Error::io(
             "SameIndividual must have at least 2 children".to_string(),
@@ -990,10 +993,7 @@ fn parse_same_individual(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse a `DifferentIndividuals` element
 fn parse_different_individuals(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() < 2 {
         return Err(Error::io(
             "DifferentIndividuals must have at least 2 children".to_string(),
@@ -1015,6 +1015,515 @@ fn parse_different_individuals(element: &roxmltree::Node) -> Result<Axiom> {
     ))
 }
 
+/// Parse a `NegativeObjectPropertyAssertion` element (F-04).
+///
+/// OWL 2 XML shape — children matched by tag name, order tolerated:
+/// `<sourceIndividual><NamedIndividual IRI=…/></sourceIndividual>`,
+/// `<assertionProperty><ObjectProperty IRI=…/></assertionProperty>`,
+/// `<targetIndividual><NamedIndividual IRI=…/></targetIndividual>`.
+fn parse_negative_object_property_assertion(element: &roxmltree::Node) -> Result<Axiom> {
+    let mut source: Option<Individual> = None;
+    let mut property: Option<ObjectPropertyExpression> = None;
+    let mut target: Option<Individual> = None;
+
+    for child in element.children().filter(is_content_child) {
+        match child.tag_name().name() {
+            "sourceIndividual" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io("NegativeObjectPropertyAssertion: empty sourceIndividual".to_string())
+                })?;
+                source = Some(parse_individual(&inner)?);
+            }
+            "assertionProperty" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io(
+                        "NegativeObjectPropertyAssertion: empty assertionProperty".to_string(),
+                    )
+                })?;
+                property = Some(parse_object_property_expression(&inner)?);
+            }
+            "targetIndividual" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io("NegativeObjectPropertyAssertion: empty targetIndividual".to_string())
+                })?;
+                target = Some(parse_individual(&inner)?);
+            }
+            _ => {}
+        }
+    }
+
+    let source = source.ok_or_else(|| {
+        Error::io("NegativeObjectPropertyAssertion missing sourceIndividual".to_string())
+    })?;
+    let property = property.ok_or_else(|| {
+        Error::io("NegativeObjectPropertyAssertion missing assertionProperty".to_string())
+    })?;
+    let target = target.ok_or_else(|| {
+        Error::io("NegativeObjectPropertyAssertion missing targetIndividual".to_string())
+    })?;
+
+    Ok(Axiom::NegativeObjectPropertyAssertion(
+        crate::ontology::NegativeObjectPropertyAssertionAxiom {
+            id: generate_axiom_id(),
+            source,
+            property,
+            target,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse a `NegativeDataPropertyAssertion` element (F-04) — same shape as the
+/// object twin, but the target is a literal: `<targetValue><Literal …/></targetValue>`.
+fn parse_negative_data_property_assertion(element: &roxmltree::Node) -> Result<Axiom> {
+    let mut source: Option<Individual> = None;
+    let mut property: Option<DataPropertyExpression> = None;
+    let mut value: Option<crate::ontology::Literal> = None;
+
+    for child in element.children().filter(is_content_child) {
+        match child.tag_name().name() {
+            "sourceIndividual" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io("NegativeDataPropertyAssertion: empty sourceIndividual".to_string())
+                })?;
+                source = Some(parse_individual(&inner)?);
+            }
+            "assertionProperty" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io("NegativeDataPropertyAssertion: empty assertionProperty".to_string())
+                })?;
+                property = Some(parse_data_property_expression(&inner)?);
+            }
+            "targetValue" => {
+                let inner = child.first_element_child().ok_or_else(|| {
+                    Error::io("NegativeDataPropertyAssertion: empty targetValue".to_string())
+                })?;
+                value = Some(parse_literal_element(&inner)?);
+            }
+            _ => {}
+        }
+    }
+
+    let source = source.ok_or_else(|| {
+        Error::io("NegativeDataPropertyAssertion missing sourceIndividual".to_string())
+    })?;
+    let property = property.ok_or_else(|| {
+        Error::io("NegativeDataPropertyAssertion missing assertionProperty".to_string())
+    })?;
+    let value = value.ok_or_else(|| {
+        Error::io("NegativeDataPropertyAssertion missing targetValue".to_string())
+    })?;
+
+    Ok(Axiom::NegativeDataPropertyAssertion(
+        crate::ontology::NegativeDataPropertyAssertionAxiom {
+            id: generate_axiom_id(),
+            individual: source,
+            property,
+            value,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse a `<Literal>` element — `datatypeIRI` / `xml:lang` / plain text (F-04).
+fn parse_literal_element(element: &roxmltree::Node) -> Result<crate::ontology::Literal> {
+    if element.tag_name().name() != "Literal" {
+        return Err(Error::io(format!(
+            "Expected Literal element, got {}",
+            element.tag_name().name()
+        )));
+    }
+    let value = element.text().unwrap_or("").to_string();
+    if let Some(datatype) = element.attribute("datatypeIRI") {
+        return Ok(crate::ontology::Literal::with_datatype(
+            value,
+            IRI::new(datatype),
+        ));
+    }
+    if let Some(lang) = element
+        .attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
+        .or_else(|| element.attribute("xml:lang"))
+    {
+        return Ok(crate::ontology::Literal::with_language(
+            value,
+            lang.to_string(),
+        ));
+    }
+    Ok(crate::ontology::Literal::new(value))
+}
+
+/// Parse a `DataPropertyAssertion` element (F-12: previously no reader arm).
+fn parse_data_property_assertion(element: &roxmltree::Node) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 3 {
+        return Err(Error::io(
+            "DataPropertyAssertion must have exactly 3 children".to_string(),
+        ));
+    }
+    let property = parse_data_property_expression(&children[0])?;
+    let individual = parse_individual(&children[1])?;
+    let value = parse_literal_element(&children[2])?;
+    Ok(Axiom::DataPropertyAssertion(
+        crate::ontology::DataPropertyAssertionAxiom {
+            id: generate_axiom_id(),
+            individual,
+            property,
+            value,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse an `<IRI>` text element (used by annotation axioms).
+fn parse_iri_text_element(element: &roxmltree::Node) -> Result<IRI> {
+    if element.tag_name().name() != "IRI" {
+        return Err(Error::io(format!(
+            "Expected IRI element, got {}",
+            element.tag_name().name()
+        )));
+    }
+    let text = element.text().unwrap_or("").trim();
+    if text.is_empty() {
+        return Err(Error::io("Empty IRI element".to_string()));
+    }
+    Ok(IRI::new(text))
+}
+
+/// Parse an annotation subject (`<IRI>` or `<AnonymousIndividual>`).
+fn parse_annotation_subject(
+    element: &roxmltree::Node,
+) -> Result<crate::ontology::AnnotationSubject> {
+    match element.tag_name().name() {
+        "IRI" => Ok(crate::ontology::AnnotationSubject::IRI(
+            parse_iri_text_element(element)?,
+        )),
+        "AnonymousIndividual" => {
+            let node_id = element.attribute("nodeID").ok_or_else(|| {
+                Error::io("AnonymousIndividual missing nodeID attribute".to_string())
+            })?;
+            Ok(crate::ontology::AnnotationSubject::AnonymousIndividual(
+                crate::ontology::AnonymousIndividual {
+                    id: node_id.to_string(),
+                },
+            ))
+        }
+        other => Err(Error::io(format!(
+            "Unsupported annotation subject: {other}"
+        ))),
+    }
+}
+
+/// Parse an annotation value (`<IRI>`, `<Literal>` or `<AnonymousIndividual>`).
+fn parse_annotation_value_element(
+    element: &roxmltree::Node,
+) -> Result<crate::ontology::AnnotationValue> {
+    match element.tag_name().name() {
+        "IRI" => Ok(crate::ontology::AnnotationValue::IRI(
+            parse_iri_text_element(element)?,
+        )),
+        "Literal" => Ok(crate::ontology::AnnotationValue::Literal(
+            parse_literal_element(element)?,
+        )),
+        "AnonymousIndividual" => {
+            let node_id = element.attribute("nodeID").ok_or_else(|| {
+                Error::io("AnonymousIndividual missing nodeID attribute".to_string())
+            })?;
+            Ok(crate::ontology::AnnotationValue::AnonymousIndividual(
+                crate::ontology::AnonymousIndividual {
+                    id: node_id.to_string(),
+                },
+            ))
+        }
+        other => Err(Error::io(format!("Unsupported annotation value: {other}"))),
+    }
+}
+
+/// Parse an `AnnotationProperty` element.
+fn parse_annotation_property(
+    element: &roxmltree::Node,
+) -> Result<crate::ontology::AnnotationProperty> {
+    if element.tag_name().name() != "AnnotationProperty" {
+        return Err(Error::io(format!(
+            "Expected AnnotationProperty element, got {}",
+            element.tag_name().name()
+        )));
+    }
+    let iri = element
+        .attribute("IRI")
+        .ok_or_else(|| Error::io("AnnotationProperty missing IRI attribute".to_string()))?;
+    Ok(crate::ontology::AnnotationProperty { iri: IRI::new(iri) })
+}
+
+/// Parse an `AnnotationAssertion` element (F-12).
+fn parse_annotation_assertion(
+    element: &roxmltree::Node,
+    _base_iri: Option<&url::Url>,
+) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 3 {
+        return Err(Error::io(
+            "AnnotationAssertion must have exactly 3 children".to_string(),
+        ));
+    }
+    let property = parse_annotation_property(&children[0])?;
+    let subject = parse_annotation_subject(&children[1])?;
+    let value = parse_annotation_value_element(&children[2])?;
+    Ok(Axiom::AnnotationAssertion(
+        crate::ontology::AnnotationAssertionAxiom {
+            id: generate_axiom_id(),
+            subject,
+            property,
+            value,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse a `SubAnnotationPropertyOf` element (F-12).
+fn parse_sub_annotation_property_of(element: &roxmltree::Node) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 2 {
+        return Err(Error::io(
+            "SubAnnotationPropertyOf must have exactly 2 children".to_string(),
+        ));
+    }
+    Ok(Axiom::SubAnnotationPropertyOf(
+        crate::ontology::SubAnnotationPropertyOfAxiom {
+            id: generate_axiom_id(),
+            sub_property: parse_annotation_property(&children[0])?,
+            super_property: parse_annotation_property(&children[1])?,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse an `AnnotationPropertyDomain` element (F-12).
+fn parse_annotation_property_domain(
+    element: &roxmltree::Node,
+    base_iri: Option<&url::Url>,
+) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 2 {
+        return Err(Error::io(
+            "AnnotationPropertyDomain must have exactly 2 children".to_string(),
+        ));
+    }
+    Ok(Axiom::AnnotationPropertyDomain(
+        crate::ontology::AnnotationPropertyDomainAxiom {
+            id: generate_axiom_id(),
+            property: parse_annotation_property(&children[0])?,
+            domain: parse_class_expression(&children[1], base_iri)?,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse an `AnnotationPropertyRange` element (F-12).
+fn parse_annotation_property_range(
+    element: &roxmltree::Node,
+    _base_iri: Option<&url::Url>,
+) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 2 {
+        return Err(Error::io(
+            "AnnotationPropertyRange must have exactly 2 children".to_string(),
+        ));
+    }
+    Ok(Axiom::AnnotationPropertyRange(
+        crate::ontology::AnnotationPropertyRangeAxiom {
+            id: generate_axiom_id(),
+            property: parse_annotation_property(&children[0])?,
+            range: parse_data_range(&children[1])?,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse a `DatatypeDefinition` element (F-12).
+fn parse_datatype_definition(
+    element: &roxmltree::Node,
+    _base_iri: Option<&url::Url>,
+) -> Result<Axiom> {
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    if children.len() != 2 {
+        return Err(Error::io(
+            "DatatypeDefinition must have exactly 2 children".to_string(),
+        ));
+    }
+    if children[0].tag_name().name() != "Datatype" {
+        return Err(Error::io(
+            "DatatypeDefinition must start with a Datatype child".to_string(),
+        ));
+    }
+    let datatype_iri = children[0]
+        .attribute("IRI")
+        .ok_or_else(|| Error::io("Datatype element missing IRI attribute".to_string()))?;
+    Ok(Axiom::DatatypeDefinition(
+        crate::ontology::datatypes::DatatypeDefinitionAxiom {
+            id: generate_axiom_id(),
+            datatype: IRI::new(datatype_iri),
+            data_range: parse_data_range(&children[1])?,
+            annotations: Vec::new(),
+        },
+    ))
+}
+
+/// Parse a SWRL individual argument (`<Variable>` or an individual element).
+fn parse_swrl_i_argument(
+    element: &roxmltree::Node,
+) -> Result<crate::ontology::axioms::SWRLIArgument> {
+    if element.tag_name().name() == "Variable" {
+        let iri = element
+            .attribute("IRI")
+            .ok_or_else(|| Error::io("Variable missing IRI attribute".to_string()))?;
+        return Ok(crate::ontology::axioms::SWRLIArgument::Variable(
+            crate::ontology::axioms::SWRLVariable { iri: IRI::new(iri) },
+        ));
+    }
+    Ok(crate::ontology::axioms::SWRLIArgument::Individual(
+        parse_individual(element)?,
+    ))
+}
+
+/// Parse a SWRL data argument (`<Variable>` or `<Literal>`).
+fn parse_swrl_d_argument(
+    element: &roxmltree::Node,
+) -> Result<crate::ontology::axioms::SWRLDArgument> {
+    if element.tag_name().name() == "Variable" {
+        let iri = element
+            .attribute("IRI")
+            .ok_or_else(|| Error::io("Variable missing IRI attribute".to_string()))?;
+        return Ok(crate::ontology::axioms::SWRLDArgument::Variable(
+            crate::ontology::axioms::SWRLVariable { iri: IRI::new(iri) },
+        ));
+    }
+    Ok(crate::ontology::axioms::SWRLDArgument::Literal(
+        parse_literal_element(element)?,
+    ))
+}
+
+/// Parse one SWRL atom of a `DLSafeRule` (F-12).
+fn parse_swrl_atom(
+    element: &roxmltree::Node,
+    base_iri: Option<&url::Url>,
+) -> Result<crate::ontology::axioms::SWRLAtom> {
+    use crate::ontology::axioms::SWRLAtom;
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
+    match element.tag_name().name() {
+        "ClassAtom" => {
+            if children.len() != 2 {
+                return Err(Error::io(
+                    "ClassAtom must have exactly 2 children".to_string(),
+                ));
+            }
+            Ok(SWRLAtom::ClassAtom {
+                predicate: parse_class_expression(&children[0], base_iri)?,
+                argument: parse_swrl_i_argument(&children[1])?,
+            })
+        }
+        "ObjectPropertyAtom" => {
+            if children.len() != 3 {
+                return Err(Error::io(
+                    "ObjectPropertyAtom must have exactly 3 children".to_string(),
+                ));
+            }
+            Ok(SWRLAtom::ObjectPropertyAtom {
+                predicate: parse_object_property_expression(&children[0])?,
+                first_argument: parse_swrl_i_argument(&children[1])?,
+                second_argument: parse_swrl_i_argument(&children[2])?,
+            })
+        }
+        "DataPropertyAtom" => {
+            if children.len() != 3 {
+                return Err(Error::io(
+                    "DataPropertyAtom must have exactly 3 children".to_string(),
+                ));
+            }
+            Ok(SWRLAtom::DataPropertyAtom {
+                predicate: parse_data_property_expression(&children[0])?,
+                first_argument: parse_swrl_i_argument(&children[1])?,
+                second_argument: parse_swrl_d_argument(&children[2])?,
+            })
+        }
+        "DataRangeAtom" => {
+            if children.len() != 2 {
+                return Err(Error::io(
+                    "DataRangeAtom must have exactly 2 children".to_string(),
+                ));
+            }
+            Ok(SWRLAtom::DataRangeAtom {
+                predicate: parse_data_range(&children[0])?,
+                argument: parse_swrl_d_argument(&children[1])?,
+            })
+        }
+        "SameIndividualAtom" | "DifferentIndividualsAtom" => {
+            if children.len() != 2 {
+                return Err(Error::io(format!(
+                    "{} must have exactly 2 children",
+                    element.tag_name().name()
+                )));
+            }
+            let first_argument = parse_swrl_i_argument(&children[0])?;
+            let second_argument = parse_swrl_i_argument(&children[1])?;
+            Ok(if element.tag_name().name() == "SameIndividualAtom" {
+                SWRLAtom::SameIndividualAtom {
+                    first_argument,
+                    second_argument,
+                }
+            } else {
+                SWRLAtom::DifferentIndividualsAtom {
+                    first_argument,
+                    second_argument,
+                }
+            })
+        }
+        "BuiltInAtom" => {
+            let first = children
+                .first()
+                .ok_or_else(|| Error::io("BuiltInAtom must have an IRI child".to_string()))?;
+            let predicate = parse_iri_text_element(first)?;
+            let mut arguments = Vec::new();
+            for child in children.iter().skip(1) {
+                arguments.push(parse_swrl_d_argument(child)?);
+            }
+            Ok(SWRLAtom::BuiltInAtom {
+                predicate,
+                arguments,
+            })
+        }
+        other => Err(Error::io(format!("Unsupported SWRL atom: {other}"))),
+    }
+}
+
+/// Parse a `DLSafeRule` element (F-12: `<DLSafeRule><Body>…</Body><Head>…</Head></DLSafeRule>`).
+fn parse_dl_safe_rule(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Result<Axiom> {
+    let mut body = Vec::new();
+    let mut head = Vec::new();
+    for child in element.children().filter(is_content_child) {
+        match child.tag_name().name() {
+            "Body" => {
+                for atom in child.children().filter(is_content_child) {
+                    body.push(parse_swrl_atom(&atom, base_iri)?);
+                }
+            }
+            "Head" => {
+                for atom in child.children().filter(is_content_child) {
+                    head.push(parse_swrl_atom(&atom, base_iri)?);
+                }
+            }
+            other => {
+                return Err(Error::io(format!(
+                    "Unexpected element in DLSafeRule: {other}"
+                )));
+            }
+        }
+    }
+    Ok(Axiom::Rule(crate::ontology::SWRLRuleAxiom::new(
+        generate_axiom_id(),
+        crate::ontology::SWRLRule::new(head, body),
+    )))
+}
+
 /// Parse a class expression
 fn parse_class_expression(
     element: &roxmltree::Node,
@@ -1033,23 +1542,20 @@ fn parse_class_expression(
         }
         "ObjectIntersectionOf" => {
             let mut operands = Vec::new();
-            for child in element.children().filter(roxmltree::Node::is_element) {
+            for child in element.children().filter(is_content_child) {
                 operands.push(parse_class_expression(&child, base_iri)?);
             }
             Ok(ClassExpression::ObjectIntersectionOf(operands))
         }
         "ObjectUnionOf" => {
             let mut operands = Vec::new();
-            for child in element.children().filter(roxmltree::Node::is_element) {
+            for child in element.children().filter(is_content_child) {
                 operands.push(parse_class_expression(&child, base_iri)?);
             }
             Ok(ClassExpression::ObjectUnionOf(operands))
         }
         "ObjectComplementOf" => {
-            let children: Vec<_> = element
-                .children()
-                .filter(roxmltree::Node::is_element)
-                .collect();
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
             if children.len() != 1 {
                 return Err(Error::io(
                     "ObjectComplementOf must have exactly 1 child".to_string(),
@@ -1059,10 +1565,7 @@ fn parse_class_expression(
             Ok(ClassExpression::ObjectComplementOf(operand))
         }
         "ObjectSomeValuesFrom" => {
-            let children: Vec<_> = element
-                .children()
-                .filter(roxmltree::Node::is_element)
-                .collect();
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
             if children.len() != 2 {
                 return Err(Error::io(
                     "ObjectSomeValuesFrom must have exactly 2 children".to_string(),
@@ -1073,10 +1576,7 @@ fn parse_class_expression(
             Ok(ClassExpression::ObjectSomeValuesFrom { property, filler })
         }
         "ObjectAllValuesFrom" => {
-            let children: Vec<_> = element
-                .children()
-                .filter(roxmltree::Node::is_element)
-                .collect();
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
             if children.len() != 2 {
                 return Err(Error::io(
                     "ObjectAllValuesFrom must have exactly 2 children".to_string(),
@@ -1088,16 +1588,146 @@ fn parse_class_expression(
         }
         "ObjectOneOf" => {
             let mut individuals = Vec::new();
-            for child in element.children().filter(roxmltree::Node::is_element) {
+            for child in element.children().filter(is_content_child) {
                 individuals.push(parse_individual(&child)?);
             }
             Ok(ClassExpression::ObjectOneOf(individuals))
+        }
+        // ── F-12: constructors previously rejected with Err ──────────────
+        "ObjectHasValue" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.len() != 2 {
+                return Err(Error::io(
+                    "ObjectHasValue must have exactly 2 children".to_string(),
+                ));
+            }
+            let property = parse_object_property_expression(&children[0])?;
+            let value = parse_individual(&children[1])?;
+            Ok(ClassExpression::ObjectHasValue { property, value })
+        }
+        "ObjectHasSelf" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.len() != 1 {
+                return Err(Error::io(
+                    "ObjectHasSelf must have exactly 1 child".to_string(),
+                ));
+            }
+            let property = parse_object_property_expression(&children[0])?;
+            Ok(ClassExpression::ObjectHasSelf { property })
+        }
+        "ObjectMinCardinality" | "ObjectMaxCardinality" | "ObjectExactCardinality" => {
+            let cardinality = parse_cardinality_attribute(element)?;
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.is_empty() || children.len() > 2 {
+                return Err(Error::io(format!(
+                    "{} must have a property child and an optional filler class",
+                    element.tag_name().name()
+                )));
+            }
+            let property = parse_object_property_expression(&children[0])?;
+            let filler = if children.len() == 2 {
+                Box::new(parse_class_expression(&children[1], base_iri)?)
+            } else {
+                Box::new(ClassExpression::Class(Class::thing()))
+            };
+            Ok(match element.tag_name().name() {
+                "ObjectMinCardinality" => ClassExpression::ObjectMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+                "ObjectMaxCardinality" => ClassExpression::ObjectMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+                _ => ClassExpression::ObjectExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+            })
+        }
+        "DataSomeValuesFrom" | "DataAllValuesFrom" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.len() != 2 {
+                return Err(Error::io(format!(
+                    "{} must have exactly 2 children",
+                    element.tag_name().name()
+                )));
+            }
+            let property = parse_data_property_expression(&children[0])?;
+            let filler = parse_data_range(&children[1])?;
+            Ok(if element.tag_name().name() == "DataSomeValuesFrom" {
+                ClassExpression::DataSomeValuesFrom { property, filler }
+            } else {
+                ClassExpression::DataAllValuesFrom { property, filler }
+            })
+        }
+        "DataHasValue" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.len() != 2 {
+                return Err(Error::io(
+                    "DataHasValue must have exactly 2 children".to_string(),
+                ));
+            }
+            let property = parse_data_property_expression(&children[0])?;
+            let value = parse_literal_element(&children[1])?;
+            Ok(ClassExpression::DataHasValue { property, value })
+        }
+        "DataMinCardinality" | "DataMaxCardinality" | "DataExactCardinality" => {
+            let cardinality = parse_cardinality_attribute(element)?;
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.is_empty() || children.len() > 2 {
+                return Err(Error::io(format!(
+                    "{} must have a data property child and an optional data range",
+                    element.tag_name().name()
+                )));
+            }
+            let property = parse_data_property_expression(&children[0])?;
+            let filler = if children.len() == 2 {
+                parse_data_range(&children[1])?
+            } else {
+                // Unqualified data cardinality: top data range (rdfs:Literal),
+                // mirroring `rdf_to_owl::resolve_restriction`.
+                DataRange::Datatype(IRI::new("http://www.w3.org/2000/01/rdf-schema#Literal"))
+            };
+            Ok(match element.tag_name().name() {
+                "DataMinCardinality" => ClassExpression::DataMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+                "DataMaxCardinality" => ClassExpression::DataMaxCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+                _ => ClassExpression::DataExactCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                },
+            })
         }
         _ => Err(Error::io(format!(
             "Unsupported class expression: {}",
             element.tag_name().name()
         ))),
     }
+}
+
+/// Read the required `cardinality="…"` attribute of a cardinality element.
+fn parse_cardinality_attribute(element: &roxmltree::Node) -> Result<u32> {
+    element
+        .attribute("cardinality")
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or_else(|| {
+            Error::io(format!(
+                "{} missing valid cardinality attribute",
+                element.tag_name().name()
+            ))
+        })
 }
 
 /// Parse an object property expression
@@ -1115,10 +1745,7 @@ fn parse_object_property_expression(element: &roxmltree::Node) -> Result<ObjectP
             }
         }
         "ObjectInverseOf" => {
-            let children: Vec<_> = element
-                .children()
-                .filter(roxmltree::Node::is_element)
-                .collect();
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
             if children.len() != 1 {
                 return Err(Error::io(
                     "ObjectInverseOf must have exactly 1 child".to_string(),
@@ -1152,6 +1779,20 @@ fn parse_individual(element: &roxmltree::Node) -> Result<Individual> {
             } else {
                 Err(Error::io(
                     "NamedIndividual element missing IRI attribute".to_string(),
+                ))
+            }
+        }
+        // F-12: anonymous individuals round-trip (writer emits nodeID).
+        "AnonymousIndividual" => {
+            if let Some(node_id) = element.attribute("nodeID") {
+                Ok(Individual::Anonymous(
+                    crate::ontology::AnonymousIndividual {
+                        id: node_id.to_string(),
+                    },
+                ))
+            } else {
+                Err(Error::io(
+                    "AnonymousIndividual element missing nodeID attribute".to_string(),
                 ))
             }
         }
@@ -1271,7 +1912,7 @@ impl OwlXmlSerializer {
 
         // Write axioms
         for axiom in ontology.axioms() {
-            output.push_str(&format!("{indent}{}\n", serialize_axiom_xml(axiom)));
+            output.push_str(&format!("{indent}{}\n", serialize_axiom_xml(axiom)?));
         }
 
         output.push_str("</Ontology>\n");
@@ -1285,263 +1926,678 @@ pub fn save_file<P: AsRef<Path>>(ontology: &Ontology, path: P) -> Result<()> {
     serializer.serialize_to_file(ontology, path)
 }
 
-fn serialize_axiom_xml(axiom: &Axiom) -> String {
-    match axiom {
+/// Escape XML special characters in text/attribute positions (F-13: literal
+/// values and IRIs containing `&`/`<`/`>` previously produced malformed XML
+/// that re-parsed to a different value).
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Serialize an axiom to OWL 2 XML (F-13: every axiom kind is representable;
+/// an ontology the serializer cannot represent fails loudly with `Err` instead
+/// of writing an `<!-- Unsupported … -->` comment that the reader would then
+/// silently lose).
+fn serialize_axiom_xml(axiom: &Axiom) -> Result<String> {
+    let anns = |a: &[crate::ontology::Annotation]| serialize_axiom_annotations(a);
+    Ok(match axiom {
         Axiom::Declaration(decl) => {
             format!(
                 "<Declaration>{}</Declaration>",
                 serialize_entity_xml(&decl.entity)
             )
         }
-        Axiom::SubClassOf(axiom) => {
-            format!(
-                "<SubClassOf>{}{}</SubClassOf>",
-                serialize_class_expression_xml(&axiom.subclass),
-                serialize_class_expression_xml(&axiom.superclass)
-            )
-        }
-        Axiom::EquivalentClasses(axiom) => {
-            let classes_xml: Vec<String> = axiom
-                .classes
-                .iter()
-                .map(serialize_class_expression_xml)
-                .collect();
-            format!(
-                "<EquivalentClasses>{}</EquivalentClasses>",
-                classes_xml.join("")
-            )
-        }
-        Axiom::DisjointClasses(axiom) => {
-            let classes_xml: Vec<String> = axiom
-                .classes
-                .iter()
-                .map(serialize_class_expression_xml)
-                .collect();
-            format!(
-                "<DisjointClasses>{}</DisjointClasses>",
-                classes_xml.join("")
-            )
-        }
-        Axiom::DisjointUnion(axiom) => {
-            let mut result = format!(
-                "<DisjointUnion>{}",
-                serialize_class_expression_xml(&axiom.class)
-            );
-            for disjoint_class in &axiom.disjoint_classes {
-                result.push_str(&serialize_class_expression_xml(disjoint_class));
+        Axiom::SubClassOf(ax) => format!(
+            "<SubClassOf>{}{}{}</SubClassOf>",
+            anns(&ax.annotations),
+            serialize_class_expression_xml(&ax.subclass)?,
+            serialize_class_expression_xml(&ax.superclass)?
+        ),
+        Axiom::EquivalentClasses(ax) => {
+            let mut body = anns(&ax.annotations);
+            for ce in &ax.classes {
+                body.push_str(&serialize_class_expression_xml(ce)?);
             }
-            result.push_str("</DisjointUnion>");
-            result
+            format!("<EquivalentClasses>{body}</EquivalentClasses>")
         }
-        Axiom::ClassAssertion(axiom) => {
-            format!(
-                "<ClassAssertion>{}{}</ClassAssertion>",
-                serialize_class_expression_xml(&axiom.class),
-                serialize_individual_xml(&axiom.individual)
-            )
+        Axiom::DisjointClasses(ax) => {
+            let mut body = anns(&ax.annotations);
+            for ce in &ax.classes {
+                body.push_str(&serialize_class_expression_xml(ce)?);
+            }
+            format!("<DisjointClasses>{body}</DisjointClasses>")
         }
-        Axiom::ObjectPropertyAssertion(axiom) => {
-            format!(
-                "<ObjectPropertyAssertion>{}{}{}</ObjectPropertyAssertion>",
-                match &axiom.property {
-                    crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =>
-                        serialize_object_property_xml(prop),
-                    _ => "<!-- Complex property expression -->".to_string(),
-                },
-                serialize_individual_xml(&axiom.source),
-                serialize_individual_xml(&axiom.target)
-            )
+        Axiom::DisjointUnion(ax) => {
+            let mut body = anns(&ax.annotations);
+            body.push_str(&serialize_class_expression_xml(&ax.class)?);
+            for ce in &ax.disjoint_classes {
+                body.push_str(&serialize_class_expression_xml(ce)?);
+            }
+            format!("<DisjointUnion>{body}</DisjointUnion>")
         }
-        Axiom::SubObjectPropertyOf(axiom) => {
-            format!(
-                "<SubObjectPropertyOf>{}{}</SubObjectPropertyOf>",
-                match &axiom.sub_property {
-                    crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =>
-                        serialize_object_property_xml(prop),
-                    _ => "<!-- Complex property expression -->".to_string(),
-                },
-                match &axiom.super_property {
-                    crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) =>
-                        serialize_object_property_xml(prop),
-                    _ => "<!-- Complex property expression -->".to_string(),
+        Axiom::SubObjectPropertyOf(ax) => {
+            let sub = match &ax.sub_property {
+                ObjectPropertyExpression::PropertyChain(chain) => {
+                    let mut inner = String::new();
+                    for p in chain {
+                        inner.push_str(&serialize_object_property_expression_xml(p)?);
+                    }
+                    format!("<ObjectPropertyChain>{inner}</ObjectPropertyChain>")
                 }
+                other => serialize_object_property_expression_xml(other)?,
+            };
+            format!(
+                "<SubObjectPropertyOf>{}{}{}</SubObjectPropertyOf>",
+                anns(&ax.annotations),
+                sub,
+                serialize_object_property_expression_xml(&ax.super_property)?
             )
         }
-        Axiom::FunctionalObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<FunctionalObjectProperty>{}</FunctionalObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
+        Axiom::EquivalentObjectProperties(ax) => {
+            let mut body = anns(&ax.annotations);
+            for p in &ax.properties {
+                body.push_str(&serialize_object_property_expression_xml(p)?);
             }
-            _ => "<FunctionalObjectProperty><!-- Complex property expression --></FunctionalObjectProperty>".to_string(),
-        },
-        Axiom::InverseFunctionalObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<InverseFunctionalObjectProperty>{}</InverseFunctionalObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<InverseFunctionalObjectProperty><!-- Complex property expression --></InverseFunctionalObjectProperty>".to_string(),
-        },
-        Axiom::TransitiveObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<TransitiveObjectProperty>{}</TransitiveObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<TransitiveObjectProperty><!-- Complex property expression --></TransitiveObjectProperty>".to_string(),
-        },
-        Axiom::SymmetricObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<SymmetricObjectProperty>{}</SymmetricObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<SymmetricObjectProperty><!-- Complex property expression --></SymmetricObjectProperty>".to_string(),
-        },
-        Axiom::AsymmetricObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<AsymmetricObjectProperty>{}</AsymmetricObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<AsymmetricObjectProperty><!-- Complex property expression --></AsymmetricObjectProperty>".to_string(),
-        },
-        Axiom::ReflexiveObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<ReflexiveObjectProperty>{}</ReflexiveObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<ReflexiveObjectProperty><!-- Complex property expression --></ReflexiveObjectProperty>".to_string(),
-        },
-        Axiom::IrreflexiveObjectProperty(axiom) => match &axiom.property {
-            crate::ontology::ObjectPropertyExpression::ObjectProperty(prop) => {
-                format!(
-                    "<IrreflexiveObjectProperty>{}</IrreflexiveObjectProperty>",
-                    serialize_object_property_xml(prop)
-                )
-            }
-            _ => "<IrreflexiveObjectProperty><!-- Complex property expression --></IrreflexiveObjectProperty>".to_string(),
-        },
-        Axiom::DataPropertyAssertion(axiom) => {
-            format!(
-                "<DataPropertyAssertion>{}{}{}</DataPropertyAssertion>",
-                match &axiom.property {
-                    crate::ontology::DataPropertyExpression::DataProperty(prop) =>
-                        serialize_data_property_xml(prop),
-                },
-                serialize_individual_xml(&axiom.individual),
-                serialize_literal_xml(&axiom.value)
-            )
+            format!("<EquivalentObjectProperties>{body}</EquivalentObjectProperties>")
         }
-        Axiom::SubDataPropertyOf(axiom) => {
-            format!(
-                "<SubDataPropertyOf>{}{}</SubDataPropertyOf>",
-                match &axiom.sub_property {
-                    crate::ontology::DataPropertyExpression::DataProperty(prop) =>
-                        serialize_data_property_xml(prop),
-                },
-                match &axiom.super_property {
-                    crate::ontology::DataPropertyExpression::DataProperty(prop) =>
-                        serialize_data_property_xml(prop),
+        Axiom::DisjointObjectProperties(ax) => {
+            let mut body = anns(&ax.annotations);
+            for p in &ax.properties {
+                body.push_str(&serialize_object_property_expression_xml(p)?);
+            }
+            format!("<DisjointObjectProperties>{body}</DisjointObjectProperties>")
+        }
+        Axiom::InverseObjectProperties(ax) => format!(
+            "<InverseObjectProperties>{}{}{}</InverseObjectProperties>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property1)?,
+            serialize_object_property_expression_xml(&ax.property2)?
+        ),
+        Axiom::ObjectPropertyDomain(ax) => format!(
+            "<ObjectPropertyDomain>{}{}{}</ObjectPropertyDomain>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?,
+            serialize_class_expression_xml(&ax.domain)?
+        ),
+        Axiom::ObjectPropertyRange(ax) => format!(
+            "<ObjectPropertyRange>{}{}{}</ObjectPropertyRange>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?,
+            serialize_class_expression_xml(&ax.range)?
+        ),
+        Axiom::FunctionalObjectProperty(ax) => format!(
+            "<FunctionalObjectProperty>{}{}</FunctionalObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::InverseFunctionalObjectProperty(ax) => format!(
+            "<InverseFunctionalObjectProperty>{}{}</InverseFunctionalObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::ReflexiveObjectProperty(ax) => format!(
+            "<ReflexiveObjectProperty>{}{}</ReflexiveObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::IrreflexiveObjectProperty(ax) => format!(
+            "<IrreflexiveObjectProperty>{}{}</IrreflexiveObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::SymmetricObjectProperty(ax) => format!(
+            "<SymmetricObjectProperty>{}{}</SymmetricObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::AsymmetricObjectProperty(ax) => format!(
+            "<AsymmetricObjectProperty>{}{}</AsymmetricObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::TransitiveObjectProperty(ax) => format!(
+            "<TransitiveObjectProperty>{}{}</TransitiveObjectProperty>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?
+        ),
+        Axiom::SubDataPropertyOf(ax) => format!(
+            "<SubDataPropertyOf>{}{}{}</SubDataPropertyOf>",
+            anns(&ax.annotations),
+            serialize_data_property_expression_xml(&ax.sub_property),
+            serialize_data_property_expression_xml(&ax.super_property)
+        ),
+        Axiom::EquivalentDataProperties(ax) => {
+            let mut body = anns(&ax.annotations);
+            for p in &ax.properties {
+                body.push_str(&serialize_data_property_expression_xml(p));
+            }
+            format!("<EquivalentDataProperties>{body}</EquivalentDataProperties>")
+        }
+        Axiom::DisjointDataProperties(ax) => {
+            let mut body = anns(&ax.annotations);
+            for p in &ax.properties {
+                body.push_str(&serialize_data_property_expression_xml(p));
+            }
+            format!("<DisjointDataProperties>{body}</DisjointDataProperties>")
+        }
+        Axiom::DataPropertyDomain(ax) => format!(
+            "<DataPropertyDomain>{}{}{}</DataPropertyDomain>",
+            anns(&ax.annotations),
+            serialize_data_property_expression_xml(&ax.property),
+            serialize_class_expression_xml(&ax.domain)?
+        ),
+        Axiom::DataPropertyRange(ax) => format!(
+            "<DataPropertyRange>{}{}{}</DataPropertyRange>",
+            anns(&ax.annotations),
+            serialize_data_property_expression_xml(&ax.property),
+            serialize_data_range_xml(&ax.range)?
+        ),
+        Axiom::FunctionalDataProperty(ax) => format!(
+            "<FunctionalDataProperty>{}{}</FunctionalDataProperty>",
+            anns(&ax.annotations),
+            serialize_data_property_expression_xml(&ax.property)
+        ),
+        Axiom::SameIndividual(ax) => {
+            let mut body = anns(&ax.annotations);
+            for ind in &ax.individuals {
+                body.push_str(&serialize_individual_xml(ind));
+            }
+            format!("<SameIndividual>{body}</SameIndividual>")
+        }
+        Axiom::DifferentIndividuals(ax) => {
+            let mut body = anns(&ax.annotations);
+            for ind in &ax.individuals {
+                body.push_str(&serialize_individual_xml(ind));
+            }
+            format!("<DifferentIndividuals>{body}</DifferentIndividuals>")
+        }
+        Axiom::ClassAssertion(ax) => format!(
+            "<ClassAssertion>{}{}{}</ClassAssertion>",
+            anns(&ax.annotations),
+            serialize_class_expression_xml(&ax.class)?,
+            serialize_individual_xml(&ax.individual)
+        ),
+        Axiom::ObjectPropertyAssertion(ax) => format!(
+            "<ObjectPropertyAssertion>{}{}{}{}</ObjectPropertyAssertion>",
+            anns(&ax.annotations),
+            serialize_object_property_expression_xml(&ax.property)?,
+            serialize_individual_xml(&ax.source),
+            serialize_individual_xml(&ax.target)
+        ),
+        Axiom::DataPropertyAssertion(ax) => format!(
+            "<DataPropertyAssertion>{}{}{}{}</DataPropertyAssertion>",
+            anns(&ax.annotations),
+            serialize_data_property_expression_xml(&ax.property),
+            serialize_individual_xml(&ax.individual),
+            serialize_literal_xml(&ax.value)
+        ),
+        // F-04: negative assertions in the OWL 2 XML shape.
+        Axiom::NegativeObjectPropertyAssertion(ax) => format!(
+            "<NegativeObjectPropertyAssertion>\
+             {}\
+             <sourceIndividual>{}</sourceIndividual>\
+             <assertionProperty>{}</assertionProperty>\
+             <targetIndividual>{}</targetIndividual>\
+             </NegativeObjectPropertyAssertion>",
+            anns(&ax.annotations),
+            serialize_individual_xml(&ax.source),
+            serialize_object_property_expression_xml(&ax.property)?,
+            serialize_individual_xml(&ax.target),
+        ),
+        Axiom::NegativeDataPropertyAssertion(ax) => format!(
+            "<NegativeDataPropertyAssertion>\
+             {}\
+             <sourceIndividual>{}</sourceIndividual>\
+             <assertionProperty>{}</assertionProperty>\
+             <targetValue>{}</targetValue>\
+             </NegativeDataPropertyAssertion>",
+            anns(&ax.annotations),
+            serialize_individual_xml(&ax.individual),
+            serialize_data_property_expression_xml(&ax.property),
+            serialize_literal_xml(&ax.value),
+        ),
+        Axiom::AnnotationAssertion(ax) => {
+            let subject = match &ax.subject {
+                crate::ontology::AnnotationSubject::IRI(iri) => {
+                    format!("<IRI>{}</IRI>", xml_escape(iri.as_str()))
                 }
-            )
-        }
-        Axiom::FunctionalDataProperty(axiom) => {
-            format!(
-                "<FunctionalDataProperty>{}</FunctionalDataProperty>",
-                match &axiom.property {
-                    crate::ontology::DataPropertyExpression::DataProperty(prop) =>
-                        serialize_data_property_xml(prop),
+                crate::ontology::AnnotationSubject::AnonymousIndividual(ind) => {
+                    format!("<AnonymousIndividual nodeID=\"{}\"/>", xml_escape(&ind.id))
                 }
+            };
+            format!(
+                "<AnnotationAssertion>{}<AnnotationProperty IRI=\"{}\"/>{subject}{}</AnnotationAssertion>",
+                anns(&ax.annotations),
+                xml_escape(ax.property.iri.as_str()),
+                serialize_annotation_value_xml(&ax.value),
             )
         }
-        _ => format!("<!-- Unsupported axiom type: {axiom:?} -->"),
+        Axiom::SubAnnotationPropertyOf(ax) => format!(
+            "<SubAnnotationPropertyOf>{}<AnnotationProperty IRI=\"{}\"/><AnnotationProperty IRI=\"{}\"/></SubAnnotationPropertyOf>",
+            anns(&ax.annotations),
+            xml_escape(ax.sub_property.iri.as_str()),
+            xml_escape(ax.super_property.iri.as_str()),
+        ),
+        Axiom::AnnotationPropertyDomain(ax) => format!(
+            "<AnnotationPropertyDomain>{}<AnnotationProperty IRI=\"{}\"/>{}</AnnotationPropertyDomain>",
+            anns(&ax.annotations),
+            xml_escape(ax.property.iri.as_str()),
+            serialize_class_expression_xml(&ax.domain)?,
+        ),
+        Axiom::AnnotationPropertyRange(ax) => format!(
+            "<AnnotationPropertyRange>{}<AnnotationProperty IRI=\"{}\"/>{}</AnnotationPropertyRange>",
+            anns(&ax.annotations),
+            xml_escape(ax.property.iri.as_str()),
+            serialize_data_range_xml(&ax.range)?,
+        ),
+        Axiom::HasKey(ax) => {
+            let mut body = anns(&ax.annotations);
+            body.push_str(&serialize_class_expression_xml(&ax.class)?);
+            for p in &ax.object_properties {
+                body.push_str(&serialize_object_property_expression_xml(p)?);
+            }
+            for p in &ax.data_properties {
+                body.push_str(&serialize_data_property_expression_xml(p));
+            }
+            format!("<HasKey>{body}</HasKey>")
+        }
+        Axiom::DatatypeDefinition(ax) => format!(
+            "<DatatypeDefinition>{}<Datatype IRI=\"{}\"/>{}</DatatypeDefinition>",
+            anns(&ax.annotations),
+            xml_escape(ax.datatype.as_str()),
+            serialize_data_range_xml(&ax.data_range)?,
+        ),
+        Axiom::Rule(ax) => {
+            let mut body = anns(&ax.annotations);
+            body.push_str("<Body>");
+            for atom in &ax.rule.body {
+                body.push_str(&serialize_swrl_atom_xml(atom)?);
+            }
+            body.push_str("</Body><Head>");
+            for atom in &ax.rule.head {
+                body.push_str(&serialize_swrl_atom_xml(atom)?);
+            }
+            body.push_str("</Head>");
+            format!("<DLSafeRule>{body}</DLSafeRule>")
+        }
+    })
+}
+
+/// Serialize the axiom-level `<Annotation>` children (always first children).
+fn serialize_axiom_annotations(annotations: &[crate::ontology::Annotation]) -> String {
+    annotations
+        .iter()
+        .map(|a| serialize_annotation_xml(a, 0))
+        .collect()
+}
+
+/// Serialize an `AnnotationValue` inside an `AnnotationAssertion`.
+fn serialize_annotation_value_xml(value: &crate::ontology::AnnotationValue) -> String {
+    match value {
+        crate::ontology::AnnotationValue::IRI(iri) => {
+            format!("<IRI>{}</IRI>", xml_escape(iri.as_str()))
+        }
+        crate::ontology::AnnotationValue::Literal(lit) => serialize_literal_xml(lit),
+        crate::ontology::AnnotationValue::AnonymousIndividual(ind) => {
+            format!("<AnonymousIndividual nodeID=\"{}\"/>", xml_escape(&ind.id))
+        }
+    }
+}
+
+/// Serialize an object property expression (named or `ObjectInverseOf`).
+fn serialize_object_property_expression_xml(prop: &ObjectPropertyExpression) -> Result<String> {
+    Ok(match prop {
+        ObjectPropertyExpression::ObjectProperty(p) => serialize_object_property_xml(p),
+        ObjectPropertyExpression::InverseObjectProperty(p) => {
+            format!(
+                "<ObjectInverseOf>{}</ObjectInverseOf>",
+                serialize_object_property_xml(p)
+            )
+        }
+        ObjectPropertyExpression::PropertyChain(_) => {
+            return Err(Error::ontology_parsing(
+                "PropertyChain is only valid as a SubObjectPropertyOf sub property".to_string(),
+            ));
+        }
+    })
+}
+
+/// Serialize a data property expression (the model has a single variant).
+fn serialize_data_property_expression_xml(prop: &DataPropertyExpression) -> String {
+    match prop {
+        DataPropertyExpression::DataProperty(p) => serialize_data_property_xml(p),
     }
 }
 
 fn serialize_entity_xml(entity: &crate::ontology::Entity) -> String {
     match entity {
-        crate::ontology::Entity::Class(class) => format!("<Class IRI=\"{}\"/>", class.as_str()),
+        crate::ontology::Entity::Class(class) => {
+            format!("<Class IRI=\"{}\"/>", xml_escape(class.as_str()))
+        }
         crate::ontology::Entity::ObjectProperty(prop) => {
-            format!("<ObjectProperty IRI=\"{}\"/>", prop.as_str())
+            format!("<ObjectProperty IRI=\"{}\"/>", xml_escape(prop.as_str()))
         }
         crate::ontology::Entity::DataProperty(prop) => {
-            format!("<DataProperty IRI=\"{}\"/>", prop.as_str())
+            format!("<DataProperty IRI=\"{}\"/>", xml_escape(prop.as_str()))
         }
         crate::ontology::Entity::NamedIndividual(ind) => {
-            format!("<NamedIndividual IRI=\"{}\"/>", ind.as_str())
+            format!("<NamedIndividual IRI=\"{}\"/>", xml_escape(ind.as_str()))
         }
-        crate::ontology::Entity::Datatype(dt) => format!("<Datatype IRI=\"{}\"/>", dt.as_str()),
+        crate::ontology::Entity::Datatype(dt) => {
+            format!("<Datatype IRI=\"{}\"/>", xml_escape(dt.as_str()))
+        }
         crate::ontology::Entity::AnnotationProperty(ap) => {
-            format!("<AnnotationProperty IRI=\"{}\"/>", ap.as_str())
+            format!("<AnnotationProperty IRI=\"{}\"/>", xml_escape(ap.as_str()))
         }
     }
 }
 
-fn serialize_class_expression_xml(ce: &crate::ontology::ClassExpression) -> String {
-    match ce {
+/// Serialize every class expression constructor (F-13: the writer previously
+/// knew only Class / Intersection / Union / Complement and emitted an XML
+/// comment for the rest — a silent data loss with a green round-trip test).
+fn serialize_class_expression_xml(ce: &crate::ontology::ClassExpression) -> Result<String> {
+    Ok(match ce {
         crate::ontology::ClassExpression::Class(class) => {
-            format!("<Class IRI=\"{}\"/>", class.iri.as_str())
+            format!("<Class IRI=\"{}\"/>", xml_escape(class.iri.as_str()))
         }
         crate::ontology::ClassExpression::ObjectIntersectionOf(classes) => {
-            let classes_xml: Vec<String> =
-                classes.iter().map(serialize_class_expression_xml).collect();
-            format!(
-                "<ObjectIntersectionOf>{}</ObjectIntersectionOf>",
-                classes_xml.join("")
-            )
+            let mut body = String::new();
+            for c in classes {
+                body.push_str(&serialize_class_expression_xml(c)?);
+            }
+            format!("<ObjectIntersectionOf>{body}</ObjectIntersectionOf>")
         }
         crate::ontology::ClassExpression::ObjectUnionOf(classes) => {
-            let classes_xml: Vec<String> =
-                classes.iter().map(serialize_class_expression_xml).collect();
-            format!("<ObjectUnionOf>{}</ObjectUnionOf>", classes_xml.join(""))
+            let mut body = String::new();
+            for c in classes {
+                body.push_str(&serialize_class_expression_xml(c)?);
+            }
+            format!("<ObjectUnionOf>{body}</ObjectUnionOf>")
         }
-        crate::ontology::ClassExpression::ObjectComplementOf(class) => {
-            format!(
-                "<ObjectComplementOf>{}</ObjectComplementOf>",
-                serialize_class_expression_xml(class)
-            )
+        crate::ontology::ClassExpression::ObjectComplementOf(class) => format!(
+            "<ObjectComplementOf>{}</ObjectComplementOf>",
+            serialize_class_expression_xml(class)?
+        ),
+        crate::ontology::ClassExpression::ObjectSomeValuesFrom { property, filler } => format!(
+            "<ObjectSomeValuesFrom>{}{}</ObjectSomeValuesFrom>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_class_expression_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::ObjectAllValuesFrom { property, filler } => format!(
+            "<ObjectAllValuesFrom>{}{}</ObjectAllValuesFrom>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_class_expression_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::ObjectHasValue { property, value } => format!(
+            "<ObjectHasValue>{}{}</ObjectHasValue>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_individual_xml(value)
+        ),
+        crate::ontology::ClassExpression::ObjectHasSelf { property } => format!(
+            "<ObjectHasSelf>{}</ObjectHasSelf>",
+            serialize_object_property_expression_xml(property)?
+        ),
+        crate::ontology::ClassExpression::ObjectMinCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<ObjectMinCardinality cardinality=\"{cardinality}\">{}{}</ObjectMinCardinality>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_class_expression_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::ObjectMaxCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<ObjectMaxCardinality cardinality=\"{cardinality}\">{}{}</ObjectMaxCardinality>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_class_expression_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::ObjectExactCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<ObjectExactCardinality cardinality=\"{cardinality}\">{}{}</ObjectExactCardinality>",
+            serialize_object_property_expression_xml(property)?,
+            serialize_class_expression_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::ObjectOneOf(individuals) => {
+            let mut body = String::new();
+            for ind in individuals {
+                body.push_str(&serialize_individual_xml(ind));
+            }
+            format!("<ObjectOneOf>{body}</ObjectOneOf>")
         }
-        _ => format!("<!-- Unsupported class expression: {ce:?} -->"),
-    }
+        crate::ontology::ClassExpression::DataSomeValuesFrom { property, filler } => format!(
+            "<DataSomeValuesFrom>{}{}</DataSomeValuesFrom>",
+            serialize_data_property_expression_xml(property),
+            serialize_data_range_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::DataAllValuesFrom { property, filler } => format!(
+            "<DataAllValuesFrom>{}{}</DataAllValuesFrom>",
+            serialize_data_property_expression_xml(property),
+            serialize_data_range_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::DataHasValue { property, value } => format!(
+            "<DataHasValue>{}{}</DataHasValue>",
+            serialize_data_property_expression_xml(property),
+            serialize_literal_xml(value)
+        ),
+        crate::ontology::ClassExpression::DataMinCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<DataMinCardinality cardinality=\"{cardinality}\">{}{}</DataMinCardinality>",
+            serialize_data_property_expression_xml(property),
+            serialize_data_range_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::DataMaxCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<DataMaxCardinality cardinality=\"{cardinality}\">{}{}</DataMaxCardinality>",
+            serialize_data_property_expression_xml(property),
+            serialize_data_range_xml(filler)?
+        ),
+        crate::ontology::ClassExpression::DataExactCardinality {
+            property,
+            cardinality,
+            filler,
+        } => format!(
+            "<DataExactCardinality cardinality=\"{cardinality}\">{}{}</DataExactCardinality>",
+            serialize_data_property_expression_xml(property),
+            serialize_data_range_xml(filler)?
+        ),
+    })
 }
 
+/// Serialize a data range (F-13: the serializer had no data-range writer at
+/// all, so `DataPropertyRange`/`DatatypeDefinition`/data fillers could not be
+/// expressed).
+fn serialize_data_range_xml(range: &DataRange) -> Result<String> {
+    Ok(match range {
+        DataRange::Datatype(iri) => format!("<Datatype IRI=\"{}\"/>", xml_escape(iri.as_str())),
+        DataRange::DataIntersectionOf(ranges) => {
+            let mut body = String::new();
+            for r in ranges {
+                body.push_str(&serialize_data_range_xml(r)?);
+            }
+            format!("<DataIntersectionOf>{body}</DataIntersectionOf>")
+        }
+        DataRange::DataUnionOf(ranges) => {
+            let mut body = String::new();
+            for r in ranges {
+                body.push_str(&serialize_data_range_xml(r)?);
+            }
+            format!("<DataUnionOf>{body}</DataUnionOf>")
+        }
+        DataRange::DataComplementOf(range) => format!(
+            "<DataComplementOf>{}</DataComplementOf>",
+            serialize_data_range_xml(range)?
+        ),
+        DataRange::DataOneOf(literals) => {
+            let mut body = String::new();
+            for lit in literals {
+                body.push_str(&serialize_literal_xml(lit));
+            }
+            format!("<DataOneOf>{body}</DataOneOf>")
+        }
+        DataRange::DatatypeRestriction {
+            datatype,
+            restrictions,
+        } => {
+            let mut body = format!("<Datatype IRI=\"{}\"/>", xml_escape(datatype.as_str()));
+            for facet in restrictions {
+                body.push_str(&format!(
+                    "<FacetRestriction facet=\"{}\">{}</FacetRestriction>",
+                    xml_escape(facet.facet.as_str()),
+                    serialize_literal_xml(&facet.value)
+                ));
+            }
+            format!("<DatatypeRestriction>{body}</DatatypeRestriction>")
+        }
+    })
+}
+
+/// Serialize an individual — named or anonymous (`nodeID`, F-13: anonymous
+/// individuals were previously written as the bogus IRI `_:anonymous`).
 fn serialize_individual_xml(ind: &crate::ontology::Individual) -> String {
-    format!(
-        "<NamedIndividual IRI=\"{}\"/>",
-        ind.iri()
-            .map_or("_:anonymous", super::super::ontology::IRI::as_str)
-    )
+    match ind {
+        crate::ontology::Individual::Named(n) => {
+            format!("<NamedIndividual IRI=\"{}\"/>", xml_escape(n.iri.as_str()))
+        }
+        crate::ontology::Individual::Anonymous(a) => {
+            format!("<AnonymousIndividual nodeID=\"{}\"/>", xml_escape(&a.id))
+        }
+    }
 }
 
 fn serialize_object_property_xml(prop: &crate::ontology::ObjectProperty) -> String {
-    format!("<ObjectProperty IRI=\"{}\"/>", prop.iri.as_str())
+    format!(
+        "<ObjectProperty IRI=\"{}\"/>",
+        xml_escape(prop.iri.as_str())
+    )
 }
 
 fn serialize_data_property_xml(prop: &crate::ontology::DataProperty) -> String {
-    format!("<DataProperty IRI=\"{}\"/>", prop.iri.as_str())
+    format!("<DataProperty IRI=\"{}\"/>", xml_escape(prop.iri.as_str()))
 }
 
 fn serialize_literal_xml(lit: &crate::ontology::Literal) -> String {
+    let value = xml_escape(&lit.value);
     if let Some(datatype) = &lit.datatype {
         format!(
-            "<Literal datatypeIRI=\"{}\">{}</Literal>",
-            datatype.as_str(),
-            lit.value
+            "<Literal datatypeIRI=\"{}\">{value}</Literal>",
+            xml_escape(datatype.as_str())
         )
     } else if let Some(lang) = &lit.language {
-        format!("<Literal xml:lang=\"{}\">{}</Literal>", lang, lit.value)
+        format!(
+            "<Literal xml:lang=\"{}\">{value}</Literal>",
+            xml_escape(lang)
+        )
     } else {
-        format!("<Literal>{}</Literal>", lit.value)
+        format!("<Literal>{value}</Literal>")
     }
+}
+
+/// Serialize one SWRL atom of a `DLSafeRule` (F-12/F-13 mirror).
+fn serialize_swrl_atom_xml(atom: &crate::ontology::axioms::SWRLAtom) -> Result<String> {
+    use crate::ontology::axioms::{SWRLAtom, SWRLDArgument, SWRLIArgument};
+    let ser_i = |arg: &SWRLIArgument| -> String {
+        match arg {
+            SWRLIArgument::Variable(v) => {
+                format!("<Variable IRI=\"{}\"/>", xml_escape(v.iri.as_str()))
+            }
+            SWRLIArgument::Individual(ind) => serialize_individual_xml(ind),
+        }
+    };
+    let ser_d = |arg: &SWRLDArgument| -> String {
+        match arg {
+            SWRLDArgument::Variable(v) => {
+                format!("<Variable IRI=\"{}\"/>", xml_escape(v.iri.as_str()))
+            }
+            SWRLDArgument::Literal(lit) => serialize_literal_xml(lit),
+        }
+    };
+    Ok(match atom {
+        SWRLAtom::ClassAtom {
+            predicate,
+            argument,
+        } => format!(
+            "<ClassAtom>{}{}</ClassAtom>",
+            serialize_class_expression_xml(predicate)?,
+            ser_i(argument)
+        ),
+        SWRLAtom::ObjectPropertyAtom {
+            predicate,
+            first_argument,
+            second_argument,
+        } => format!(
+            "<ObjectPropertyAtom>{}{}{}</ObjectPropertyAtom>",
+            serialize_object_property_expression_xml(predicate)?,
+            ser_i(first_argument),
+            ser_i(second_argument)
+        ),
+        SWRLAtom::DataPropertyAtom {
+            predicate,
+            first_argument,
+            second_argument,
+        } => format!(
+            "<DataPropertyAtom>{}{}{}</DataPropertyAtom>",
+            serialize_data_property_expression_xml(predicate),
+            ser_i(first_argument),
+            ser_d(second_argument)
+        ),
+        SWRLAtom::DataRangeAtom {
+            predicate,
+            argument,
+        } => format!(
+            "<DataRangeAtom>{}{}</DataRangeAtom>",
+            serialize_data_range_xml(predicate)?,
+            ser_d(argument)
+        ),
+        SWRLAtom::SameIndividualAtom {
+            first_argument,
+            second_argument,
+        } => format!(
+            "<SameIndividualAtom>{}{}</SameIndividualAtom>",
+            ser_i(first_argument),
+            ser_i(second_argument)
+        ),
+        SWRLAtom::DifferentIndividualsAtom {
+            first_argument,
+            second_argument,
+        } => format!(
+            "<DifferentIndividualsAtom>{}{}</DifferentIndividualsAtom>",
+            ser_i(first_argument),
+            ser_i(second_argument)
+        ),
+        SWRLAtom::BuiltInAtom {
+            predicate,
+            arguments,
+        } => {
+            let mut body = format!("<IRI>{}</IRI>", xml_escape(predicate.as_str()));
+            for arg in arguments {
+                body.push_str(&ser_d(arg));
+            }
+            format!("<BuiltInAtom>{body}</BuiltInAtom>")
+        }
+    })
 }
 
 fn serialize_annotation_xml(annotation: &crate::ontology::Annotation, indent: usize) -> String {
@@ -1550,33 +2606,32 @@ fn serialize_annotation_xml(annotation: &crate::ontology::Annotation, indent: us
         crate::ontology::AnnotationValue::IRI(iri) => {
             format!(
                 "{}<Annotation><AnnotationProperty IRI=\"{}\"/><IRI>{}</IRI></Annotation>",
-                indent_str, annotation.property.iri, iri
+                indent_str,
+                xml_escape(annotation.property.iri.as_str()),
+                xml_escape(iri.as_str())
             )
         }
         crate::ontology::AnnotationValue::Literal(lit) => {
             format!(
                 "{}<Annotation><AnnotationProperty IRI=\"{}\"/>{}</Annotation>",
                 indent_str,
-                annotation.property.iri,
+                xml_escape(annotation.property.iri.as_str()),
                 serialize_literal_xml(lit)
             )
         }
-        crate::ontology::AnnotationValue::AnonymousIndividual(_) => {
+        crate::ontology::AnnotationValue::AnonymousIndividual(ind) => {
             format!(
-                "{}<Annotation><AnnotationProperty IRI=\"{}\"/><!-- Anonymous individual annotation not fully supported --></Annotation>",
+                "{}<Annotation><AnnotationProperty IRI=\"{}\"/><AnonymousIndividual nodeID=\"{}\"/></Annotation>",
                 indent_str,
-                annotation.property.iri.as_str()
+                xml_escape(annotation.property.iri.as_str()),
+                xml_escape(&ind.id)
             )
         }
     }
 }
-
 /// Parse `FunctionalDataProperty` axiom
 fn parse_functional_data_property(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 1 {
         return Err(Error::io(
             "FunctionalDataProperty must have exactly 1 child".to_string(),
@@ -1595,10 +2650,7 @@ fn parse_functional_data_property(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse `ObjectPropertyDomain` axiom
 fn parse_object_property_domain(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "ObjectPropertyDomain must have exactly 2 children".to_string(),
@@ -1620,10 +2672,7 @@ fn parse_object_property_domain(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse `ObjectPropertyRange` axiom
 fn parse_object_property_range(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "ObjectPropertyRange must have exactly 2 children".to_string(),
@@ -1645,10 +2694,7 @@ fn parse_object_property_range(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse `DataPropertyDomain` axiom
 fn parse_data_property_domain(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "DataPropertyDomain must have exactly 2 children".to_string(),
@@ -1670,10 +2716,7 @@ fn parse_data_property_domain(element: &roxmltree::Node) -> Result<Axiom> {
 
 /// Parse `DataPropertyRange` axiom
 fn parse_data_property_range(element: &roxmltree::Node) -> Result<Axiom> {
-    let children: Vec<_> = element
-        .children()
-        .filter(roxmltree::Node::is_element)
-        .collect();
+    let children: Vec<_> = element.children().filter(is_content_child).collect();
     if children.len() != 2 {
         return Err(Error::io(
             "DataPropertyRange must have exactly 2 children".to_string(),
@@ -1714,7 +2757,10 @@ fn parse_data_property_expression(element: &roxmltree::Node) -> Result<DataPrope
     }
 }
 
-/// Parse data range
+/// Parse data range (F-12: full constructor set; the old implementation
+/// coerced every non-`Datatype` element to `xsd:string`, which silently
+/// corrupted `DatatypeRestriction`/`DataIntersectionOf`/… — a loud error now
+/// replaces that fallback for anything genuinely unsupported).
 fn parse_data_range(element: &roxmltree::Node) -> Result<DataRange> {
     match element.tag_name().name() {
         "Datatype" => {
@@ -1726,11 +2772,84 @@ fn parse_data_range(element: &roxmltree::Node) -> Result<DataRange> {
                 ))
             }
         }
-        _ => {
-            // For now, return a basic string datatype for unknown ranges
-            Ok(DataRange::Datatype(IRI::new(
-                "http://www.w3.org/2001/XMLSchema#string",
-            )))
+        "DatatypeRestriction" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            let first = children.first().ok_or_else(|| {
+                Error::io("DatatypeRestriction must have a Datatype child".to_string())
+            })?;
+            if first.tag_name().name() != "Datatype" {
+                return Err(Error::io(
+                    "DatatypeRestriction must start with a Datatype child".to_string(),
+                ));
+            }
+            let datatype_iri = first
+                .attribute("IRI")
+                .ok_or_else(|| Error::io("Datatype element missing IRI attribute"))?;
+            let mut restrictions = Vec::new();
+            for facet in children.iter().skip(1) {
+                if facet.tag_name().name() != "FacetRestriction" {
+                    return Err(Error::io(format!(
+                        "Unexpected element in DatatypeRestriction: {}",
+                        facet.tag_name().name()
+                    )));
+                }
+                let facet_iri = facet.attribute("facet").ok_or_else(|| {
+                    Error::io("FacetRestriction missing facet attribute".to_string())
+                })?;
+                let literal_child = facet.children().find(is_content_child).ok_or_else(|| {
+                    Error::io("FacetRestriction missing Literal child".to_string())
+                })?;
+                let value = parse_literal_element(&literal_child)?;
+                restrictions.push(crate::ontology::FacetRestriction {
+                    facet: IRI::new(facet_iri),
+                    value,
+                });
+            }
+            Ok(DataRange::DatatypeRestriction {
+                datatype: IRI::new(datatype_iri),
+                restrictions,
+            })
         }
+        "DataIntersectionOf" | "DataUnionOf" => {
+            let mut ranges = Vec::new();
+            for child in element.children().filter(is_content_child) {
+                ranges.push(parse_data_range(&child)?);
+            }
+            if ranges.len() < 2 {
+                return Err(Error::io(format!(
+                    "{} must have at least 2 data ranges",
+                    element.tag_name().name()
+                )));
+            }
+            Ok(if element.tag_name().name() == "DataIntersectionOf" {
+                DataRange::DataIntersectionOf(ranges)
+            } else {
+                DataRange::DataUnionOf(ranges)
+            })
+        }
+        "DataComplementOf" => {
+            let children: Vec<_> = element.children().filter(is_content_child).collect();
+            if children.len() != 1 {
+                return Err(Error::io(
+                    "DataComplementOf must have exactly 1 child".to_string(),
+                ));
+            }
+            Ok(DataRange::DataComplementOf(Box::new(parse_data_range(
+                &children[0],
+            )?)))
+        }
+        "DataOneOf" => {
+            let mut literals = Vec::new();
+            for child in element.children().filter(is_content_child) {
+                literals.push(parse_literal_element(&child)?);
+            }
+            if literals.is_empty() {
+                return Err(Error::io(
+                    "DataOneOf must have at least 1 literal".to_string(),
+                ));
+            }
+            Ok(DataRange::DataOneOf(literals))
+        }
+        other => Err(Error::io(format!("unsupported data range: {other}"))),
     }
 }

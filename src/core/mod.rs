@@ -10,6 +10,7 @@ pub mod dependency;
 pub mod expansion;
 pub mod fast_hash;
 pub mod fast_hashing;
+pub mod finite;
 pub mod hypergraph;
 pub mod incremental;
 pub mod inverted_index;

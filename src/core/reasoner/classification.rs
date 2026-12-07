@@ -10,6 +10,7 @@ use crate::{
     core::{
         lock_helpers::read_lock,
         reasoner::{
+            Reasoner,
             datatype_validation::DatatypeValidator,
             results::{
                 ClassificationCounters, ClassificationResult, PropertyClassificationResult,
@@ -17,12 +18,14 @@ use crate::{
             },
             statistics::ReasoningStatistics,
             subsumption_oracle::ProbeBudget,
+            tableau::TableauFactory,
             tasks::ReasoningTaskService,
         },
         saturation::{
             DependencyClassifier, SaturationConfig, SaturationEngine, SaturationStatus, absorb,
             absorption::collect_named_classes,
         },
+        tableau::{ConceptLabel, NodeType, Tableau, TableauState},
     },
     ontology::{
         ClassExpression, DataPropertyExpression, IRI, Individual, ObjectPropertyExpression,
@@ -203,6 +206,618 @@ fn named_intersection_conjuncts(expr: &ClassExpression, out: &mut Vec<IRI>) {
     }
 }
 
+/// Object properties `P` for which `expr` *forces at least one* `P`-value onto
+/// its instances: `∃P.D`, `P.hasValue(v)`, `P.hasSelf` and `≥1 P.D` all entail
+/// `∃P.⊤`, which is what a role-domain axiom needs to fire.
+///
+/// Recursion is limited to **conjunctions**: `A ⊑ B ⊔ ∃P.C` does not make
+/// every `A` a `B`, and it does not make every `A` have a `P`-value either, so
+/// a disjunct (or any other non-conjunctive) operand is a dead end.
+fn collect_object_value_properties(
+    expr: &ClassExpression,
+    out: &mut Vec<ObjectPropertyExpression>,
+) {
+    match expr {
+        ClassExpression::ObjectSomeValuesFrom { property, .. }
+        | ClassExpression::ObjectHasValue { property, .. }
+        | ClassExpression::ObjectHasSelf { property } => out.push(property.clone()),
+        ClassExpression::ObjectMinCardinality {
+            property,
+            cardinality,
+            ..
+        } if *cardinality >= 1 => out.push(property.clone()),
+        ClassExpression::ObjectIntersectionOf(parts) => {
+            for part in parts {
+                collect_object_value_properties(part, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Data-property twin of [`collect_object_value_properties`].
+///
+/// This is the one the A8/absorption path was missing: `absorption.role_domains`
+/// is keyed by `ObjectPropertyExpression` alone, so a `DataPropertyDomain(P, E)`
+/// axiom was never consumed by classification at all, and
+/// `BadHealthState ≡ DataSomeValuesFrom(ndvi, …)` never reached `Plant`
+/// (GitHub GH-31 / F-31 — `ontologies-test/greenhouse.ofn`).
+fn collect_data_value_properties(expr: &ClassExpression, out: &mut Vec<DataPropertyExpression>) {
+    match expr {
+        ClassExpression::DataSomeValuesFrom { property, .. }
+        | ClassExpression::DataHasValue { property, .. } => out.push(property.clone()),
+        ClassExpression::DataMinCardinality {
+            property,
+            cardinality,
+            ..
+        } if *cardinality >= 1 => out.push(property.clone()),
+        ClassExpression::ObjectIntersectionOf(parts) => {
+            for part in parts {
+                collect_data_value_properties(part, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One-time index over the three axiom kinds the syntactic subsumption prover
+/// ([`ClassificationService::check_subsumption_from_axioms`]) walks.
+///
+/// **Why this exists (F4, large-ORE throughput).** The prover answered a single
+/// `(subclass, superclass)` pair by scanning `ontology.axioms()` three times per
+/// node visited — and its transitive DFS scanned them *again* for every node it
+/// popped, i.e. `O(reachable × axioms)` per pair. On
+/// `ontologies-test/ore_ont_10006.owl` (~30 000 axioms, 4 classes reaching
+/// Phase 3 × 29 610 candidates = 118 424 pairs, **0 real tableaux**) that was
+/// **252.2 s** of pure axiom scanning — the sole reason the oracle's 300 s
+/// timeout was exceeded.
+///
+/// The index changes nothing about the prover's control flow: the three linear
+/// scans become hash lookups over the *same* axioms, in the *same* axiom order,
+/// so the answer for every pair stays bit-identical. Two shapes are kept as
+/// ordered `Vec`s rather than maps:
+///
+/// * `DisjointUnion` — the prover walks those axioms in source order and checks
+///   both roles (member *and* head) of each one; a per-role map would reorder
+///   them, and reordering can change which recursion the `visited` guard prunes;
+/// * `EquivalentClasses` — the `group.contains(sub) && group.contains(sup)`
+///   test is per group, so the group must be stored whole.
+#[derive(Debug, Default)]
+struct SubsumptionAxiomIndex {
+    /// `C → [D …]`: every `SubClassOf(C, D)`, in axiom order.
+    direct: HashMap<ClassExpression, Vec<ClassExpression>>,
+    /// `C → [group …]`: the full operand list of every `EquivalentClasses`
+    /// axiom `C` takes part in, groups in axiom order, operands in group order.
+    equivalent: HashMap<ClassExpression, Vec<Vec<ClassExpression>>>,
+    /// Every `DisjointUnion` axiom as `(members, head)`, in axiom order.
+    disjoint_unions: Vec<(Vec<ClassExpression>, ClassExpression)>,
+}
+
+impl SubsumptionAxiomIndex {
+    fn build(ontology: &Ontology) -> Self {
+        use crate::ontology::axioms::Axiom;
+        let mut index = Self::default();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(ax) => {
+                    index
+                        .direct
+                        .entry(ax.subclass.clone())
+                        .or_default()
+                        .push(ax.superclass.clone());
+                }
+                Axiom::EquivalentClasses(ax) => {
+                    // Every operand must be able to find its group; store the
+                    // whole group once per member (a group of size k is stored
+                    // k times, and k is always a handful).
+                    for lhs in &ax.classes {
+                        index
+                            .equivalent
+                            .entry(lhs.clone())
+                            .or_default()
+                            .push(ax.classes.clone());
+                    }
+                }
+                Axiom::DisjointUnion(ax) => {
+                    index
+                        .disjoint_unions
+                        .push((ax.disjoint_classes.clone(), ax.class.clone()));
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `C ≡ ⊤` — top equivalence from an unsatisfiable complement
+// (W3C `WebOnt-description-logic-601`, fix-plan B5 follow-up)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Canonical key under which two class expressions are recognised as
+/// **provably equivalent**.
+///
+/// Everything matches syntactically (the [`ClassExpression`] `Display` form is
+/// built from the IRIs/literals of the expression only) except the single
+/// non-syntactic identity this key deliberately quotients out:
+///
+/// > **zero-count theorem.** A role-filler count is never negative, so
+/// > `≤0 R.F` and `=0 R.F` denote exactly the same set — both say "no `R.F`
+/// > successor". The key therefore maps `Object/DataMaxCardinality(0, …)` and
+/// > `Object/DataExactCardinality(0, …)` onto one `zero:` key.
+///
+/// No other identities are applied, so a key match is always a proof of
+/// equivalence — the derivation below can never over-derive from it.
+fn complement_key(expr: &ClassExpression) -> String {
+    match expr {
+        ClassExpression::ObjectMaxCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        }
+        | ClassExpression::ObjectExactCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        } => format!("zero:obj:{property}.{filler}"),
+        ClassExpression::DataMaxCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        }
+        | ClassExpression::DataExactCardinality {
+            cardinality: 0,
+            property,
+            filler,
+        } => format!("zero:data:{property}.{filler}"),
+        other => other.to_string(),
+    }
+}
+
+/// The equivalence structure a [`prove_top_equivalent_classes`] run needs,
+/// collected **without holding the ontology lock** — every satisfiability
+/// probe re-enters that lock internally, so the graph must be built first and
+/// the lock released before the first probe.
+#[derive(Debug, Default)]
+pub(crate) struct ComplementGraph {
+    /// `D → [E …]`: the *other* operands of every `EquivalentClasses` axiom
+    /// `D` takes part in (the told equivalents through which `¬D` is
+    /// computed). Classes without an equivalence axiom get no entry and fall
+    /// back to the class itself as the only candidate.
+    equivalents: HashMap<ClassExpression, Vec<ClassExpression>>,
+    /// Every named class of the signature (the derivation's iteration order).
+    named: Vec<ClassExpression>,
+    /// `canonical key → [named class …]`: the named classes that are (by
+    /// told equivalence) equivalent to an expression with that key. This is
+    /// the *only* probe map: every satisfiability probe the derivation runs
+    /// targets a **named** class, because the tableau decides named classes
+    /// reliably while it does not unfold the reverse direction of an
+    /// equivalence out of a complex label.
+    partners: HashMap<String, Vec<ClassExpression>>,
+}
+
+impl ComplementGraph {
+    /// Build the graph from the ontology's `EquivalentClasses` axioms and
+    /// signature (self-entries for every named class).
+    pub(crate) fn from_ontology(ontology: &Ontology) -> Result<Self> {
+        fn add_partner(
+            partners: &mut HashMap<String, Vec<ClassExpression>>,
+            key: String,
+            target: ClassExpression,
+        ) {
+            let bucket = partners.entry(key).or_default();
+            if !bucket.contains(&target) {
+                bucket.push(target);
+            }
+        }
+
+        let mut graph = Self::default();
+
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::EquivalentClasses(equivalent) = axiom {
+                let named: Vec<ClassExpression> = equivalent
+                    .classes
+                    .iter()
+                    .filter(|c| c.is_named_class())
+                    .cloned()
+                    .collect();
+                // Without a named operand there is no class the tableau could
+                // probe, so the axiom contributes no partners (soundness is
+                // unaffected — this only narrows *when* the rule fires).
+                if named.is_empty() {
+                    continue;
+                }
+                for class in &named {
+                    let entry = graph.equivalents.entry(class.clone()).or_default();
+                    for operand in &equivalent.classes {
+                        if operand != class && !entry.contains(operand) {
+                            entry.push(operand.clone());
+                        }
+                    }
+                }
+                for operand in &equivalent.classes {
+                    let key = complement_key(operand);
+                    for class in &named {
+                        add_partner(&mut graph.partners, key.clone(), class.clone());
+                    }
+                }
+            }
+        }
+
+        // Self-entries: `prove_unsatisfiable(D)` for a named `D` must probe
+        // `D` itself (used by the `¬¬D` / `D ≡ ¬E` shapes).
+        for class in ontology.signature()?.classes {
+            let class = ClassExpression::Class(class);
+            add_partner(&mut graph.partners, complement_key(&class), class.clone());
+            graph.named.push(class);
+        }
+
+        Ok(graph)
+    }
+}
+
+/// One **reusable** satisfiability probe tableau for a top-equivalence run.
+///
+/// The DL clause set of an ontology is generated exactly once: the first
+/// probe builds the tableau through
+/// [`TableauFactory::tableau_builder`]`::build_for_satisfiability_typed`
+/// (which clones the ontology and loads its clauses), every following class
+/// only `reset()`s that tableau and attaches a fresh witness node — the
+/// clause set survives a reset, the `ABox` is re-seeded by the next `run()`.
+///
+/// Why this exists: reconstructing a runner *per class* (the naive
+/// `is_class_satisfiable` loop) recreated a hypertableau runner every few
+/// milliseconds on W3C `WebOnt-description-logic-601`/`-642` and pushed the
+/// hyper consistency run past its timeout. With this runner the construction
+/// count is **O(1) per derivation**, not O(classes).
+///
+/// The builder's tableau is the *traditional* engine — the same reference
+/// path [`TableauFactory::create_for_satisfiability`] documents as
+/// "explicitly traditional by design" — so the derived `⊤ ⊑ C` set is
+/// identical under `OXIDOWL_HYPER=0` and `OXIDOWL_HYPER=1` (and traditional
+/// is the engine that proves the `601` complement partners unsatisfiable in
+/// the first place).
+pub(crate) struct ProbeTableau<'a> {
+    factory: &'a TableauFactory,
+    ontology: &'a Ontology,
+    tableau: Option<Tableau>,
+}
+
+impl<'a> ProbeTableau<'a> {
+    #[must_use]
+    pub(crate) fn new(factory: &'a TableauFactory, ontology: &'a Ontology) -> Self {
+        Self {
+            factory,
+            ontology,
+            tableau: None,
+        }
+    }
+
+    /// Whether `class` has a model — one run of the shared tableau with
+    /// `class` attached to a fresh witness node.
+    pub(crate) fn is_satisfiable(&mut self, class: &ClassExpression) -> Result<bool> {
+        // `owl:Nothing` is unsatisfiable by definition (same short-circuit as
+        // `Reasoner::is_class_satisfiable`).
+        if let ClassExpression::Class(c) = class
+            && c.is_nothing()
+        {
+            return Ok(false);
+        }
+
+        if self.tableau.is_none() {
+            // First probe: build (and pay the clause generation) once.
+            self.tableau = Some(
+                self.factory
+                    .tableau_builder()
+                    .build_for_satisfiability_typed(self.ontology, class)?,
+            );
+        } else if let Some(tableau) = self.tableau.as_mut() {
+            // Re-use: the clauses stay, the query state does not.
+            tableau.reset();
+            let witness = tableau.add_node(NodeType::Generated)?;
+            tableau.add_concept_to_node(witness, ConceptLabel::Complex(Box::new(class.clone())))?;
+        }
+
+        let tableau = self
+            .tableau
+            .as_mut()
+            .expect("probe tableau is built on the first probe");
+        match tableau.run()? {
+            TableauState::Satisfiable => Ok(true),
+            TableauState::Unsatisfiable => Ok(false),
+            TableauState::Unknown => Err(crate::Error::reasoning(
+                "Tableau returned unknown result during the top-equivalence derivation",
+            )),
+        }
+    }
+}
+
+/// Mutable state of one [`prove_top_equivalent_classes`] run.
+struct TopProbes<'a> {
+    graph: &'a ComplementGraph,
+    is_satisfiable: &'a mut dyn FnMut(&ClassExpression) -> Result<bool>,
+    /// `canonical key → already proved unsatisfiable` (per-run memo, so a
+    /// partner tableau is never run twice for the same key).
+    unsat: HashMap<String, bool>,
+    probes: usize,
+    max_probes: usize,
+    /// Wall-clock bound for the probe loop (the count alone cannot stop a
+    /// single slow tableau from dominating a consistency/classification run).
+    deadline: Option<Instant>,
+    truncated: bool,
+}
+
+impl TopProbes<'_> {
+    /// Prove that `expr` is unsatisfiable — **only** through a named class
+    /// that the ontology states to be equivalent to `expr` (up to
+    /// [`complement_key`]). Returns `false` when no such partner exists or
+    /// none of them is tableau-proven unsatisfiable: an inconclusive answer
+    /// is never converted into a positive one.
+    fn prove_unsatisfiable(&mut self, expr: &ClassExpression) -> Result<bool> {
+        let key = complement_key(expr);
+        if let Some(answer) = self.unsat.get(&key) {
+            return Ok(*answer);
+        }
+        let mut answer = false;
+        if let Some(partners) = self.graph.partners.get(&key) {
+            for partner in partners {
+                if self.probes >= self.max_probes
+                    || self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.truncated = true;
+                    break;
+                }
+                self.probes += 1;
+                if !(self.is_satisfiable)(partner)? {
+                    answer = true;
+                    break;
+                }
+            }
+        }
+        self.unsat.insert(key, answer);
+        Ok(answer)
+    }
+
+    /// Prove that `¬expr` is unsatisfiable, i.e. that `expr` is a tautology.
+    ///
+    /// Only equivalence-preserving laws of negation are used (double
+    /// negation, De Morgan, `¬∃R.C ≡ ∀R.¬C`, `¬(≥n R.F) ≡ ≤(n-1) R.F`,
+    /// `¬(≤n R.F) ≡ ≥(n+1) R.F`, `¬(=n R.F) ≡ ≥(n+1) R.F ⊔ ≤(n-1) R.F` with
+    /// `≤m` for `m < 0` unsatisfiable by itself); the leaves are decided by
+    /// [`Self::prove_unsatisfiable`]. Every step is an equivalence, so a
+    /// `true` answer is always a proof — never a heuristic.
+    fn prove_complement_unsatisfiable(&mut self, expr: &ClassExpression) -> Result<bool> {
+        match expr {
+            // ¬¬X ≡ X
+            ClassExpression::ObjectComplementOf(inner) => self.prove_unsatisfiable(inner),
+            // ¬(X ⊓ Y) ≡ ¬X ⊔ ¬Y — a disjunction is unsatisfiable only if
+            // every disjunct is.
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                for operand in operands {
+                    if !self.prove_complement_unsatisfiable(operand)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // ¬(X ⊔ Y) ≡ ¬X ⊓ ¬Y — one unsatisfiable conjunct suffices.
+            ClassExpression::ObjectUnionOf(operands) => {
+                for operand in operands {
+                    if self.prove_complement_unsatisfiable(operand)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            // ¬(≥n R.F) ≡ ≤(n-1) R.F  (`≤m` with m < 0 is impossible, but
+            // `≥0` is the tautology, so the n == 0 case is handled here).
+            ClassExpression::ObjectMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if *cardinality == 0 {
+                    return Ok(true); // ¬≥0 R.F ≡ ⊥
+                }
+                self.prove_unsatisfiable(&ClassExpression::ObjectMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            // ¬(≤n R.F) ≡ ≥(n+1) R.F
+            ClassExpression::ObjectMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => self.prove_unsatisfiable(&ClassExpression::ObjectMinCardinality {
+                cardinality: cardinality + 1,
+                property: property.clone(),
+                filler: filler.clone(),
+            }),
+            // ¬(=n R.F) ≡ ≥(n+1) R.F ⊔ ≤(n-1) R.F — both disjuncts must be
+            // unsatisfiable; `≤-1 R.F` is unsatisfiable by itself.
+            ClassExpression::ObjectExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if !self.prove_unsatisfiable(&ClassExpression::ObjectMinCardinality {
+                    cardinality: cardinality + 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })? {
+                    return Ok(false);
+                }
+                if *cardinality == 0 {
+                    return Ok(true); // the `≤-1` disjunct is impossible
+                }
+                self.prove_unsatisfiable(&ClassExpression::ObjectMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            // ¬∃R.C ≡ ∀R.¬C
+            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::ObjectAllValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(ClassExpression::ObjectComplementOf(filler.clone())),
+                })
+            }
+            // ¬∀R.C ≡ ∃R.¬C
+            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::ObjectSomeValuesFrom {
+                    property: property.clone(),
+                    filler: Box::new(ClassExpression::ObjectComplementOf(filler.clone())),
+                })
+            }
+            ClassExpression::DataMinCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if *cardinality == 0 {
+                    return Ok(true);
+                }
+                self.prove_unsatisfiable(&ClassExpression::DataMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            ClassExpression::DataMaxCardinality {
+                cardinality,
+                property,
+                filler,
+            } => self.prove_unsatisfiable(&ClassExpression::DataMinCardinality {
+                cardinality: cardinality + 1,
+                property: property.clone(),
+                filler: filler.clone(),
+            }),
+            ClassExpression::DataExactCardinality {
+                cardinality,
+                property,
+                filler,
+            } => {
+                if !self.prove_unsatisfiable(&ClassExpression::DataMinCardinality {
+                    cardinality: cardinality + 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })? {
+                    return Ok(false);
+                }
+                if *cardinality == 0 {
+                    return Ok(true);
+                }
+                self.prove_unsatisfiable(&ClassExpression::DataMaxCardinality {
+                    cardinality: cardinality - 1,
+                    property: property.clone(),
+                    filler: filler.clone(),
+                })
+            }
+            ClassExpression::DataSomeValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::DataAllValuesFrom {
+                    property: property.clone(),
+                    filler: crate::ontology::DataRange::DataComplementOf(Box::new(filler.clone())),
+                })
+            }
+            ClassExpression::DataAllValuesFrom { property, filler } => {
+                self.prove_unsatisfiable(&ClassExpression::DataSomeValuesFrom {
+                    property: property.clone(),
+                    filler: crate::ontology::DataRange::DataComplementOf(Box::new(filler.clone())),
+                })
+            }
+            // Anything else (named classes, nominals, has-self, complex
+            // shapes without a simplifying negation law): ask the tableau
+            // about the raw complement — partner-gated, so an unmatched
+            // complement simply stays unproved.
+            other => self.prove_unsatisfiable(&ClassExpression::ObjectComplementOf(Box::new(
+                other.clone(),
+            ))),
+        }
+    }
+}
+
+/// Derive the named classes `D` with `⊤ ⊑ D` — i.e. `D ≡ ⊤` — because the
+/// complement `¬D` is unsatisfiable.
+///
+/// This is the missing "complement-contraposition" step of the OWL 2 DL
+/// parity plan (W3C `WebOnt-description-logic-601`): the chase already proves
+/// `C.6.comp`/`C.7.comp`/`C.8.comp` unsatisfiable, and each of those is the
+/// *told equivalent of the complement* of `C.6`/`C.7`/`C.8`, so
+/// `¬C.6`/`¬C.7`/`¬C.8` are unsatisfiable and the three classes are `⊤` —
+/// which in turn forces `⊤ ⊑ C.6 ⊓ C.7 ⊓ C.8 ≡ Unsatisfiable.comp ≡ ≥1 P.5`
+/// and turns the asserted `…#Unsatisfiable ≡ =0 P.5` individual into the
+/// inconsistency `HermiT` reports.
+///
+/// **Soundness (no over-derivation possible):** every returned `D` comes with
+/// a chain of *equivalences only*
+/// `¬D ≡ NNF(¬E)` (told `D ≡ E` + equivalence-preserving negation laws)
+/// `≡` matched key (the zero-count theorem) `≡ U` (told `U ≡ G`),
+/// closed by a **tableau proof** that the named class `U` is unsatisfiable.
+/// `¬D ≡ ⊥` therefore holds, i.e. `⊤ ⊑ D`. An inconclusive probe (no
+/// partner, budget exhausted, tableau says "satisfiable") never yields a
+/// class.
+///
+/// **Cost:** the tableau only runs for *named* partners of a complement
+/// that actually occurs in the ontology — an ontology without complement
+/// pairs (the common case) performs **zero** probes. `max_probes` bounds the
+/// pathological case; truncation only ever removes derivations (soundness is
+/// preserved) and is reported through the returned value's `truncated` flag.
+pub(crate) fn prove_top_equivalent_classes(
+    graph: &ComplementGraph,
+    max_probes: usize,
+    deadline: Option<Instant>,
+    mut is_satisfiable: impl FnMut(&ClassExpression) -> Result<bool>,
+) -> Result<Vec<ClassExpression>> {
+    let mut probes = TopProbes {
+        graph,
+        is_satisfiable: &mut is_satisfiable,
+        unsat: HashMap::new(),
+        probes: 0,
+        max_probes,
+        deadline,
+        truncated: false,
+    };
+
+    // Deterministic order: the probe budget is a count, so the sequence must
+    // be reproducible for the truncation to be reproducible.
+    let mut classes: Vec<&ClassExpression> = graph.named.iter().collect();
+    classes.sort_by_key(std::string::ToString::to_string);
+
+    let mut tops = Vec::new();
+    for class in classes {
+        let mut candidates: Vec<&ClassExpression> = vec![class];
+        if let Some(others) = graph.equivalents.get(class) {
+            candidates.extend(others.iter());
+        }
+        for candidate in candidates {
+            if probes.prove_complement_unsatisfiable(candidate)? {
+                tops.push(class.clone());
+                break;
+            }
+        }
+    }
+    info!(
+        "Top-equivalence derivation: {} satisfiability probe(s) against one shared \
+         runner, {} class(es) proved equivalent to owl:Thing",
+        probes.probes,
+        tops.len()
+    );
+    if probes.truncated {
+        warn!(
+            "top-equivalence derivation truncated after {}/{} satisfiability probes — \
+             classes beyond the budget keep their pre-existing taxonomy row",
+            probes.probes, probes.max_probes
+        );
+    }
+    Ok(tops)
+}
+
 /// Service for complex reasoning operations like classification and realisation
 #[derive(Debug)]
 pub struct ClassificationService {
@@ -218,9 +833,12 @@ pub struct ClassificationService {
     /// Enforced by a [`crate::performance::MemoryGuard`] owned by the
     /// `classify` loops (see `set_max_memory_mb`).
     max_memory_mb: Option<u64>,
-    /// Maximum number of full-tableau checks in the phase-3 fallback.
+    /// Maximum number of full-tableau checks in the phase-3 fallback and the
+    /// F-32 sweep (`performance.max_real_tableau_checks`, `0` = unlimited).
     max_real_tableau_checks: usize,
-    /// Total time budget for full-tableau checks in the phase-3 fallback.
+    /// Total time budget for full-tableau checks in the phase-3 fallback and
+    /// the F-32 sweep (`performance.max_real_tableau_time_ms`, `0` =
+    /// unlimited).
     max_real_tableau_time: std::time::Duration,
 }
 
@@ -228,16 +846,19 @@ impl ClassificationService {
     /// Create a new classification service
     #[must_use]
     pub fn new(task_service: ReasoningTaskService) -> Self {
+        let performance_config = PerformanceConfig::from_env();
+        let max_real_tableau_checks = performance_config.real_tableau_check_limit();
+        let max_real_tableau_time = performance_config.real_tableau_time_limit();
         Self {
             task_service,
             datatype_validator: DatatypeValidator::new(),
             saturation_engine: SaturationEngine::new(SaturationConfig::default()),
-            performance_config: PerformanceConfig::from_env(),
+            performance_config,
             classification_cache: None,
             absorption_enabled: true,
             max_memory_mb: None,
-            max_real_tableau_checks: 512,
-            max_real_tableau_time: std::time::Duration::from_millis(250),
+            max_real_tableau_checks,
+            max_real_tableau_time,
         }
     }
 
@@ -247,21 +868,31 @@ impl ClassificationService {
         task_service: ReasoningTaskService,
         saturation_config: SaturationConfig,
     ) -> Self {
+        let performance_config = PerformanceConfig::from_env();
+        let max_real_tableau_checks = performance_config.real_tableau_check_limit();
+        let max_real_tableau_time = performance_config.real_tableau_time_limit();
         Self {
             task_service,
             datatype_validator: DatatypeValidator::new(),
             saturation_engine: SaturationEngine::new(saturation_config),
-            performance_config: PerformanceConfig::from_env(),
+            performance_config,
             classification_cache: None,
             absorption_enabled: true,
             max_memory_mb: None,
-            max_real_tableau_checks: 512,
-            max_real_tableau_time: std::time::Duration::from_millis(250),
+            max_real_tableau_checks,
+            max_real_tableau_time,
         }
     }
 
     /// Set the performance configuration
+    ///
+    /// Also re-derives the real-tableau probe caps
+    /// (`performance.max_real_tableau_checks` / `max_real_tableau_time_ms`)
+    /// so a config file, an environment default and a programmatic override
+    /// all drive the same budget.
     pub fn set_performance_config(&mut self, config: PerformanceConfig) {
+        self.max_real_tableau_checks = config.real_tableau_check_limit();
+        self.max_real_tableau_time = config.real_tableau_time_limit();
         self.performance_config = config;
     }
 
@@ -468,8 +1099,14 @@ impl ClassificationService {
         // §14.6: a hyper probe must never use the engine's 60 s default; the
         // classification budget is the deadline, threaded through the task
         // service into `HyperConfig::timeout`.
+        //
+        // `performance.max_real_tableau_time_ms = 0` documents "no budget"
+        // and maps to `Duration::MAX` — adding that sentinel to an `Instant`
+        // overflows (`panic: overflow when adding duration to instant`), so
+        // both deadline sites use `checked_add`: `None` is already the
+        // budget's "no deadline" state (security review F-3).
         self.task_service.set_probe_budget(ProbeBudget {
-            deadline: Some(phase3_start + self.max_real_tableau_time),
+            deadline: phase3_start.checked_add(self.max_real_tableau_time),
         });
         let mut tableau_checks = 0usize;
         let mut real_tableau_checks = 0usize;
@@ -495,6 +1132,11 @@ impl ClassificationService {
         let owl_thing_candidate = ClassExpression::Class(crate::ontology::Class::new(
             crate::ontology::IRI::owl_thing(),
         ));
+
+        // One-time index for the syntactic prover in the loop below (F4):
+        // answering a single pair used to cost three full axiom scans *per node
+        // visited*, and on `ore_ont_10006` that was 252.2 s over 118 424 pairs.
+        let axiom_index = SubsumptionAxiomIndex::build(&ontology_guard);
 
         for subclass in &classes {
             // Per-class memory check (interval-gated; aborts a runaway phase 3).
@@ -616,7 +1258,7 @@ impl ClassificationService {
                 // Cheap deterministic probe first (syntactic DFS over axioms).
                 // Run for every pair (preserving pre-A8 behaviour); it is cheap
                 // because only genuinely non-deterministic classes reach here.
-                if self.check_subsumption_from_axioms(subclass, superclass, &ontology_guard)? {
+                if self.check_subsumption_from_axioms(subclass, superclass, &axiom_index)? {
                     hierarchy
                         .entry(subclass.clone())
                         .or_insert_with(HashSet::new)
@@ -685,6 +1327,16 @@ impl ClassificationService {
             real_tableau_checks
         );
 
+        // Project the elementary axiomatic consequences the three classification
+        // engines do not all materialise (GitHub #37) — must happen while the
+        // ontology lock is still held, and before the equivalence map and the
+        // F-32 sweep read the hierarchy.
+        let projection_start = Instant::now();
+        let projected = Self::project_entailed_subsumptions(&mut hierarchy, &ontology_guard);
+        debug!(
+            "Axiomatic subsumption projection derived {projected} edges in {:?}",
+            projection_start.elapsed()
+        );
         // Extract ontology IRI before dropping the read lock
         let ontology_iri = ontology_guard
             .id
@@ -714,7 +1366,6 @@ impl ClassificationService {
             props.dedup();
             props
         };
-
         // Drop the read lock before creating result
         drop(ontology_guard);
 
@@ -722,7 +1373,6 @@ impl ClassificationService {
         result.object_properties = object_properties;
         result.data_properties = data_properties;
         result.counters = counters;
-
         // Equivalence map: classes mutually subsuming each other.
         for (sub, sups) in &result.hierarchy {
             for sup in sups {
@@ -739,6 +1389,356 @@ impl ClassificationService {
                         .insert(sub.clone());
                 }
             }
+        }
+        // ── F-32: publish the `C ⊑ owl:Nothing` edge for unsatisfiable classes ──
+        // `unsat` (below) is *derived* from this very edge, and every consumer
+        // reads it: `is_subclass_of`'s classification fast path, the
+        // `is_class_satisfiable` fast path and the `classification -o` writer.
+        // Nothing used to insert it, so an unsatisfiable class published a
+        // satisfiable-looking taxonomy row (`Good → [Bad]` instead of
+        // `Good → [owl:Nothing]`, oracle-measured on
+        // `tests/owl2_oracle/fixtures/unsat-class.ofn`).
+        //
+        // The verdict comes from the per-class satisfiability tableau (the same
+        // path `Reasoner::is_class_satisfiable` falls through to), so this is
+        // *not* circular: a real tableau answers it.  Soundness rules:
+        //   * only a proven `Unsatisfiable` verdict ever becomes a bottom edge
+        //     — an `Err`, a declined probe or an exhausted budget leaves the
+        //     class unflagged (incomplete, never wrong);
+        //   * the complementary-pair pre-filter is a sound shortcut: `C ⊑ D`
+        //     and `C ⊑ ¬D` entail `C ⊑ D ⊓ ¬D ≡ owl:Nothing` with no tableau.
+        // The sweep is bounded exactly like the phase-3 tableau fallback
+        // (count + total-time budget, deterministic class order) so one slow
+        // class cannot dominate a classification run; truncation is recorded
+        // in `counters` instead of being silent.
+        let mut bottom_checks = 0usize;
+        let mut bottom_time = std::time::Duration::ZERO;
+        let mut bottom_truncated = false;
+
+        // ── F-32 sweep budgets (F4) ────────────────────────────────────────
+        //
+        // The sweep's contract has always been *incomplete but never wrong*:
+        // only a proven `Unsatisfiable` verdict ever becomes a
+        // `C ⊑ owl:Nothing` edge, and truncation is recorded rather than
+        // silent.  What was missing was a bound on the *inside* of a single
+        // probe — `ore_ont_10006` spent **636 s in one** (the executor honours
+        // `TableauConfig::timeout`, but the F-32 path never set one).  With
+        // `performance.unsat_sweep_probe_deadline_ms` the probe aborts as
+        // `Unknown` → `Err`, the class is left unflagged (never a wrong
+        // verdict) and `bottom_sweep_truncated` is set.
+        //
+        // The real-tableau caps below (`performance.max_real_tableau_checks`
+        // / `performance.max_real_tableau_time_ms`, 512 checks / 250 ms by
+        // default) bind first: one probe over 250 ms already stops the sweep.
+        let probe_deadline = self.performance_config.unsat_sweep_probe_deadline();
+        let total_deadline = self.performance_config.unsat_sweep_total_deadline();
+        let mut probe_budget_warned = false;
+        let mut probe_deadline_hits = 0usize;
+        {
+            let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_nothing(),
+            ));
+
+            // (c) pre-filter: a class told **disjoint with `owl:Thing`** is
+            // empty — `D ⊓ ⊤ ≡ D`, so the clash needs no second operand — and
+            // so is every class below it.  GitHub #38:
+            // `DisjointClasses(:E owl:Thing)` must leave `E` flagged
+            // unsatisfiable, but the (b) complementary-pair filter never fires
+            // (`E`'s closure holds no `D`/`¬D` pair) and the tableau probe used
+            // to miss it as well, because a probe witness carried no `owl:Thing`
+            // label for the disjointness to clash against.  Collecting the set
+            // syntactically from the axioms makes the verdict independent of
+            // which node type a probe happens to build, and it costs one
+            // axiom scan instead of a tableau run.
+            let thing_disjoint: HashSet<ClassExpression> = {
+                let guard = read_lock(
+                    ontology,
+                    "classification: reading ontology for owl:Thing disjointness",
+                )?;
+                let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+                    crate::ontology::IRI::owl_thing(),
+                ));
+                let mut empty = HashSet::new();
+                for axiom in guard.axioms() {
+                    match axiom {
+                        // `DisjointClasses(… D … owl:Thing)` ⇒ `D ⊓ ⊤` empty.
+                        crate::ontology::axioms::Axiom::DisjointClasses(disjoint)
+                            if disjoint.classes.contains(&owl_thing) =>
+                        {
+                            for operand in &disjoint.classes {
+                                if *operand != owl_thing {
+                                    empty.insert(operand.clone());
+                                }
+                            }
+                        }
+                        // `C ⊑ ¬owl:Thing` says the same thing directly.
+                        crate::ontology::axioms::Axiom::SubClassOf(sub)
+                            if matches!(
+                                &sub.superclass,
+                                ClassExpression::ObjectComplementOf(inner)
+                                    if matches!(&**inner, ClassExpression::Class(c) if c.is_thing())
+                            ) =>
+                        {
+                            empty.insert(sub.subclass.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                empty
+            };
+            // Deterministic order: `HashMap` iteration is not, and the sweep is
+            // time-budgeted, so a stable sequence is what keeps the (truncated)
+            // result reproducible for a given machine.
+            let mut candidates: Vec<ClassExpression> = result
+                .hierarchy
+                .keys()
+                .filter(|c| c.is_named_class() && **c != owl_nothing)
+                .cloned()
+                .collect();
+            candidates.sort_by_key(std::string::ToString::to_string);
+            'sweep: for class in candidates {
+                let Some(sups) = result.hierarchy.get(&class) else {
+                    continue;
+                };
+                if sups.contains(&owl_nothing) {
+                    continue;
+                }
+
+                // (b) pre-filter: the closure already holds `D` and `¬D`.
+                let sup_keys: HashSet<String> =
+                    sups.iter().map(std::string::ToString::to_string).collect();
+                let complementary = sups.iter().any(|sup| {
+                    matches!(
+                        sup,
+                        ClassExpression::ObjectComplementOf(inner)
+                            if sup_keys.contains(&inner.to_string())
+                    )
+                });
+                if complementary {
+                    result
+                        .hierarchy
+                        .entry(class)
+                        .or_default()
+                        .insert(owl_nothing.clone());
+                    continue;
+                }
+
+                // (c) pre-filter: told `owl:Thing`-disjointness, on the class
+                // itself or on any class it is subsumed by.
+                let thing_disjoint_hit = thing_disjoint.contains(&class)
+                    || sups.iter().any(|sup| thing_disjoint.contains(sup));
+                if thing_disjoint_hit {
+                    result
+                        .hierarchy
+                        .entry(class)
+                        .or_default()
+                        .insert(owl_nothing.clone());
+                    continue;
+                }
+
+                if bottom_checks >= self.max_real_tableau_checks
+                    || bottom_time >= self.max_real_tableau_time
+                {
+                    bottom_truncated = true;
+                    break 'sweep;
+                }
+                // Outer bound on the whole sweep.  The inter-probe budget
+                // (`performance.max_real_tableau_time_ms`, 250 ms by
+                // default) above normally fires first; this is the guarantee
+                // when that budget is raised.
+                if let Some(total) = total_deadline
+                    && bottom_time >= total
+                {
+                    bottom_truncated = true;
+                    warn!(
+                        "unsatisfiable-class sweep stopped after {bottom_time:?} \
+                         (total budget {total:?}) with {bottom_checks} probe(s); \
+                         classes beyond the budget keep their pre-existing, unflagged \
+                         taxonomy row — incomplete, never wrong"
+                    );
+                    break 'sweep;
+                }
+
+                // Hoisted so the two `warn!` arms below format a *binding*
+                // rather than calling `.to_string()` inside format arguments
+                // (clippy::to_string_in_format_args). Same rendered output.
+                let class_name = class.to_string();
+                // The sweep's own time cap must bound the probe *in flight*,
+                // not only the gaps between probes: otherwise the first probe
+                // overshoots the very cap that is supposed to bound the sweep
+                // (`ore_ont_10006`: one 3.9 s probe against a 250 ms budget,
+                // which is why a single probe always ended the run).  The
+                // effective deadline is the smaller of the per-probe budget
+                // and what is left of `performance.max_real_tableau_time_ms`
+                // — phase 3 already bounds its probes the same way — and an
+                // abort is recorded exactly like any other budget abort: the
+                // class stays unflagged (incomplete, never wrong).
+                let remaining_time_budget = self.max_real_tableau_time.saturating_sub(bottom_time);
+                let effective_probe_deadline =
+                    probe_deadline.map(|budget| budget.min(remaining_time_budget));
+                let probe_start = Instant::now();
+                let satisfiable = self.task_service.check_satisfiability_with_deadline(
+                    &class_name,
+                    ontology,
+                    statistics,
+                    cache,
+                    effective_probe_deadline,
+                );
+                let probe_elapsed = probe_start.elapsed();
+                bottom_time += probe_elapsed;
+                bottom_checks += 1;
+                match satisfiable {
+                    Ok(false) => {
+                        // Proven unsatisfiable ⇒ publish the bottom edge.
+                        result
+                            .hierarchy
+                            .entry(class)
+                            .or_default()
+                            .insert(owl_nothing.clone());
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        // Soundness first: a probe that could not decide must
+                        // not become a published bottom edge — that holds for an
+                        // abort exactly as for any other `Unknown`.
+                        match effective_probe_deadline {
+                            Some(budget) if probe_elapsed >= budget => {
+                                bottom_truncated = true;
+                                probe_deadline_hits += 1;
+                                if !probe_budget_warned {
+                                    warn!(
+                                        "unsatisfiable-class sweep: probe for {class_name} \
+                                         exceeded its {budget:?} budget and was aborted; \
+                                         the class stays unflagged — incomplete, never \
+                                         wrong. Raise \
+                                         `performance.unsat_sweep_probe_deadline_ms` or \
+                                         `performance.max_real_tableau_time_ms` for \
+                                         completeness"
+                                    );
+                                    probe_budget_warned = true;
+                                }
+                            }
+                            _ => warn!(
+                                "satisfiability sweep could not decide {class_name:?}: {err}; \
+                                 leaving the class unflagged"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        if bottom_truncated {
+            warn!(
+                "unsatisfiable-class sweep truncated after {bottom_checks}/{limit} checks in \
+                 {bottom_time:?} (budgets: performance.max_real_tableau_checks = {}, \
+                 performance.max_real_tableau_time_ms = {}, \
+                 performance.unsat_sweep_probe_deadline_ms = {probe_deadline:?}, \
+                 performance.unsat_sweep_total_deadline_ms = {total_deadline:?}) — \
+                 classes beyond the budget keep their pre-existing, unflagged taxonomy row \
+                 (incomplete, never wrong); raise `performance.max_real_tableau_checks` / \
+                 `performance.max_real_tableau_time_ms` for completeness",
+                self.performance_config.max_real_tableau_checks,
+                self.performance_config.max_real_tableau_time_ms,
+                limit = self.max_real_tableau_checks,
+            );
+        }
+        info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
+        result.counters.bottom_satisfiability_checks = bottom_checks;
+        result.counters.bottom_sweep_truncated = bottom_truncated;
+        result.counters.bottom_sweep_probe_deadline_hits = probe_deadline_hits;
+        if probe_deadline_hits > 0 {
+            info!(
+                "Unsatisfiable-class sweep: {probe_deadline_hits} probe(s) aborted by the \
+                 effective per-probe budget (min of performance.unsat_sweep_probe_deadline_ms \
+                 = {probe_deadline:?} and the remaining performance.max_real_tableau_time_ms \
+                 = {:?} budget)",
+                self.max_real_tableau_time
+            );
+        }
+
+        // ── `C ≡ ⊤` from an unsatisfiable complement (W3C
+        // `WebOnt-description-logic-601`, the "complement-contraposition"
+        // step).  Runs *after* the sweep above so every named partner probe
+        // hits the sweep's satisfiability cache.
+        //
+        // Soundness and cost: see `prove_top_equivalent_classes` — only a
+        // chain of equivalences closed by a tableau proof ever yields a
+        // class, and ontologies without complement pairs run zero probes.
+        let top_classes = {
+            let guard = read_lock(
+                ontology,
+                "classification: reading ontology for top-equivalence derivation",
+            )?;
+            let graph = ComplementGraph::from_ontology(&guard)?;
+            // One shared probe tableau for every class of this derivation:
+            // the clause set is generated once and `reset()` between classes,
+            // never reconstructed per class.
+            let mut probe = ProbeTableau::new(&self.task_service.tableau_factory, &guard);
+            prove_top_equivalent_classes(
+                &graph,
+                self.max_real_tableau_checks,
+                // `checked_add`: the unlimited sentinel (`Duration::MAX`
+                // behind `max_real_tableau_time_ms = 0`) must yield `None`
+                // (no wall-clock bound) instead of overflowing the `Instant`
+                // (security review F-3).
+                Instant::now().checked_add(self.max_real_tableau_time),
+                |expr| probe.is_satisfiable(expr),
+            )?
+        };
+        if !top_classes.is_empty() {
+            let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+                crate::ontology::IRI::owl_thing(),
+            ));
+            // Every named class of the taxonomy (the cascade's domain).
+            let keys: Vec<ClassExpression> = result.hierarchy.keys().cloned().collect();
+            for top in &top_classes {
+                let top_supers: HashSet<ClassExpression> =
+                    result.hierarchy.get(top).cloned().unwrap_or_default();
+
+                // `⊤ ⊑ top` — the fact itself.
+                result
+                    .hierarchy
+                    .entry(owl_thing.clone())
+                    .or_default()
+                    .insert(top.clone());
+
+                // Cascade: `X ⊑ ⊤ ⊑ top` and `X ⊑ top ⊑ E` for every `E`
+                // above `top`.  Every step is a transitivity rule over a
+                // *proved* `⊤ ⊑ top`, so no new (wrong) subsumption can be
+                // introduced — and the taxonomy must not keep a half-published
+                // top class that `is_subsumed(X, top)` cannot see.
+                for class in &keys {
+                    if class == top {
+                        continue; // never write a reflexive entry
+                    }
+                    let entry = result.hierarchy.entry(class.clone()).or_default();
+                    entry.insert(top.clone());
+                    for super_class in &top_supers {
+                        if super_class != class {
+                            entry.insert(super_class.clone());
+                        }
+                    }
+                }
+
+                // The equivalence loop above already ran: record
+                // `top ≡ owl:Thing` explicitly (both directions are true —
+                // `owl:Thing ⊑ top` was just published, `top ⊑ owl:Thing`
+                // is in every taxonomy row).
+                result
+                    .equivalents
+                    .entry(owl_thing.clone())
+                    .or_default()
+                    .insert(top.clone());
+                result
+                    .equivalents
+                    .entry(top.clone())
+                    .or_default()
+                    .insert(owl_thing.clone());
+            }
+            info!(
+                "Top-equivalence derivation: {} class(es) proved equivalent to owl:Thing",
+                top_classes.len()
+            );
         }
 
         // Unsatisfiable classes: derived subsumer set contains owl:Nothing.
@@ -823,6 +1823,561 @@ impl ClassificationService {
         }
 
         Ok(hierarchy)
+    }
+
+    /// Project the **elementary** subsumptions that follow from an axiom in
+    /// one step onto an already-classified hierarchy (GitHub #37, GH-31).
+    ///
+    /// The three classification engines — A8 absorption, the saturation engine and
+    /// the EL fast path — all compute the told-subsumption closure, but they do
+    /// not all materialise the six consequences below.  Each is a one-line
+    /// consequence of an axiom rather than a reasoning step, and a consumer
+    /// reading `classification` saw none of them even though the subsumption
+    /// oracle answers `Entailed` for every one:
+    ///
+    /// 1. `D ≡ E ⊓ F` (hence `D ⊑ E ⊓ F`) ⇒ `D ⊑ E` and `D ⊑ F`, recursively
+    ///    through nested intersections — GitHub #37.1;
+    /// 2. `U ≡ A ⊔ B` ⇒ `A ⊑ U` and `B ⊑ U` (the disjuncts are subsumed *by* the
+    ///    union), plus the `DisjointUnion` form of the same step — #37.2;
+    /// 3. `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X` — #37.3;
+    /// 4. `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C` (role-monotone existentials), which composes
+    ///    with the subsumer chain the existential heads — #37.4;
+    /// 5. `C ⊑ ∃P.D` plus `ObjectPropertyDomain(P, E)` / `DataPropertyDomain(P, E)`
+    ///    (with `P ⊑ P₀`) ⇒ `C ⊑ E`, since `∃P.D ⊑ ∃P.⊤ ⊑ E` — **GH-31 / F-31**:
+    ///    `absorption.role_domains` is keyed by `ObjectPropertyExpression`, so a
+    ///    `DataPropertyDomain` axiom was never consumed by classification at all;
+    /// 6. `DisjointUnion(C, [A₁..Aₙ])` (i.e. `C ≡ A₁ ⊔ … ⊔ Aₙ`) with `Aᵢ ⊑ T`
+    ///    for *every* arm ⇒ `C ⊑ T` — **F-06**, the `HealthState ⊑ Plant` half.
+    ///    It runs after (1)–(5) so the arms already carry their domain edges.
+    ///
+    /// Seeds are pushed through a worklist that only ever *grows* subsumer sets,
+    /// so the result is a superset of the input closure and **every added edge is
+    /// entailed by an axiom** — the projection can never invent a subsumption.
+    /// The pre-scan keeps the common ontology (no intersection/union equivalence,
+    /// no `⊤`-GCI, no role hierarchy, no domain axiom) at zero cost.
+    ///
+    /// Returns the number of newly derived edges.
+    pub(crate) fn project_entailed_subsumptions(
+        hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+        ontology: &Ontology,
+    ) -> usize {
+        use crate::ontology::{Class, axioms::Axiom};
+
+        // ── propagate: a new edge carries its own subsumers along, and every ──
+        // class *below* the endpoint inherits it too.  The input closure was
+        // already transitive, so this only ever spreads the seeds' consequences.
+        //
+        // A nested `fn` (not a closure) so the same propagation can run twice:
+        // rule (6) below has to read the hierarchy *after* rules (1)–(5) have
+        // landed, because the arms of a union only acquire their domain edges
+        // in the first pass.
+        fn close(
+            hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+            subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
+            seeds: Vec<(ClassExpression, ClassExpression)>,
+        ) -> usize {
+            let mut queue: VecDeque<(ClassExpression, ClassExpression)> =
+                seeds.into_iter().collect();
+            let mut derived = 0usize;
+            while let Some((sub, sup)) = queue.pop_front() {
+                {
+                    let Some(sups) = hierarchy.get_mut(&sub) else {
+                        continue;
+                    };
+                    if !sups.insert(sup.clone()) {
+                        continue; // already there (before or from an earlier seed)
+                    }
+                }
+                derived += 1;
+                subclasses.entry(sup.clone()).or_default().push(sub.clone());
+
+                // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
+                if let Some(sup_sups) = hierarchy.get(&sup) {
+                    let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
+                    for t in inherited {
+                        queue.push_back((sub.clone(), t));
+                    }
+                }
+                // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
+                if let Some(below) = subclasses.get(&sub).cloned() {
+                    for d in below {
+                        queue.push_back((d, sup.clone()));
+                    }
+                }
+            }
+            derived
+        }
+
+        // ── pre-scan: does the ontology have axioms that could seed anything? ──
+        let mut has_intersection_super = false;
+        let mut has_union_equivalence = false;
+        let mut has_top_super = false;
+        let mut has_role_hierarchy = false;
+        let mut has_domain_axiom = false;
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(sub) => {
+                    has_intersection_super |=
+                        matches!(sub.superclass, ClassExpression::ObjectIntersectionOf(_));
+                    has_top_super |=
+                        sub.subclass == ClassExpression::Class(Class::new(IRI::owl_thing()));
+                }
+                Axiom::EquivalentClasses(equiv) => {
+                    for operand in &equiv.classes {
+                        match operand {
+                            ClassExpression::ObjectIntersectionOf(_) => {
+                                has_intersection_super = true;
+                            }
+                            ClassExpression::ObjectUnionOf(_) => has_union_equivalence = true,
+                            _ => {}
+                        }
+                    }
+                    has_top_super |= equiv
+                        .classes
+                        .iter()
+                        .any(|c| *c == ClassExpression::Class(Class::new(IRI::owl_thing())));
+                }
+                Axiom::DisjointUnion(_) => has_union_equivalence = true,
+                Axiom::ObjectPropertyDomain(_) | Axiom::DataPropertyDomain(_) => {
+                    has_domain_axiom = true;
+                }
+                Axiom::SubObjectPropertyOf(_)
+                | Axiom::EquivalentObjectProperties(_)
+                | Axiom::SubDataPropertyOf(_)
+                | Axiom::EquivalentDataProperties(_) => has_role_hierarchy = true,
+                _ => {}
+            }
+        }
+        if !has_intersection_super
+            && !has_union_equivalence
+            && !has_top_super
+            && !has_role_hierarchy
+            && !has_domain_axiom
+        {
+            return 0;
+        }
+
+        let t_pre = Instant::now();
+        let owl_thing = ClassExpression::Class(Class::new(IRI::owl_thing()));
+        let mut seeds: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+        debug!(
+            "projection: pre-scan done in {:?} (has_int={has_intersection_super} has_union={has_union_equivalence} has_top={has_top_super} has_role={has_role_hierarchy} has_dom={has_domain_axiom})",
+            t_pre.elapsed()
+        );
+
+        let t_rules123 = Instant::now();
+        // (1) `X ⊑ E ⊓ F` ⇒ `X ⊑ E`, `X ⊑ F` (and recursively through nested
+        // intersections).  Sound in *both* directions of an equivalence: the
+        // `D ≡ E ⊓ F` half that matters is `D ⊑ E ⊓ F`.
+        if has_intersection_super {
+            for (sub, sups) in hierarchy.iter() {
+                for sup in sups {
+                    if matches!(sup, ClassExpression::ObjectIntersectionOf(_)) {
+                        let mut conjuncts = Vec::new();
+                        named_intersection_conjuncts(sup, &mut conjuncts);
+                        for iri in conjuncts {
+                            let target = ClassExpression::Class(Class::new(iri));
+                            if target != *sub && !sups.contains(&target) {
+                                seeds.push((sub.clone(), target));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // (2) `U ≡ A ⊔ B` ⇒ `A ⊑ U`, `B ⊑ U`.  Only the *equivalence* (or
+        // `DisjointUnion`) form entitles us to move from a union to its arms:
+        // `U ⊑ A ⊔ B` on its own does not make either arm a subclass of `U`.
+        if has_union_equivalence {
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::EquivalentClasses(equiv) => {
+                        for named in equiv.classes.iter().filter(|c| c.is_named_class()) {
+                            for operand in &equiv.classes {
+                                if let ClassExpression::ObjectUnionOf(arms) = operand {
+                                    for arm in arms {
+                                        if arm.is_named_class() && arm != named {
+                                            seeds.push((arm.clone(), named.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Axiom::DisjointUnion(disjoint) => {
+                        for member in &disjoint.disjoint_classes {
+                            if member.is_named_class() && member != &disjoint.class {
+                                seeds.push((member.clone(), disjoint.class.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // (3) `⊤ ⊑ φ` ⇒ `X ⊑ φ` for every class `X`.  `D ⊑ ⊤` edges are not in the
+        // hierarchy (nothing records the trivial subsumption), so the closure can
+        // never chain `X ⊑ ⊤ ⊑ φ` on its own.
+        if has_top_super {
+            let mut top_supers: Vec<ClassExpression> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::SubClassOf(sub) if sub.subclass == owl_thing => {
+                        top_supers.push(sub.superclass.clone());
+                    }
+                    Axiom::EquivalentClasses(equiv) if equiv.classes.contains(&owl_thing) => {
+                        for operand in &equiv.classes {
+                            if *operand != owl_thing {
+                                top_supers.push(operand.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            top_supers.sort_by_key(std::string::ToString::to_string);
+            top_supers.dedup();
+            if !top_supers.is_empty() {
+                for (sub, sups) in hierarchy.iter() {
+                    for target in &top_supers {
+                        if target != sub && !sups.contains(target) {
+                            seeds.push((sub.clone(), target.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rules (4) and (5) both need the property hierarchies: build each
+        // exactly once (`compute` walks every axiom and closes the whole
+        // reachability map, and rule (5) has up to one domain per property).
+        debug!(
+            "projection: rules 1-3 took {:?} (seeds={})",
+            t_rules123.elapsed(),
+            seeds.len()
+        );
+        let mut object_roles: Option<
+            crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy,
+        > = None;
+        let mut data_roles: Option<
+            crate::core::reasoner::property_hierarchy::DataPropertyHierarchy,
+        > = None;
+
+        // (4) `R ⊑ R'` ⇒ `∃R.C ⊑ ∃R'.C`.  The seed is only useful when
+        // `∃R'.C` is itself a hierarchy key — that is exactly the shape
+        // `∃R'.C ⊑ Y` produces (GitHub #37.4: `RELAPPROXC4584 ⊑ ∃hasSubstance.X`
+        // composed with `∃hasChemical.X ⊑ RELAPPROXC4701` under
+        // `hasSubstance ⊑ hasChemical`).
+        if has_role_hierarchy {
+            // Group the *keyed* existentials by filler so the scan below is a
+            // lookup rather than an O(keys) comparison per subsumer.
+            let mut object_keys_by_filler: HashMap<ClassExpression, Vec<ObjectPropertyExpression>> =
+                HashMap::new();
+            let mut data_keys_by_filler: HashMap<
+                crate::ontology::DataRange,
+                Vec<DataPropertyExpression>,
+            > = HashMap::new();
+            for key in hierarchy.keys() {
+                match key {
+                    ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                        object_keys_by_filler
+                            .entry((**filler).clone())
+                            .or_default()
+                            .push(property.clone());
+                    }
+                    ClassExpression::DataSomeValuesFrom { property, filler } => {
+                        data_keys_by_filler
+                            .entry(filler.clone())
+                            .or_default()
+                            .push(property.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            if !object_keys_by_filler.is_empty() {
+                let roles = object_roles.get_or_insert_with(|| {
+                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
+                        ontology,
+                    )
+                });
+                // `strict_subs` walks the whole reachability map; resolve each
+                // *candidate* role once rather than once per subsumer
+                // occurrence (`R ⊑ R'` is symmetric with `R ∈ strict_subs(R')`).
+                let mut subs_of_role: HashMap<
+                    ObjectPropertyExpression,
+                    HashSet<ObjectPropertyExpression>,
+                > = HashMap::new();
+                for role in object_keys_by_filler.values().flatten() {
+                    subs_of_role
+                        .entry(role.clone())
+                        .or_insert_with(|| roles.subs(role));
+                }
+                for (sub, sups) in hierarchy.iter() {
+                    for sup in sups {
+                        if let ClassExpression::ObjectSomeValuesFrom { property, filler } = sup {
+                            for super_role in
+                                object_keys_by_filler.get(&(**filler)).into_iter().flatten()
+                            {
+                                if super_role != property
+                                    && subs_of_role
+                                        .get(super_role)
+                                        .is_some_and(|subs| subs.contains(property))
+                                {
+                                    let target = ClassExpression::ObjectSomeValuesFrom {
+                                        property: super_role.clone(),
+                                        filler: filler.clone(),
+                                    };
+                                    if target != *sub && !sups.contains(&target) {
+                                        seeds.push((sub.clone(), target));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !data_keys_by_filler.is_empty() {
+                let roles = data_roles.get_or_insert_with(|| {
+                    crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
+                        ontology,
+                    )
+                });
+                // Same memoisation as the object block above.
+                let mut subs_of_role: HashMap<
+                    DataPropertyExpression,
+                    HashSet<DataPropertyExpression>,
+                > = HashMap::new();
+                for role in data_keys_by_filler.values().flatten() {
+                    subs_of_role
+                        .entry(role.clone())
+                        .or_insert_with(|| roles.subs(role));
+                }
+                for (sub, sups) in hierarchy.iter() {
+                    for sup in sups {
+                        if let ClassExpression::DataSomeValuesFrom { property, filler } = sup {
+                            for super_role in data_keys_by_filler.get(filler).into_iter().flatten()
+                            {
+                                if super_role != property
+                                    && subs_of_role
+                                        .get(super_role)
+                                        .is_some_and(|subs| subs.contains(property))
+                                {
+                                    let target = ClassExpression::DataSomeValuesFrom {
+                                        property: super_role.clone(),
+                                        filler: filler.clone(),
+                                    };
+                                    if target != *sub && !sups.contains(&target) {
+                                        seeds.push((sub.clone(), target));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // (5) **role domain** — `C ⊑ ∃P.D` and `ObjectPropertyDomain(P, E)` /
+        // `DataPropertyDomain(P, E)` (with `P ⊑ P₀` for the domain's property)
+        // ⇒ `C ⊑ E`, because `∃P.D ⊑ ∃P.⊤ ⊑ E`.
+        //
+        // The object half is already derived by `absorption.role_domains`, but
+        // the **data** half was not derived anywhere: `role_domains` is keyed by
+        // `ObjectPropertyExpression`, so a `DataPropertyDomain` axiom was never
+        // consumed by the classification layer at all. That is GH-31/F-31 —
+        // `BadHealthState ≡ DataSomeValuesFrom(ndvi, …)` never reached `Plant`
+        // on `ontologies-test/greenhouse.ofn`, although the tableau derives it.
+        // The object half is kept here too so the rule holds when absorption is
+        // switched off (`reasoning.enable_absorption_classification = false`).
+        let t_rules14 = Instant::now();
+        if has_domain_axiom {
+            let mut object_domains: Vec<(ObjectPropertyExpression, ClassExpression)> = Vec::new();
+            let mut data_domains: Vec<(DataPropertyExpression, ClassExpression)> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::ObjectPropertyDomain(ax) => {
+                        object_domains.push((ax.property.clone(), ax.domain.clone()));
+                    }
+                    Axiom::DataPropertyDomain(ax) => {
+                        data_domains.push((ax.property.clone(), ax.domain.clone()));
+                    }
+                    _ => {}
+                }
+            }
+
+            if !object_domains.is_empty() {
+                let roles = object_roles.get_or_insert_with(|| {
+                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(
+                        ontology,
+                    )
+                });
+                // Invert the lookup: `strict_subs` walks the whole
+                // reachability map and returns a freshly allocated set, so
+                // calling `supers(property)` once per (class, subsumer, domain)
+                // triple made rule (5) the dominant cost of a classification —
+                // 606 s of a 608 s run on `ore_ont_10006`. Resolve each
+                // *domain* property once instead (`P ⊑ P0` is symmetric with
+                // `P0 ∈ strict_subs(P)`), leaving the inner loop a hash lookup.
+                //
+                // The map depends only on `object_domains` and `roles`, never
+                // on the class under consideration: building it **outside**
+                // the per-class loop (it used to sit inside) is a pure
+                // loop-invariant hoist — identical seeds, one construction
+                // instead of one per named class (29 611 on `ore_ont_10006`).
+                let mut domains_by_property: HashMap<
+                    ObjectPropertyExpression,
+                    Vec<&ClassExpression>,
+                > = HashMap::new();
+                for (domain_property, domain) in &object_domains {
+                    let mut allowed = roles.subs(domain_property);
+                    allowed.insert(domain_property.clone());
+                    for property in allowed {
+                        domains_by_property
+                            .entry(property)
+                            .or_default()
+                            .push(domain);
+                    }
+                }
+                for (sub, sups) in hierarchy.iter() {
+                    let mut properties: Vec<ObjectPropertyExpression> = Vec::new();
+                    for sup in sups {
+                        collect_object_value_properties(sup, &mut properties);
+                    }
+                    for property in &properties {
+                        for domain in domains_by_property.get(property).into_iter().flatten() {
+                            if *domain != sub && !sups.contains(domain) {
+                                seeds.push((sub.clone(), (*domain).clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !data_domains.is_empty() {
+                let roles = data_roles.get_or_insert_with(|| {
+                    crate::core::reasoner::property_hierarchy::DataPropertyHierarchy::compute(
+                        ontology,
+                    )
+                });
+                // Same inversion as the object block above.
+                let mut domains_by_property: HashMap<
+                    DataPropertyExpression,
+                    Vec<&ClassExpression>,
+                > = HashMap::new();
+                for (domain_property, domain) in &data_domains {
+                    let mut allowed = roles.subs(domain_property);
+                    allowed.insert(domain_property.clone());
+                    for property in allowed {
+                        domains_by_property
+                            .entry(property)
+                            .or_default()
+                            .push(domain);
+                    }
+                }
+                for (sub, sups) in hierarchy.iter() {
+                    let mut properties: Vec<DataPropertyExpression> = Vec::new();
+                    for sup in sups {
+                        collect_data_value_properties(sup, &mut properties);
+                    }
+                    for property in &properties {
+                        for domain in domains_by_property.get(property).into_iter().flatten() {
+                            if *domain != sub && !sups.contains(domain) {
+                                seeds.push((sub.clone(), (*domain).clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        debug!(
+            "projection: rules 4-5 took {:?} (seeds={})",
+            t_rules14.elapsed(),
+            seeds.len()
+        );
+        let mut subclasses: HashMap<ClassExpression, Vec<ClassExpression>> = HashMap::new();
+        for (sub, sups) in hierarchy.iter() {
+            for sup in sups {
+                subclasses.entry(sup.clone()).or_default().push(sub.clone());
+            }
+        }
+
+        let t_close1 = Instant::now();
+        let mut derived = if seeds.is_empty() {
+            0
+        } else {
+            close(hierarchy, &mut subclasses, seeds)
+        };
+
+        debug!(
+            "projection: first close pass derived {derived} in {:?}",
+            t_close1.elapsed()
+        );
+        // (6) **union coverage** — `DisjointUnion(C, [A₁..Aₙ])` is
+        // `C ≡ A₁ ⊔ … ⊔ Aₙ`, and `C ≡ A ⊔ B` says the same; combined with
+        // `Aᵢ ⊑ T` for *every* arm this gives `C ⊑ T`, since a disjunction all
+        // of whose arms sit below `T` sits below `T` itself.
+        //
+        // Runs after (1)–(5) so an arm that only reaches `T` through a domain
+        // edge (GH-31: `BadHealthState ⊑ Plant`) is already marked when the
+        // intersection of the arms' subsumer sets is taken. The archetype is
+        // `DisjointUnion(HealthState, Bad, Dead, Good)` — the three members all
+        // get `Plant` from rule (5), and this propagates it to `HealthState`.
+        if has_union_equivalence {
+            let mut unions: Vec<(ClassExpression, Vec<ClassExpression>)> = Vec::new();
+            for axiom in ontology.axioms() {
+                match axiom {
+                    Axiom::DisjointUnion(disjoint) => {
+                        unions.push((disjoint.class.clone(), disjoint.disjoint_classes.clone()));
+                    }
+                    Axiom::EquivalentClasses(equiv) => {
+                        for named in equiv.classes.iter().filter(|c| c.is_named_class()) {
+                            for operand in &equiv.classes {
+                                if let ClassExpression::ObjectUnionOf(arms) = operand {
+                                    unions.push((named.clone(), arms.clone()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut coverage: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+            for (head, arms) in unions {
+                // Every arm must be a named key we can look up, and none may be
+                // the head itself (that arm would make the step circular).
+                if arms.is_empty() || arms.iter().any(|arm| !arm.is_named_class() || *arm == head) {
+                    continue;
+                }
+                let Some(first) = arms.first() else { continue };
+                let Some(common) = hierarchy.get(first).cloned() else {
+                    continue;
+                };
+                for target in common {
+                    if target == head {
+                        continue;
+                    }
+                    let all = arms.iter().all(|arm| {
+                        hierarchy
+                            .get(arm)
+                            .is_some_and(|sups| sups.contains(&target))
+                    });
+                    if all {
+                        coverage.push((head.clone(), target));
+                    }
+                }
+            }
+            if !coverage.is_empty() {
+                derived += close(hierarchy, &mut subclasses, coverage);
+            }
+        }
+
+        debug!("projection: total derived {derived}");
+        derived
     }
 
     /// Classify object properties.
@@ -963,16 +2518,39 @@ impl ClassificationService {
         for axiom in ontology_guard.axioms() {
             match axiom {
                 crate::ontology::axioms::Axiom::SubClassOf(ax)
-                    if matches!(&ax.subclass, ClassExpression::Class(_))
-                        && matches!(&ax.superclass, ClassExpression::Class(_)) =>
+                    if matches!(&ax.subclass, ClassExpression::Class(_)) =>
                 {
-                    if let (ClassExpression::Class(sub), ClassExpression::Class(sup)) =
-                        (&ax.subclass, &ax.superclass)
-                    {
-                        superclass_map
-                            .entry(sub.iri.clone())
-                            .or_default()
-                            .push(sup.iri.clone());
+                    match &ax.superclass {
+                        ClassExpression::Class(superclass) => {
+                            if let ClassExpression::Class(sub) = &ax.subclass {
+                                superclass_map
+                                    .entry(sub.iri.clone())
+                                    .or_default()
+                                    .push(superclass.iri.clone());
+                            }
+                        }
+                        // `D ⊑ E ⊓ F` (and nested intersections) also entail
+                        // `D ⊑ E` / `D ⊑ F`: the *named* conjuncts are
+                        // named-superclass edges the upward BFS must walk
+                        // (ISSUE "Realisation/query residuals").  Union /
+                        // existential / universal / data-restriction
+                        // superclasses are deliberately not decomposed — no
+                        // named consequence follows from them.
+                        ClassExpression::ObjectIntersectionOf(_) => {
+                            if let ClassExpression::Class(sub) = &ax.subclass {
+                                let mut conjuncts: Vec<IRI> = Vec::new();
+                                Reasoner::named_conjuncts(&ax.superclass, &mut conjuncts);
+                                for conjunct in conjuncts {
+                                    if conjunct != sub.iri {
+                                        superclass_map
+                                            .entry(sub.iri.clone())
+                                            .or_default()
+                                            .push(conjunct);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 crate::ontology::axioms::Axiom::EquivalentClasses(ax) => {
@@ -1016,31 +2594,25 @@ impl ClassificationService {
             })
             .collect();
 
-        // ── Defined-class candidates ────────────────────────────────────────────
-        // Named operands of `EquivalentClasses` groups that contain a *complex*
-        // operand (`A ≡ {a}`, `C ≡ D[int ≥ 18]`, …).  Membership in such a class
-        // never appears as a `ClassAssertion`, yet it is a genuine type — the
-        // individual that occurs inside the definition (e.g. the nominal `a` of
-        // `A ≡ {a}`) must be realised with it.  Same bounded candidate policy as
-        // `Reasoner::get_types` (core.rs): only *defined* classes are scanned so
-        // the cost stays O(#defined × #individuals), not O(#classes × #individuals).
-        let mut defined_candidates: Vec<ClassExpression> = Vec::new();
-        let mut seen_candidates: HashSet<IRI> = HashSet::new();
-        for axiom in ontology_guard.axioms() {
-            if let crate::ontology::axioms::Axiom::EquivalentClasses(equivalent) = axiom
-                && equivalent
-                    .classes
-                    .iter()
-                    .any(|operand| !matches!(operand, ClassExpression::Class(_)))
-            {
-                for operand in &equivalent.classes {
-                    if let ClassExpression::Class(cls) = operand
-                        && seen_candidates.insert(cls.iri.clone())
-                    {
-                        defined_candidates.push(ClassExpression::Class(cls.clone()));
-                    }
-                }
-            }
+        // ── Derived type candidates (bounded candidate policy) ─────────────────
+        // The shared set from `Reasoner::derived_type_candidates`: named
+        // operands of `EquivalentClasses` groups that contain a *complex*
+        // operand (`A ≡ {a}`, `C ≡ ≥1 p.int`, …) **plus** the named heads of
+        // complex GCIs (`∃R.C ⊑ D`, `A ⊓ B ⊑ D`) — membership in such a
+        // class never appears as a `ClassAssertion`, yet it is a genuine type:
+        // the individual that occurs inside the definition (e.g. the nominal
+        // `a` of `A ≡ {a}`) or satisfies the GCI's left-hand side must be
+        // realised with it.  Same bounded candidate policy as
+        // `Reasoner::get_types` (core.rs): the list is capped by
+        // `performance.max_type_candidates` and a truncation is signalled
+        // (warn + `type_candidate_truncations`), never silent.
+        let (defined_candidates, candidates_truncated) = Reasoner::bounded_type_candidates(
+            Reasoner::derived_type_candidates(&ontology_guard),
+            self.performance_config.max_type_candidates,
+            "realize",
+        );
+        if candidates_truncated {
+            statistics.type_candidate_truncations += 1;
         }
 
         // Classes with complex (non-named) expressions — always need structural or tableau check
@@ -1487,27 +3059,27 @@ impl ClassificationService {
         Ok(inferred_classes)
     }
 
-    /// Check subsumption using axioms from the ontology
+    /// Check subsumption using axioms from the ontology.
+    ///
+    /// `index` is the one-time [`SubsumptionAxiomIndex`] built before Phase 3.
+    /// The control flow below is byte-identical to the version that scanned
+    /// `ontology.axioms()` linearly — only the three scans became lookups, in
+    /// the same axiom order, so every pair keeps its answer (F4).
     fn check_subsumption_from_axioms(
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
     ) -> Result<bool> {
         let mut visited = HashSet::new();
-        self.check_subsumption_from_axioms_with_visited(
-            subclass,
-            superclass,
-            ontology,
-            &mut visited,
-        )
+        self.check_subsumption_from_axioms_with_visited(subclass, superclass, index, &mut visited)
     }
 
     fn check_subsumption_from_axioms_with_visited(
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
         visited: &mut HashSet<(ClassExpression, ClassExpression)>,
     ) -> Result<bool> {
         // Prevent infinite recursion
@@ -1517,73 +3089,67 @@ impl ClassificationService {
         }
         visited.insert(key);
 
-        // First check for direct SubClassOf axioms
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::SubClassOf(subclass_axiom) = axiom
-                && subclass_axiom.subclass == *subclass
-                && subclass_axiom.superclass == *superclass
-            {
-                return Ok(true);
-            }
+        // (was: scan every `SubClassOf` axiom for one whose pair matches)
+        if index
+            .direct
+            .get(subclass)
+            .is_some_and(|sups| sups.iter().any(|sup| sup == superclass))
+        {
+            return Ok(true);
         }
 
-        // Check for equivalent classes
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::EquivalentClasses(equiv_axiom) = axiom {
-                let classes = &equiv_axiom.classes;
+        // (was: scan every `EquivalentClasses` axiom) — groups are stored per
+        // member in axiom order, so the recursion order is unchanged.
+        if let Some(groups) = index.equivalent.get(subclass) {
+            for classes in groups {
                 if classes.contains(subclass) && classes.contains(superclass) {
                     return Ok(true);
                 }
 
                 // If subclass is equivalent to something that is a subclass of superclass
-                if classes.contains(subclass) {
-                    for equiv_class in classes {
-                        if equiv_class != subclass
-                            && self.check_subsumption_from_axioms_with_visited(
-                                equiv_class,
-                                superclass,
-                                ontology,
-                                visited,
-                            )?
-                        {
-                            return Ok(true);
-                        }
+                for equiv_class in classes {
+                    if equiv_class != subclass
+                        && self.check_subsumption_from_axioms_with_visited(
+                            equiv_class,
+                            superclass,
+                            index,
+                            visited,
+                        )?
+                    {
+                        return Ok(true);
                     }
                 }
             }
         }
 
-        // Check for DisjointUnion relationships
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::DisjointUnion(disjoint_union) = axiom {
-                // If subclass is one of the disjoint classes, it's a subclass of the union class
-                if disjoint_union.disjoint_classes.contains(subclass) {
-                    if disjoint_union.class == *superclass {
-                        return Ok(true);
-                    }
-                    // Also check if the union class is a subclass of superclass
-                    if self.check_subsumption_from_axioms_with_visited(
-                        &disjoint_union.class,
-                        superclass,
-                        ontology,
-                        visited,
-                    )? {
-                        return Ok(true);
-                    }
+        // (was: scan every `DisjointUnion` axiom) — deliberately an ordered
+        // `Vec`, not a per-member map: each axiom is visited in source order
+        // and both of its roles are checked, exactly as before.
+        for (members, head) in &index.disjoint_unions {
+            // If subclass is one of the disjoint classes, it's a subclass of the union class
+            if members.contains(subclass) {
+                if *head == *superclass {
+                    return Ok(true);
                 }
-
-                // If subclass is the union class and superclass is owl:Thing or a superclass of the union
-                if disjoint_union.class == *subclass
-                    && let ClassExpression::Class(super_cls) = superclass
-                    && super_cls.iri.as_str() == "http://www.w3.org/2002/07/owl#Thing"
+                // Also check if the union class is a subclass of superclass
+                if self
+                    .check_subsumption_from_axioms_with_visited(head, superclass, index, visited)?
                 {
                     return Ok(true);
                 }
             }
+
+            // If subclass is the union class and superclass is owl:Thing or a superclass of the union
+            if head == subclass
+                && let ClassExpression::Class(super_cls) = superclass
+                && super_cls.iri.as_str() == "http://www.w3.org/2002/07/owl#Thing"
+            {
+                return Ok(true);
+            }
         }
 
         // Check for transitive subsumption
-        self.check_transitive_subsumption_with_visited(subclass, superclass, ontology, visited)
+        self.check_transitive_subsumption_with_visited(subclass, superclass, index, visited)
     }
 
     /// Check transitive subsumption relationships
@@ -1591,7 +3157,7 @@ impl ClassificationService {
         &self,
         subclass: &ClassExpression,
         superclass: &ClassExpression,
-        ontology: &Ontology,
+        index: &SubsumptionAxiomIndex,
         _visited: &mut HashSet<(ClassExpression, ClassExpression)>,
     ) -> Result<bool> {
         // Recursion is already guarded by the caller's `visited` set; the
@@ -1611,17 +3177,17 @@ impl ClassificationService {
             }
             local_visited.insert(current.clone());
 
-            // Check direct subsumption
-            for axiom in ontology.axioms() {
-                if let crate::ontology::axioms::Axiom::SubClassOf(subclass_axiom) = axiom
-                    && subclass_axiom.subclass == current
-                {
-                    if subclass_axiom.superclass == *superclass {
+            // Check direct subsumption — `index.direct[current]` is the same
+            // list of `SubClassOf(current, ·)` axioms, in the same axiom order
+            // the linear scan produced.
+            if let Some(sups) = index.direct.get(&current) {
+                for sup in sups {
+                    if *sup == *superclass {
                         return Ok(true);
                     }
                     // Add to stack for further exploration
-                    if !local_visited.contains(&subclass_axiom.superclass) {
-                        stack.push(subclass_axiom.superclass.clone());
+                    if !local_visited.contains(sup) {
+                        stack.push(sup.clone());
                     }
                 }
             }
@@ -2347,6 +3913,39 @@ impl ClassificationService {
                     }
                 }
 
+                // Strategy 7: told property-assertion domain/range
+                // consequences.  `ObjectPropertyDomain(Q, D)` (or
+                // `ObjectPropertyRange(Q, D)`) plus a told assertion whose
+                // property is below `Q` makes the assertion's source (resp.
+                // target) an instance of `D`.  Evaluated against the *told*
+                // ABox with the role-inclusion closure closed under
+                // duality, so it is sound by construction and it covers the
+                // inverse shapes the tableau's domain/range rule does not
+                // project: `ObjectPropertyDomain(inverse(P), D)` with told
+                // `P(b, a)` entails `D(a)`, and
+                // `ObjectPropertyRange(inverse(P), D)` with the same told
+                // assertion entails `D(b)`.  `D ⊑* cls` is then checked
+                // through the told subclass closure (the BFS above already
+                // walks `cls` downward, but `D` is discovered *here*, so the
+                // direction is reversed).
+                if self.told_property_domain_range_type(individual, &cls.iri, ontology)? {
+                    return Ok(true);
+                }
+
+                // Strategy 8: a **top-role universal** with a non-empty subclass.
+                // `X ⊑ ∀owl:topObjectProperty.D` plus a told `X(i)` forces `D`
+                // on *every* individual — the top relation holds of every pair,
+                // including `(i, i)` — so `D ⊑* cls` makes `cls` a type of
+                // whichever individual is queried. This is the only GCI shape
+                // whose consequent escapes the subclass's own instances, which
+                // is exactly why the BFS/Strategy-6 machinery above (keyed on
+                // the *queried* individual's types) can never reach it: the
+                // W3C top-role repro's `b` carries no told type at all, yet
+                // `C(b)` is entailed and the tableau derives it.
+                if self.told_top_universal_type(&cls.iri, ontology)? {
+                    return Ok(true);
+                }
+
                 // Couldn't determine membership
                 Ok(false)
             }
@@ -2410,6 +4009,9 @@ impl ClassificationService {
                             | ClassExpression::ObjectOneOf(_)
                             | ClassExpression::DataSomeValuesFrom { .. }
                             | ClassExpression::DataHasValue { .. }
+                            // F32: `C ≡ ≥n p.D` is decidable from the told
+                            // values alone (the tableau never counts them).
+                            | ClassExpression::DataMinCardinality { .. }
                                 if self.check_complex_expression(
                                     individual,
                                     equiv_class,
@@ -2573,9 +4175,26 @@ impl ClassificationService {
                 Ok(individuals.iter().any(|ind| ind == individual))
             }
             ClassExpression::DataSomeValuesFrom { property, filler } => {
-                // Check if individual has a data property value that satisfies the restriction
-                self.check_datatype_restriction_satisfaction(individual, property, filler, ontology)
+                // Check if individual has a data property value that satisfies the restriction.
+                // F32: the told-data witness runs first so values asserted on
+                // a *sub*-property (which the structural scan does not match)
+                // also settle `∃p.D`.
+                Ok(self
+                    .task_service
+                    .told_data_witnesses_instance(individual, class_expr, ontology)
+                    || self.check_datatype_restriction_satisfaction(
+                        individual, property, filler, ontology,
+                    )?)
             }
+            // F32: `≥n p.D` membership that follows from *asserted* data
+            // values — the instance tableau collapses the data successors of
+            // one `(individual, property)` pair into a single node however
+            // many distinct literals the ABox tells, so the told values
+            // themselves are the proof (sub-properties and fillers included;
+            // value-equal literals count once).
+            ClassExpression::DataMinCardinality { .. } => Ok(self
+                .task_service
+                .told_data_witnesses_instance(individual, class_expr, ontology)),
             ClassExpression::DataHasValue { property, value } => {
                 // Check if individual has this specific data property value
                 // (whole-`Individual` identity: anonymous individuals match).
@@ -2622,6 +4241,208 @@ impl ClassificationService {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Strategy 8 helper: membership from a **top-role universal** GCI.
+    ///
+    /// `X ⊑ ∀owl:topObjectProperty.D` with a *non-empty* `X` forces `D` on
+    /// every individual: `owl:topObjectProperty` holds of every pair of the
+    /// (non-empty) domain, so for any `i ∈ X` the restriction
+    /// `∀top.D(i)` yields `D(z)` for **all** `z` — the consequent escapes
+    /// `X`'s own instances, which is what the subclass-keyed machinery above
+    /// cannot see. `D ⊑* cls` (through the named conjuncts of `D`, each of
+    /// which is equally forced on everyone) then settles the query.
+    ///
+    /// Sound by construction: non-emptiness is taken from a **told**
+    /// `ClassAssertion` (a witness that exists in every model) and the
+    /// subclass closure is the same one Strategy 7 uses. Derived-only
+    /// non-emptiness (`X` reachable only through other inferences) is
+    /// deliberately *not* claimed — it stays with the tableau paths of the
+    /// caller, so this strategy can only ever add a `true` that is already
+    /// entailed.
+    fn told_top_universal_type(&self, class_iri: &IRI, ontology: &Ontology) -> Result<bool> {
+        // (1) Told-typed classes are non-empty in every model.
+        let mut non_empty: HashSet<IRI> = HashSet::new();
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::ClassAssertion(assertion) = axiom
+                && let ClassExpression::Class(typed) = &assertion.class
+            {
+                non_empty.insert(typed.iri.clone());
+            }
+        }
+        if non_empty.is_empty() {
+            return Ok(false);
+        }
+
+        // (2) `X ⊑ ∀owl:topObjectProperty.D` with a non-empty `X`.
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::SubClassOf(sub) = axiom
+                && let ClassExpression::ObjectAllValuesFrom { property, filler } = &sub.superclass
+                && crate::core::tableau::executor::TableauExecutor::is_top_object_property(property)
+                && let ClassExpression::Class(head) = &sub.subclass
+                && non_empty.contains(&head.iri)
+            {
+                // (3) `D ⊑* cls`.
+                let mut heads = Vec::new();
+                named_intersection_conjuncts(filler, &mut heads);
+                for head_iri in heads {
+                    if self.is_subclass_of_iri(&head_iri, class_iri, ontology)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Strategy 7 helper: membership from a **told** property-assertion
+    /// domain/range consequence.
+    ///
+    /// `ObjectPropertyDomain(Q, D)` means every pair satisfying `Q` has its
+    /// *source* in `D`; `ObjectPropertyRange(Q, D)` puts its *target* there.
+    /// A told assertion already supplies such a pair whenever its property
+    /// node is below `Q` in the role-inclusion closure (closed under duality,
+    /// so `P ⊑ inv(Q)`, `InverseObjectProperties` and symmetric roles are
+    /// all covered) — and likewise for `DataPropertyDomain` below a told data
+    /// property.  The discovered class `D` only counts when `D ⊑* cls`.
+    ///
+    /// This is what makes the **inverse** shapes work without touching the
+    /// tableau: `ObjectPropertyDomain(inverse(P), D)` with told `P(b, a)`
+    /// reads `inv(P)(a, b)`, whose source `a` is in `D` (the tableau's
+    /// domain/range rule does not project inverse expressions); dually
+    /// `ObjectPropertyRange(inverse(P), D)` yields `D(b)`.
+    ///
+    /// Sound by construction: every `true` is backed by told assertions plus
+    /// role inclusions alone, which hold in every model.  Anything that
+    /// cannot be decided here (chains, transitive roles, derived edges) is
+    /// left to the tableau paths of the caller.
+    fn told_property_domain_range_type(
+        &self,
+        individual: &Individual,
+        class_iri: &IRI,
+        ontology: &Ontology,
+    ) -> Result<bool> {
+        use crate::profiles::ql_reasoner::{inclusion_closures, query_role_node};
+
+        type RoleNode = (String, bool);
+        fn flip(node: &RoleNode) -> RoleNode {
+            (node.0.clone(), !node.1)
+        }
+        fn reaches(
+            closure: &std::collections::HashMap<RoleNode, HashSet<RoleNode>>,
+            from: &RoleNode,
+            to: &RoleNode,
+        ) -> bool {
+            from == to
+                || closure
+                    .get(from)
+                    .is_some_and(|reached| reached.contains(to))
+        }
+
+        // (1) Collect the domain/range axioms whose class is `cls` itself or
+        // lies below it (`D ⊑ cls` makes a `D`-consequence a `cls`-type).
+        fn below(
+            expr: &ClassExpression,
+            class_iri: &IRI,
+            ontology: &Ontology,
+            this: &ClassificationService,
+        ) -> bool {
+            match expr {
+                ClassExpression::Class(cls) => this
+                    .is_subclass_of_iri(&cls.iri, class_iri, ontology)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        let mut object_domains: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut object_ranges: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut data_domains: Vec<DataPropertyExpression> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::axioms::Axiom::ObjectPropertyDomain(ax)
+                    if below(&ax.domain, class_iri, ontology, self) =>
+                {
+                    object_domains.push(ax.property.clone());
+                }
+                crate::ontology::axioms::Axiom::ObjectPropertyRange(ax)
+                    if below(&ax.range, class_iri, ontology, self) =>
+                {
+                    object_ranges.push(ax.property.clone());
+                }
+                crate::ontology::axioms::Axiom::DataPropertyDomain(ax)
+                    if below(&ax.domain, class_iri, ontology, self) =>
+                {
+                    data_domains.push(ax.property.clone());
+                }
+                _ => {}
+            }
+        }
+        if object_domains.is_empty() && object_ranges.is_empty() && data_domains.is_empty() {
+            return Ok(false);
+        }
+
+        let Ok(closures) = inclusion_closures(ontology) else {
+            // A chain in an exotic position makes the closure builder fail;
+            // decline (the tableau remains the caller's fallback).
+            return Ok(false);
+        };
+
+        // (2) Told object assertions with `individual` as an endpoint.
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::ObjectPropertyAssertion(assertion) = axiom
+                && (assertion.source == *individual || assertion.target == *individual)
+                && let Ok(node) = query_role_node(&assertion.property)
+            {
+                for property in &object_domains {
+                    let Ok(query) = query_role_node(property) else {
+                        continue;
+                    };
+                    // Written pair `(source, target)` satisfies `query` when
+                    // the node is below it; the flipped pair satisfies it
+                    // when the node is below `flip(query)`.
+                    if (reaches(&closures.roles, &node, &query) && assertion.source == *individual)
+                        || (reaches(&closures.roles, &node, &flip(&query))
+                            && assertion.target == *individual)
+                    {
+                        return Ok(true);
+                    }
+                }
+                for property in &object_ranges {
+                    let Ok(query) = query_role_node(property) else {
+                        continue;
+                    };
+                    if (reaches(&closures.roles, &node, &query) && assertion.target == *individual)
+                        || (reaches(&closures.roles, &node, &flip(&query))
+                            && assertion.source == *individual)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // (3) Told data assertions below a data-domain property: the data
+        // value lives in the domain class (no inverse exists for data
+        // properties, and a `DataPropertyRange` constrains a *value*, never
+        // an individual, so it contributes no class membership).
+        if !data_domains.is_empty() {
+            for axiom in ontology.axioms() {
+                if let crate::ontology::axioms::Axiom::DataPropertyAssertion(assertion) = axiom
+                    && assertion.individual == *individual
+                {
+                    let reached = closures.data.get(&assertion.property.to_string());
+                    for property in &data_domains {
+                        if assertion.property == *property
+                            || reached.is_some_and(|r| r.contains(&property.to_string()))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(false)
     }
 

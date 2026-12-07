@@ -1,0 +1,8 @@
+Prefix(:=<http://example.org/>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://example.org/gh40-b>
+  Declaration(DataProperty(:title))
+  Declaration(NamedIndividual(:x))
+  DataPropertyRange(:title xsd:string)
+  DataPropertyAssertion(:title :x "Definice cauchyovské posloupnosti"@cs)
+)

@@ -420,7 +420,7 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 // their `compile_union_member_expansions` clauses are part of
                 // the as-built label expansion, and removing the explicit
                 // disjunction first would need a deeper clausification
-                // follow-up (`docs/HYPERTABLEAU.md` §13.8 option (a)).
+                // follow-up (`wiki backend/oxidowl-hypertableau-design` §13.8 option (a)).
                 match &subclass_atom {
                     Some(_) if named_union_operands(&axiom.superclass, 3).is_some() => {
                         let atom = self.compile_class_expression_to_atom(
@@ -1645,6 +1645,40 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
     ) -> Result<Vec<DLClause>> {
         // SWRL Rule compilation: Body → Head
         // Each SWRL rule is essentially a DL clause where body atoms are conditions and head atoms are conclusions
+
+        // F-05a: DL-safety gate — identical to `SwrlMaterializer`'s (which skips the
+        // same rules with a warning), so the two consumers of `Axiom::Rule` agree.
+        // A rule whose head variable is never bound by the body cannot be grounded;
+        // compiling it produced a clause with a free head variable that the per-node
+        // checker reported as a violation (a false inconsistency) instead of deriving
+        // nothing.
+        if !axiom.rule.is_safe() {
+            log::warn!(
+                "unsafe SWRL rule (head variable not bound by the body) not compiled \
+                 into DL clauses: {:?}",
+                axiom.rule
+            );
+            return Ok(Vec::new());
+        }
+
+        // F-05 (plan step 3): built-in atoms become opaque `builtin:…(…)` atoms that no
+        // checker can satisfy or refute — they would silently disable (or worse,
+        // falsely satisfy) the clause. Built-ins are the materializer's job
+        // (`SwrlMaterializer` evaluates them), so drop the clause entirely.
+        if axiom
+            .rule
+            .body
+            .iter()
+            .chain(axiom.rule.head.iter())
+            .any(|atom| matches!(atom, crate::ontology::SWRLAtom::BuiltInAtom { .. }))
+        {
+            debug!(
+                "SWRL rule uses built-in atoms; built-ins are evaluated by the SWRL \
+                 materializer — no DL clauses emitted"
+            );
+            return Ok(Vec::new());
+        }
+
         let mut body_atoms = Vec::new();
         let mut head_atoms = Vec::new();
 
@@ -1705,11 +1739,14 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 } => {
                     let arg1_string = self.swrl_argument_to_string(first_argument);
                     let arg2_string = self.swrl_argument_to_string(second_argument);
-                    // Different individuals as negated equality in body means this is a constraint
-                    body_atoms.push(DLAtom::new(
-                        format!("[{arg1_string} == {arg2_string}]"),
-                        vec![],
-                    ));
+                    // F-05b: `differentFrom(a, b)` in a rule *body* is an inequality
+                    // guard — the body holds when `a ≠ b`. Compiled as a positive
+                    // equality the polarity was inverted: the guard fired exactly when
+                    // the two individuals were the same.
+                    body_atoms.push(
+                        DLAtom::new(format!("[{arg1_string} == {arg2_string}]"), vec![])
+                            .with_negation(true),
+                    );
                 }
                 crate::ontology::SWRLAtom::BuiltInAtom {
                     predicate,
@@ -1839,14 +1876,33 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
         &mut self,
         axiom: &crate::ontology::datatypes::DatatypeDefinitionAxiom,
     ) -> Result<Vec<DLClause>> {
-        // DatatypeDefinition(D, DR) generates: D(x) → DR(x).
-        // Every literal of datatype D must lie in the value space of the defining range DR.
+        // F-11(b): DatatypeDefinition(D, DR) generates `D(x) → base(x)` only
+        // when the defining range is *reducible* to a plain datatype atom —
+        // `Datatype(base)` directly, or `DatatypeRestriction(base, …)` via its
+        // base (the facets themselves are enforced by the `DatatypeValidator`
+        // path in `Tableau::load_ontology`, which is the single source of
+        // truth for literal membership). A complex defining range
+        // (`DataIntersectionOf`/`DataUnionOf`/`DataComplementOf`/`DataOneOf`)
+        // already goes through the recursive `literal_satisfies_data_range`
+        // there and produced an unevaluable data-range head atom here that no
+        // checker could apply — emit nothing for it.
+        let base: Option<crate::ontology::IRI> = match &axiom.data_range {
+            crate::ontology::DataRange::Datatype(dt) => Some(dt.clone()),
+            crate::ontology::DataRange::DatatypeRestriction { datatype, .. } => {
+                Some(datatype.clone())
+            }
+            _ => None,
+        };
+        let Some(base) = base else {
+            return Ok(vec![]);
+        };
+
         let var_x = self.fresh_variable();
         let datatype_pred = format!("{}", axiom.datatype);
         let datatype_atom = DLAtom::concept_assertion(&datatype_pred, &var_x);
-        let range_atom = self.compile_data_range_to_constraint(&axiom.data_range, &var_x)?;
+        let base_atom = DLAtom::concept_assertion(&format!("{base}"), &var_x);
 
-        let clause = DLClause::new(vec![range_atom], vec![datatype_atom], self.next_clause_id());
+        let clause = DLClause::new(vec![base_atom], vec![datatype_atom], self.next_clause_id());
 
         Ok(vec![clause])
     }
