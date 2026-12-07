@@ -363,7 +363,7 @@ fn completion(o: &Ontology) -> (Closure, bool) {
 //
 // Each rule is stated as `premise(M) ⇒ conclusion(M)` over an arbitrary
 // symbolic model `M` with `domain ≤ D_ANY` — the bounded analogue of KM's
-// per-rule `*_sound` statements (`docs/VERIFICATION.md` §6.1).
+// per-rule `*_sound` statements (bounded claims; see `src/proofs/README.md`).
 
 /// CR1 `A ⊑ B`: from `x ⊑ a` and `a ⊑ b` infer `x ⊑ b` (transitivity of ⊆).
 #[kani::proof]

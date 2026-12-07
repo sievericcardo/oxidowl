@@ -950,7 +950,7 @@ impl QueryFeatureExtractor {
         // and `GetSystemTimes` needs cross-call state for a heuristic
         // feature). Semantics therefore differ per OS here: Linux and macOS
         // return load1 / cpu_count, Windows the constant 0.4 — residual
-        // recorded in docs/PERF-PROFILE.md §10.2.
+        // recorded in the v3.0.0 profiling pass.
         0.4 // 40% utilization
     }
 
@@ -2841,7 +2841,7 @@ mod tests {
         assert!(recommendation.reasoning.contains("No model loaded"));
     }
 
-    // ── Platform resource probes (perf-parity gate, docs/PERF-PROFILE.md §10) ─
+    // ── Platform resource probes (perf-parity gate) ─
 
     #[test]
     fn available_memory_probe_is_sane_on_every_platform() {

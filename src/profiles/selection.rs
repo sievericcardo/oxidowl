@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `Traditional` (default) | Unchanged historical behaviour: the general classification service, plus the automatic OWL 2 EL fast path when `target_profile` is `Auto`/`EL`. |
 //! | `Hypertableau` | Unchanged: one-time delegation warning; the real hypertableau engine stays opt-in via `OXIDOWL_HYPER=1`. |
-//! | `ProfileOptimised` | [`select`] picks a **specialised profile reasoner** (EL or RL) when the ontology *conforms* to the profile **and** every axiom is covered by that reasoner, with a sound completeness guard and an automatic fallback to the general engine otherwise. |
+//! | `ProfileOptimised` | [`select`] picks a **specialised profile reasoner** (EL, RL or QL) when the ontology *conforms* to the profile **and** every axiom is covered by that reasoner, with a sound completeness guard and an automatic fallback to the general engine otherwise. |
 //!
 //! Selection is **orthogonal to `OXIDOWL_HYPER`**: the env var stays the only
 //! switch for the hypertableau engine, and it keeps governing the general
@@ -22,7 +22,8 @@
 //! `RLAxiom::from_general_axiom` are partial translations, and a silently
 //! dropped axiom would make the specialised answer incomplete (e.g. a skipped
 //! `EquivalentClasses` loses `A ⊑ B`, a skipped `ObjectPropertyDomain` loses
-//! `A ⊑ D`).  [`el_classifiable`] / [`rl_classifiable`] are therefore
+//! `A ⊑ D`).  [`el_classifiable`] / [`rl_classifiable`] /
+//! [`ql_classifiable`] are therefore
 //! **default-deny coverage guards**: an axiom kind is served by the
 //! specialised engine only when it is either translated by the reasoner or
 //! provably irrelevant to the answer the reasoner publishes.  Anything else
@@ -54,6 +55,7 @@ use crate::config::{OWLProfile, ReasoningConfig, TableauAlgorithm};
 use crate::ontology::{ClassExpression, ObjectPropertyExpression, Ontology, axioms::Axiom};
 use crate::profiles::ProfileValidator;
 use crate::profiles::el::ELValidator;
+use crate::profiles::ql::QLValidator;
 use crate::profiles::rl::RLValidator;
 use crate::profiles::rl_reasoner::RLAxiom;
 
@@ -64,6 +66,8 @@ pub enum ProfileEngine {
     El,
     /// [`crate::profiles::RLReasoner`] — OWL 2 RL forward-chaining materialisation.
     Rl,
+    /// [`crate::profiles::QLReasoner`] — OWL 2 QL query rewriting over the told `ABox`.
+    Ql,
 }
 
 impl ProfileEngine {
@@ -73,6 +77,7 @@ impl ProfileEngine {
         match self {
             ProfileEngine::El => "el-profile",
             ProfileEngine::Rl => "rl-profile",
+            ProfileEngine::Ql => "ql-profile",
         }
     }
 
@@ -82,6 +87,7 @@ impl ProfileEngine {
         match self {
             ProfileEngine::El => OWLProfile::EL,
             ProfileEngine::Rl => OWLProfile::RL,
+            ProfileEngine::Ql => OWLProfile::QL,
         }
     }
 }
@@ -135,13 +141,9 @@ pub fn select(config: &ReasoningConfig, ontology: &Ontology) -> Selection {
         OWLProfile::DL => Selection::Fallback {
             reason: "target profile is OWL 2 DL, so the general engine is required".to_string(),
         },
-        // No QL reasoner exists in this codebase: QL ontologies are classified
-        // by the general engine (documented residual limitation).
-        OWLProfile::QL => Selection::Fallback {
-            reason: "target profile is OWL 2 QL and no OWL 2 QL reasoner is implemented; \
-                     QL ontologies are classified by the general engine"
-                .to_string(),
-        },
+        OWLProfile::QL => {
+            select_ql(ontology).unwrap_or_else(|reason| Selection::Fallback { reason })
+        }
         OWLProfile::EL => {
             select_el(ontology).unwrap_or_else(|reason| Selection::Fallback { reason })
         }
@@ -150,8 +152,8 @@ pub fn select(config: &ReasoningConfig, ontology: &Ontology) -> Selection {
         }
         OWLProfile::Auto => {
             // Most specialised first (EL completion is the cheapest engine),
-            // then RL; QL has no reasoner, so an ontology that only conforms
-            // to QL falls back with an explicit reason.
+            // then RL, then QL; an ontology that conforms to none of them
+            // falls back with a per-profile reason.
             let el = select_el(ontology);
             if let Ok(selection) = &el {
                 return selection.clone();
@@ -160,19 +162,16 @@ pub fn select(config: &ReasoningConfig, ontology: &Ontology) -> Selection {
             if let Ok(selection) = &rl {
                 return selection.clone();
             }
-            let ql_conforms = crate::profiles::ql::QLValidator::new()
-                .validate(ontology)
-                .is_ok_and(|r| r.conforms);
+            let ql = select_ql(ontology);
+            if let Ok(selection) = &ql {
+                return selection.clone();
+            }
             Selection::Fallback {
                 reason: format!(
-                    "no specialised engine applies (EL: {}; RL: {}{})",
+                    "no specialised engine applies (EL: {}; RL: {}; QL: {})",
                     el.err().unwrap_or_default(),
                     rl.err().unwrap_or_default(),
-                    if ql_conforms {
-                        "; the ontology also conforms to OWL 2 QL, which has no reasoner"
-                    } else {
-                        ""
-                    }
+                    ql.err().unwrap_or_default(),
                 ),
             }
         }
@@ -218,6 +217,32 @@ fn select_rl(ontology: &Ontology) -> Result<Selection, String> {
     Ok(Selection::Engine {
         engine: ProfileEngine::Rl,
         profile: OWLProfile::RL,
+    })
+}
+
+/// QL candidate: conformance **and** axiom coverage must both hold.
+///
+/// The QL engine answers conjunctive queries by rewriting (see
+/// [`crate::profiles::QLReasoner`]) and classifies from the same closure, so
+/// its gate is [`ql_classifiable`]: every axiom must be one the rewrite rules
+/// model, otherwise the general engine serves the ontology.
+fn select_ql(ontology: &Ontology) -> Result<Selection, String> {
+    let report = QLValidator::new()
+        .validate(ontology)
+        .map_err(|err| format!("OWL 2 QL validation failed: {err}"))?;
+    if !report.conforms {
+        return Err("ontology does not conform to OWL 2 QL".to_string());
+    }
+    if !ql_classifiable(ontology) {
+        return Err(
+            "ontology is OWL 2 QL-conforming but contains axioms the QL reasoner does not model \
+             (coverage guard)"
+                .to_string(),
+        );
+    }
+    Ok(Selection::Engine {
+        engine: ProfileEngine::Ql,
+        profile: OWLProfile::QL,
     })
 }
 
@@ -370,6 +395,118 @@ fn rl_kind_covered(axiom: &Axiom) -> bool {
 
 fn is_chain(sub: &crate::ontology::axioms::SubObjectPropertyOfAxiom) -> bool {
     matches!(sub.sub_property, ObjectPropertyExpression::PropertyChain(_))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Coverage guard — OWL 2 QL
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `true` when every axiom of `ontology` is served soundly by
+/// [`crate::profiles::QLReasoner`] (its rewrite rules model the axiom, or
+/// the axiom is semantically inert for the answers the engine publishes).
+///
+/// **Default-deny**: an axiom is accepted only when it is
+///
+/// * *modelled* — `SubClassOf` (named / conjunctive-named / `∃E.⊤`
+///   subclass, named / `∃E.⊤` superclass), `EquivalentClasses`,
+///   `DisjointClasses` (all named — the closure derives the unsatisfiable
+///   classes exactly like the general engine), property hierarchies
+///   (including `ObjectInverseOf` and equivalence), `ObjectPropertyDomain`
+///   / `ObjectPropertyRange`, the data-property counterparts (a data range
+///   only constrains literals; a clash is caught by the consistency gate),
+///   and the three kinds of named assertion; or
+/// * *provably irrelevant* — declarations and annotation axioms.
+///
+/// *Denied* (each has a concrete completeness/soundness gap):
+/// `SameIndividual` (equality substitution changes every answer, and the
+/// rewriter does not merge told equals), `DisjointObjectProperties`
+/// (`R ⊑ S` with `Disjoint(R, S)` makes `C ⊑ ∃R.⊤` classes unsatisfiable —
+/// a gap the `TBox` closure does not model), property chains, negative
+/// assertions, property characteristics, `DifferentIndividuals`, SWRL
+/// rules, `HasKey` and **every other kind**.
+///
+/// Unlike the EL/RL guards this one admits `owl:Nothing`: the QL closure
+/// models `C ⊑ owl:Nothing` and disjointness directly, so the published
+/// `unsat` set matches the general engine's.
+#[must_use]
+pub fn ql_classifiable(ontology: &Ontology) -> bool {
+    ontology.axioms().iter().all(ql_kind_covered)
+}
+
+fn ql_kind_covered(axiom: &Axiom) -> bool {
+    match axiom {
+        Axiom::Declaration(_)
+        | Axiom::AnnotationAssertion(_)
+        | Axiom::SubAnnotationPropertyOf(_)
+        | Axiom::AnnotationPropertyDomain(_)
+        | Axiom::AnnotationPropertyRange(_) => true,
+        Axiom::SubClassOf(sub) => {
+            ql_subclass_ok(&sub.subclass) && ql_superclass_ok(&sub.superclass)
+        }
+        Axiom::EquivalentClasses(eq) => eq.classes.iter().all(ql_named),
+        Axiom::DisjointClasses(disjoint) => disjoint.classes.iter().all(ql_named),
+        Axiom::SubObjectPropertyOf(sub) => !is_chain(sub),
+        Axiom::EquivalentObjectProperties(eq) => eq
+            .properties
+            .iter()
+            .all(|prop| !matches!(prop, ObjectPropertyExpression::PropertyChain(_))),
+        Axiom::ObjectPropertyDomain(domain) => {
+            !matches!(domain.property, ObjectPropertyExpression::PropertyChain(_))
+                && ql_named(&domain.domain)
+        }
+        Axiom::ObjectPropertyRange(range) => {
+            !matches!(range.property, ObjectPropertyExpression::PropertyChain(_))
+                && ql_named(&range.range)
+        }
+        Axiom::SubDataPropertyOf(_)
+        | Axiom::EquivalentDataProperties(_)
+        | Axiom::DisjointDataProperties(_)
+        | Axiom::DataPropertyRange(_) => true,
+        Axiom::DataPropertyDomain(domain) => ql_named(&domain.domain),
+        Axiom::ClassAssertion(assertion) => ql_named(&assertion.class),
+        Axiom::ObjectPropertyAssertion(assertion) => !matches!(
+            assertion.property,
+            ObjectPropertyExpression::PropertyChain(_)
+        ),
+        Axiom::DataPropertyAssertion(_) => true,
+        // Denied: `SameIndividual` and `DisjointObjectProperties` (see the
+        // function docs), plus every kind the QL validator already refuses
+        // (chains, negative / unequal assertions, characteristics, rules,
+        // keys, datatype definitions, disjoint unions, …) — denial here is
+        // the safety net that keeps a validator/rewriter drift from turning
+        // into a wrong answer.
+        _ => false,
+    }
+}
+
+/// `Class` — the only class expression the QL index models as a leaf.
+fn ql_named(expr: &ClassExpression) -> bool {
+    matches!(expr, ClassExpression::Class(_))
+}
+
+/// A `SubClassOf` left-hand side the QL index models.
+fn ql_subclass_ok(expr: &ClassExpression) -> bool {
+    match expr {
+        ClassExpression::Class(_) => true,
+        ClassExpression::ObjectIntersectionOf(operands) => operands.iter().all(ql_named),
+        ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+            !matches!(property, ObjectPropertyExpression::PropertyChain(_))
+                && matches!(filler.as_ref(), ClassExpression::Class(class) if class.is_thing())
+        }
+        _ => false,
+    }
+}
+
+/// A `SubClassOf` right-hand side the QL index models.
+fn ql_superclass_ok(expr: &ClassExpression) -> bool {
+    match expr {
+        ClassExpression::Class(_) => true,
+        ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+            !matches!(property, ObjectPropertyExpression::PropertyChain(_))
+                && matches!(filler.as_ref(), ClassExpression::Class(class) if class.is_thing())
+        }
+        _ => false,
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

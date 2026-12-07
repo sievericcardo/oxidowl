@@ -9,12 +9,16 @@
 //! characteristics), individual axioms (`SameIndividual`, `DifferentIndividuals`,
 //! positive and negative assertions), `HasKey`, `DatatypeDefinition` and SWRL
 //! rules — plus a general per-type store so every axiom remains retrievable.
+//! Completeness is pinned against [`AxiomType::ALL`](crate::ontology::axioms::AxiomType::ALL)
+//! (38 kinds): every axiom is stored under its type on [`AxiomIndex::add_axiom`]
+//! and the positive/negative assertion axioms additionally have typed maps.
 
 use crate::ontology::{
     ClassExpression, DataPropertyExpression, DataRange, IRI, Individual, ObjectPropertyExpression,
     axioms::{
-        Axiom, AxiomTrait, AxiomType, HasKeyAxiom, NegativeDataPropertyAssertionAxiom,
-        NegativeObjectPropertyAssertionAxiom, SWRLRuleAxiom,
+        Axiom, AxiomTrait, AxiomType, DataPropertyAssertionAxiom, HasKeyAxiom,
+        NegativeDataPropertyAssertionAxiom, NegativeObjectPropertyAssertionAxiom,
+        ObjectPropertyAssertionAxiom, SWRLRuleAxiom,
     },
     datatypes::DatatypeDefinitionAxiom,
 };
@@ -41,6 +45,15 @@ pub struct AxiomIndex {
 
     /// `ClassAssertion` axioms indexed by individual — maps individual → list of classes
     pub class_assertion_by_ind: HashMap<Individual, Vec<ClassExpression>>,
+
+    /// `ObjectPropertyAssertion` axioms indexed by the source individual
+    /// (the positive counterpart of `negative_object_assertions_by_source`)
+    pub object_property_assertions_by_source:
+        HashMap<Individual, Vec<ObjectPropertyAssertionAxiom>>,
+
+    /// `DataPropertyAssertion` axioms indexed by the individual
+    /// (the positive counterpart of `negative_data_assertions_by_ind`)
+    pub data_property_assertions_by_ind: HashMap<Individual, Vec<DataPropertyAssertionAxiom>>,
 
     /// `ObjectPropertyDomain` axioms indexed by property
     pub domain_by_prop: HashMap<ObjectPropertyExpression, Vec<ClassExpression>>,
@@ -210,6 +223,20 @@ impl AxiomIndex {
                     &mut self.class_assertion_by_ind,
                     ax.individual.clone(),
                     ax.class.clone(),
+                );
+            }
+            Axiom::ObjectPropertyAssertion(ax) => {
+                push(
+                    &mut self.object_property_assertions_by_source,
+                    ax.source.clone(),
+                    ax.clone(),
+                );
+            }
+            Axiom::DataPropertyAssertion(ax) => {
+                push(
+                    &mut self.data_property_assertions_by_ind,
+                    ax.individual.clone(),
+                    ax.clone(),
                 );
             }
             Axiom::ObjectPropertyDomain(ax) => {
@@ -384,6 +411,20 @@ impl AxiomIndex {
                     &ax.individual,
                 );
                 remove(&mut self.class_assertion_by_ind, &ax.individual, &ax.class);
+            }
+            Axiom::ObjectPropertyAssertion(ax) => {
+                remove_axiom_val(
+                    &mut self.object_property_assertions_by_source,
+                    &ax.source,
+                    ax,
+                );
+            }
+            Axiom::DataPropertyAssertion(ax) => {
+                remove_axiom_val(
+                    &mut self.data_property_assertions_by_ind,
+                    &ax.individual,
+                    ax,
+                );
             }
             Axiom::ObjectPropertyDomain(ax) => {
                 remove(&mut self.domain_by_prop, &ax.property, &ax.domain);
@@ -650,6 +691,18 @@ impl AxiomIndex {
     #[must_use]
     pub fn functional_data_property_axioms(&self) -> &[Axiom] {
         self.get(AxiomType::FunctionalDataProperty)
+    }
+
+    /// All `ObjectPropertyAssertion` axioms.
+    #[must_use]
+    pub fn object_property_assertion_axioms(&self) -> &[Axiom] {
+        self.get(AxiomType::ObjectPropertyAssertion)
+    }
+
+    /// All `DataPropertyAssertion` axioms.
+    #[must_use]
+    pub fn data_property_assertion_axioms(&self) -> &[Axiom] {
+        self.get(AxiomType::DataPropertyAssertion)
     }
 
     /// All `SameIndividual` axioms.

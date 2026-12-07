@@ -10,7 +10,10 @@
 use crate::config::ImportConfig;
 use crate::error::OxidowlError;
 use crate::ontology::{Annotation, AnnotationValue, IRI, Ontology};
-use log::{info, warn};
+// `info!` fires only on the `http-imports` remote-fetch path.
+#[cfg(feature = "http-imports")]
+use log::info;
+use log::warn;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};

@@ -34,7 +34,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use oxrdf::{BlankNode, GraphNameRef, Literal as OxLiteral, NamedNode, Term as OxTerm, TripleRef};
-use oxrdfio::{JsonLdProfileSet, LoadedDocument, RdfFormat, RdfParser};
+use oxrdfio::{JsonLdProfileSet, RdfFormat, RdfParser};
+// `LoadedDocument` is produced only by the remote-context fetch path.
+#[cfg(feature = "http-imports")]
+use oxrdfio::LoadedDocument;
 use serde_json::Value;
 
 #[cfg(feature = "http-imports")]
@@ -188,7 +191,17 @@ impl JsonLdParser {
                 ontology.prefixes.insert(name.to_owned(), IRI::new(iri));
             }
         }
-        rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
+        // RDF 1.2 reifying triples encoded in the JSON-LD-1.1 component
+        // shape (see `JsonLdRenderer::serialize`) — decode them into real
+        // triple terms on the graph *before* the shared RDF→OWL mapping, so
+        // the component triples never reach the mapper.
+        let (plain, reifying) = decode_reifying_components(triples);
+        rdf_to_owl::map_rdf_triples(&plain, &mut ontology)?;
+        for (reifier, inner) in reifying {
+            ontology
+                .get_or_create_rdf_graph()
+                .add_reifying_triple(reifier, inner);
+        }
         Ok(ontology)
     }
 }
@@ -323,6 +336,16 @@ impl JsonLdRenderer {
         //    nothing is silently lost on round-trip; CR-011 M2.)
         let triples = ontology_to_triples(ontology)?;
 
+        // ── 1b. RDF 1.2 reifying triples are graph statements with no OWL
+        //    axiom form, so they are not part of `triples`. JSON-LD 1.1 has
+        //    no triple-term syntax (`oxjsonld` refuses RDF 1.2 terms:
+        //    "JSON-LD does not support RDF 1.2 yet"), hence they are encoded
+        //    as node objects whose `rdf:reifies` value carries the RDF 1.1
+        //    reification components (rdf:subject/rdf:predicate/rdf:object)
+        //    — a shape that is valid JSON-LD 1.1 for any processor and that
+        //    `JsonLdParser` decodes back into a real triple term.
+        let reifying = crate::parsers::reifies::graph_reifying_triples(ontology);
+
         // ── 2. `@context` prefix definitions derived from the IRIs used ──
         let prefixes = collect_prefixes(&triples, ontology);
 
@@ -348,6 +371,9 @@ impl JsonLdRenderer {
         let mut document: Value = serde_json::from_slice(&bytes).map_err(|e| {
             Error::ontology_parsing(format!("JSON-LD: invalid serializer output: {e}"))
         })?;
+        // Reifying node objects are appended *before* compaction so their
+        // absolute IRIs compact against the same `@context` as the rest.
+        inject_reifying_nodes(&mut document, &reifying)?;
         compact_document(&mut document, &prefixes);
         serde_json::to_string_pretty(&document)
             .map_err(|e| Error::ontology_parsing(format!("JSON-LD: {e}")))
@@ -430,6 +456,253 @@ fn to_oxrdf_triple(t: &Triple) -> Result<oxrdf::Triple> {
         predicate,
         object: to_oxrdf_term(&t.object)?,
     })
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// RDF 1.2 reifying triples (JSON-LD 1.1 component encoding)
+//
+// JSON-LD 1.1 cannot express an RDF 1.2 triple term, so
+// `reifier rdf:reifies <<s p o>>` is written as a node object whose
+// `rdf:reifies` value carries the RDF 1.1 reification *components* of the
+// embedded triple — a shape every JSON-LD 1.1 processor expands to plain
+// triples, and the exact shape `decode_reifying_components` turns back into
+// a real triple term. Round trip: triple term → components → triple term.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `xsd:string` — a plain literal carries this datatype after JSON-LD
+/// expansion; it is RDF-equivalent to a simple literal and is normalized
+/// back to "no datatype" so every parser of this crate agrees on the result.
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+
+/// Append the reifying triples of the graph to the serialized document as
+/// JSON-LD node objects (before prefix compaction — see the module section
+/// comment above). Loud on any shape JSON-LD cannot express.
+fn inject_reifying_nodes(document: &mut Value, reifying: &[(RdfTerm, Box<Triple>)]) -> Result<()> {
+    use crate::semantics::vocabulary::{RDF_OBJECT, RDF_PREDICATE, RDF_REIFIES, RDF_SUBJECT};
+
+    if reifying.is_empty() {
+        return Ok(());
+    }
+    let mut nodes = Vec::with_capacity(reifying.len());
+    for (reifier, inner) in reifying {
+        let reifier_id = match reifier {
+            RdfTerm::Iri(url) => url.as_str().to_owned(),
+            RdfTerm::BlankNode(id) => id.clone(),
+            other => {
+                return Err(Error::ontology_parsing(format!(
+                    "JSON-LD: cannot serialize {other} as a reifier (IRI or blank node expected)"
+                )));
+            }
+        };
+        let predicate_iri = match &inner.predicate {
+            RdfTerm::Iri(url) => url.as_str().to_owned(),
+            other => {
+                return Err(Error::ontology_parsing(format!(
+                    "JSON-LD: cannot serialize {other} as an RDF predicate"
+                )));
+            }
+        };
+
+        let mut components = serde_json::Map::new();
+        components.insert(
+            RDF_SUBJECT.as_str().to_owned(),
+            jsonld_node_object(&inner.subject)?,
+        );
+        components.insert(
+            RDF_PREDICATE.as_str().to_owned(),
+            serde_json::json!({ "@id": predicate_iri }),
+        );
+        components.insert(
+            RDF_OBJECT.as_str().to_owned(),
+            jsonld_object_object(&inner.object)?,
+        );
+
+        let mut node = serde_json::Map::new();
+        node.insert("@id".to_owned(), Value::String(reifier_id));
+        node.insert(RDF_REIFIES.as_str().to_owned(), Value::Object(components));
+        nodes.push(Value::Object(node));
+    }
+
+    match document {
+        // The normal shape: oxjsonld always emits `@graph` because
+        // `collect_prefixes` seeds at least the four RDF/OWL prefixes.
+        Value::Object(map) => match map.get_mut("@graph") {
+            Some(Value::Array(array)) => {
+                array.extend(nodes);
+                Ok(())
+            }
+            other => Err(Error::ontology_parsing(format!(
+                "JSON-LD: unexpected serializer output while appending reifying triples: {}",
+                other.map_or_else(|| "missing @graph".to_owned(), |v| v.to_string())
+            ))),
+        },
+        // Context-less output is a bare array of node objects.
+        Value::Array(array) => {
+            array.extend(nodes);
+            Ok(())
+        }
+        other => Err(Error::ontology_parsing(format!(
+            "JSON-LD: unexpected serializer document while appending reifying triples: {other}"
+        ))),
+    }
+}
+
+/// `{"@id": …}` for an IRI or blank node used as `rdf:subject`.
+fn jsonld_node_object(term: &RdfTerm) -> Result<Value> {
+    match term {
+        RdfTerm::Iri(url) => Ok(serde_json::json!({ "@id": url.as_str() })),
+        RdfTerm::BlankNode(id) => Ok(serde_json::json!({ "@id": id })),
+        other => Err(Error::ontology_parsing(format!(
+            "JSON-LD: cannot serialize {other} as the subject of a reifying triple \
+             (IRI or blank node expected)"
+        ))),
+    }
+}
+
+/// The value of `rdf:object` inside a reifying node object: a node object
+/// (IRI/blank node) or a value object (literal).
+///
+/// This is where JSON-LD's expressiveness ends: a *nested* triple term (the
+/// object of the embedded triple being a triple term itself) has no JSON-LD
+/// 1.1 representation, so it fails loudly here — the RDF/XML and
+/// triple-term-capable Turtle/N-Triples writers still handle it.
+fn jsonld_object_object(term: &RdfTerm) -> Result<Value> {
+    match term {
+        RdfTerm::Iri(url) => Ok(serde_json::json!({ "@id": url.as_str() })),
+        RdfTerm::BlankNode(id) => Ok(serde_json::json!({ "@id": id })),
+        RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            direction,
+        } => {
+            if direction.is_some() {
+                return Err(Error::ontology_parsing(
+                    "JSON-LD: cannot serialize a base-directional literal in a reifying \
+                     triple (no triple-term + direction support in JSON-LD 1.1)",
+                ));
+            }
+            let mut object = serde_json::Map::new();
+            object.insert("@value".to_owned(), Value::String(value.clone()));
+            if let Some(lang) = language {
+                object.insert("@language".to_owned(), Value::String(lang.clone()));
+            } else if let Some(dt) = datatype
+                && dt.as_str() != XSD_STRING
+            {
+                // `xsd:string` values are written as plain `@value` — the
+                // same literal after expansion (JSON-LD has no distinction
+                // between simple and xsd:string literals).
+                object.insert("@type".to_owned(), Value::String(dt.as_str().to_owned()));
+            }
+            Ok(Value::Object(object))
+        }
+        RdfTerm::TripleTerm(_) | RdfTerm::QuotedTriple(_) => Err(Error::ontology_parsing(
+            "JSON-LD: nested triple terms cannot be expressed in JSON-LD 1.1 — the \
+             reifying triple cannot be serialized losslessly in this format",
+        )),
+    }
+}
+
+/// Split the expanded triples into the plain triples for the shared RDF→OWL
+/// mapping and the decoded RDF 1.2 reifying triples
+/// `(reifier, embedded triple)`.
+///
+/// A candidate is a triple `reifier rdf:reifies _:b` whose blank node `_:b`
+/// carries all three reification components (`rdf:subject`, `rdf:predicate`,
+/// `rdf:object`) in the same graph. All four triples are consumed (they must
+/// not reach the mapper). Anything incomplete or malformed is left untouched
+/// for the mapper, exactly as before this encoding existed.
+fn decode_reifying_components(triples: Vec<Triple>) -> (Vec<Triple>, Vec<(RdfTerm, Triple)>) {
+    use crate::semantics::vocabulary::{RDF_OBJECT, RDF_PREDICATE, RDF_REIFIES, RDF_SUBJECT};
+
+    let reifies = RdfTerm::Iri(RDF_REIFIES.clone());
+    let mut used = vec![false; triples.len()];
+    let mut decoded: Vec<(RdfTerm, Triple)> = Vec::new();
+
+    for (i, t) in triples.iter().enumerate() {
+        if used[i] || t.predicate != reifies {
+            continue;
+        }
+        let RdfTerm::BlankNode(node) = &t.object else {
+            continue;
+        };
+        let node_term = RdfTerm::BlankNode(node.clone());
+        let mut component = [None::<usize>; 3];
+        for (j, c) in triples.iter().enumerate() {
+            if used[j] || c.subject != node_term {
+                continue;
+            }
+            if c.predicate == RdfTerm::Iri(RDF_SUBJECT.clone()) {
+                component[0].get_or_insert(j);
+            } else if c.predicate == RdfTerm::Iri(RDF_PREDICATE.clone()) {
+                component[1].get_or_insert(j);
+            } else if c.predicate == RdfTerm::Iri(RDF_OBJECT.clone()) {
+                component[2].get_or_insert(j);
+            }
+        }
+        let [Some(s_idx), Some(p_idx), Some(o_idx)] = component else {
+            continue;
+        };
+
+        // The components must themselves form exactly one triple.
+        let embeddable =
+            |term: &RdfTerm| !matches!(term, RdfTerm::QuotedTriple(_) | RdfTerm::TripleTerm(_));
+        if !matches!(
+            &triples[s_idx].object,
+            RdfTerm::Iri(_) | RdfTerm::BlankNode(_)
+        ) || !matches!(triples[p_idx].object, RdfTerm::Iri(_))
+            || !embeddable(&triples[o_idx].object)
+        {
+            continue;
+        }
+
+        used[i] = true;
+        used[s_idx] = true;
+        used[p_idx] = true;
+        used[o_idx] = true;
+        decoded.push((
+            t.subject.clone(),
+            Triple {
+                subject: triples[s_idx].object.clone(),
+                predicate: triples[p_idx].object.clone(),
+                object: normalize_simple_literal(triples[o_idx].object.clone()),
+            },
+        ));
+    }
+
+    let plain = triples
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !used[*i])
+        .map(|(_, t)| t)
+        .collect();
+    (plain, decoded)
+}
+
+/// JSON-LD expansion always reports plain literals as `"…"^^xsd:string`;
+/// the other parsers of this crate store them without a datatype. The two
+/// denote the same RDF literal, so normalize here to keep the reifying triple
+/// identical across formats.
+fn normalize_simple_literal(term: RdfTerm) -> RdfTerm {
+    match term {
+        RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            direction,
+        } if datatype
+            .as_ref()
+            .is_some_and(|dt| dt.as_str() == XSD_STRING) =>
+        {
+            RdfTerm::Literal {
+                value,
+                datatype: None,
+                language,
+                direction,
+            }
+        }
+        other => other,
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

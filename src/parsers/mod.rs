@@ -14,6 +14,7 @@ pub mod obo;
 pub mod owl_xml;
 pub mod rdf_to_owl;
 pub mod rdf_xml;
+pub(crate) mod reifies;
 pub mod rio;
 pub mod turtle;
 pub mod validation;
@@ -122,6 +123,30 @@ use crate::{
     ontology::{Ontology, OntologyFormat},
 };
 use std::path::Path;
+
+/// Compile-in parser diagnostic, emitted at `tracing` `DEBUG` level.
+///
+/// This is the real wiring of the `debug` cargo feature: with
+/// `--features debug` every format-detection / routing decision in this
+/// module is recorded (the CLI shows it with `-v`, or via
+/// `RUST_LOG=oxidowl::parsers=debug`), which is how a misdetected file is
+/// diagnosed. Without the feature the macro expands to nothing, so the
+/// default build keeps exactly the code it had before.
+#[cfg(feature = "debug")]
+macro_rules! debug_log {
+    ($($arg:tt)+) => {
+        ::tracing::debug!(target: "oxidowl::parsers", $($arg)+)
+    };
+}
+#[cfg(not(feature = "debug"))]
+macro_rules! debug_log {
+    ($($arg:tt)+) => {{
+        // Splice the arguments into a discarded tuple so every argument is
+        // still *used* (no `unused_variables` on `how` & friends) while
+        // nothing is emitted — zero cost, zero output.
+        let _ = (0u8, $($arg)+);
+    }};
+}
 
 /// Extract the first section from a `CrossSyntax` multi-format file
 /// Returns the content of the first section (after the ### marker)
@@ -393,14 +418,34 @@ pub fn parse_file_auto<P: AsRef<Path>>(path: P) -> Result<Ontology> {
     let path = path.as_ref();
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
 
-    let format = match extension.to_lowercase().as_str() {
-        // .owl files can be OWL/XML, OWL Functional Syntax, or RDF/XML — detect from content
-        "owl" | "owx" | "xml" | "txt" => detect_format_from_content(path)?,
-        // Unambiguous extensions come from the shared table (so detection
-        // and parse_file_auto cannot disagree); unknown extensions keep the
-        // historical OWL/XML fallback.
-        other => format_from_extension(other).unwrap_or(OntologyFormat::OwlXml),
+    let (format, how) = if extension.is_empty() {
+        // F36: an extensionless file carries no extension hint to trust —
+        // sniff the content exactly like the ambiguous `.owl`/`.xml`/`.txt`
+        // family, instead of falling through to the OWL/XML fallback.
+        (
+            detect_format_from_content(path)?,
+            "content sniff (extensionless)",
+        )
+    } else {
+        match extension.to_lowercase().as_str() {
+            // .owl files can be OWL/XML, OWL Functional Syntax, or RDF/XML — detect from content
+            "owl" | "owx" | "xml" | "txt" => (detect_format_from_content(path)?, "content sniff"),
+            // Unambiguous extensions come from the shared table (so detection
+            // and parse_file_auto cannot disagree); unknown extensions keep the
+            // historical OWL/XML fallback.
+            other => match format_from_extension(other) {
+                Some(from_table) => (from_table, "extension table"),
+                None => (OntologyFormat::OwlXml, "unknown-extension fallback"),
+            },
+        }
     };
+    debug_log!(
+        "{}: {:?} format selected via {} (extension {:?})",
+        path.display(),
+        format,
+        how,
+        extension
+    );
 
     // Binary formats carry non-UTF-8 bytes (BinaryRDF varints ≥ 0x80, HDT
     // binary payloads) — reading them with `read_to_string` would fail, so
@@ -433,6 +478,17 @@ pub fn parse_str(content: &str, format: OntologyFormat) -> Result<Ontology> {
 
     // Detect RDF version for RDF-based formats
     let rdf_version = detect_rdf_version_from_content(content);
+    debug_log!(
+        "parsing {} bytes as {:?} (RDF version sniff: {:?}{})",
+        content.len(),
+        format,
+        rdf_version,
+        if parsed_content.len() != content.len() {
+            ", CrossSyntax first section extracted"
+        } else {
+            ""
+        }
+    );
 
     match format {
         OntologyFormat::OwlXml => {
@@ -1378,5 +1434,97 @@ mod tests {
         let version = detect_rdf_version_from_content(content);
         // Should be Auto since there's no actual RDF-star syntax
         assert_eq!(version, RdfCompatibilityMode::Auto);
+    }
+}
+
+/// Tests for the `debug` feature wiring: with `--features debug` the parser
+/// emits `tracing` DEBUG diagnostics for every format-routing decision.
+/// Compiled out entirely without the feature.
+#[cfg(all(test, feature = "debug"))]
+mod debug_feature_tests {
+    use super::*;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    /// Shared in-memory log sink usable as a `tracing` writer.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("buffer lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture<F, T>(f: F) -> (T, String)
+    where
+        F: FnOnce() -> T,
+    {
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(buf.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let log = String::from_utf8_lossy(&buf.0.lock().expect("buffer lock")).into_owned();
+        (out, log)
+    }
+
+    #[test]
+    fn parse_str_emits_routing_diagnostic() {
+        let (result, log) = capture(|| {
+            parse_str(
+                "Prefix(:=<http://example.org/#>) Ontology()",
+                OntologyFormat::Functional,
+            )
+        });
+        assert!(result.is_ok(), "functional parse failed: {result:?}");
+        assert!(
+            log.contains("parsing") && log.contains("Functional"),
+            "expected a format-routing DEBUG diagnostic, got: {log}"
+        );
+        assert!(
+            log.contains("oxidowl::parsers"),
+            "diagnostic must carry the oxidowl::parsers target, got: {log}"
+        );
+    }
+
+    #[test]
+    fn parse_str_diagnostic_reports_crosssyntax_extraction() {
+        let cross = "### functional\nPrefix(:=<http://example.org/#>) Ontology()";
+        let (result, log) = capture(|| parse_str(cross, OntologyFormat::Functional));
+        assert!(result.is_ok(), "crosssyntax parse failed: {result:?}");
+        assert!(
+            log.contains("CrossSyntax first section extracted"),
+            "expected the CrossSyntax extraction marker, got: {log}"
+        );
+    }
+
+    #[test]
+    fn parse_file_auto_emits_detection_diagnostic() {
+        let dir =
+            std::env::temp_dir().join(format!("oxidowl-debug-feature-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("probe.ofn");
+        std::fs::write(&path, "Prefix(:=<http://example.org/#>) Ontology()").expect("write probe");
+        let (result, log) = capture(|| parse_file_auto(&path));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(result.is_ok(), "auto parse failed: {result:?}");
+        assert!(
+            log.contains("format selected via extension table") && log.contains("ofn"),
+            "expected an extension-routing DEBUG diagnostic, got: {log}"
+        );
     }
 }

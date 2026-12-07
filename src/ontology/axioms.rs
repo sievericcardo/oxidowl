@@ -152,6 +152,57 @@ pub enum AxiomType {
     DatatypeDefinition,
 }
 
+impl AxiomType {
+    /// Every [`AxiomType`] in the model, in declaration order (38 kinds: the 37
+    /// OWL 2 axiom productions plus the SWRL `Rule`).
+    ///
+    /// Completeness tool: the B1 tests iterate this array to prove that no
+    /// axiom kind is silently omitted from [`crate::ontology::indexes::AxiomIndex`],
+    /// [`crate::ontology::Ontology::signature`] or `Axiom::axiom_type()`, and
+    /// `AxiomType::ALL.len()` must stay equal to the number of [`Axiom`]
+    /// variants.
+    pub const ALL: [AxiomType; 38] = [
+        AxiomType::Declaration,
+        AxiomType::SubClassOf,
+        AxiomType::EquivalentClasses,
+        AxiomType::DisjointClasses,
+        AxiomType::DisjointUnion,
+        AxiomType::SubObjectPropertyOf,
+        AxiomType::EquivalentObjectProperties,
+        AxiomType::DisjointObjectProperties,
+        AxiomType::InverseObjectProperties,
+        AxiomType::ObjectPropertyDomain,
+        AxiomType::ObjectPropertyRange,
+        AxiomType::FunctionalObjectProperty,
+        AxiomType::InverseFunctionalObjectProperty,
+        AxiomType::ReflexiveObjectProperty,
+        AxiomType::IrreflexiveObjectProperty,
+        AxiomType::SymmetricObjectProperty,
+        AxiomType::AsymmetricObjectProperty,
+        AxiomType::TransitiveObjectProperty,
+        AxiomType::SubDataPropertyOf,
+        AxiomType::EquivalentDataProperties,
+        AxiomType::DisjointDataProperties,
+        AxiomType::DataPropertyDomain,
+        AxiomType::DataPropertyRange,
+        AxiomType::FunctionalDataProperty,
+        AxiomType::SameIndividual,
+        AxiomType::DifferentIndividuals,
+        AxiomType::ClassAssertion,
+        AxiomType::ObjectPropertyAssertion,
+        AxiomType::DataPropertyAssertion,
+        AxiomType::NegativeObjectPropertyAssertion,
+        AxiomType::NegativeDataPropertyAssertion,
+        AxiomType::AnnotationAssertion,
+        AxiomType::SubAnnotationPropertyOf,
+        AxiomType::AnnotationPropertyDomain,
+        AxiomType::AnnotationPropertyRange,
+        AxiomType::Rule,
+        AxiomType::HasKey,
+        AxiomType::DatatypeDefinition,
+    ];
+}
+
 /// Axiom enum representing all OWL 2 DL axioms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Axiom {

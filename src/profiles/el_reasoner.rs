@@ -16,9 +16,12 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Instant,
 };
+// `Mutex` is used only by the `rayon`-gated concurrent hierarchy builder.
+#[cfg(feature = "rayon")]
+use std::sync::Mutex;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;

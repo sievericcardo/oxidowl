@@ -45,8 +45,8 @@ pub(crate) fn current_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         // Direct libproc API: one syscall, no subprocess (the old `ps -o rss=`
-        // fork/exec measured ≈ 5–6.5 % of a reasoning run — see
-        // docs/PERF-PROFILE.md §5.3). `ri_resident_size` is the same RSS
+        // fork/exec measured ≈ 5–6.5 % of a reasoning run).
+        // `ri_resident_size` is the same RSS
         // figure `ps` reports. (`proc_pid_rusage` is the non-deprecated libc
         // entry point; `mach_task_self`/`task_info` are deprecated upstream in
         // favour of the `mach2` crate.)
@@ -1194,10 +1194,44 @@ mod tests {
         }
     }
 
+    /// Interval-gating invariants of [`MemoryGuard::check`] — deterministic.
+    ///
+    /// This test was the repo's one load-flaky test (ISSUE.md residuals):
+    /// the original took a sample at t0 and then required **50 further
+    /// `check()` calls to all complete within a 200 ms wall-clock window**,
+    /// followed by `thread::sleep(interval + 50 ms)` to reopen the gate.
+    /// Any scheduling/system stall ≥ 200 ms between the first sample and the
+    /// gated loop (parallel test threads, CI host jitter, memory pressure,
+    /// a frozen VM) — however unlikely on an idle machine — let
+    /// `last_check.elapsed()` cross the interval, so `check()` *correctly*
+    /// re-sampled and the loop panicked with `gated check must not
+    /// re-sample`. The assertion never depended on *how long* the window is,
+    /// only on *whether* it has elapsed — so the wall-clock dependence is
+    /// removed without weakening any asserted invariant:
+    ///
+    /// 1. inside an open window, no `check()` samples (window = 1 h here;
+    ///    the gated loop runs in microseconds, so only an hour-long stall —
+    ///    not scheduling jitter — could open it mid-loop);
+    /// 2. once the window *has* elapsed, the next `check()` samples exactly
+    ///    once more. "Elapsed" is produced by backdating the recorded
+    ///    sample — precisely the state an ≥ interval stall (the historical
+    ///    flake trigger) leaves behind, and the state real time reaches after
+    ///    the interval — instead of sleeping through it: `check()` only
+    ///    evaluates `last_check.elapsed()` against `check_interval`, so this
+    ///    is the same computation on the same monotonic clock, reached with
+    ///    no race and no arbitrary sleep;
+    /// 3. a freshly taken sample gates again immediately (the gate is a pure
+    ///    function of elapsed-vs-interval, never of call order);
+    /// 4. real elapsed time also opens the gate — verified by a bounded
+    ///    monotone poll of the guard's own condition (not a fixed sleep):
+    ///    once `elapsed >= interval` holds it can never become false again,
+    ///    so the subsequent `check()` must sample.
     #[test]
     fn memory_guard_interval_gates_sampling() {
-        let interval = Duration::from_millis(200);
-        let mut guard = MemoryGuard::with_interval(Some(1), interval);
+        // ── 1. an interval that has not elapsed gates every check ─────────
+        // One hour: the first-sample → 50-checks sequence takes microseconds,
+        // so the window cannot be opened by scheduling on any real run.
+        let mut guard = MemoryGuard::with_interval(Some(1), Duration::from_secs(3600));
 
         // First check always samples (last_check starts as None).
         assert!(guard.check().is_err());
@@ -1210,10 +1244,53 @@ mod tests {
         }
         assert_eq!(guard.samples(), 1, "sampling must be interval-gated");
 
-        // After the interval a fresh sample is taken (and fails again).
-        std::thread::sleep(interval + Duration::from_millis(50));
-        assert!(guard.check().is_err());
-        assert_eq!(guard.samples(), 2);
+        // ── 2. an elapsed interval re-opens the gate (old flake, made in-test)
+        // Shorten the window so "elapsed" can be produced without an
+        // hour-long wait, then backdate the recorded sample past it — the
+        // exact state a ≥ interval stall between sample and gated loop used
+        // to create (and that real time creates after the window). The next
+        // check must sample — and fail again, since RSS > 1 byte.
+        let interval = Duration::from_millis(200);
+        guard.check_interval = interval;
+        guard.last_check = Some(
+            Instant::now()
+                .checked_sub(interval + Duration::from_millis(50))
+                .expect("monotonic clock must predate a 250 ms backdate"),
+        );
+        assert!(
+            guard.check().is_err(),
+            "a window that has elapsed must take a fresh sample"
+        );
+        assert_eq!(guard.samples(), 2, "the elapsed window must reopen once");
+
+        // ── 3. a freshly taken sample is gated again immediately ──────────
+        guard
+            .check()
+            .expect("just-sampled state must be gated again");
+        assert_eq!(guard.samples(), 2, "fresh samples must not accumulate");
+
+        // ── 4. real elapsed time opens the gate too (bounded poll, no sleep)
+        // Fresh guard with a 1 ms window: wait until the guard's own gating
+        // condition flips (`last_check.elapsed() >= interval`), with a hard
+        // bound that fails loudly. The condition is monotone — once true it
+        // can never become false — so there is no race after the loop: the
+        // next check must sample.
+        let mut live = MemoryGuard::with_interval(Some(1), Duration::from_millis(1));
+        assert!(live.check().is_err());
+        assert_eq!(live.samples(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live
+            .last_check
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(1))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "monotonic clock must advance past a 1 ms interval"
+            );
+            std::thread::yield_now();
+        }
+        assert!(live.check().is_err(), "real elapsed time must re-sample");
+        assert_eq!(live.samples(), 2);
     }
 
     #[test]

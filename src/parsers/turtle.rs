@@ -242,6 +242,18 @@ pub fn parse(content: &str) -> Result<Ontology> {
 impl TurtleParser {
     /// Parse Turtle content into an ontology with enhanced OWL construct support
     pub fn parse_string(&self, content: &str) -> Result<Ontology> {
+        // ── Strict RDF 1.1 mode rejects the RDF-star / RDF 1.2 triple-term
+        //    syntax (`<<` … `>>` and `<<(` … `)>>`) before any front-end
+        //    runs — the same contract the N-Triples and RDF/XML strict gates
+        //    uphold. Content sniffing routes documents carrying these markers
+        //    into RDFStar/RDF12 mode (strict off), so this fires only for an
+        //    explicit `TurtleParserConfig { strict_rdf11_mode: true }`.
+        if self.config.strict_rdf11_mode && content.contains("<<") && content.contains(">>") {
+            return Err(Error::ontology_parsing(
+                "RDF-star / RDF 1.2 triple-term syntax not allowed in strict RDF 1.1 mode",
+            ));
+        }
+
         // Validate syntax before parsing
         let validator = super::validation::SyntaxValidator::new();
         validator.validate_turtle(content)?;
@@ -254,14 +266,47 @@ impl TurtleParser {
         //    emits axioms: when oxttl rejects a document (lenient legacy
         //    inputs, RDF-star quoted triples, `@version` directives), the
         //    statement parser below runs as fallback.
-        match Self::parse_via_oxttl(content) {
+        //
+        //    RDF 1.2 triple-term statements (`<<(` … `)>>`, i.e. the
+        //    `rdf:reifies` reifying triples this crate's Turtle writer emits)
+        //    make oxttl reject the whole document — its `rdf-12` feature is
+        //    off in this workspace (see `parsers::reifies`). Extract those
+        //    statements line-wise first, let oxttl parse the remaining
+        //    document with full fidelity, then merge the reifying statements
+        //    through the legacy statement parser. Anything that does not
+        //    extract cleanly falls through to the legacy path on the full
+        //    document, exactly as before.
+        let extracted = self.split_triple_term_statements(content);
+        let main_content = extracted
+            .as_ref()
+            .map_or(content, |(main, _)| main.as_str());
+        match Self::parse_via_oxttl(main_content) {
             Ok(mut ontology) => {
-                if ontology.get_iri().is_none()
-                    && let Some(iri) = Self::extract_ontology_iri_from_content(content)
-                {
-                    ontology.set_ontology_iri(Some(iri));
+                let merged = match &extracted {
+                    Some((_, statements)) => {
+                        let mut state = self.state_with_prefixes_of(content);
+                        statements.iter().try_for_each(|stmt| {
+                            self.parse_statement(stmt, &mut ontology, &mut state)
+                        })
+                    }
+                    None => Ok(()),
+                };
+                match merged {
+                    Ok(()) => {
+                        if ontology.get_iri().is_none()
+                            && let Some(iri) = Self::extract_ontology_iri_from_content(content)
+                        {
+                            ontology.set_ontology_iri(Some(iri));
+                        }
+                        return Ok(ontology);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Turtle: triple-term statement failed to parse ({e}); \
+                             falling back to the legacy statement parser"
+                        );
+                    }
                 }
-                return Ok(ontology);
             }
             Err(ox_err) => {
                 log::debug!(
@@ -337,6 +382,115 @@ impl TurtleParser {
         let mut ontology = Ontology::new();
         crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
         Ok(ontology)
+    }
+
+    /// Best-effort split of complete single-line triple-term statements
+    /// (`… <<( … )>> .` — the shape `TurtleSerializer` emits for the graph's
+    /// `rdf:reifies` triples) out of the document.
+    ///
+    /// Returns `None` when the document carries no such line (the common
+    /// case: no work, byte-identical behaviour) or when no line qualifies.
+    /// Candidates that later fail to parse are NOT silently dropped — the
+    /// caller falls back to the legacy statement parser on the **full**
+    /// document in that case.
+    fn split_triple_term_statements(&self, content: &str) -> Option<(String, Vec<String>)> {
+        if !content.contains("<<(") {
+            return None;
+        }
+        let mut main = String::with_capacity(content.len());
+        let mut statements = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("<<(")
+                && trimmed.ends_with('.')
+                && !trimmed.starts_with('@')
+                && !trimmed.starts_with('#')
+            {
+                statements.push(trimmed.to_string());
+            } else {
+                main.push_str(line);
+                main.push('\n');
+            }
+        }
+        if statements.is_empty() {
+            None
+        } else {
+            Some((main, statements))
+        }
+    }
+
+    /// A fresh [`ParseState`] for re-parsing extracted statements: the four
+    /// standard RDF/OWL prefix defaults plus every `@prefix` / `@base`
+    /// directive of the original document (they live in the oxttl-parsed
+    /// part, so the extracted statements need their own view of them).
+    fn state_with_prefixes_of(&self, content: &str) -> ParseState {
+        let mut state = ParseState {
+            prefixes: HashMap::new(),
+            base_uri: None,
+            current_subject: None,
+            current_predicate: None,
+            blank_node_counter: 0,
+        };
+        state.prefixes.insert(
+            "rdf".to_string(),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#".to_string(),
+        );
+        state.prefixes.insert(
+            "rdfs".to_string(),
+            "http://www.w3.org/2000/01/rdf-schema#".to_string(),
+        );
+        state.prefixes.insert(
+            "owl".to_string(),
+            "http://www.w3.org/2002/07/owl#".to_string(),
+        );
+        state.prefixes.insert(
+            "xsd".to_string(),
+            "http://www.w3.org/2001/XMLSchema#".to_string(),
+        );
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("@prefix") {
+                let _ = self.parse_prefix_declaration(trimmed, &mut state);
+            } else if trimmed.starts_with("@base") {
+                let _ = self.parse_base_declaration(trimmed, &mut state);
+            }
+        }
+        state
+    }
+
+    /// Store a triple-term statement (`subject predicate <<( s p o )>>`) on
+    /// the ontology's RDF graph. With the `rdf:reifies` predicate the triple
+    /// is stored through [`crate::semantics::RdfGraph::add_reifying_triple`]
+    /// (a real RDF 1.2 triple term, whatever syntax the source used — star
+    /// `<< … >>` or triple-term `<<( … )>>`); any other predicate keeps the
+    /// triple term as the object. These are graph statements — no OWL axiom
+    /// can be derived from them.
+    fn store_triple_term_statement(
+        &self,
+        ontology: &mut Ontology,
+        subject: &str,
+        predicate: &str,
+        inner: &RdfTriple,
+    ) -> Result<()> {
+        use crate::semantics::vocabulary::RDF_REIFIES;
+
+        let subj = if subject.starts_with("_:") {
+            RdfTerm::BlankNode(subject.to_string())
+        } else {
+            RdfTerm::iri(subject)?
+        };
+        let pred = RdfTerm::iri(predicate)?;
+        let graph = ontology.get_or_create_rdf_graph();
+        if pred == RdfTerm::Iri(RDF_REIFIES.clone()) {
+            graph.add_reifying_triple(subj, inner.clone());
+        } else {
+            graph.add_triple(crate::semantics::Triple::new(
+                subj,
+                pred,
+                RdfTerm::TripleTerm(Box::new(inner.clone())),
+            ));
+        }
+        Ok(())
     }
 
     /// Extract ontology IRI from Turtle content
@@ -621,6 +775,21 @@ impl TurtleParser {
             || tokens.iter().any(|t| matches!(t, Token::AnnotationOpen))
         {
             return self.parse_semicolon_statement(&tokens, ontology, state);
+        }
+
+        // RDF 1.2: an object-level triple term (`<<(` … `)>>` — usually the
+        // `rdf:reifies` reifying triple itself) is a graph statement, not an
+        // OWL axiom: store it on the RDF graph instead of resolving the
+        // embedded triple to a URI string (which would be an error).
+        if tokens.len() >= 3 && matches!(tokens.get(2), Some(Token::QuotedTriple(_))) {
+            let subject = self.resolve_token(&tokens[0], state)?;
+            let predicate = self.resolve_predicate(&tokens[1], state)?;
+            let Token::QuotedTriple(inner) = &tokens[2] else {
+                return Err(Error::ontology_parsing(
+                    "triple-term object expected after <<".to_string(),
+                ));
+            };
+            return self.store_triple_term_statement(ontology, &subject, &predicate, inner);
         }
 
         if tokens.len() >= 3 {
@@ -1009,6 +1178,15 @@ impl TurtleParser {
                 }
 
                 match &tokens[start_index] {
+                    Token::QuotedTriple(inner) => {
+                        // RDF 1.2: a triple-term object (`<<(` … `)>>`,
+                        // typically `rdf:reifies`) — a graph statement, not a
+                        // string-resolvable URI object.
+                        let inner = (**inner).clone();
+                        start_index += 1;
+                        self.store_triple_term_statement(ontology, &subject, &predicate, &inner)?;
+                        continue;
+                    }
                     Token::LeftBracket => {
                         // Parse blank node as object
                         let mut depth = 1;
@@ -2925,6 +3103,16 @@ impl TurtleParser {
     /// Parse a quoted triple from tokens between << and >>
     /// Supports recursive quoted triples
     fn parse_quoted_triple(&self, tokens: &[Token], state: &ParseState) -> Result<RdfTriple> {
+        // RDF 1.2 triple terms are written `<<( … )>>` (the `<<` / `(` /
+        // `)>>` tokens bracket the triple), RDF-star quoted triples as
+        // `<< … >>`. Accept both shapes.
+        let tokens = if matches!(tokens.first(), Some(Token::LeftParen))
+            && matches!(tokens.last(), Some(Token::RightParen))
+        {
+            &tokens[1..tokens.len() - 1]
+        } else {
+            tokens
+        };
         if tokens.len() < 3 {
             return Err(Error::ontology_parsing(
                 "Quoted triple must have at least subject, predicate, and object".to_string(),
@@ -2941,13 +3129,75 @@ impl TurtleParser {
             ),
             other => self.token_to_rdf_term(other, state)?,
         };
-        let object_term = self.token_to_rdf_term(&tokens[2], state)?;
+        let object_term = match (&tokens[2], tokens.get(3)) {
+            // A literal object carries its datatype/language in a *separate*
+            // following token (`"42"^^<dt>` / `"x"@en` are tokenized in two
+            // pieces); the embedded triple must keep them.
+            (Token::Literal(_), Some(Token::Keyword(suffix)))
+                if suffix.starts_with("^^") || (suffix.starts_with('@') && suffix.len() > 1) =>
+            {
+                let literal = self.token_to_rdf_term(&tokens[2], state)?;
+                self.apply_literal_suffix(literal, suffix, state)?
+            }
+            _ => self.token_to_rdf_term(&tokens[2], state)?,
+        };
 
         Ok(RdfTriple {
             subject: subject_term,
             predicate: predicate_term,
             object: object_term,
         })
+    }
+
+    /// Apply a trailing literal-suffix token (`^^<datatype>` / `^^prefix:local`
+    /// / `@language`) to a literal term produced by [`Self::token_to_rdf_term`].
+    fn apply_literal_suffix(
+        &self,
+        term: RdfTerm,
+        suffix: &str,
+        state: &ParseState,
+    ) -> Result<RdfTerm> {
+        let RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            direction,
+        } = term
+        else {
+            return Ok(term);
+        };
+        if let Some(rest) = suffix.strip_prefix("^^") {
+            let iri = if let Some(inner) = rest.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+            {
+                inner.to_string()
+            } else {
+                self.expand_prefixed_name(rest, state)?
+            };
+            let datatype = Some(
+                url::Url::parse(&iri)
+                    .map_err(|e| Error::ontology_parsing(format!("Invalid datatype IRI: {e}")))?,
+            );
+            Ok(RdfTerm::Literal {
+                value,
+                datatype,
+                language,
+                direction,
+            })
+        } else if let Some(lang) = suffix.strip_prefix('@') {
+            Ok(RdfTerm::Literal {
+                value,
+                datatype,
+                language: Some(lang.to_string()),
+                direction,
+            })
+        } else {
+            Ok(RdfTerm::Literal {
+                value,
+                datatype,
+                language,
+                direction,
+            })
+        }
     }
 
     /// Convert a token to an `RdfTerm`, handling recursive quoted triples
@@ -3321,7 +3571,18 @@ impl OntologySerializer for TurtleSerializer {
         let body = String::from_utf8(bytes).map_err(|e| {
             Error::ontology_parsing(format!("Turtle: invalid serializer output: {e}"))
         })?;
-        Ok(format!("{content}{body}"))
+        let mut out = format!("{content}{body}");
+
+        // RDF 1.2: the graph's reifying triples (`reifier rdf:reifies
+        // <<s p o>>`) are graph statements with no OWL axiom form, so
+        // `ontology_to_triples` never carries them — append them in the RDF
+        // 1.2 triple-term syntax (`<<(` … `)>>`, W3C RDF 1.2 Turtle) so a
+        // parse → serialize → parse cycle is lossless. Empty for graphs
+        // without reifying triples: byte-identical output to before.
+        for statement in super::reifies::render_reifying_statements(ontology)? {
+            out.push_str(&statement);
+        }
+        Ok(out)
     }
 }
 

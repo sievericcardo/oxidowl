@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
-use crate::ontology::axioms::AxiomTrait;
 use crate::ontology::concepts::ClassExpression;
 use crate::ontology::{
-    ObjectPropertyExpression, Ontology,
+    Individual, ObjectPropertyExpression, Ontology,
     axioms::{Axiom, Entity},
 };
 use crate::{Error, error::OxidowlError};
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationReport {
@@ -57,6 +57,9 @@ pub struct ValidationWarning {
 pub enum ValidationErrorType {
     NonSimplePropertyInCardinalityRestriction,
     AnonymousIndividualInAssertion,
+    /// §11.2: anonymous individual in a forbidden class expression
+    /// (`ObjectOneOf` / `ObjectHasValue`)
+    AnonymousIndividualInClassExpression,
     DataTypeRestrictionViolation,
     PropertyHierarchyViolation,
     SimpleRoleViolation,
@@ -128,6 +131,9 @@ pub enum ValidationErrorType {
     UseOfNonEquivalentClassExpression,
     // ── Other DL Restrictions ──
     UseOfTopDataPropertyAsSubProperty,
+    /// §11.2: `owl:topDataProperty` outside the super position of
+    /// `SubDataPropertyOf`
+    UseOfTopDataPropertyInUnsupportedPosition,
     LexicalNotInLexicalSpace,
     UseOfBuiltInDatatypeInDatatypeDefinition,
 }
@@ -140,6 +146,9 @@ impl std::fmt::Display for ValidationErrorType {
             }
             ValidationErrorType::AnonymousIndividualInAssertion => {
                 write!(f, "Anonymous individual in assertion")
+            }
+            ValidationErrorType::AnonymousIndividualInClassExpression => {
+                write!(f, "Anonymous individual in a forbidden class expression")
             }
             ValidationErrorType::DataTypeRestrictionViolation => {
                 write!(f, "Datatype restriction violation")
@@ -315,6 +324,9 @@ impl std::fmt::Display for ValidationErrorType {
             ValidationErrorType::UseOfTopDataPropertyAsSubProperty => {
                 write!(f, "Use of top data property as sub-property")
             }
+            ValidationErrorType::UseOfTopDataPropertyInUnsupportedPosition => {
+                write!(f, "Use of top data property in an unsupported position")
+            }
             ValidationErrorType::LexicalNotInLexicalSpace => {
                 write!(f, "Lexical form not in lexical space of datatype")
             }
@@ -342,19 +354,54 @@ pub enum OWL2Profile {
     Full,
 }
 
+/// Entity kinds of the §5.8.1 typing constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EntityKind {
+    Class,
+    ObjectProperty,
+    DataProperty,
+    AnnotationProperty,
+    Datatype,
+    Individual,
+}
+
+impl std::fmt::Display for EntityKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EntityKind::Class => write!(f, "class"),
+            EntityKind::ObjectProperty => write!(f, "object property"),
+            EntityKind::DataProperty => write!(f, "data property"),
+            EntityKind::AnnotationProperty => write!(f, "annotation property"),
+            EntityKind::Datatype => write!(f, "datatype"),
+            EntityKind::Individual => write!(f, "individual"),
+        }
+    }
+}
+
+/// The entity families an axiom closure uses (individuals excluded: they are
+/// exempt from the §5.8.1 typing constraints).
+#[derive(Debug, Default)]
+struct UsedEntities {
+    classes: HashSet<crate::ontology::IRI>,
+    object_properties: HashSet<crate::ontology::IRI>,
+    data_properties: HashSet<crate::ontology::IRI>,
+    annotation_properties: HashSet<crate::ontology::IRI>,
+    datatypes: HashSet<crate::ontology::IRI>,
+}
+
 /// OWL 2 DL Global Restrictions Validator
 /// Implements validation according to Section 11 of the OWL 2 Specification
 pub struct OWL2DLValidator {
     ontology: Ontology,
-    /// Property hierarchy edges: sub-property IRI -> list of super-property IRIs
-    /// (used for cycle detection). Named-property level only.
-    property_hierarchy: HashMap<crate::ontology::IRI, Vec<crate::ontology::IRI>>,
     /// The set of non-simple object property expressions (Section 11.1).
     ///
-    /// A property expression is non-simple if it is transitive, occurs in the
-    /// body of a complex role inclusion (property chain), is the inverse of a
-    /// non-simple property expression, or is a super-property of a non-simple
-    /// property expression. Computed as a least fixpoint over the `RBox`.
+    /// Per REC-owl2-syntax §11.1 an expression is *composite* iff it is
+    /// `owl:topObjectProperty`/`owl:bottomObjectProperty`, transitive, or the
+    /// **super**-expression of a property chain (each also making its inverse
+    /// composite), and *non-simple* iff some composite expression reaches it
+    /// through the property hierarchy `→*`. Chain **body** members are *not*
+    /// composite by themselves (the spec's `hasFather`/`hasBrother` example).
+    /// Computed as a least fixpoint over the `RBox`.
     non_simple_properties: HashSet<ObjectPropertyExpression>,
     defined_datatypes: HashSet<String>,
     validation_cache: HashMap<String, ValidationReport>,
@@ -365,13 +412,11 @@ impl OWL2DLValidator {
     pub fn new(ontology: Ontology) -> Self {
         let mut validator = Self {
             ontology,
-            property_hierarchy: HashMap::new(),
             non_simple_properties: HashSet::new(),
             defined_datatypes: HashSet::new(),
             validation_cache: HashMap::new(),
         };
 
-        validator.analyze_property_hierarchy();
         validator.compute_non_simple_properties();
         validator
     }
@@ -387,21 +432,34 @@ impl OWL2DLValidator {
         let mut errors = Vec::new();
         let warnings = Vec::new();
 
-        // 1. Validate property hierarchy restrictions (Section 11.1)
-        errors.extend(self.validate_property_hierarchy()?);
+        // 1. §11.1/§11.2 global role restrictions: property-hierarchy
+        //    regularity, the simple-role restriction (composite =
+        //    owl:top/bottomObjectProperty, transitive properties, property-chain
+        //    super-properties, inverse- and hierarchy-closed) and the
+        //    `≥1 R.C ≡ ∃R.C` normalisation HermiT applies. This is the single
+        //    spec-exact implementation shared with the tableau-load gate
+        //    (F-09); it replaced this validator's own two passes, which had
+        //    the §11.1 composite set inverted (chain *bodies* seeded instead
+        //    of chain *super*-properties), flagged legal plain-subproperty
+        //    cycles, and missed owl:top/bottomObjectProperty.
+        errors.extend(validate_global_role_restrictions(&self.ontology));
 
-        // 2. Validate simple role restrictions (Section 11.2)
-        errors.extend(self.validate_simple_roles()?);
+        // 2. HasKey key properties — deliberately stricter than REC
+        //    §11.2 (whose simple-role lists do not mention HasKey; HermiT
+        //    accepts non-simple key properties). See `validate_hask_key`.
+        errors.extend(self.validate_hask_key()?);
 
-        // 3. Validate anonymous individual restrictions (Section 11.3)
+        // 3. Validate anonymous individual restrictions (§11.2)
         errors.extend(self.validate_anonymous_individuals()?);
 
         // 4. Validate datatype restrictions (Section 11.4)
         errors.extend(self.validate_datatype_restrictions()?);
 
-        // 5. Additional OWL 2 DL checks
+        // 5. §5.8.1 typing constraints + illegal punning, §11.2
+        //    owl:topDataProperty restriction.
         errors.extend(self.validate_entity_declarations()?);
         errors.extend(self.validate_punning()?);
+        errors.extend(self.validate_top_data_property_usage()?);
         errors.extend(self.validate_property_assertions()?);
 
         // 6. RDF-star and RDF 1.2 validation (Phase 8)
@@ -425,268 +483,202 @@ impl OWL2DLValidator {
         Ok(report)
     }
 
-    /// Validate property hierarchy restrictions (OWL 2 Section 11.1)
-    fn validate_property_hierarchy(&self) -> Result<Vec<ValidationError>, OxidowlError> {
+    /// Validate the `HasKey` **key properties** (deliberately stricter than
+    /// REC-owl2-syntax §11.2).
+    ///
+    /// §11.2's simple-role lists cover `ObjectMin/Max/ExactCardinality`,
+    /// `ObjectHasSelf`, `Functional`, `InverseFunctional`, `Irreflexive`,
+    /// `Asymmetric` and `DisjointObjectProperties` — *not* `HasKey`. The key
+    /// *class expression* is therefore walked by the shared §11.2 pass
+    /// ([`validate_global_role_restrictions`]), which also enforces the
+    /// regularity of the property hierarchy and the composite set of §11.1
+    /// (the two passes this validator used to own were removed: they had the
+    /// composite set inverted, flagged legal plain-subproperty cycles and
+    /// missed `owl:top/bottomObjectProperty`).
+    ///
+    /// The object key *properties* are still required to be simple here: this
+    /// validator is the stricter profile gate (pinned by the F-09 acceptance
+    /// tests `haskey_class_operand_and_key_property_rejected_by_validator`).
+    /// `HermiT` accepts a non-simple key property (probe `p9`, 2026-12-01), so
+    /// the tableau-load gate deliberately does not reject it — keeping the
+    /// check here only makes `OWL2Profile::DL` report the stricter verdict.
+    fn validate_hask_key(&self) -> Result<Vec<ValidationError>, OxidowlError> {
         let mut errors = Vec::new();
 
-        // Check for cycles in property hierarchies
-        for property in self.property_hierarchy.keys() {
-            if self.has_cyclic_hierarchy(property, &mut HashSet::new()) {
-                errors.push(ValidationError {
-                    error_type: ValidationErrorType::CyclicPropertyHierarchy,
-                    message: format!(
-                        "Cyclic property hierarchy detected involving property: {property}"
-                    ),
-                    severity: ValidationSeverity::Error,
-                    axiom_id: None,
-                    location: Some(property.to_string()),
-                });
-            }
-        }
-
-        // Validate property chain axioms
         for axiom in self.ontology.axioms() {
-            if let Axiom::SubObjectPropertyOf(sub_prop_axiom) = axiom
-                && let ObjectPropertyExpression::PropertyChain(chain) = &sub_prop_axiom.sub_property
-            {
-                errors.extend(self.validate_property_chain(chain, &sub_prop_axiom.super_property)?);
+            if let Axiom::HasKey(key_axiom) = axiom {
+                for prop in &key_axiom.object_properties {
+                    if !self.is_simple_property_expression(prop) {
+                        errors.push(ValidationError {
+                            error_type: ValidationErrorType::NonSimplePropertyInHasKey,
+                            message: format!(
+                                "Non-simple property {prop} used as a key property in HasKey axiom"
+                            ),
+                            severity: ValidationSeverity::Error,
+                            axiom_id: Some(key_axiom.id.to_string()),
+                            location: None,
+                        });
+                    }
+                }
             }
         }
 
         Ok(errors)
     }
 
-    /// Validate simple role restrictions (OWL 2 Section 11.2)
-    fn validate_simple_roles(&self) -> Result<Vec<ValidationError>, OxidowlError> {
-        let mut errors = Vec::new();
-
-        // Check that non-simple properties are not used in cardinality restrictions
-        for axiom in self.ontology.axioms() {
-            match axiom {
-                Axiom::SubClassOf(sub_class_axiom) => {
-                    errors.extend(
-                        self.validate_class_expression_simple_roles(&sub_class_axiom.superclass)?,
-                    );
-                    errors.extend(
-                        self.validate_class_expression_simple_roles(&sub_class_axiom.subclass)?,
-                    );
-                }
-                Axiom::EquivalentClasses(equiv_axiom) => {
-                    for class_expr in &equiv_axiom.classes {
-                        errors.extend(self.validate_class_expression_simple_roles(class_expr)?);
-                    }
-                }
-                Axiom::DisjointClasses(disjoint_axiom) => {
-                    for class_expr in &disjoint_axiom.classes {
-                        errors.extend(self.validate_class_expression_simple_roles(class_expr)?);
-                    }
-                }
-                Axiom::DisjointObjectProperties(disjoint_axiom) => {
-                    // OWL 2 Section 11.1: all object properties in a
-                    // DisjointObjectProperties axiom must be simple.
-                    for prop in &disjoint_axiom.properties {
-                        if !self.is_simple_property_expression(prop) {
-                            errors.push(ValidationError {
-                                error_type:
-                                    ValidationErrorType::NonSimplePropertyInDisjointProperties,
-                                message: format!(
-                                    "Non-simple property {prop} used in DisjointObjectProperties axiom"
-                                ),
-                                severity: ValidationSeverity::Error,
-                                axiom_id: Some(disjoint_axiom.id.to_string()),
-                                location: None,
-                            });
-                        }
-                    }
-                }
-                Axiom::AsymmetricObjectProperty(asym_axiom) => {
-                    if !self.is_simple_property_expression(&asym_axiom.property) {
-                        errors.push(ValidationError {
-                            error_type: ValidationErrorType::NonSimplePropertyInAsymmetricProperty,
-                            message: format!(
-                                "Non-simple property {} used in AsymmetricObjectProperty axiom",
-                                asym_axiom.property
-                            ),
-                            severity: ValidationSeverity::Error,
-                            axiom_id: Some(asym_axiom.id.to_string()),
-                            location: None,
-                        });
-                    }
-                }
-                Axiom::IrreflexiveObjectProperty(irreflexive_axiom) => {
-                    if !self.is_simple_property_expression(&irreflexive_axiom.property) {
-                        errors.push(ValidationError {
-                            error_type: ValidationErrorType::NonSimplePropertyInIrreflexiveProperty,
-                            message: format!(
-                                "Non-simple property {} used in IrreflexiveObjectProperty axiom",
-                                irreflexive_axiom.property
-                            ),
-                            severity: ValidationSeverity::Error,
-                            axiom_id: Some(irreflexive_axiom.id.to_string()),
-                            location: None,
-                        });
-                    }
-                }
-                Axiom::FunctionalObjectProperty(functional_axiom) => {
-                    if !self.is_simple_property_expression(&functional_axiom.property) {
-                        errors.push(ValidationError {
-                            error_type: ValidationErrorType::NonSimplePropertyInFunctionalProperty,
-                            message: format!(
-                                "Non-simple property {} used in FunctionalObjectProperty axiom",
-                                functional_axiom.property
-                            ),
-                            severity: ValidationSeverity::Error,
-                            axiom_id: Some(functional_axiom.id.to_string()),
-                            location: None,
-                        });
-                    }
-                }
-                Axiom::InverseFunctionalObjectProperty(inverse_functional_axiom)
-                    if !self.is_simple_property_expression(&inverse_functional_axiom.property) =>
-                {
-                    errors.push(ValidationError {
-                        error_type:
-                            ValidationErrorType::NonSimplePropertyInInverseFunctionalProperty,
-                        message: format!(
-                            "Non-simple property {} used in InverseFunctionalObjectProperty axiom",
-                            inverse_functional_axiom.property
-                        ),
-                        severity: ValidationSeverity::Error,
-                        axiom_id: Some(inverse_functional_axiom.id.to_string()),
-                        location: None,
-                    });
-                }
-                // F-09: HasKey operands — the key *class expression* is walked
-                // like every other class expression (§11.2 applies to "each
-                // class expression"), and every object *key property* must be
-                // simple (data properties are always simple).
-                Axiom::HasKey(key_axiom) => {
-                    errors.extend(self.validate_class_expression_simple_roles(&key_axiom.class)?);
-                    for prop in &key_axiom.object_properties {
-                        if !self.is_simple_property_expression(prop) {
-                            errors.push(ValidationError {
-                                error_type: ValidationErrorType::NonSimplePropertyInHasKey,
-                                message: format!(
-                                    "Non-simple property {prop} used as a key property in \
-                                     HasKey axiom"
-                                ),
-                                severity: ValidationSeverity::Error,
-                                axiom_id: Some(key_axiom.id.to_string()),
-                                location: None,
-                            });
-                        }
-                    }
-                }
-                // F-09: DisjointUnion operands are class expressions and are
-                // walked exactly like the DisjointClasses operands above.
-                Axiom::DisjointUnion(union_axiom) => {
-                    errors.extend(self.validate_class_expression_simple_roles(&union_axiom.class)?);
-                    for ce in &union_axiom.disjoint_classes {
-                        errors.extend(self.validate_class_expression_simple_roles(ce)?);
-                    }
-                }
-                _ => {}
+    /// Recursively look for an anonymous individual in a class expression
+    /// that §11.2 forbids it in (`ObjectOneOf`, `ObjectHasValue`), returning
+    /// the offending constructor.
+    fn find_anonymous_in_class_expression(expr: &ClassExpression) -> Option<&'static str> {
+        use ClassExpression as CE;
+        match expr {
+            CE::ObjectOneOf(members) if members.iter().any(Individual::is_anonymous) => {
+                Some("ObjectOneOf")
             }
+            CE::ObjectHasValue { value, .. } if value.is_anonymous() => Some("ObjectHasValue"),
+            CE::ObjectIntersectionOf(exprs) | CE::ObjectUnionOf(exprs) => exprs
+                .iter()
+                .find_map(Self::find_anonymous_in_class_expression),
+            CE::ObjectComplementOf(inner)
+            | CE::ObjectSomeValuesFrom { filler: inner, .. }
+            | CE::ObjectAllValuesFrom { filler: inner, .. }
+            | CE::ObjectMinCardinality { filler: inner, .. }
+            | CE::ObjectMaxCardinality { filler: inner, .. }
+            | CE::ObjectExactCardinality { filler: inner, .. } => {
+                Self::find_anonymous_in_class_expression(inner)
+            }
+            _ => None,
         }
-
-        Ok(errors)
     }
 
-    /// Validate that cardinality restrictions only use simple properties
-    fn validate_class_expression_simple_roles(
-        &self,
-        class_expr: &ClassExpression,
-    ) -> Result<Vec<ValidationError>, OxidowlError> {
-        let mut errors = Vec::new();
-
-        match class_expr {
-            ClassExpression::ObjectMinCardinality {
-                property, filler, ..
-            }
-            | ClassExpression::ObjectMaxCardinality {
-                property, filler, ..
-            }
-            | ClassExpression::ObjectExactCardinality {
-                property, filler, ..
-            } => {
-                if !self.is_simple_property_expression(property) {
-                    errors.push(ValidationError {
-                        error_type: ValidationErrorType::NonSimplePropertyInCardinalityRestriction,
-                        message: format!(
-                            "Non-simple property {property} used in cardinality restriction"
-                        ),
-                        severity: ValidationSeverity::Error,
-                        axiom_id: None,
-                        location: Some(property.to_string()),
-                    });
-                }
-                errors.extend(self.validate_class_expression_simple_roles(filler)?);
-            }
-            ClassExpression::ObjectHasSelf { property } => {
-                if !self.is_simple_property_expression(property) {
-                    errors.push(ValidationError {
-                        error_type: ValidationErrorType::NonSimplePropertyInObjectHasSelf,
-                        message: format!(
-                            "Non-simple property {property} used in ObjectHasSelf restriction"
-                        ),
-                        severity: ValidationSeverity::Error,
-                        axiom_id: None,
-                        location: Some(property.to_string()),
-                    });
-                }
-            }
-            ClassExpression::ObjectIntersectionOf(exprs)
-            | ClassExpression::ObjectUnionOf(exprs) => {
-                for expr in exprs {
-                    errors.extend(self.validate_class_expression_simple_roles(expr)?);
-                }
-            }
-            ClassExpression::ObjectComplementOf(expr) => {
-                errors.extend(self.validate_class_expression_simple_roles(expr)?);
-            }
-            ClassExpression::ObjectSomeValuesFrom { filler, .. }
-            | ClassExpression::ObjectAllValuesFrom { filler, .. } => {
-                errors.extend(self.validate_class_expression_simple_roles(filler)?);
-            }
-            _ => {}
-        }
-
-        Ok(errors)
-    }
-
-    /// Validate anonymous individual restrictions (OWL 2 Section 11.3)
+    /// Validate the restrictions on the usage of anonymous individuals
+    /// (OWL 2 REC-owl2-syntax §11.2).
+    ///
+    /// An anonymous individual must not occur
+    /// * in an axiom of type `SameIndividual`, `DifferentIndividuals`,
+    ///   `NegativeObjectPropertyAssertion` or `NegativeDataPropertyAssertion`; nor
+    /// * in the class expressions `ObjectOneOf` or `ObjectHasValue`
+    ///   (HermiT probes `p5`/`p6`, 2026-12-06: both are rejected at load);
+    ///
+    /// and the anonymous-individual graph must be a forest of trees with the
+    /// §11.2 edge/root conditions — **the forest conditions are not checked
+    /// yet** (documented remaining gap).
     fn validate_anonymous_individuals(&self) -> Result<Vec<ValidationError>, OxidowlError> {
         let mut errors = Vec::new();
 
-        // Check that anonymous individuals are not used in certain contexts
+        let push_axiom_error =
+            |errors: &mut Vec<ValidationError>, axiom_id: Option<String>, axiom_name: &str| {
+                errors.push(ValidationError {
+                    error_type: ValidationErrorType::AnonymousIndividualInAssertion,
+                    message: format!(
+                        "Anonymous individual used in {axiom_name} axiom (not allowed in OWL 2 DL, \
+                     OWL 2 \u{a7}11.2)"
+                    ),
+                    severity: ValidationSeverity::Error,
+                    axiom_id,
+                    location: None,
+                });
+            };
+        let push_ce_error =
+            |errors: &mut Vec<ValidationError>, axiom_id: Option<String>, kind: &str| {
+                errors.push(ValidationError {
+                    error_type: ValidationErrorType::AnonymousIndividualInClassExpression,
+                    message: format!(
+                        "Anonymous individual used in the class expression {kind} (not allowed in \
+                     OWL 2 DL, OWL 2 \u{a7}11.2)"
+                    ),
+                    severity: ValidationSeverity::Error,
+                    axiom_id,
+                    location: None,
+                });
+            };
+
         for axiom in self.ontology.axioms() {
             match axiom {
-                Axiom::SameIndividual(same_axiom) => {
-                    for individual in &same_axiom.individuals {
-                        if individual.is_anonymous() {
-                            errors.push(ValidationError {
-                                error_type: ValidationErrorType::AnonymousIndividualInAssertion,
-                                message: "Anonymous individual used in SameIndividual axiom"
-                                    .to_string(),
-                                severity: ValidationSeverity::Error,
-                                axiom_id: Some(same_axiom.id.to_string()),
-                                location: None,
-                            });
+                Axiom::SameIndividual(a) => {
+                    if a.individuals.iter().any(Individual::is_anonymous) {
+                        push_axiom_error(&mut errors, Some(a.id.to_string()), "SameIndividual");
+                    }
+                }
+                Axiom::DifferentIndividuals(a) => {
+                    if a.individuals.iter().any(Individual::is_anonymous) {
+                        push_axiom_error(
+                            &mut errors,
+                            Some(a.id.to_string()),
+                            "DifferentIndividuals",
+                        );
+                    }
+                }
+                Axiom::NegativeObjectPropertyAssertion(a) => {
+                    if a.source.is_anonymous() || a.target.is_anonymous() {
+                        push_axiom_error(
+                            &mut errors,
+                            Some(a.id.to_string()),
+                            "NegativeObjectPropertyAssertion",
+                        );
+                    }
+                }
+                Axiom::NegativeDataPropertyAssertion(a) => {
+                    if a.individual.is_anonymous() {
+                        push_axiom_error(
+                            &mut errors,
+                            Some(a.id.to_string()),
+                            "NegativeDataPropertyAssertion",
+                        );
+                    }
+                }
+                // Class-expression carriers of the §11.2 ban.
+                Axiom::SubClassOf(a) => {
+                    for ce in [&a.subclass, &a.superclass] {
+                        if let Some(kind) = Self::find_anonymous_in_class_expression(ce) {
+                            push_ce_error(&mut errors, Some(a.id.to_string()), kind);
                         }
                     }
                 }
-                Axiom::DifferentIndividuals(diff_axiom) => {
-                    for individual in &diff_axiom.individuals {
-                        if individual.is_anonymous() {
-                            errors.push(ValidationError {
-                                error_type: ValidationErrorType::AnonymousIndividualInAssertion,
-                                message: "Anonymous individual used in DifferentIndividuals axiom"
-                                    .to_string(),
-                                severity: ValidationSeverity::Error,
-                                axiom_id: Some(diff_axiom.id.to_string()),
-                                location: None,
-                            });
+                Axiom::EquivalentClasses(a) => {
+                    for ce in &a.classes {
+                        if let Some(kind) = Self::find_anonymous_in_class_expression(ce) {
+                            push_ce_error(&mut errors, Some(a.id.to_string()), kind);
                         }
+                    }
+                }
+                Axiom::DisjointClasses(a) => {
+                    for ce in &a.classes {
+                        if let Some(kind) = Self::find_anonymous_in_class_expression(ce) {
+                            push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                        }
+                    }
+                }
+                Axiom::DisjointUnion(a) => {
+                    for ce in std::iter::once(&a.class).chain(a.disjoint_classes.iter()) {
+                        if let Some(kind) = Self::find_anonymous_in_class_expression(ce) {
+                            push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                        }
+                    }
+                }
+                Axiom::ClassAssertion(a) => {
+                    if let Some(kind) = Self::find_anonymous_in_class_expression(&a.class) {
+                        push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                    }
+                }
+                Axiom::HasKey(a) => {
+                    if let Some(kind) = Self::find_anonymous_in_class_expression(&a.class) {
+                        push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                    }
+                }
+                Axiom::ObjectPropertyDomain(a) => {
+                    if let Some(kind) = Self::find_anonymous_in_class_expression(&a.domain) {
+                        push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                    }
+                }
+                Axiom::ObjectPropertyRange(a) => {
+                    if let Some(kind) = Self::find_anonymous_in_class_expression(&a.range) {
+                        push_ce_error(&mut errors, Some(a.id.to_string()), kind);
+                    }
+                }
+                Axiom::DataPropertyDomain(a) => {
+                    if let Some(kind) = Self::find_anonymous_in_class_expression(&a.domain) {
+                        push_ce_error(&mut errors, Some(a.id.to_string()), kind);
                     }
                 }
                 _ => {}
@@ -854,32 +846,352 @@ impl OWL2DLValidator {
         )
     }
 
-    /// Validate entity declarations
+    /// Collect every object property IRI used by an axiom-level expression
+    /// (property chains included).
+    fn collect_object_property_iris_from_expr(
+        &self,
+        expr: &ObjectPropertyExpression,
+        out: &mut HashSet<crate::ontology::IRI>,
+    ) {
+        match expr {
+            ObjectPropertyExpression::ObjectProperty(p)
+            | ObjectPropertyExpression::InverseObjectProperty(p) => {
+                out.insert(p.iri.clone());
+            }
+            ObjectPropertyExpression::PropertyChain(links) => {
+                for link in links {
+                    self.collect_object_property_iris_from_expr(link, out);
+                }
+            }
+        }
+    }
+
+    /// Recursively collect the object/data property IRIs used inside a class
+    /// expression (property positions only; nominals carry individuals).
+    fn collect_property_iris_from_ce(&self, ce: &ClassExpression, used: &mut UsedEntities) {
+        use ClassExpression as CE;
+        match ce {
+            CE::Class(_) | CE::ObjectOneOf(_) => {}
+            CE::ObjectIntersectionOf(exprs) | CE::ObjectUnionOf(exprs) => {
+                for e in exprs {
+                    self.collect_property_iris_from_ce(e, used);
+                }
+            }
+            CE::ObjectComplementOf(inner) => {
+                self.collect_property_iris_from_ce(inner, used);
+            }
+            CE::ObjectSomeValuesFrom { property, filler }
+            | CE::ObjectAllValuesFrom { property, filler }
+            | CE::ObjectMinCardinality {
+                property, filler, ..
+            }
+            | CE::ObjectMaxCardinality {
+                property, filler, ..
+            }
+            | CE::ObjectExactCardinality {
+                property, filler, ..
+            } => {
+                self.collect_object_property_iris_from_expr(property, &mut used.object_properties);
+                self.collect_property_iris_from_ce(filler, used);
+            }
+            CE::ObjectHasValue { property, .. } | CE::ObjectHasSelf { property } => {
+                self.collect_object_property_iris_from_expr(property, &mut used.object_properties);
+            }
+            CE::DataSomeValuesFrom { property, .. }
+            | CE::DataAllValuesFrom { property, .. }
+            | CE::DataMinCardinality { property, .. }
+            | CE::DataMaxCardinality { property, .. }
+            | CE::DataExactCardinality { property, .. }
+            | CE::DataHasValue { property, .. } => {
+                let crate::ontology::DataPropertyExpression::DataProperty(p) = property;
+                used.data_properties.insert(p.iri.clone());
+            }
+        }
+    }
+
+    /// Collect the object/data/annotation property IRIs an axiom uses.
+    ///
+    /// Deliberately conservative: SWRL `Rule` axioms and the annotations
+    /// attached *to* axioms are not scanned, so an entity used only there is
+    /// never reported (under-reporting keeps the check false-positive free).
+    fn collect_property_iris_from_axiom(&self, axiom: &Axiom, used: &mut UsedEntities) {
+        fn obj(expr: &ObjectPropertyExpression, used: &mut UsedEntities) {
+            match expr {
+                ObjectPropertyExpression::ObjectProperty(p)
+                | ObjectPropertyExpression::InverseObjectProperty(p) => {
+                    used.object_properties.insert(p.iri.clone());
+                }
+                ObjectPropertyExpression::PropertyChain(links) => {
+                    for link in links {
+                        obj(link, used);
+                    }
+                }
+            }
+        }
+        fn data(expr: &crate::ontology::DataPropertyExpression, used: &mut UsedEntities) {
+            let crate::ontology::DataPropertyExpression::DataProperty(p) = expr;
+            used.data_properties.insert(p.iri.clone());
+        }
+
+        match axiom {
+            Axiom::SubClassOf(a) => {
+                self.collect_property_iris_from_ce(&a.subclass, used);
+                self.collect_property_iris_from_ce(&a.superclass, used);
+            }
+            Axiom::EquivalentClasses(a) => {
+                for ce in &a.classes {
+                    self.collect_property_iris_from_ce(ce, used);
+                }
+            }
+            Axiom::DisjointClasses(a) => {
+                for ce in &a.classes {
+                    self.collect_property_iris_from_ce(ce, used);
+                }
+            }
+            Axiom::DisjointUnion(a) => {
+                self.collect_property_iris_from_ce(&a.class, used);
+                for ce in &a.disjoint_classes {
+                    self.collect_property_iris_from_ce(ce, used);
+                }
+            }
+            Axiom::ClassAssertion(a) => self.collect_property_iris_from_ce(&a.class, used),
+            Axiom::SubObjectPropertyOf(a) => {
+                obj(&a.sub_property, used);
+                obj(&a.super_property, used);
+            }
+            Axiom::EquivalentObjectProperties(a) => {
+                for p in &a.properties {
+                    obj(p, used);
+                }
+            }
+            Axiom::DisjointObjectProperties(a) => {
+                for p in &a.properties {
+                    obj(p, used);
+                }
+            }
+            Axiom::InverseObjectProperties(a) => {
+                obj(&a.property1, used);
+                obj(&a.property2, used);
+            }
+            Axiom::ObjectPropertyDomain(a) => {
+                obj(&a.property, used);
+                self.collect_property_iris_from_ce(&a.domain, used);
+            }
+            Axiom::ObjectPropertyRange(a) => {
+                obj(&a.property, used);
+                self.collect_property_iris_from_ce(&a.range, used);
+            }
+            Axiom::FunctionalObjectProperty(a) => obj(&a.property, used),
+            Axiom::InverseFunctionalObjectProperty(a) => obj(&a.property, used),
+            Axiom::ReflexiveObjectProperty(a) => obj(&a.property, used),
+            Axiom::IrreflexiveObjectProperty(a) => obj(&a.property, used),
+            Axiom::SymmetricObjectProperty(a) => obj(&a.property, used),
+            Axiom::AsymmetricObjectProperty(a) => obj(&a.property, used),
+            Axiom::TransitiveObjectProperty(a) => obj(&a.property, used),
+            Axiom::SubDataPropertyOf(a) => {
+                data(&a.sub_property, used);
+                data(&a.super_property, used);
+            }
+            Axiom::EquivalentDataProperties(a) => {
+                for p in &a.properties {
+                    data(p, used);
+                }
+            }
+            Axiom::DisjointDataProperties(a) => {
+                for p in &a.properties {
+                    data(p, used);
+                }
+            }
+            Axiom::DataPropertyDomain(a) => {
+                data(&a.property, used);
+                self.collect_property_iris_from_ce(&a.domain, used);
+            }
+            Axiom::DataPropertyRange(a) => data(&a.property, used),
+            Axiom::FunctionalDataProperty(a) => data(&a.property, used),
+            Axiom::ObjectPropertyAssertion(a) => obj(&a.property, used),
+            Axiom::NegativeObjectPropertyAssertion(a) => obj(&a.property, used),
+            Axiom::DataPropertyAssertion(a) => data(&a.property, used),
+            Axiom::NegativeDataPropertyAssertion(a) => data(&a.property, used),
+            Axiom::HasKey(a) => {
+                self.collect_property_iris_from_ce(&a.class, used);
+                for p in &a.object_properties {
+                    obj(p, used);
+                }
+                for p in &a.data_properties {
+                    data(p, used);
+                }
+            }
+            Axiom::AnnotationAssertion(a) => {
+                used.annotation_properties.insert(a.property.iri.clone());
+            }
+            Axiom::SubAnnotationPropertyOf(a) => {
+                used.annotation_properties
+                    .insert(a.sub_property.iri.clone());
+                used.annotation_properties
+                    .insert(a.super_property.iri.clone());
+            }
+            Axiom::AnnotationPropertyDomain(a) => {
+                used.annotation_properties.insert(a.property.iri.clone());
+                self.collect_property_iris_from_ce(&a.domain, used);
+            }
+            Axiom::AnnotationPropertyRange(a) => {
+                used.annotation_properties.insert(a.property.iri.clone());
+            }
+            // Declarations are the declarations themselves; SWRL rules are
+            // deliberately not scanned (see the method doc).
+            _ => {}
+        }
+    }
+
+    /// Validate the typing constraints of OWL 2 DL (REC-owl2-syntax §5.8.1).
+    ///
+    /// Every class, object property, data property, annotation property and
+    /// datatype that *occurs* in the axiom closure must be declared (the
+    /// built-ins of Table 5 — `owl:Thing`/`owl:Nothing`, the top/bottom
+    /// properties, `rdfs:Literal`, the OWL 2 datatype-map IRIs and the built-in
+    /// annotation properties — count as declared), and no IRI may be declared
+    /// with more than one property type. Named **individuals are exempt**
+    /// (§5.8.1: "An IRI I can be used as an individual in O even if I is not
+    /// declared"). The class/datatype overlap is reported by
+    /// [`Self::validate_punning`].
+    ///
+    /// The previous implementation was inert: `extract_entities_from_axiom`
+    /// returned an empty vector, so `UndeclaredEntity` could never fire.
     fn validate_entity_declarations(&self) -> Result<Vec<ValidationError>, OxidowlError> {
         let mut errors = Vec::new();
-        let mut declared_entities = HashSet::new();
 
-        // Collect all declared entities
+        let mut declared: HashMap<crate::ontology::IRI, HashSet<EntityKind>> = HashMap::new();
+
         for axiom in self.ontology.axioms() {
-            if let Axiom::Declaration(decl_axiom) = axiom {
-                declared_entities.insert(decl_axiom.entity.clone());
+            if let Axiom::Declaration(d) = axiom {
+                let kind = match &d.entity {
+                    Entity::Class(_) => EntityKind::Class,
+                    Entity::ObjectProperty(_) => EntityKind::ObjectProperty,
+                    Entity::DataProperty(_) => EntityKind::DataProperty,
+                    Entity::AnnotationProperty(_) => EntityKind::AnnotationProperty,
+                    Entity::Datatype(_) => EntityKind::Datatype,
+                    Entity::NamedIndividual(_) => EntityKind::Individual,
+                };
+                let iri = match &d.entity {
+                    Entity::Class(iri)
+                    | Entity::ObjectProperty(iri)
+                    | Entity::DataProperty(iri)
+                    | Entity::AnnotationProperty(iri)
+                    | Entity::Datatype(iri)
+                    | Entity::NamedIndividual(iri) => iri.clone(),
+                };
+                declared.entry(iri).or_default().insert(kind);
             }
         }
 
-        // Check that all used entities are declared
+        // §5.8.1: no IRI may be declared with more than one *property* type.
+        for (iri, kinds) in &declared {
+            let property_kinds = kinds
+                .iter()
+                .filter(|k| {
+                    matches!(
+                        k,
+                        EntityKind::ObjectProperty
+                            | EntityKind::DataProperty
+                            | EntityKind::AnnotationProperty
+                    )
+                })
+                .count();
+            if property_kinds > 1 {
+                errors.push(ValidationError {
+                    error_type: ValidationErrorType::IllegalPunning,
+                    message: format!(
+                        "IRI {iri} is declared with more than one property type (\u{a7}5.8.1 \
+                         forbids declaring an IRI as object, data and/or annotation property in \
+                         combination)"
+                    ),
+                    severity: ValidationSeverity::Error,
+                    axiom_id: None,
+                    location: Some(iri.to_string()),
+                });
+            }
+        }
+
+        // Declared (a matching Declaration axiom) or built-in (Table 5).
+        let is_declared = |iri: &crate::ontology::IRI, kind: EntityKind| -> bool {
+            if matches!(kind, EntityKind::Individual) {
+                return true; // individuals are exempt (§5.8.1)
+            }
+            if declared.get(iri).is_some_and(|kinds| kinds.contains(&kind)) {
+                return true;
+            }
+            match kind {
+                EntityKind::Class => matches!(
+                    iri.as_str(),
+                    "http://www.w3.org/2002/07/owl#Thing" | "http://www.w3.org/2002/07/owl#Nothing"
+                ),
+                EntityKind::ObjectProperty => matches!(
+                    iri.as_str(),
+                    "http://www.w3.org/2002/07/owl#topObjectProperty"
+                        | "http://www.w3.org/2002/07/owl#bottomObjectProperty"
+                ),
+                EntityKind::DataProperty => matches!(
+                    iri.as_str(),
+                    "http://www.w3.org/2002/07/owl#topDataProperty"
+                        | "http://www.w3.org/2002/07/owl#bottomDataProperty"
+                ),
+                EntityKind::AnnotationProperty => iri.is_builtin_annotation_property(),
+                EntityKind::Datatype => {
+                    crate::ontology::datatypes::OWL2Datatype::from_str(iri.as_str()).is_ok()
+                }
+                EntityKind::Individual => true,
+            }
+        };
+
+        let mut used = UsedEntities::default();
         for axiom in self.ontology.axioms() {
-            let used_entities = self.extract_entities_from_axiom(axiom);
-            for entity in used_entities {
-                if !declared_entities.contains(&entity) {
+            // Classes and datatypes reuse the collectors the punning check
+            // already exercises on every axiom.
+            self.collect_class_iris_from_axiom(axiom, &mut used.classes);
+            self.collect_datatype_iris_from_axiom(axiom, &mut used.datatypes);
+            self.collect_property_iris_from_axiom(axiom, &mut used);
+        }
+
+        let report_missing =
+            |iri: &crate::ontology::IRI, kind: EntityKind, errors: &mut Vec<ValidationError>| {
+                if !is_declared(iri, kind) {
                     errors.push(ValidationError {
                         error_type: ValidationErrorType::UndeclaredEntity,
-                        message: format!("Undeclared entity used: {entity:?}"),
+                        message: format!(
+                            "Undeclared entity used: {kind} {iri} (OWL 2 \u{a7}5.8.1 typing \
+                             constraints require a matching Declaration)"
+                        ),
                         severity: ValidationSeverity::Error,
-                        axiom_id: Some(axiom.axiom_id().to_string()),
-                        location: None,
+                        axiom_id: None,
+                        location: Some(iri.to_string()),
                     });
                 }
-            }
+            };
+
+        let mut missing: Vec<(crate::ontology::IRI, EntityKind)> = Vec::new();
+        for iri in &used.classes {
+            missing.push((iri.clone(), EntityKind::Class));
+        }
+        for iri in &used.object_properties {
+            missing.push((iri.clone(), EntityKind::ObjectProperty));
+        }
+        for iri in &used.data_properties {
+            missing.push((iri.clone(), EntityKind::DataProperty));
+        }
+        for iri in &used.annotation_properties {
+            missing.push((iri.clone(), EntityKind::AnnotationProperty));
+        }
+        for iri in &used.datatypes {
+            missing.push((iri.clone(), EntityKind::Datatype));
+        }
+        missing.sort_by(|a, b| {
+            a.0.as_str()
+                .cmp(b.0.as_str())
+                .then_with(|| format!("{:?}", a.1).cmp(&format!("{:?}", b.1)))
+        });
+        missing.dedup();
+        for (iri, kind) in missing {
+            report_missing(&iri, kind, &mut errors);
         }
 
         Ok(errors)
@@ -1102,6 +1414,159 @@ impl OWL2DLValidator {
         }
     }
 
+    /// Validate the §11.2 restriction on `owl:topDataProperty`
+    /// (REC-owl2-syntax §11.2: "The owl:topDataProperty property occurs in Ax
+    /// only in the superDataPropertyExpression part of SubDataPropertyOf
+    /// axioms").
+    ///
+    /// HermiT probe `p3` (2026-12-06) rejects
+    /// `SubDataPropertyOf(owl:topDataProperty :dp)` with exactly that message;
+    /// every other occurrence (sub position, domains, ranges, assertions,
+    /// characteristic axioms, key properties, data-range property positions) is
+    /// equally forbidden by the same sentence.
+    fn validate_top_data_property_usage(&self) -> Result<Vec<ValidationError>, OxidowlError> {
+        const TOP_DATA: &str = "http://www.w3.org/2002/07/owl#topDataProperty";
+
+        fn is_top(expr: &crate::ontology::DataPropertyExpression) -> bool {
+            matches!(
+                expr,
+                crate::ontology::DataPropertyExpression::DataProperty(p)
+                    if p.iri.as_str() == TOP_DATA
+            )
+        }
+
+        fn ce_uses_top(ce: &ClassExpression) -> bool {
+            use ClassExpression as CE;
+            match ce {
+                CE::DataSomeValuesFrom { property, .. }
+                | CE::DataAllValuesFrom { property, .. }
+                | CE::DataMinCardinality { property, .. }
+                | CE::DataMaxCardinality { property, .. }
+                | CE::DataExactCardinality { property, .. }
+                | CE::DataHasValue { property, .. } => is_top(property),
+                CE::ObjectIntersectionOf(exprs) | CE::ObjectUnionOf(exprs) => {
+                    exprs.iter().any(ce_uses_top)
+                }
+                CE::ObjectComplementOf(inner)
+                | CE::ObjectSomeValuesFrom { filler: inner, .. }
+                | CE::ObjectAllValuesFrom { filler: inner, .. }
+                | CE::ObjectMinCardinality { filler: inner, .. }
+                | CE::ObjectMaxCardinality { filler: inner, .. }
+                | CE::ObjectExactCardinality { filler: inner, .. } => ce_uses_top(inner),
+                _ => false,
+            }
+        }
+
+        let mut errors = Vec::new();
+        let push = |errors: &mut Vec<ValidationError>,
+                    axiom_id: Option<String>,
+                    error_type: ValidationErrorType,
+                    what: &str| {
+            errors.push(ValidationError {
+                error_type,
+                message: format!(
+                    "owl:topDataProperty used as {what} (OWL 2 \u{a7}11.2 allows it only in \
+                     the superDataPropertyExpression position of SubDataPropertyOf)"
+                ),
+                severity: ValidationSeverity::Error,
+                axiom_id,
+                location: None,
+            });
+        };
+
+        for axiom in self.ontology.axioms() {
+            // Sub position of SubDataPropertyOf is fine; the sub position is not.
+            if let Axiom::SubDataPropertyOf(a) = axiom {
+                if is_top(&a.sub_property) {
+                    push(
+                        &mut errors,
+                        Some(a.id.to_string()),
+                        ValidationErrorType::UseOfTopDataPropertyAsSubProperty,
+                        "the sub-property of SubDataPropertyOf",
+                    );
+                }
+                continue;
+            }
+
+            let (axiom_id, offending, class_positions): (
+                Option<String>,
+                Vec<&crate::ontology::DataPropertyExpression>,
+                Vec<&ClassExpression>,
+            ) = match axiom {
+                Axiom::DataPropertyDomain(a) => {
+                    (Some(a.id.to_string()), vec![&a.property], vec![&a.domain])
+                }
+                Axiom::DataPropertyRange(a) => (Some(a.id.to_string()), vec![&a.property], vec![]),
+                Axiom::FunctionalDataProperty(a) => {
+                    (Some(a.id.to_string()), vec![&a.property], vec![])
+                }
+                Axiom::EquivalentDataProperties(a) => (
+                    Some(a.id.to_string()),
+                    a.properties.iter().collect(),
+                    vec![],
+                ),
+                Axiom::DisjointDataProperties(a) => (
+                    Some(a.id.to_string()),
+                    a.properties.iter().collect(),
+                    vec![],
+                ),
+                Axiom::DataPropertyAssertion(a) => {
+                    (Some(a.id.to_string()), vec![&a.property], vec![])
+                }
+                Axiom::NegativeDataPropertyAssertion(a) => {
+                    (Some(a.id.to_string()), vec![&a.property], vec![])
+                }
+                Axiom::HasKey(a) => (
+                    Some(a.id.to_string()),
+                    a.data_properties.iter().collect(),
+                    vec![],
+                ),
+                Axiom::SubClassOf(a) => (
+                    Some(a.id.to_string()),
+                    vec![],
+                    vec![&a.subclass, &a.superclass],
+                ),
+                Axiom::EquivalentClasses(a) => {
+                    (Some(a.id.to_string()), vec![], a.classes.iter().collect())
+                }
+                Axiom::DisjointClasses(a) => {
+                    (Some(a.id.to_string()), vec![], a.classes.iter().collect())
+                }
+                Axiom::DisjointUnion(a) => (
+                    Some(a.id.to_string()),
+                    vec![],
+                    std::iter::once(&a.class)
+                        .chain(a.disjoint_classes.iter())
+                        .collect(),
+                ),
+                Axiom::ClassAssertion(a) => (Some(a.id.to_string()), vec![], vec![&a.class]),
+                _ => (None, vec![], vec![]),
+            };
+
+            for expr in offending {
+                if is_top(expr) {
+                    push(
+                        &mut errors,
+                        axiom_id.clone(),
+                        ValidationErrorType::UseOfTopDataPropertyInUnsupportedPosition,
+                        "a data property expression outside SubDataPropertyOf",
+                    );
+                    break;
+                }
+            }
+            if class_positions.iter().any(|ce| ce_uses_top(ce)) {
+                push(
+                    &mut errors,
+                    axiom_id,
+                    ValidationErrorType::UseOfTopDataPropertyInUnsupportedPosition,
+                    "the data property of a data restriction expression",
+                );
+            }
+        }
+
+        Ok(errors)
+    }
+
     /// Validate property assertions
     fn validate_property_assertions(&self) -> Result<Vec<ValidationError>, OxidowlError> {
         let errors = Vec::new();
@@ -1314,92 +1779,131 @@ impl OWL2DLValidator {
         DEFAULT_MAX_NESTING
     }
 
-    /// Analyze property hierarchy to build internal structures
-    fn analyze_property_hierarchy(&mut self) {
-        for axiom in self.ontology.axioms() {
-            if let Axiom::SubObjectPropertyOf(sub_prop_axiom) = axiom
-                && let ObjectPropertyExpression::ObjectProperty(sub_prop) =
-                    &sub_prop_axiom.sub_property
-                && let ObjectPropertyExpression::ObjectProperty(super_prop) =
-                    &sub_prop_axiom.super_property
-            {
-                self.property_hierarchy
-                    .entry(crate::ontology::IRI::from(sub_prop.iri.to_string()))
-                    .or_default()
-                    .push(crate::ontology::IRI::from(super_prop.iri.to_string()));
-            }
-        }
-    }
-
     /// Compute the set of non-simple object property expressions (OWL 2
     /// Structural Spec Section 11.1).
     ///
-    /// A property expression is non-simple iff it is in the least set `N`
-    /// such that:
-    /// - every transitive object property expression is in `N`;
-    /// - every object property expression that occurs in the body of a
-    ///   complex role inclusion (property chain) is in `N`;
-    /// - the inverse of every expression in `N` is in `N`;
-    /// - every object property expression that has an expression from `N` as
-    ///   a sub-object-property-expression is in `N`.
+    /// An expression is **composite** iff it is `owl:topObjectProperty` /
+    /// `owl:bottomObjectProperty`, the property of a
+    /// `TransitiveObjectProperty` axiom, or the **super**-expression of a
+    /// complex role inclusion (`SubObjectPropertyOf(ObjectPropertyChain(R1…Rn)
+    /// OPE)` with n > 1) — each case also making `INV(OPE)` composite (§11.1
+    /// spells both directions out). An expression is **non-simple** iff some
+    /// composite expression `C` has `C →* OPE` for the §11.1 hierarchy `→`
+    /// (plain sub/equivalent/inverse/symmetric edges, inverse- and
+    /// transitively closed).
     ///
-    /// The last rule means that simplicity propagates *up* the property
-    /// hierarchy: if `S` is non-simple and `S ⊑ P`, then `P` is non-simple.
+    /// Chain **bodies** are *not* composite by themselves: the spec's own
+    /// `hasFather`/`hasBrother` example says `a:hasFather` (a chain-body
+    /// property) is simple, and HermiT probe `p8` (2026-12-06) accepts a
+    /// cardinality restriction on a chain-body property while probe `p9`
+    /// rejects one on a chain *super*-property. The previous implementation
+    /// seeded the body members instead of the super-expression — inverted
+    /// relative to the specification.
     fn compute_non_simple_properties(&mut self) {
         let mut non_simple: HashSet<ObjectPropertyExpression> = HashSet::new();
         let mut queue: Vec<ObjectPropertyExpression> = Vec::new();
 
-        // Seed: transitive axioms and property-chain bodies (complex role inclusions).
+        let seed = |expr: ObjectPropertyExpression,
+                    set: &mut HashSet<ObjectPropertyExpression>,
+                    queue: &mut Vec<ObjectPropertyExpression>| {
+            if set.insert(expr.clone()) {
+                queue.push(expr);
+            }
+        };
+
+        // ── §11.1 composite sources ──────────────────────────────────────────
+        for iri in [
+            "http://www.w3.org/2002/07/owl#topObjectProperty",
+            "http://www.w3.org/2002/07/owl#bottomObjectProperty",
+        ] {
+            seed(
+                ObjectPropertyExpression::ObjectProperty(crate::ontology::ObjectProperty {
+                    iri: crate::ontology::IRI::new(iri),
+                }),
+                &mut non_simple,
+                &mut queue,
+            );
+        }
         for axiom in self.ontology.axioms() {
             match axiom {
                 Axiom::TransitiveObjectProperty(trans_axiom) => {
-                    if !trans_axiom.property.is_property_chain()
-                        && !non_simple.contains(&trans_axiom.property)
-                    {
-                        non_simple.insert(trans_axiom.property.clone());
-                        queue.push(trans_axiom.property.clone());
+                    if !trans_axiom.property.is_property_chain() {
+                        seed(trans_axiom.property.clone(), &mut non_simple, &mut queue);
                     }
                 }
-                Axiom::SubObjectPropertyOf(sub_prop_axiom) => {
-                    if let ObjectPropertyExpression::PropertyChain(chain) =
-                        &sub_prop_axiom.sub_property
-                    {
-                        for member in chain {
-                            if !non_simple.contains(member) {
-                                non_simple.insert(member.clone());
-                                queue.push(member.clone());
-                            }
+                Axiom::SubObjectPropertyOf(sub_prop_axiom)
+                    if matches!(
+                        sub_prop_axiom.sub_property,
+                        ObjectPropertyExpression::PropertyChain(_)
+                    ) && !sub_prop_axiom.super_property.is_property_chain() =>
+                {
+                    // The chain *super*-expression is composite (§11.1); the
+                    // body members are not.
+                    seed(
+                        sub_prop_axiom.super_property.clone(),
+                        &mut non_simple,
+                        &mut queue,
+                    );
+                }
+                Axiom::SubObjectPropertyOf(_) => {}
+                _ => {}
+            }
+        }
+
+        // ── §11.1 hierarchy edges `→` (inverse-closed: a → b implies
+        //    INV(a) → INV(b)) ─────────────────────────────────────────────────
+        let mut hierarchy: HashMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
+            HashMap::new();
+        let add_edge = |sub: &ObjectPropertyExpression,
+                        sup: &ObjectPropertyExpression,
+                        hierarchy: &mut HashMap<
+            ObjectPropertyExpression,
+            Vec<ObjectPropertyExpression>,
+        >| {
+            if sub.is_property_chain() || sup.is_property_chain() {
+                return;
+            }
+            hierarchy.entry(sub.clone()).or_default().push(sup.clone());
+            // §11.1: if OPE1 → OPE2 then INV(OPE1) → INV(OPE2).
+            let inv_sub = sub.get_inverse();
+            let inv_sup = sup.get_inverse();
+            hierarchy.entry(inv_sub).or_default().push(inv_sup);
+        };
+
+        for axiom in self.ontology.axioms() {
+            match axiom {
+                Axiom::SubObjectPropertyOf(a) => {
+                    add_edge(&a.sub_property, &a.super_property, &mut hierarchy);
+                }
+                Axiom::EquivalentObjectProperties(a) => {
+                    for i in 0..a.properties.len() {
+                        for j in (i + 1)..a.properties.len() {
+                            add_edge(&a.properties[i], &a.properties[j], &mut hierarchy);
+                            add_edge(&a.properties[j], &a.properties[i], &mut hierarchy);
                         }
                     }
+                }
+                Axiom::InverseObjectProperties(a) => {
+                    // property1 ≡ INV(property2): both direction edges.
+                    let inv2 = a.property2.get_inverse();
+                    add_edge(&a.property1, &inv2, &mut hierarchy);
+                    add_edge(&inv2, &a.property1, &mut hierarchy);
+                }
+                Axiom::SymmetricObjectProperty(a) => {
+                    add_edge(&a.property, &a.property.get_inverse(), &mut hierarchy);
                 }
                 _ => {}
             }
         }
 
-        // Hierarchy edges between simple property expressions (sub -> supers).
-        let mut hierarchy: HashMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
-            HashMap::new();
-        for axiom in self.ontology.axioms() {
-            if let Axiom::SubObjectPropertyOf(sub_prop_axiom) = axiom
-                && !sub_prop_axiom.sub_property.is_property_chain()
-                && !sub_prop_axiom.super_property.is_property_chain()
-            {
-                hierarchy
-                    .entry(sub_prop_axiom.sub_property.clone())
-                    .or_default()
-                    .push(sub_prop_axiom.super_property.clone());
-            }
-        }
-
-        // Fixpoint: propagate inverse closure and non-simplicity up the hierarchy.
+        // ── Fixpoint: INV-closure + non-simplicity propagates *up* the
+        //    hierarchy (C →* OPE when a non-simple expression points at OPE) ──
         while let Some(expr) = queue.pop() {
-            // Inverse of a non-simple expression is non-simple.
             let inverse = expr.get_inverse();
             if !non_simple.contains(&inverse) {
                 non_simple.insert(inverse.clone());
                 queue.push(inverse);
             }
-            // A super-property of a non-simple expression is non-simple.
             if let Some(supers) = hierarchy.get(&expr) {
                 for super_expr in supers {
                     if !non_simple.contains(super_expr) {
@@ -1438,72 +1942,11 @@ impl OWL2DLValidator {
         }
     }
 
-    /// Check for cyclic property hierarchy
-    fn has_cyclic_hierarchy(
-        &self,
-        property: &crate::ontology::IRI,
-        visited: &mut HashSet<crate::ontology::IRI>,
-    ) -> bool {
-        if visited.contains(property) {
-            return true;
-        }
-        visited.insert(property.clone());
-
-        if let Some(super_properties) = self.property_hierarchy.get(property) {
-            for super_prop in super_properties {
-                if self.has_cyclic_hierarchy(super_prop, visited) {
-                    return true;
-                }
-            }
-        }
-
-        visited.remove(property);
-        false
-    }
-
-    /// Validate property chain axiom
-    fn validate_property_chain(
-        &self,
-        chain: &[ObjectPropertyExpression],
-        super_property: &ObjectPropertyExpression,
-    ) -> Result<Vec<ValidationError>, OxidowlError> {
-        let mut errors = Vec::new();
-
-        // OWL 2 Section 11.1: the super-property of a complex role inclusion
-        // (property chain) must be a simple object property expression.
-        if !self.is_simple_property_expression(super_property) {
-            errors.push(ValidationError {
-                error_type: ValidationErrorType::SimpleRoleViolation,
-                message: format!(
-                    "Non-simple property {super_property} used as super-property of property chain {chain:?}"
-                ),
-                severity: ValidationSeverity::Error,
-                axiom_id: None,
-                location: Some(super_property.to_string()),
-            });
-        }
-
-        // Each property occurring in the body of the chain is non-simple; that
-        // is already reflected in `non_simple_properties` and enforced by the
-        // cardinality / ObjectHasSelf / Disjoint / Asymmetric / Irreflexive
-        // checks. Regularity conditions (no cycles) are checked separately via
-        // the property hierarchy cycle detection.
-
-        Ok(errors)
-    }
-
     /// Check if a datatype is valid
     fn is_valid_datatype(&self, _data_range: &crate::ontology::DataRange) -> bool {
         // This will be enhanced when we implement the complete OWL 2 datatype map
         // For now, assume basic validation
         true
-    }
-
-    /// Extract entities from an axiom for validation
-    fn extract_entities_from_axiom(&self, _axiom: &Axiom) -> Vec<Entity> {
-        // Extract all entities used in an axiom
-        // This would be a comprehensive extraction of all IRIs used
-        Vec::new()
     }
 
     /// Get the range of a data property if defined

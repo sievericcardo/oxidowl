@@ -87,6 +87,18 @@ fn strip_markup_declarations(s: &str) -> String {
     out
 }
 
+/// Position of the first `<` that starts an IRI in `line`.
+///
+/// Returns `None` when the line has no single `<`: the `<<` of an RDF-star
+/// quoted triple or an RDF 1.2 triple term (`<<(` … `)>>`) is not an IRI
+/// delimiter, so a statement like `:s :p <<( :a :b "x" )>> .` must not be
+/// mistaken for a malformed IRI containing spaces.
+fn find_iri_start(line: &str) -> Option<usize> {
+    line.match_indices('<')
+        .find(|(idx, _)| !line[idx + 1..].starts_with('<'))
+        .map(|(idx, _)| idx)
+}
+
 impl SyntaxValidator {
     /// Create a new validator with default settings (strict)
     #[must_use]
@@ -142,8 +154,10 @@ impl SyntaxValidator {
                 continue;
             }
 
-            // Check for malformed IRIs (unclosed angle brackets)
-            if let Some(open_pos) = trimmed.find('<')
+            // Check for malformed IRIs (unclosed angle brackets).
+            // `<<(` / `>>` (RDF 1.2 triple terms, RDF-star quoted triples)
+            // are *not* IRI delimiters: only a single `<` starts an IRI.
+            if let Some(open_pos) = find_iri_start(trimmed)
                 && !trimmed[open_pos..].contains('>')
             {
                 // Check if it continues on next line
@@ -156,7 +170,7 @@ impl SyntaxValidator {
             }
 
             // Check for invalid IRI characters in angle brackets
-            if let Some(start) = trimmed.find('<')
+            if let Some(start) = find_iri_start(trimmed)
                 && let Some(end_pos) = trimmed[start..].find('>')
             {
                 let iri_content = &trimmed[start + 1..start + end_pos];

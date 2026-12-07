@@ -679,6 +679,49 @@ impl RdfXmlParser {
         }
     }
 
+    /// Resolve a qualified XML name (`prefix:local`, or a bare `local` against
+    /// the default namespace) to its full IRI using the document's `xmlns`
+    /// declarations, falling back to the well-known RDF prefixes.
+    ///
+    /// Strict: an unbound prefix / missing default namespace is an error, so a
+    /// reified triple never ends up with a half-expanded predicate.
+    fn resolve_qname(&self, name: &str, prefixes: &HashMap<String, String>) -> Result<String> {
+        match name.split_once(':') {
+            Some((prefix, local)) => {
+                if let Some(ns) = prefixes.get(prefix) {
+                    return Ok(format!("{ns}{local}"));
+                }
+                match prefix {
+                    "rdf" | "rdfs" | "owl" | "xsd" => Ok(self.resolve_element_iri(name)),
+                    _ => Err(Error::xml_parsing(format!(
+                        "unbound namespace prefix '{prefix}' in <{name}>"
+                    ))),
+                }
+            }
+            None => match prefixes.get("") {
+                Some(ns) => Ok(format!("{ns}{name}")),
+                None => Err(Error::xml_parsing(format!(
+                    "unbound default namespace on <{name}>"
+                ))),
+            },
+        }
+    }
+
+    /// The object term of a resource-valued property element:
+    /// `rdf:resource` → IRI, `rdf:nodeID` → blank node.
+    fn object_from_attrs(&self, attrs: &HashMap<String, String>) -> Option<RdfTerm> {
+        if let Some(resource) = attrs.get("rdf:resource") {
+            return match url::Url::parse(&self.resolve_uri(resource)) {
+                Ok(url) => Some(RdfTerm::Iri(url)),
+                Err(_) => None,
+            };
+        }
+        if let Some(node_id) = attrs.get("rdf:nodeID") {
+            return Some(RdfTerm::BlankNode(format!("_:{node_id}")));
+        }
+        None
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // Legacy regex-based extraction functions (kept for compatibility)
     // ══════════════════════════════════════════════════════════════════════════
@@ -863,37 +906,284 @@ impl RdfXmlParser {
         Ok(())
     }
 
-    /// Extract rdf:reifies patterns (RDF 1.2)
-    /// Returns a list of (`reifying_resource`, `reified_triple`) pairs
+    /// Extract `rdf:reifies` reifying triples (RDF 1.2).
+    ///
+    /// Implements the RDF 1.2 XML mapping (W3C *RDF 1.2 XML Syntax* § 2.19
+    /// "Triple Terms: `rdf:parseType=\"Triple\"`"): a reifying triple is written
+    /// as a property element `rdf:reifies` carrying `rdf:parseType="Triple"`,
+    /// whose content encodes exactly ONE triple — an inner resource element
+    /// (the reified triple's subject) with a single property child (predicate
+    /// + object):
+    ///
+    /// ```xml
+    /// <rdf:Description rdf:about="R">
+    ///   <rdf:reifies rdf:parseType="Triple">
+    ///     <rdf:Description rdf:about="S">
+    ///       <ex:p rdf:resource="O"/>
+    ///     </rdf:Description>
+    ///   </rdf:reifies>
+    /// </rdf:Description>
+    /// ```
+    ///
+    /// Returns (`reifier`, `<<s p o>>`) pairs, where `reifier` is a full IRI or
+    /// a `_:blank` identifier — exactly what the caller feeds to
+    /// [`RdfGraph::add_reifying_triple`].  Any other `rdf:reifies` shape (e.g.
+    /// the pre-candidate `rdf:reifies rdf:resource="…"` form) is a loud error
+    /// instead of a silent drop.
     fn extract_rdf_reifies(&self, content: &str) -> Result<Vec<(String, RdfTriple)>> {
-        let mut results = Vec::new();
+        use quick_xml::Reader;
+        use quick_xml::events::Event;
 
-        // Pattern: <rdf:Description rdf:about="resource"><rdf:reifies><<triple>></rdf:reifies></rdf:Description>
-        // Simplified regex for rdf:reifies detection
-        if let Ok(regex) = regex::Regex::new(r"rdf:reifies[^>]*>(.*?)</.*?:reifies>") {
-            for caps in regex.captures_iter(content) {
-                if let Some(reified_content) = caps.get(1) {
-                    let content_str = reified_content.as_str().trim();
+        // Prefix map from the document's xmlns declarations — reified triples
+        // may use any prefix (the legacy `resolve_element_iri` helper only
+        // knows rdf/rdfs/owl/xsd).
+        let prefixes = collect_xml_namespaces(content);
 
-                    // Check if this looks like a quoted triple reference
-                    // In RDF/XML, rdf:reifies would reference a triple resource
-                    // Format: rdf:reifies rdf:resource="#triple1"
-                    // We'll parse this as a placeholder for now
-                    // TODO: Full RDF/XML rdf:reifies parsing
-
-                    // For now, create placeholder triple
-                    let placeholder_triple = RdfTriple {
-                        subject: RdfTerm::BlankNode("_:s".to_string()),
-                        predicate: RdfTerm::BlankNode("_:p".to_string()),
-                        object: RdfTerm::BlankNode("_:o".to_string()),
-                    };
-
-                    results.push((content_str.to_string(), placeholder_triple));
+        // Own the whole event stream once; the reifies sub-structure is much
+        // easier to consume from a slice than from a stateful reader.
+        let mut events: Vec<Event<'static>> = Vec::new();
+        {
+            let mut reader = Reader::from_str(content);
+            reader.config_mut().trim_text(true);
+            let mut buf = Vec::new();
+            loop {
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Eof) => break,
+                    Ok(event) => events.push(event.into_owned()),
+                    Err(e) => {
+                        return Err(Error::xml_parsing(format!("RDF/XML parsing failed: {e}")));
+                    }
                 }
+                buf.clear();
             }
         }
 
+        let mut results = Vec::new();
+        // Enclosing resource elements: (element depth, resource identifier).
+        let mut resources: Vec<(usize, String)> = Vec::new();
+        let mut depth: usize = 0;
+        let mut i = 0;
+        while i < events.len() {
+            match &events[i] {
+                Event::Start(e) => {
+                    depth += 1;
+                    let name = e.name().as_ref().to_string();
+                    let mut attrs = HashMap::new();
+                    for attr in e.attributes().flatten() {
+                        attrs.insert(attr.key.as_ref().to_string(), attr.value.to_string());
+                    }
+                    if let Some(resource) = self.extract_resource_iri(&attrs) {
+                        resources.push((depth, resource));
+                    }
+                    // Non-erroring check: an unresolvable name elsewhere in
+                    // the document must not fail reification extraction (the
+                    // strict resolution happens for the reified triple itself).
+                    let is_reifies = self
+                        .resolve_qname(&name, &prefixes)
+                        .is_ok_and(|resolved| resolved == RDF_REIFIES.as_str());
+                    if is_reifies {
+                        let reifier =
+                            resources.last().map(|(_, r)| r.clone()).ok_or_else(|| {
+                                Error::xml_parsing(
+                                    "rdf:reifies must appear inside a resource element \
+                                     (the reifier)",
+                                )
+                            })?;
+                        match attrs.get("rdf:parseType").map(String::as_str) {
+                            Some("Triple") => {
+                                let (triple, next) =
+                                    self.parse_triple_term(&events, i + 1, &prefixes)?;
+                                results.push((reifier, triple));
+                                // `next` is past `</rdf:reifies>`: undo the
+                                // Start-depth increment (its End was consumed
+                                // by the sub-parse) and resume there.
+                                i = next;
+                                depth -= 1;
+                                continue;
+                            }
+                            other => {
+                                return Err(Error::xml_parsing(format!(
+                                    "unsupported rdf:reifies form ({}) — RDF 1.2 defines only \
+                                     rdf:reifies with rdf:parseType=\"Triple\"",
+                                    other.map_or_else(
+                                        || "no rdf:parseType".to_string(),
+                                        |v| format!("rdf:parseType=\"{v}\"")
+                                    )
+                                )));
+                            }
+                        }
+                    }
+                }
+                Event::Empty(e) => {
+                    // A self-closing `<rdf:reifies …/>` cannot encode a triple
+                    // term — every shape of it is unsupported, so fail loudly
+                    // instead of dropping the statement (the pre-candidate
+                    // `rdf:reifies rdf:resource="…"` form lands here too).
+                    let name = e.name().as_ref().to_string();
+                    if self
+                        .resolve_qname(&name, &prefixes)
+                        .is_ok_and(|resolved| resolved == RDF_REIFIES.as_str())
+                    {
+                        return Err(Error::xml_parsing(
+                            "unsupported rdf:reifies form — RDF 1.2 defines only \
+                             rdf:reifies with rdf:parseType=\"Triple\"",
+                        ));
+                    }
+                }
+                Event::End(_) => {
+                    if let Some((d, _)) = resources.last()
+                        && *d == depth
+                    {
+                        resources.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
         Ok(results)
+    }
+
+    /// Consume the content of an `rdf:reifies rdf:parseType="Triple"` element:
+    /// exactly one triple — inner resource element (subject) + one property
+    /// element (predicate + object).  Returns the triple and the index just
+    /// past the element's `</rdf:reifies>` End event.
+    fn parse_triple_term(
+        &self,
+        events: &[quick_xml::events::Event<'static>],
+        start: usize,
+        prefixes: &HashMap<String, String>,
+    ) -> Result<(RdfTriple, usize)> {
+        use quick_xml::events::Event;
+
+        let single = || {
+            Error::xml_parsing(
+                "rdf:parseType=\"Triple\" must encode exactly one triple \
+                 (one resource element with a single property child)",
+            )
+        };
+        let attr_map = |e: &quick_xml::events::BytesStart<'_>| {
+            let mut attrs = HashMap::new();
+            for attr in e.attributes().flatten() {
+                attrs.insert(attr.key.as_ref().to_string(), attr.value.to_string());
+            }
+            attrs
+        };
+
+        // ── Inner subject: a resource element (`rdf:Description` or typed node).
+        let mut j = start;
+        let subject_str = match events.get(j) {
+            Some(Event::Start(e)) => {
+                let attrs = attr_map(e);
+                self.extract_resource_iri(&attrs).ok_or_else(|| {
+                    Error::xml_parsing(
+                        "the resource inside rdf:parseType=\"Triple\" needs rdf:about \
+                         or rdf:nodeID",
+                    )
+                })?
+            }
+            _ => return Err(single()),
+        };
+        j += 1;
+
+        // ── Exactly one property element (predicate + object).
+        let (predicate_str, object, property_has_end) = match events.get(j) {
+            Some(Event::Empty(e)) => {
+                let attrs = attr_map(e);
+                let name = e.name().as_ref().to_string();
+                let object = self.object_from_attrs(&attrs).ok_or_else(|| {
+                    Error::xml_parsing(
+                        "property inside rdf:parseType=\"Triple\" needs rdf:resource \
+                         or rdf:nodeID when written as an empty element",
+                    )
+                })?;
+                j += 1;
+                (name, object, false)
+            }
+            Some(Event::Start(e)) => {
+                let attrs = attr_map(e);
+                let name = e.name().as_ref().to_string();
+                if let Some(object) = self.object_from_attrs(&attrs) {
+                    // `<p rdf:resource="…">` … `</p>` form.
+                    j += 1;
+                    (name, object, true)
+                } else {
+                    if attrs.contains_key("rdf:parseType") {
+                        return Err(Error::xml_parsing(
+                            "nested parseType content inside rdf:parseType=\"Triple\" \
+                             is not supported",
+                        ));
+                    }
+                    // Literal object: one Text event, then `</p>`.
+                    j += 1;
+                    let value = match events.get(j) {
+                        Some(Event::Text(t)) => {
+                            let text = t
+                                .xml_content(quick_xml::XmlVersion::Explicit1_0)
+                                .into_owned();
+                            j += 1;
+                            text
+                        }
+                        // Empty literal `<p></p>` (trim_text drops empty text).
+                        Some(Event::End(_)) => String::new(),
+                        _ => return Err(single()),
+                    };
+                    let language = attrs.get("xml:lang").cloned();
+                    let datatype = match attrs.get("rdf:datatype") {
+                        Some(dt) => Some(url::Url::parse(&self.resolve_uri(dt)).map_err(|e| {
+                            Error::xml_parsing(format!("Invalid datatype IRI: {e}"))
+                        })?),
+                        None => None,
+                    };
+                    (
+                        name,
+                        RdfTerm::Literal {
+                            value,
+                            datatype,
+                            language,
+                            direction: None,
+                        },
+                        true,
+                    )
+                }
+            }
+            _ => return Err(single()),
+        };
+        // Close `</property>` when it was written in Start/End form.
+        if property_has_end {
+            if !matches!(events.get(j), Some(Event::End(_))) {
+                return Err(single());
+            }
+            j += 1;
+        }
+        // `</inner subject>`
+        if !matches!(events.get(j), Some(Event::End(_))) {
+            return Err(single());
+        }
+        j += 1;
+        // `</rdf:reifies>`
+        if !matches!(events.get(j), Some(Event::End(_))) {
+            return Err(single());
+        }
+        j += 1;
+
+        let subject = term_from_resource(&subject_str)?;
+        let predicate = self.resolve_qname(&predicate_str, prefixes).and_then(|p| {
+            url::Url::parse(&p)
+                .map(RdfTerm::Iri)
+                .map_err(|e| Error::xml_parsing(format!("Invalid predicate IRI '{p}': {e}")))
+        })?;
+
+        Ok((
+            RdfTriple {
+                subject,
+                predicate,
+                object,
+            },
+            j,
+        ))
     }
 
     /// Extract RDF 1.1 reification patterns
@@ -1172,8 +1462,190 @@ impl OntologySerializer for RdfXmlSerializer {
         let bytes = writer
             .finish()
             .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))?;
-        String::from_utf8(bytes).map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))
+        let mut xml = String::from_utf8(bytes)
+            .map_err(|e| Error::xml_parsing(format!("RDF/XML serialize: {e}")))?;
+
+        // RDF 1.2: oxrdfio's triple-term support is gated behind its `rdf-12`
+        // feature (disabled in this workspace), so the graph's reifying triples
+        // (`reifier rdf:reifies <<s p o>>`) are appended by hand in the spec's
+        // `rdf:parseType="Triple"` form (W3C RDF 1.2 XML Syntax § 2.19) — the
+        // exact shape `extract_rdf_reifies` parses, making the RDF/XML
+        // round trip lossless for `rdf:reifies`.
+        if let Some(graph) = &ontology.rdf_graph {
+            let mut extra = String::new();
+            for triple in graph.triples() {
+                if triple.predicate != RdfTerm::Iri(RDF_REIFIES.clone()) {
+                    continue;
+                }
+                let RdfTerm::TripleTerm(term) = &triple.object else {
+                    // RDF-star `QuotedTriple` objects use a different (star)
+                    // syntax — not part of the RDF 1.2 reification mapping.
+                    continue;
+                };
+                extra.push_str(&render_reifying_xml(&triple.subject, term)?);
+            }
+            if !extra.is_empty() {
+                let idx = xml
+                    .rfind("</rdf:RDF>")
+                    .ok_or_else(|| Error::xml_parsing("RDF/XML: missing rdf:RDF end tag"))?;
+                xml.insert_str(idx, &extra);
+            }
+        }
+        Ok(xml)
     }
+}
+
+/// Escape XML text/attribute content (`&` first, then the markup characters).
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Split an IRI into an XML element namespace + local name using the classic
+/// `#` / last-`/` split.  An IRI with no local part cannot be an element name
+/// (a fundamental RDF/XML limitation) and is a loud error.
+fn split_element_name(iri: &str) -> Result<(String, String)> {
+    // The namespace keeps its separator: `ns + local` must re-expand to the
+    // original IRI (`http://example.org/` + `name`, not `http://example.org`).
+    let (ns, local) = if let Some((ns, local)) = iri.rsplit_once('#') {
+        (format!("{ns}#"), local)
+    } else if let Some((ns, local)) = iri.rsplit_once('/') {
+        (format!("{ns}/"), local)
+    } else {
+        return Err(Error::xml_parsing(format!(
+            "IRI '{iri}' has no local name part and cannot be written as an \
+             RDF/XML element name"
+        )));
+    };
+    if local.is_empty() {
+        return Err(Error::xml_parsing(format!(
+            "IRI '{iri}' has an empty local name and cannot be written as an \
+             RDF/XML element name"
+        )));
+    }
+    Ok((ns, local.to_string()))
+}
+
+/// `rdf:about="…"` / `rdf:nodeID="…"` for a resource term.
+fn resource_attribute(attr: &str, term: &RdfTerm) -> Result<String> {
+    match term {
+        RdfTerm::Iri(url) => Ok(format!("{attr}=\"{}\"", xml_escape(url.as_str()))),
+        RdfTerm::BlankNode(id) => {
+            let id = id.strip_prefix("_:").unwrap_or(id);
+            Ok(format!("rdf:nodeID=\"{}\"", xml_escape(id)))
+        }
+        other => Err(Error::xml_parsing(format!(
+            "cannot write {other} as an RDF/XML resource"
+        ))),
+    }
+}
+
+/// Render one reifying triple (`reifier rdf:reifies <<s p o>>`) as an
+/// `rdf:parseType="Triple"` property element — the exact shape
+/// [`RdfXmlParser`]'s `extract_rdf_reifies` parses (RDF 1.2 § 2.19).
+fn render_reifying_xml(reifier: &RdfTerm, term: &RdfTriple) -> Result<String> {
+    let reifier_attr = resource_attribute("rdf:about", reifier)?;
+    let subject_attr = resource_attribute("rdf:about", &term.subject)?;
+
+    let predicate_iri = match &term.predicate {
+        RdfTerm::Iri(url) => url.as_str().to_string(),
+        other => {
+            return Err(Error::xml_parsing(format!(
+                "cannot write {other} as an RDF/XML predicate"
+            )));
+        }
+    };
+    let (pred_ns, pred_local) = split_element_name(&predicate_iri)?;
+    let pred_open = format!(
+        "<oxpred:{pred_local} xmlns:oxpred=\"{}\"",
+        xml_escape(&pred_ns)
+    );
+
+    let object_element = match &term.object {
+        RdfTerm::Iri(url) => format!(
+            "{pred_open} rdf:resource=\"{}\"/>",
+            xml_escape(url.as_str())
+        ),
+        RdfTerm::BlankNode(id) => {
+            let id = id.strip_prefix("_:").unwrap_or(id);
+            format!("{pred_open} rdf:nodeID=\"{}\"/>", xml_escape(id))
+        }
+        RdfTerm::Literal {
+            value,
+            datatype,
+            language,
+            ..
+        } => {
+            let mut open = pred_open;
+            if let Some(lang) = language {
+                open.push_str(&format!(" xml:lang=\"{}\"", xml_escape(lang)));
+            }
+            if let Some(dt) = datatype {
+                open.push_str(&format!(" rdf:datatype=\"{}\"", xml_escape(dt.as_str())));
+            }
+            open.push('>');
+            format!("{open}{}</oxpred:{}>", xml_escape(value), pred_local)
+        }
+        other => {
+            return Err(Error::xml_parsing(format!(
+                "cannot write {other} as an RDF/XML object"
+            )));
+        }
+    };
+
+    Ok(format!(
+        "  <rdf:Description {reifier_attr}>\n\
+         \x20   <rdf:reifies rdf:parseType=\"Triple\">\n\
+         \x20     <rdf:Description {subject_attr}>\n\
+         \x20       {object_element}\n\
+         \x20     </rdf:Description>\n\
+         \x20   </rdf:reifies>\n\
+         \x20 </rdf:Description>\n"
+    ))
+}
+
+/// Collect the document's `xmlns` declarations into a prefix → namespace map
+/// (`""` = default namespace).  A second, lenient pass: extraction failures
+/// here degrade to the well-known-prefix fallback rather than an error.
+fn collect_xml_namespaces(content: &str) -> HashMap<String, String> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_str(content);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if let Some(prefix) = key.strip_prefix("xmlns:") {
+                        map.insert(prefix.to_string(), attr.value.to_string());
+                    } else if key == "xmlns" {
+                        map.insert(String::new(), attr.value.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+/// Turn a resource identifier (`IRI`, `_:blank`, or a resolvable relative
+/// reference) into an [`RdfTerm`] using this file's convention: blank-node
+/// strings keep their `_: ` prefix (same as the RDF 1.1 reification path).
+fn term_from_resource(resource: &str) -> Result<RdfTerm> {
+    if resource.starts_with("_:") {
+        return Ok(RdfTerm::BlankNode(resource.to_string()));
+    }
+    url::Url::parse(resource)
+        .map(RdfTerm::Iri)
+        .map_err(|e| Error::xml_parsing(format!("Invalid resource IRI '{resource}': {e}")))
 }
 
 /// Convert a shared RDF term triple into its oxrdf representation.

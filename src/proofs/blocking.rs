@@ -37,7 +37,7 @@
 //!
 //! **Bounded, not all-n.** A PASS at `N = 4` / `NODE_CAP = 6` says nothing
 //! about larger tableaux, and *bounded termination is where bounded reasoning
-//! is weakest* (`docs/VERIFICATION.md` §6.5 K3): a pass here is never an
+//! is weakest* (K3 risk note; see `src/proofs/README.md`): a pass here is never an
 //! unbounded termination claim for `executor.rs`. These harnesses verify a
 //! transliterated abstract decision procedure, **not** the 6.8k-line executor;
 //! drift between the two is undetected by Kani and must be checked by

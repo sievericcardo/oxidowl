@@ -1,6 +1,6 @@
 //! Kani harnesses for a **small abstract ALC tableau core** — a bounded
 //! proof-of-concept mirroring the *shape* of KM's per-rule soundness and bounded
-//! completeness statements for a tableau calculus (`docs/VERIFICATION.md` §6.1).
+//! completeness statements for a tableau calculus (bounded claims; see `src/proofs/README.md`).
 //!
 //! # What is modelled
 //!

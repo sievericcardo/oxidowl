@@ -420,7 +420,7 @@ impl AxiomCompiler for super::generator::DLClauseGenerator {
                 // their `compile_union_member_expansions` clauses are part of
                 // the as-built label expansion, and removing the explicit
                 // disjunction first would need a deeper clausification
-                // follow-up (`docs/HYPERTABLEAU.md` §13.8 option (a)).
+                // follow-up (`wiki backend/oxidowl-hypertableau-design` §13.8 option (a)).
                 match &subclass_atom {
                     Some(_) if named_union_operands(&axiom.superclass, 3).is_some() => {
                         let atom = self.compile_class_expression_to_atom(

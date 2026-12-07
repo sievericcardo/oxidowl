@@ -4,18 +4,20 @@ Two generations of harnesses live here:
 
 | Generation | Modules | Character |
 |---|---|---|
-| Structural (103 harnesses) | `core`, `ontology`, `owl_axioms`, `owl_expressions`, `owl_properties`, `rdf`, `swrl` | concrete inputs — compiled unit tests with CBMC's memory-safety/panic/overflow checks attached (`docs/VERIFICATION.md` §4.1) |
-| **Symbolic, bounded abstract methods (25 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces (`docs/VERIFICATION.md` §6) |
+| Structural (103 harnesses) | `core`, `ontology`, `owl_axioms`, `owl_expressions`, `owl_properties`, `rdf`, `swrl` | concrete inputs — compiled unit tests with CBMC's memory-safety/panic/overflow checks attached |
+| **Symbolic, bounded abstract methods (25 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces |
 
 > **Bounded, not all-n.** The three symbolic modules state theorems of the form
 > `∀ inputs within the stated bounds` — a PASS at bound `B` says nothing about
 > `B+1`. Nothing here is a Lean-grade unbounded proof, a per-answer guarantee,
-> or a statement that "the reasoner is verified". See `docs/VERIFICATION.md`
-> §6.2 for the full list of things these harnesses must never be claimed to do.
+> or a statement that "the reasoner is verified". These harnesses must never
+> be claimed to prove unbounded termination, OWL 2 DL semantics, or per-answer
+> correctness — that list of non-claims is part of the v3.0.0 verification
+> record (removed with the docs purge).
 
 ## Running
 
-Pinned toolchain (same as CI — see `docs/KANI.md` §4):
+Pinned toolchain (same as CI — `kani-verifier 0.65.0`):
 
 ```bash
 cargo install --locked kani-verifier --version 0.65.0
@@ -45,14 +47,14 @@ timeout 1200 cargo kani \
 ## CI policy — nightly/manual, plus a curated rule-soundness slice in fast
 
 CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
-(`README.md` Kani section, `docs/KANI.md` §5):
+(`README.md` Kani section):
 
 - **`.github/kani/fast.txt` (per-PR `kani-fast`)** carries the **rule-soundness
   set** only — the 12 cheap `el_rule_*`/`alc_rule_*` harnesses (batch timings
   well inside the tier's 180 s/harness budget). Every other symbolic harness
   stays out of the fast tier.
 - **`.github/kani/full.txt` (nightly `kani-full`)** carries **all** of them
-  (the snapshot is regenerated with `cargo kani list`, `docs/KANI.md` §6); the
+  (the snapshot is regenerated with `cargo kani list`); the
   nightly re-discovers at runtime anyway.
 - The two **disabled** harnesses (`el_completion_complete_wrt_enum`,
   `alc_tableau_iff_bounded_semantics`) carry no `#[kani::proof]` and therefore
@@ -163,18 +165,17 @@ three bounded-down iterations are recorded in its harness docs
 walk → mask select; multi-round re-scan → single sequential pass; `NODE_CAP`
 16 → 8 → 6; roles 2 → 1).
 
-**Not proved:** unbounded termination of `executor.rs` (K3 risk note,
-`docs/VERIFICATION.md` §6.5: *a pass at B=6 is weak evidence*) — this module
+**Not proved:** unbounded termination of `executor.rs` (K3 risk note: *a pass at B=6 is weak evidence*) — this module
 verifies an abstract decision procedure, not the 6.8k-line executor.
 
 ## Maintenance
 
 - New harness: add the file/fn, update the table in this README and in
-  `src/proofs/mod.rs`, regenerate `.github/kani/full.txt` (`docs/KANI.md` §6),
+  `src/proofs/mod.rs`, regenerate `.github/kani/full.txt` (`cargo kani list`),
   and **never** put a slow symbolic harness in `fast.txt`.
 - Keep every loop in these modules branch-free and concrete-trip (see the
   module docs); a symbolic `if`/`||` inside a loop forks CBMC's path tree
   exponentially.
-- Budget: target ≤ 60 s per harness (`docs/VERIFICATION.md` §5 Stage A.3),
+- Budget: target ≤ 60 s per harness (target budget, Stage A.3),
   hard ceiling 1200 s per manual invocation; if a bound makes CBMC miss the
   budget, **lower the bound and say so** — never keep an unverified claim.

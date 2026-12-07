@@ -69,6 +69,9 @@
 
 pub mod adapter;
 pub mod cache;
+// DashMap-backed lock-free caches; gated with the `cache` feature that
+// provides the `dashmap` dependency (no consumers outside this module).
+#[cfg(feature = "cache")]
 pub mod cache_lockfree;
 pub mod cache_strategies;
 pub mod config;
@@ -154,8 +157,11 @@ pub use crate::manager::loader::OntologyLoader;
 pub use crate::manager::loader_config::{LoaderConfig, MissingImportStrategy};
 pub use crate::manager::sources::{
     FileDocumentSource, GzipDocumentSource, GzipStringDocumentSource, OntologyDocumentSource,
-    StringDocumentSource, UrlDocumentSource,
+    StringDocumentSource,
 };
+// `UrlDocumentSource` is compiled only with `http-imports` (reqwest).
+#[cfg(feature = "http-imports")]
+pub use crate::manager::sources::UrlDocumentSource;
 pub use crate::manager::{
     ChangeApplied, ChangeBroadcastStrategy, ManagerConfig, OntologyManagerRef, Snapshot,
 };
@@ -199,11 +205,13 @@ pub use crate::query::{
 };
 pub use crate::reasoning::ReasoningService;
 pub use crate::swrl::{BuiltInRegistry, SWRLInterpreter, SWRLRuleEngine, SWRLValidator};
+pub use crate::validation::{OWL2DLValidator, OWL2Profile, ValidationReport};
+// SHACL evaluation runs on the in-process SPARQL store (`sparql-store`).
+#[cfg(feature = "sparql-store")]
 pub use crate::validation::shacl::{
     ShaclConfig, ShaclSeverity, ShaclShape, ShaclValidationReport, ShaclValidationResult,
     ShaclValidator,
 };
-pub use crate::validation::{OWL2DLValidator, OWL2Profile, ValidationReport};
 
 // Re-export distributed reasoning components
 pub use crate::distributed::{
