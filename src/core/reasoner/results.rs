@@ -317,7 +317,27 @@ impl ClassificationResult {
         let owl_thing_iri = "http://www.w3.org/2002/07/owl#Thing";
 
         // First, compute direct subsumption relationships
-        let direct_hierarchy = self.compute_direct_hierarchy()?;
+        let mut direct_hierarchy = self.compute_direct_hierarchy()?;
+
+        // Make every referenced superclass a node, even when the hierarchy has
+        // no entry for it.  `owl:Nothing` is the common case: an unsatisfiable
+        // class `E` has the direct superclass `owl:Nothing`, but classification
+        // only keys named signature classes, so `owl:Nothing` never appears as
+        // a subclass key.  Without this, `E` has no root path (`owl:Thing`) and
+        // silently disappears from the HermiT-style output.
+        let missing_superclasses: Vec<ClassExpression> = direct_hierarchy
+            .values()
+            .flatten()
+            .filter(|superclass| {
+                !direct_hierarchy.contains_key(*superclass)
+                    && self.extract_class_iri(superclass) != owl_thing_iri
+            })
+            .cloned()
+            .collect();
+        for superclass in missing_superclasses {
+            // A missing superclass has no known parent: make it a root.
+            direct_hierarchy.entry(superclass).or_default();
+        }
 
         // Create all nodes
         for class in direct_hierarchy.keys() {
@@ -513,8 +533,18 @@ impl ClassificationResult {
         root_classes: &[ClassNode],
         prefix_base: &str,
     ) -> Result<()> {
+        let owl_nothing_iri = "http://www.w3.org/2002/07/owl#Nothing";
         for class in root_classes {
-            self.write_class_node(writer, class, "owl:Thing", 1, prefix_base)?;
+            if class.iri == owl_nothing_iri {
+                // `owl:Nothing` is not itself printed (matching HermiT); its
+                // children are the unsatisfiable classes, written directly
+                // under `owl:Nothing`.
+                for child in &class.children {
+                    self.write_class_node(writer, child, "owl:Nothing", 1, prefix_base)?;
+                }
+            } else {
+                self.write_class_node(writer, class, "owl:Thing", 1, prefix_base)?;
+            }
         }
         Ok(())
     }
@@ -792,6 +822,65 @@ mod tests {
         assert!(
             text.contains("example.org/A"),
             "class A must appear in the output:\n{text}"
+        );
+    }
+
+    /// Regression (GitHub #38): an unsatisfiable class is published as
+    /// `SubClassOf( C owl:Nothing )` in the HermiT-style hierarchy.
+    ///
+    /// The classification hierarchy carries `E ⊑ owl:Nothing` but has no
+    /// `owl:Nothing` key (only named signature classes are keyed), so the tree
+    /// builder used to find no root path for `E` and dropped it from the
+    /// printed output entirely.
+    #[test]
+    fn hermit_style_print_includes_unsatisfiable_class_under_nothing() {
+        let thing = class("http://www.w3.org/2002/07/owl#Thing");
+        let nothing = class("http://www.w3.org/2002/07/owl#Nothing");
+        let e = class("http://ex.org/E");
+
+        let mut hierarchy = HashMap::new();
+        hierarchy.insert(thing.clone(), HashSet::from([thing.clone()]));
+        hierarchy.insert(e.clone(), HashSet::from([nothing.clone()]));
+
+        let result = result_with(hierarchy);
+        let mut out = Vec::new();
+        result
+            .write_hermit_style_hierarchy(&mut out)
+            .expect("printing an unsatisfiable class must succeed");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(
+                "SubClassOf( <http://ex.org/E> owl:Nothing ) Declaration( Class( <http://ex.org/E> ) )"
+            ),
+            "the unsatisfiable class must be printed under owl:Nothing:\n{text}"
+        );
+        assert!(
+            !text.contains("SubClassOf( owl:Nothing owl:Thing )"),
+            "owl:Nothing itself must not be printed (HermiT parity):\n{text}"
+        );
+    }
+
+    /// A referenced superclass with no hierarchy entry (not just
+    /// `owl:Nothing`) must still anchor its subclass in the printed tree.
+    #[test]
+    fn hermit_style_print_keeps_subclass_of_missing_superclass() {
+        let thing = class("http://www.w3.org/2002/07/owl#Thing");
+        let missing = class("http://ex.org/Missing");
+        let a = class("http://ex.org/A");
+
+        let mut hierarchy = HashMap::new();
+        hierarchy.insert(thing.clone(), HashSet::from([thing.clone()]));
+        hierarchy.insert(a.clone(), HashSet::from([missing.clone()]));
+
+        let result = result_with(hierarchy);
+        let mut out = Vec::new();
+        result
+            .write_hermit_style_hierarchy(&mut out)
+            .expect("printing a hierarchy with a missing superclass must succeed");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("SubClassOf( <http://ex.org/A> <http://ex.org/Missing> )"),
+            "A must stay attached to its (missing) superclass:\n{text}"
         );
     }
 

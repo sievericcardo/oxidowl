@@ -335,6 +335,34 @@ fn gh38_disjoint_with_thing_is_published_as_unsatisfiable() -> Result<(), Box<dy
     Ok(())
 }
 
+/// `-c` (HermiT-style class classification) must print the unsatisfiable class
+/// under `owl:Nothing`, not silently omit it.
+#[test]
+fn gh38_classification_output_shows_unsatisfiable_class() -> Result<(), Box<dyn std::error::Error>>
+{
+    if !under_both_engines("gh38_classification_output_shows_unsatisfiable_class")? {
+        return Ok(());
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidowl"))
+        .args(["-c", P_DISJOINT_THING])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "[engine {}] `-c` failed:\n{stdout}\n{}",
+        engine(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "SubClassOf( <http://ex.org/E> owl:Nothing ) Declaration( Class( <http://ex.org/E> ) )"
+        ),
+        "[engine {}] `-c` must print {EX_E} under owl:Nothing:\n{stdout}",
+        engine()
+    );
+    Ok(())
+}
+
 /// The same fixture through `unsatisfiable-classes` (HermiT `-U` parity) and
 /// through the subsumption oracle — all three answers must agree.
 #[test]
