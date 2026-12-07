@@ -3,7 +3,22 @@
 Three workflows, each using **only the default `GITHUB_TOKEN`** — no PAT or
 other repository secrets are required.
 
-**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`; full audit: `docs/CI-READINESS.md`.
+**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`; full audit recorded in the 2026-12-06 CI wave.
+
+## Action pinning (F14)
+
+Every third-party `uses:` across all three workflows is pinned to a full
+40-character commit SHA with a trailing human-readable version comment
+(`actions/checkout@11d5960…  # v4.4.0`). The `supply-chain` job in `ci.yml`
+enforces this with an inline guard step (no `scripts/` dependency) that fails
+the PR run on any mutable ref (`@vN`, `@vN.N`, `@main`, `@master`, `@latest`,
+a moving branch) or on a pin missing its version comment.
+
+Sole documented exception (`SECURITY.md` § Supply chain): **`dtolnay/
+rust-toolchain`** keeps a version/channel ref (`1.100.0`, `1.88`, `stable`) —
+for that action the ref *is* the Rust toolchain selector, not an action
+release tag, and the guard allow-lists exactly `dtolnay/rust-toolchain@<toolchain>`.
+Bumping a pinned action means changing the SHA and its comment together.
 
 ## `ci.yml` — continuous integration (two tiers)
 
@@ -20,7 +35,7 @@ and all build/check/test/doc commands pass `--locked`.
 | ----------------- | -------------- | ---------------------------------------------------------------------------- |
 | `quality-and-test`| ubuntu-latest  | ONE job so the native build is paid once: `cargo fmt --all -- --check`, `cargo clippy --locked` (lib+bins, **release**, `--tests -W clippy::correctness`), `timeout 1500 cargo test --locked --workspace --no-fail-fast -- --test-threads=8`, `cargo doc --locked --no-deps` |
 | `msrv`            | ubuntu-latest  | `cargo +1.88 check --locked --workspace` **+** `--features server,sparql` **+** `--features profiling` (no `ml`/`--all-features` — candle needs a post-1.88 toolchain) |
-| `supply-chain`    | ubuntu-latest  | `cargo deny check advisories bans licenses sources` (cargo-deny pinned 0.20.2; metadata only, no compilation) |
+| `supply-chain`    | ubuntu-latest  | **(1)** inline F14 mutable-ref guard: every `uses:` in `.github/workflows/**` must be a 40-hex commit SHA with a trailing version comment (fails on `@v4`, `@v4.2`, `@main`, `@master`, `@latest`, moving branches, a pin without a comment; sole exception `dtolnay/rust-toolchain@<toolchain>`) — no `scripts/` dependency, runs on the fresh checkout; **(2)** `cargo deny check advisories bans licenses sources` (cargo-deny pinned 0.20.2; metadata only, no compilation) |
 | `windows-check`   | windows-latest | `cargo check --locked --workspace` (best-effort, `continue-on-error`, RocksDB/MSVC) |
 
 **Nightly depth — `schedule` / `workflow_dispatch` only, never on a PR**
@@ -63,11 +78,11 @@ crates.io publishing is deliberately **commented out** in `release.yml`;
 
 Separate workflow, read-only (`contents: read`), no secrets. Existing
 workflows are untouched. Full documentation, exact bounds and limitations:
-[`docs/KANI.md`](../../docs/KANI.md).
+`src/proofs/README.md`.
 
 | Job         | Trigger             | What it does |
 | ----------- | ------------------- | ------------ |
-| `kani-fast` | `workflow_dispatch` only (manual smoke — **no Kani on PRs**: the cold verification build cannot fit the 30-min PR tier, see `docs/CI-READINESS.md` §7) | Smoke tier: installs pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`) and executes only the **5 harnesses in `.github/kani/smoke.txt`** (2 EL rules + 1 ALC rule + 1 blocking + 1 structural), one `timeout 180` per harness, in-step budget 15 min, **job cap 30 min**; `cargo kani list` still compile-checks **all 126 harnesses (103 structural + 23 symbolic)** and the job fail-closes if any `smoke.txt` **or** `fast.txt` (**53** = 41 structural + 12 bounded-symbolic) entry disappeared |
+| `kani-fast` | `workflow_dispatch` only (manual smoke — **no Kani on PRs**: the cold verification build cannot fit the 30-min PR tier, accepted per the 2026-12-06 CI audit) | Smoke tier: installs pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`) and executes only the **5 harnesses in `.github/kani/smoke.txt`** (2 EL rules + 1 ALC rule + 1 blocking + 1 structural), one `timeout 180` per harness, in-step budget 15 min, **job cap 30 min**; `cargo kani list` still compile-checks **all 126 harnesses (103 structural + 23 symbolic)** and the job fail-closes if any `smoke.txt` **or** `fast.txt` (**53** = 41 structural + 12 bounded-symbolic) entry disappeared |
 | `kani-full` | nightly `17 3 * * *` UTC, `workflow_dispatch` | Re-discovers every harness with `cargo kani list` (warns on drift vs the tracked snapshot `.github/kani/full.txt`, **126 entries = 103 structural + 23 symbolic**) and runs each with `timeout 600`, in-step budget 270 min, job cap 300 min — this tier is where `fast.txt` (53) is *executed* |
 
 Both jobs are fail-closed — a counterexample, a timeout or an incomplete run
@@ -84,5 +99,4 @@ pinned nightly toolchain.
 
 Harness lists (one name per line, `#` comments ignored):
 `.github/kani/fast.txt` (curated — add cheap/structural harnesses here) and
-`.github/kani/full.txt` (snapshot — regenerate with `cargo kani list`, see
-`docs/KANI.md` §6).
+`.github/kani/full.txt` (snapshot — regenerate with `cargo kani list`).

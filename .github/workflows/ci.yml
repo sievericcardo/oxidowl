@@ -1,6 +1,6 @@
 # Continuous integration for Oxidowl.
 #
-# TWO TIERS — policy documented in docs/CI-READINESS.md:
+# TWO TIERS — policy per the 2026-12-06 CI audit:
 #
 #   * PR tier (push / pull_request / workflow_dispatch) — 4 jobs, every job
 #     capped at `timeout-minutes: 30`, wall-clock target <= 30 minutes and
@@ -27,7 +27,11 @@
 #
 # Supply chain (F14): third-party actions are pinned to full commit SHAs
 # with a trailing human-readable version comment. dtolnay/rust-toolchain
-# keeps a version ref on purpose — the ref IS the toolchain selector.
+# keeps a version ref on purpose — the ref IS the toolchain selector
+# (SECURITY.md § Supply chain, the single documented exception).
+# The `supply-chain` job enforces this with an inline mutable-ref guard
+# (no scripts/ dependency — scripts/ is git-ignored) that fails on any
+# `uses:` whose ref is not a 40-hex commit SHA.
 #
 # Lockfile: every check/test/clippy/doc step passes `--locked`, so CI fails
 # loudly instead of silently re-resolving a committed Cargo.lock. Excluded
@@ -63,7 +67,7 @@ jobs:
   quality-and-test:
     name: quality + test (ubuntu, <=30 min)
     runs-on: ubuntu-latest
-    # PR-tier budget: hard 30-minute cap (docs/CI-READINESS.md).
+    # PR-tier budget: hard 30-minute cap (2026-12-06 CI audit).
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -84,6 +88,15 @@ jobs:
         run: cargo clippy --locked --release --lib -- -D warnings
       - name: clippy (test targets, correctness lints)
         run: cargo clippy --locked --tests -- -W clippy::correctness
+      # Minimal build gate: the crate and the CLI must compile with every
+      # default feature off, and the documented minimal test subset for that
+      # configuration is the lib suite (integration tests in tests/ assume the
+      # default feature set, e.g. SHACL needs `sparql-store`). Added with the
+      # `--no-default-features` support fix; see README § Cargo Feature Flags.
+      - name: cargo check + lib tests (--no-default-features)
+        run: |
+          cargo check --locked --no-default-features
+          cargo test --locked --no-default-features --lib
       # `timeout` is the in-step guard: the job-level 30-minute cap would
       # otherwise be spent entirely inside one hung test binary. 8 threads keep
       # the run inside the budget without racing the timing-sensitive tests.
@@ -128,6 +141,73 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # F14 mutable-ref guard: every `uses:` in .github/workflows/** must be a
+      # full 40-hex commit SHA plus a trailing version comment, so a mutable ref
+      # (`@v4`, `@v4.2`, `@main`, `@master`, `@latest`, a moving branch, ...) can
+      # never be merged. Inline on purpose: it must not depend on scripts/
+      # (git-ignored) and runs on the fresh checkout above. Sole allow-listed
+      # exception: `dtolnay/rust-toolchain`, whose ref IS the Rust toolchain
+      # selector, not an action release tag (SECURITY.md § Supply chain).
+      - name: "Guard: action refs are full commit SHAs"
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          checked=0
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -f "$f" ] || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+              trimmed=${line#"${line%%[![:space:]]*}"}
+              case "$trimmed" in
+                ''|\#*) continue ;;
+              esac
+              # Only real YAML entries (`uses:` / `- uses:`) — never a `uses:`
+              # that merely appears inside this script's own text.
+              ukey='uses:'
+              case "$trimmed" in
+                "$ukey"*|"- $ukey"*) ;;
+                *) continue ;;
+              esac
+              spec=${trimmed#*uses:}
+              case "$spec" in
+                *'#'*) has_comment=1; spec=${spec%%#*} ;;
+                *) has_comment=0 ;;
+              esac
+              spec=$(printf '%s' "$spec" | tr -d '[:space:]')
+              [ -n "$spec" ] || continue
+              # Local/composite actions and container actions carry no @ref.
+              case "$spec" in
+                ./*|docker://*) continue ;;
+                *@*) ;;
+                *) echo "::error::$f: unparsable 'uses:' value '$spec'"; fail=1; continue ;;
+              esac
+              action=${spec%@*}
+              ref=${spec##*@}
+              checked=$((checked + 1))
+              if printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+                if [ "$has_comment" -ne 1 ]; then
+                  echo "::error::$f: '$action@$ref' has no trailing version comment"
+                  fail=1
+                fi
+                continue
+              fi
+              # Documented exception (SECURITY.md § Supply chain): the ref
+              # selects the Rust toolchain (1.100.0 / 1.88 / stable / beta / nightly).
+              if [ "$action" = "dtolnay/rust-toolchain" ] && \
+                 printf '%s' "$ref" | grep -Eq '^[0-9]+(\.[0-9]+)*$|^(stable|beta|nightly)$'; then
+                echo "note: $f: $action@$ref — allowed toolchain-selector ref (documented exception)"
+                continue
+              fi
+              echo "::error::$f: mutable ref '$action@$ref' — pin a full 40-hex commit SHA with a trailing '# <tag>' comment"
+              fail=1
+            done < "$f"
+          done
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::guard found no 'uses:' lines — it is broken"
+            exit 1
+          fi
+          echo "checked $checked 'uses:' refs: all 40-hex (or documented dtolnay toolchain-selector exception)"
+          exit "$fail"
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
       # Exact version pin (no mutable action tag, no `latest`): deny.toml
       # validates against the 0.20.x config schema — bump deliberately and
@@ -215,8 +295,8 @@ jobs:
     # correctness verdict asserted alongside every timing. A ceiling breach or
     # wrong verdict fails the job (no continue-on-error): this is the gate that
     # keeps the performance model identical across platforms (direct RSS /
-    # memory APIs per OS, no platform-specific subprocess — see
-    # docs/PERF-PROFILE.md §10). Single-threaded so timings do not race the
+    # memory APIs per OS, no platform-specific subprocess — see the v3.0.0
+    # profiling pass). Single-threaded so timings do not race the
     # parallel test runner; rust-cache keeps the release build modest.
     name: nightly perf-smoke (${{ matrix.os }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

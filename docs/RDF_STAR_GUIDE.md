@@ -390,18 +390,17 @@ println!("Query time: {:?}", results.execution_time());
 | 5-level nesting | - | 300ns | - |
 | SPARQL query | 1ms | 1.2ms | +20% |
 
-See [PERFORMANCE_ANALYSIS.md](../PERFORMANCE_ANALYSIS.md) for detailed benchmarks.
+See the benchmarks and profiling record from the v3.0.0 pass (removed with the
+docs purge).
 
 ## Further Reading
 
 - [RDF_COMPATIBILITY.md](RDF_COMPATIBILITY.md) - Migration guide and compatibility details
-- [MODULE_REFERENCE.md](MODULE_REFERENCE.md) - API reference
-- [SPARQL_UPDATE.md](SPARQL_UPDATE.md) - SPARQL-star update operations
-- [W3C RDF-star Draft](https://w3c.github.io/rdf-star/) - Official specification
+- API reference and SPARQL-star update operation docs were removed with the docs purge- [W3C RDF-star Draft](https://w3c.github.io/rdf-star/) - Official specification
 
 ## Examples
 
 Complete working examples:
-- [examples/rdf_star_example.rs](../examples/rdf_star_example.rs) - Comprehensive RDF-star usage
-- [examples/rdf11_legacy_example.rs](../examples/rdf11_legacy_example.rs) - Legacy RDF 1.1 interop
+- `examples/rdf_star_example.rs` - Comprehensive RDF-star usage (removed with the repo cleanup)
+- `examples/rdf11_legacy_example.rs` - Legacy RDF 1.1 interop (removed with the repo cleanup)
 - [tests/rdf_star_integration_tests.rs](../tests/rdf_star_integration_tests.rs) - Integration tests

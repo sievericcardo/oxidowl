@@ -58,21 +58,17 @@ ignore = [
     { id = "RUSTSEC-2026-0195", reason = "quick-xml: unbounded NsReader namespace allocation (OOM). Same blocked constraint as RUSTSEC-2026-0194; affected NsReader call sites live in horned-owl 4.0.0 (5) and oxrdfxml 0.2.5, not in oxidowl src (0 hits). EXPIRY: 2027-03-31. REMOVAL: same as RUSTSEC-2026-0194." },
 
     # ------------------------------------------------------------------
-    # UNSOUND — no fixed version exists at all (direct dependency).
-    # ------------------------------------------------------------------
-    { id = "RUSTSEC-2023-0126", reason = "im: aliased-borrow UB in OrdSet::insert (sized-chunks Chunk::force_copy). No safe upgrade exists — sized-chunks is archived — and `im` is a direct Cargo.toml dependency (Cargo.toml [dependencies]); replacing it with the maintained `imbl` fork is a source-level change outside this Cargo.toml/lockfile-only task. EXPIRY: 2027-03-31. REMOVAL: migrate the `im` usages to `imbl` (or drop the dependency) and delete this entry." },
-
-    # ------------------------------------------------------------------
-    # UNMAINTAINED — all 7 entries are "no safe upgrade available" situations.
+    # UNMAINTAINED/VULNERABLE — all 6 remaining entries are "no safe
+    # upgrade available" situations (2 blocked quick-xml + 4 unmaintained).
+    # (RUSTSEC-2023-0126 im unsoundness, RUSTSEC-2026-0247 bitmaps,
+    #  RUSTSEC-2026-0248 im, RUSTSEC-2026-0251/RUSTSEC-2026-0255
+    #  sized-chunks were removed 2026-12-06 by the im -> imbl migration,
+    #  F13: the whole subtree left the dependency graph.)
     # ------------------------------------------------------------------
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (team ceased development; 1.3.3 declared final). Transitive via hdt 0.7.3 -> qwt 0.4.0; nothing we can update without an hdt/qwt release. EXPIRY: 2027-03-31. REMOVAL: when hdt/qwt drops bincode (or oxidowl drops the HDT format) delete this entry." },
-    { id = "RUSTSEC-2026-0247", reason = "bitmaps unmaintained (repo archived 2026-05-03). Transitive via direct dep `im` and its sized-chunks; same migration as RUSTSEC-2023-0126. EXPIRY: 2027-03-31. REMOVAL: im -> imbl migration removes this subtree." },
-    { id = "RUSTSEC-2026-0248", reason = "im unmaintained (repo archived 2026-05-03; all versions affected). Direct dependency; replacement is imbl (source change, out of scope here). EXPIRY: 2027-03-31. REMOVAL: migrate im -> imbl or drop it, then delete this entry." },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (all versions affected; upstream suggests jiff/time). Direct dependency (Cargo.toml); swapping the date/time layer is a source change outside this task. EXPIRY: 2027-03-31. REMOVAL: migrate to jiff (already present in the tree via other crates) or time, then delete this entry." },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (repo archived by dtolnay). Transitive proc-macro via hdt 0.7.3 -> qwt 0.4.0; no update available on our side. EXPIRY: 2027-03-31. REMOVAL: upstream hdt/qwt release dropping paste." },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (repo archived 2026-10-01). Transitive via hyper 1.7.0 (through reqwest); fix needs a hyper release moving to core::pin!/pin-project. EXPIRY: 2027-03-31. REMOVAL: `cargo update -p pin-utils` once hyper drops it, then delete this entry." },
-    { id = "RUSTSEC-2026-0251", reason = "sized-chunks unmaintained (repo archived 2026-05-03). Transitive via direct dep `im`; removed by the same im -> imbl migration as RUSTSEC-2023-0126. EXPIRY: 2027-03-31. REMOVAL: im migration, then delete this entry." },
-    { id = "RUSTSEC-2026-0255", reason = "sized-chunks: panic-safety UAF/double-free in Chunk/RingBuffer Drop. No safe upgrade (archived, no fix available); transitive via direct dep `im` only — the same im -> imbl migration as RUSTSEC-2023-0126 removes it. EXPIRY: 2027-03-31. REMOVAL: im migration, then delete this entry." },
 ]
 
 [licenses]
@@ -110,10 +106,11 @@ allow = [
 # Non-permissive or unusual licences, accepted per-crate only (tightest scope
 # that keeps the gate green) with written justification:
 exceptions = [
-    { crate = "im",       allow = ["MPL-2.0"] }, # im + bitmaps + sized-chunks declare
-    { crate = "bitmaps",  allow = ["MPL-2.0"] }, # "MPL-2.0+" (weak, file-level copyleft:
-    { crate = "sized-chunks", allow = ["MPL-2.0"] }, # only edits to those crates' own files
-                                                  # are covered; linking is fine for LGPL-3.0-or-later)
+    { crate = "imbl",            allow = ["MPL-2.0"] }, # imbl + imbl-sized-chunks declare
+    { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] }, # "MPL-2.0+" (weak, file-level copyleft:
+                                                          # only edits to those crates' own files
+                                                          # are covered; linking is fine for LGPL-3.0-or-later;
+                                                          # replaces the im/bitmaps/sized-chunks trio removed by F13)
     { crate = "mownstr",  allow = ["CECILL-B"] },   # BSD-style French licence, GPL-compatible;
                                                     # transitive via horned-owl
     { crate = "ntriple",  allow = ["AFL-3.0"] },    # permissive + patent grant/termination;

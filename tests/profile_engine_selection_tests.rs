@@ -8,7 +8,8 @@
 //! | `Hypertableau` | any | any | unchanged (warning only; `OXIDOWL_HYPER` is the hyper switch) |
 //! | `ProfileOptimised` | `Auto`/`EL` | EL-conforming + covered | **`el-profile`** |
 //! | `ProfileOptimised` | `Auto`/`RL` | RL-conforming + covered | **`rl-profile`** |
-//! | `ProfileOptimised` | `QL` | any | `traditional` (no QL reasoner is implemented) |
+//! | `ProfileOptimised` | `QL`/`Auto` | QL-conforming + covered | **`ql-profile`** |
+//! | `ProfileOptimised` | `QL`/`Auto` | not QL-conforming | `traditional` (sound fallback) |
 //! | `ProfileOptimised` | `DL` | any | `traditional` (explicit opt-out) |
 //! | `ProfileOptimised` | any | not conforming / not covered / incomplete result | `traditional` (sound fallback) |
 //!
@@ -28,7 +29,7 @@ use oxidowl::core::reasoner::{ClassificationResult, Reasoner};
 use oxidowl::ontology::{ClassExpression, Ontology};
 use oxidowl::profiles::selection::{
     ProfileEngine, Selection, admits_trivial_model, el_classifiable, general_engine_name,
-    rl_classifiable, select,
+    ql_classifiable, rl_classifiable, select,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -326,16 +327,36 @@ fn profile_optimised_selects_rl_with_rl_target() {
 }
 
 #[test]
-fn profile_optimised_falls_back_for_ql_and_dl_targets() {
+fn profile_optimised_selects_ql_for_a_ql_target() {
     let mut config = ReasonerConfig::default();
     config.reasoning.tableau_algorithm = TableauAlgorithm::ProfileOptimised;
-
     config.reasoning.target_profile = OWLProfile::QL;
-    let ql = select(&config.reasoning, &el_chain());
+
+    // Any QL-conforming ontology the QL reasoner covers is served by
+    // `ql-profile` (an EL chain is QL-conforming too).
+    for ontology in [el_chain(), el_domain(), ql_conjunctive_disjoint()] {
+        assert_eq!(
+            select(&config.reasoning, &ontology),
+            Selection::Engine {
+                engine: ProfileEngine::Ql,
+                profile: OWLProfile::QL
+            },
+            "a QL target must select the QL reasoner for a QL ontology"
+        );
+    }
+
+    // A non-QL ontology falls back with an explicit, logged reason.
+    let fallback = select(&config.reasoning, &non_conforming());
     assert!(
-        matches!(ql, Selection::Fallback { ref reason } if reason.contains("QL")),
-        "a QL target must fall back (no QL reasoner): {ql:?}"
+        matches!(fallback, Selection::Fallback { ref reason } if reason.contains("QL")),
+        "a QL target must fall back for a non-QL ontology: {fallback:?}"
     );
+}
+
+#[test]
+fn profile_optimised_ql_falls_back_only_for_non_ql_targets() {
+    let mut config = ReasonerConfig::default();
+    config.reasoning.tableau_algorithm = TableauAlgorithm::ProfileOptimised;
 
     config.reasoning.target_profile = OWLProfile::DL;
     let dl = select(&config.reasoning, &el_chain());
@@ -343,6 +364,28 @@ fn profile_optimised_falls_back_for_ql_and_dl_targets() {
         matches!(dl, Selection::Fallback { .. }),
         "an explicit DL target opts out of the specialised engines: {dl:?}"
     );
+}
+
+/// `A ⊓ B ⊑ C`, `DisjointClasses(B, D)` with an ABox — QL-conforming but
+/// neither EL- nor RL-coverable (the conjunction / disjointness guards deny
+/// both), so it exercises the QL arm of the `Auto` selection.
+fn ql_conjunctive_disjoint() -> Ontology {
+    let df = DF::new();
+    build(vec![
+        df.sub_class_of(
+            df.intersection_of(vec![
+                df.class_ce("http://ex.org/A"),
+                df.class_ce("http://ex.org/B"),
+            ]),
+            df.class_ce("http://ex.org/C"),
+        ),
+        df.disjoint_classes(vec![
+            df.class_ce("http://ex.org/B"),
+            df.class_ce("http://ex.org/D"),
+        ]),
+        df.class_assertion(df.class_ce("http://ex.org/A"), df.named("http://ex.org/x")),
+        df.class_assertion(df.class_ce("http://ex.org/B"), df.named("http://ex.org/x")),
+    ])
 }
 
 #[test]
@@ -414,6 +457,33 @@ fn coverage_guards_are_default_deny() {
         }),
         "owl:Nothing would make the published unsat set diverge"
     );
+
+    // QL: covered kinds are accepted (unlike EL/RL, the QL closure models
+    // bottom and disjointness directly).
+    assert!(ql_classifiable(&el_chain()));
+    assert!(ql_classifiable(&ql_conjunctive_disjoint()));
+    // QL denied kinds: complement, owl:sameAs, disjoint roles.
+    assert!(!ql_classifiable(&non_conforming()), "complement");
+    assert!(
+        !ql_classifiable(&{
+            let df = DF::new();
+            build(vec![df.same_individual(vec![
+                df.named("http://ex.org/x"),
+                df.named("http://ex.org/y"),
+            ])])
+        }),
+        "owl:sameAs would require equality substitution in every answer"
+    );
+    assert!(
+        !ql_classifiable(&{
+            let df = DF::new();
+            build(vec![df.disjoint_object_properties(vec![
+                df.obj_prop("http://ex.org/R"),
+                df.obj_prop("http://ex.org/S"),
+            ])])
+        }),
+        "DisjointObjectProperties can make a successor-typed class unsatisfiable"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -453,6 +523,22 @@ fn rl_profile_classification_equals_the_general_engine() -> Result<()> {
         );
         let general = classify_general(&ontology)?;
         assert_parity(&general, &result, label);
+    }
+    Ok(())
+}
+
+#[test]
+fn ql_profile_classification_equals_the_general_engine() -> Result<()> {
+    for (label, ontology) in [
+        ("chain", el_chain()),
+        ("domain", el_domain()),
+        ("equivalence", el_equivalence()),
+        ("conjunctive + disjoint", ql_conjunctive_disjoint()),
+    ] {
+        let (engine, profile) = classify_profile(OWLProfile::QL, &ontology)?;
+        assert_eq!(engine, "ql-profile", "{label}: expected the QL reasoner");
+        let general = classify_general(&ontology)?;
+        assert_parity(&general, &profile, label);
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
-# Kani formal-verification CI for OxidOWL (two tiers; docs: docs/KANI.md).
+# Kani formal-verification CI for OxidOWL (two tiers: dispatch-only 5-harness
+# smoke + nightly full; bounded contract: src/proofs/README.md).
 #
 # Tier 1 — `kani-fast` (workflow_dispatch only — see the job comment for why
 # it is not per-PR): executes only the 5 entries in `.github/kani/smoke.txt`
@@ -248,7 +249,7 @@ jobs:
 
           # Drift vs the tracked snapshot is a warning (the discovered list is
           # what gets verified): regenerate .github/kani/full.txt locally with
-          # `cargo kani list` (see docs/KANI.md). Expected shape today:
+          # `cargo kani list` (see src/proofs/README.md). Expected shape today:
           # 126 entries = 103 structural + 23 symbolic (abstract_el,
           # abstract_alc, blocking); fast.txt is the 53-entry curated subset
           # (41 structural + 12 bounded-symbolic rule-soundness).
@@ -256,7 +257,7 @@ jobs:
             > "$RUNNER_TEMP/kani-snapshot.txt" || true
           if ! diff -u "$RUNNER_TEMP/kani-snapshot.txt" "$RUNNER_TEMP/kani-names.txt" \
                > "$RUNNER_TEMP/kani-drift.txt"; then
-            echo "::warning::full.txt drift vs 'cargo kani list' — regenerate it (docs/KANI.md)"
+            echo "::warning::full.txt drift vs 'cargo kani list' — regenerate it (see src/proofs/README.md)"
             cat "$RUNNER_TEMP/kani-drift.txt"
           fi
 

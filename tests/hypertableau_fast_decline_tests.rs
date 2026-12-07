@@ -186,11 +186,23 @@ fn every_construct_the_runtime_guard_declines_is_declined_up_front() {
             "data existential/universal restriction",
         ),
         // ── nominal shapes ────────────────────────────────────────────────
+        // A multi-individual `ObjectOneOf` is decided by the *direct engine
+        // API* (the `{a,b}` label splits into single-name merges), but the
+        // product path still declines it: the split search is exponential and
+        // the classic 3-SAT fixtures (W3C description-logic-501/502) time out
+        // in the loop (measured 2026-12-07).
         (
             "multi-individual nominal",
             "Declaration(Class(:A)) Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
              Declaration(NamedIndividual(:c)) ClassAssertion(ObjectOneOf(:a :b) :c)",
-            "2 individuals",
+            "multi-nominal split search is exponential",
+        ),
+        (
+            "negated multi-individual nominal",
+            "Declaration(Class(:A)) Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+             Declaration(NamedIndividual(:c)) \
+             ClassAssertion(ObjectComplementOf(ObjectOneOf(:a :b)) :c)",
+            "negated composite",
         ),
         (
             "nominal as restriction filler",
@@ -198,6 +210,15 @@ fn every_construct_the_runtime_guard_declines_is_declined_up_front() {
              Declaration(NamedIndividual(:i)) \
              SubClassOf(:A ObjectSomeValuesFrom(:R ObjectOneOf(:a))) ClassAssertion(:A :i)",
             "nominal filler in a restriction",
+        ),
+        // ── ObjectHasValue (the value witness must merge with the named      ──
+        // individual; the seeded label renders as an opaque marker) ─────────
+        (
+            "ObjectHasValue",
+            "Declaration(Class(:A)) Declaration(ObjectProperty(:R)) \
+             Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b)) \
+             SubClassOf(:A ObjectHasValue(:R :b)) ClassAssertion(:A :a)",
+            "ObjectHasValue",
         ),
         // ── witness union (the `A ⊑ ∃R.(C1 ⊔ C2)` default-deny) ────────────
         (

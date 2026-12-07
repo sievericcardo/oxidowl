@@ -468,6 +468,51 @@ pub enum ValidationErrorType {
 }
 ```
 
+### Strict RDF 1.1 rejection
+
+With `strict_rdf11_mode` enabled, every RDF reader rejects RDF-star / RDF 1.2
+syntax **loudly, before parsing** (the message names the strict RDF 1.1 mode):
+
+| reader | rejected syntax | gate |
+|---|---|---|
+| RDF/XML | `rdf:reifies` / `rdf:parseType="Triple"` | `RdfXmlParserConfig::strict_rdf11_mode` |
+| N-Triples | `<< … >>` and `<<( … )>>` triple terms | `NTriplesConfig::strict_rdf11_mode` |
+| Turtle | `<< … >>` and `<<( … )>>` triple terms | `TurtleParserConfig::strict_rdf11_mode` |
+
+Automatic format sniffing never selects strict mode for a document that
+carries these markers (such a document is routed to RDF-star/RDF 1.2 mode
+instead), so the gates only fire when strict mode is requested explicitly —
+e.g. to guarantee an RDF 1.1-only pipeline.
+
+### RDF 1.2 `rdf:reifies` — serialization matrix (write side)
+
+Graph-reifying triples (`reifier rdf:reifies <<s p o>>`, i.e. an
+`RdfTerm::TripleTerm` object) are **emitted losslessly by every RDF writer**
+and re-parsing the output yields a structurally equal graph
+(`tests/reifies_serialization_tests.rs`, `tests/rdfxml_reifies_tests.rs`):
+
+| format | encoding | round trip |
+|---|---|---|
+| RDF/XML | `rdf:reifies` property element with `rdf:parseType="Triple"` (XML Syntax § 2.19) | lossless |
+| Turtle | `… rdf:reifies <<( <s> <p> <o> )>> .` (Turtle 1.2 triple-term syntax) | lossless |
+| N-Triples | same line shape in triple-term syntax (N-Triples 1.2) | lossless |
+| JSON-LD | node object whose `rdf:reifies` value carries the RDF 1.1 reification components `rdf:subject` / `rdf:predicate` / `rdf:object` — JSON-LD 1.1 has no triple-term syntax, so this component encoding is the lossless JSON-LD 1.1 form; the parser decodes exactly this shape back into a triple term | lossless |
+
+Notes and residuals:
+
+* Serializers with no reifying triples produce byte-identical output to the
+  pre-support writers (pinned by the golden control in
+  `tests/reifies_serialization_tests.rs`).
+* **Nested triple terms** (the embedded triple's object is itself a triple
+  term) are expressible in RDF/XML, Turtle and N-Triples but **not in
+  JSON-LD** — JSON-LD serialization fails with an explicit error instead of
+  dropping them.
+* The `oxrdf`/`oxttl`/`oxrdfio` stack is compiled **without** its `rdf-12`
+  feature in this workspace (`horned-owl`'s `horned-pretty-rdf` matches
+  `oxrdf::TermRef` exhaustively and does not know `Term::Triple`), which is
+  why triple terms are rendered by the oxidowl serializers directly rather
+  than by the ox writers.
+
 ## Best Practices
 
 ### 1. Choose Appropriate Version
@@ -553,7 +598,7 @@ let rdf11 = cache.get_or_convert(&graph, || {
 - [RDF_STAR_GUIDE.md](RDF_STAR_GUIDE.md) - Complete RDF-star usage guide
 - [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) - Official RDF 1.2 spec
 - [W3C RDF-star Draft](https://w3c.github.io/rdf-star/) - RDF-star specification
-- [examples/rdf11_legacy_example.rs](../examples/rdf11_legacy_example.rs) - Working with legacy data
+- `examples/rdf11_legacy_example.rs` - Working with legacy data (removed with the repo cleanup)
 
 ## Troubleshooting
 

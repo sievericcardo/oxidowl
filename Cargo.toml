@@ -26,7 +26,11 @@ tokio = { version = "1.53.1", features = ["full"] }
 rayon = {  version = "1.12", optional = true }
 dashmap = { version = "7.0.0-rc2", optional = true }
 # Immutable persistent data structures
-im = "15.1"
+# imbl = maintained fork of `im` (RUSTSEC-2023-0126 unsound aliased-borrow in
+# OrdSet::insert, RUSTSEC-2026-0255 sized-chunks panic-safety UAF, both crates
+# archived); API-compatible for our surface (HashSet: new/insert/update/
+# contains/iter/len/remove/FromIterator).
+imbl = "7.0.2"
 thiserror = "2.0.20"
 num_cpus = "1.17"
 crossbeam = { version = "0.8.4", optional = true }
@@ -164,11 +168,17 @@ tempfile = "3.27"
 [features]
 default = ["parallel", "cache", "high-performance", "http-imports", "sparql-store"]
 profiling = ["pprof", "dhat"]
+# `parallel` and `cache` stay independent on purpose: the only cross-dependency
+# is `core::reasoner::parallel_tableau`, which needs rayon *and* the DashMap-
+# backed `saturation::cycle_detection` and is therefore gated on both features.
 parallel = ["rayon", "crossbeam"]
 cache = ["dashmap"]
 high-performance = ["mimalloc"]
 debug = []
-server = ["warp", "tokio-tungstenite", "bytes", "futures"]
+# `server` implies `sparql-store`: the REST surface exposes
+# `POST /shacl` (`ReasoningService::validate_shacl`), which is compiled only
+# with `sparql-store` (SHACL evaluates on the in-process SPARQL store).
+server = ["warp", "tokio-tungstenite", "bytes", "futures", "sparql-store"]
 sparql = ["oxigraph"]
 # sparql-store: in-process SPARQL (Oxigraph) without the HTTP server.
 # Enabled by default so the SMOL interpreter can query the semantic model
@@ -185,6 +195,13 @@ kani = []
 [[example]]
 name = "dl_query_example"
 path = "examples/dl_query_example.rs"
+
+# F4 profiling harness (pprof sampling of an ontology run); only builds with
+# `--features profiling`, so a plain `cargo test`/`cargo build` skips it.
+[[example]]
+name = "f4_profile"
+path = "examples/f4_profile.rs"
+required-features = ["profiling"]
 
 [[bench]]
 name = "reasoning_benchmark"

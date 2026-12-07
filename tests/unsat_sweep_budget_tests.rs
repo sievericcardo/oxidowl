@@ -21,6 +21,15 @@
 //! (c) a smaller budget can only ever *remove* flags; (d) the config default
 //! and override; (e) a truncated sweep is incomplete, not wrong — the tableau
 //! still answers the subsumption the truncated row lost.
+//!
+//! **F33:** the two compile-time caps that bound the *same* sweep —
+//! `ClassificationService`'s `max_real_tableau_checks` / `max_real_tableau_time`
+//! (512 checks / 250 ms) — are now the config keys
+//! `performance.max_real_tableau_checks` / `performance.max_real_tableau_time_ms`
+//! (serde-defaulted, so every existing config file stays byte-identical, `0` =
+//! unlimited).  The (f)–(h) tests pin that the configured value *changes the
+//! truncation signal* while the "incomplete, never wrong" contract holds: an
+//! aborted or skipped probe leaves the class unflagged, never flagged wrong.
 
 use oxidowl::{
     config::{PerformanceConfig, ReasonerConfig},
@@ -60,13 +69,14 @@ fn fast_fixture() -> &'static str {
     FAST
 }
 
-/// Classify `premise` with an optional probe-deadline override and return
-/// `(flagged, truncated, probe_deadline_hits)`.
-fn classify(premise: &str, probe_deadline_ms: Option<u64>) -> (HashSet<String>, bool, usize) {
-    let mut cfg = ReasonerConfig::default();
-    if let Some(ms) = probe_deadline_ms {
-        cfg.performance.unsat_sweep_probe_deadline_ms = ms;
-    }
+/// Classify `premise` under `cfg` and return `(flagged, counters)`.
+fn classify_cfg(
+    premise: &str,
+    cfg: ReasonerConfig,
+) -> (
+    HashSet<String>,
+    oxidowl::core::reasoner::results::ClassificationCounters,
+) {
     let mut reasoner = Reasoner::new(cfg).expect("reasoner");
     // Stage as `.ofn`: `Ontology::from_file(.., None)` picks the parser from the
     // extension, and `ore_ont_10009.owl` is functional syntax under a `.owl`
@@ -87,10 +97,21 @@ fn classify(premise: &str, probe_deadline_ms: Option<u64>) -> (HashSet<String>, 
         .filter(|(_, sups)| sups.contains(&bottom))
         .map(|(sub, _)| sub.to_string())
         .collect();
+    (flagged, result.counters)
+}
+
+/// Classify `premise` with an optional probe-deadline override and return
+/// `(flagged, truncated, probe_deadline_hits)`.
+fn classify(premise: &str, probe_deadline_ms: Option<u64>) -> (HashSet<String>, bool, usize) {
+    let mut cfg = ReasonerConfig::default();
+    if let Some(ms) = probe_deadline_ms {
+        cfg.performance.unsat_sweep_probe_deadline_ms = ms;
+    }
+    let (flagged, counters) = classify_cfg(premise, cfg);
     (
         flagged,
-        result.counters.bottom_sweep_truncated,
-        result.counters.bottom_sweep_probe_deadline_hits,
+        counters.bottom_sweep_truncated,
+        counters.bottom_sweep_probe_deadline_hits,
     )
 }
 
@@ -240,5 +261,170 @@ fn a_truncated_sweep_is_incomplete_not_wrong() {
             .any(|l| l.starts_with("Result: ") && l.contains(" entails ")),
         "the tableau must still entail `A ⊑ owl:Nothing` — a sweep truncated by the \
          budget loses a classification row, it never produces a wrong one:\n{stdout}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// F33 — the real-tableau caps (512 checks / 250 ms) are configurable too
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A fixture whose sweep runs **several** probes: `A` is tableau-proved
+/// unsatisfiable while `B` and `C` are satisfiable and pass every
+/// syntactic pre-filter, so at least three classes reach a probe — exactly
+/// what makes a *count* cap observable (`fast_fixture` alone could be
+/// covered by a single probe).
+fn multi_probe_fixture() -> &'static str {
+    const PATH: &str = "/tmp/oxidowl-gh-sweep/multi.ofn";
+    let dir = std::path::Path::new(PATH).parent().expect("parent");
+    let _ = std::fs::create_dir_all(dir);
+    std::fs::write(
+        PATH,
+        "Prefix(:=<http://e/>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+         Ontology(\n\
+         \x20 Declaration(Class(:A))\n\
+         \x20 Declaration(Class(:B))\n\
+         \x20 Declaration(Class(:C))\n\
+         \x20 DisjointClasses(:A :B)\n\
+         \x20 SubClassOf(:A :B)\n\
+         \x20 SubClassOf(:C :B)\n\
+         )\n",
+    )
+    .expect("write multi fixture");
+    PATH
+}
+
+// ── (f) the configured cap changes the truncation signal ────────────────────
+
+#[test]
+fn configured_real_tableau_check_cap_changes_the_truncation_signal() {
+    let (default_flagged, default_counters) =
+        classify_cfg(multi_probe_fixture(), ReasonerConfig::default());
+    assert!(
+        !default_counters.bottom_sweep_truncated,
+        "the default 512-check cap must not truncate a three-class sweep \
+         (checks = {})",
+        default_counters.bottom_satisfiability_checks
+    );
+    assert!(
+        default_counters.bottom_satisfiability_checks >= 2,
+        "fixture must run at least two probes so truncation is observable \
+         (checks = {})",
+        default_counters.bottom_satisfiability_checks
+    );
+    assert!(
+        default_flagged.contains("http://e/A"),
+        "`A` must be flagged at the default budget"
+    );
+
+    // One probe only: the sweep must stop before the second class and *say so*.
+    let mut cfg = ReasonerConfig::default();
+    cfg.performance.max_real_tableau_checks = 1;
+    let (capped_flagged, capped_counters) = classify_cfg(multi_probe_fixture(), cfg);
+    assert!(
+        capped_counters.bottom_sweep_truncated,
+        "the configured `performance.max_real_tableau_checks = 1` must change \
+         the truncation signal"
+    );
+    assert_eq!(
+        capped_counters.bottom_satisfiability_checks, 1,
+        "exactly one probe may run under a cap of one"
+    );
+    assert!(
+        capped_flagged.contains("http://e/A"),
+        "the proof that did run must be kept — an early truncation is \
+         incomplete, never wrong (flagged = {capped_flagged:?})"
+    );
+    let added: Vec<&String> = capped_flagged.difference(&default_flagged).collect();
+    assert!(
+        added.is_empty(),
+        "a smaller cap may only remove flags, never invent one: {added:?}"
+    );
+}
+
+// ── (g) config defaults, serde round-trip, `0` = unlimited ──────────────────
+
+#[test]
+fn real_tableau_cap_config_defaults_and_overrides() {
+    let defaults = PerformanceConfig::default();
+    assert_eq!(defaults.max_real_tableau_checks, 512);
+    assert_eq!(defaults.max_real_tableau_time_ms, 250);
+    assert_eq!(defaults.real_tableau_check_limit(), 512);
+    assert_eq!(
+        defaults.real_tableau_time_limit(),
+        std::time::Duration::from_millis(250),
+        "the default budget must be active, not disabled"
+    );
+
+    // A `[performance]` table that omits both fields keeps the defaults
+    // (container-level `#[serde(default)]` → existing config files stay
+    // byte-identical).
+    let partial: ReasonerConfig =
+        toml::from_str("[performance]\nworker_threads = 2\n").expect("parse partial table");
+    assert_eq!(partial.performance.max_real_tableau_checks, 512);
+    assert_eq!(partial.performance.max_real_tableau_time_ms, 250);
+
+    // …and an explicit override wins and reaches the effective limits.
+    let overridden: ReasonerConfig = toml::from_str(
+        "[performance]\nmax_real_tableau_checks = 7\nmax_real_tableau_time_ms = 42\n",
+    )
+    .expect("parse override");
+    assert_eq!(overridden.performance.real_tableau_check_limit(), 7);
+    assert_eq!(
+        overridden.performance.real_tableau_time_limit(),
+        std::time::Duration::from_millis(42)
+    );
+
+    // `0` disables the bound (unlimited), it does *not* mean "zero budget".
+    let unlimited: ReasonerConfig = toml::from_str(
+        "[performance]\nmax_real_tableau_checks = 0\nmax_real_tableau_time_ms = 0\n",
+    )
+    .expect("parse 0");
+    assert_eq!(unlimited.performance.real_tableau_check_limit(), usize::MAX);
+    assert_eq!(
+        unlimited.performance.real_tableau_time_limit(),
+        std::time::Duration::MAX
+    );
+}
+
+// ── (h) the time cap is the same budget, wired the same way ─────────────────
+
+#[test]
+fn configured_real_tableau_time_cap_truncates_and_only_removes_flags() {
+    // This fixture's sweep needs more than 250 ms in total, so it truncates
+    // at the default budget too — what the configured cap changes is *how
+    // far* the sweep gets (one probe instead of many).
+    let (default_flagged, default_counters) = classify_cfg(SLOW, ReasonerConfig::default());
+    assert!(
+        default_counters.bottom_satisfiability_checks >= 2,
+        "precondition: the default 250 ms budget must cover at least two \
+         probes (checks = {})",
+        default_counters.bottom_satisfiability_checks
+    );
+
+    let mut cfg = ReasonerConfig::default();
+    cfg.performance.max_real_tableau_time_ms = 1;
+    let (capped_flagged, capped_counters) = classify_cfg(SLOW, cfg);
+    assert!(
+        capped_counters.bottom_sweep_truncated,
+        "the configured `performance.max_real_tableau_time_ms = 1` must \
+         truncate after the first probe overruns it"
+    );
+    assert_eq!(
+        capped_counters.bottom_satisfiability_checks, 1,
+        "one probe already overruns a 1 ms budget, so no second probe may start"
+    );
+    assert!(
+        capped_counters.bottom_satisfiability_checks
+            < default_counters.bottom_satisfiability_checks,
+        "the configured value must change how far the sweep gets \
+         (capped = {}, default = {})",
+        capped_counters.bottom_satisfiability_checks,
+        default_counters.bottom_satisfiability_checks
+    );
+    let added: Vec<&String> = capped_flagged.difference(&default_flagged).collect();
+    assert!(
+        added.is_empty(),
+        "an earlier time cap may only remove flags, never invent one: {added:?}"
     );
 }

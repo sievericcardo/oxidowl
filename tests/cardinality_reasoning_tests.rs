@@ -472,3 +472,202 @@ fn cardinality_reasoning_exact_zero_only_restricts_its_filler() -> Result<()> {
     assert_eq!(state, TableauState::Satisfiable);
     Ok(())
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// R6 — the `≤n` data rule must not merge value-distinct successors
+// (verdict independent of the role-rules/completion-rules order)
+// ──────────────────────────────────────────────────────────────────────────────
+
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INT: &str = "http://www.w3.org/2001/XMLSchema#int";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+/// `A ⊑ ≤n P.D`, `a : A`, `P(a, v)` for every `(value, datatype)` pair, plus
+/// `FunctionalDataProperty(P)` when `functional` is set.
+fn r6_max_ontology(n: u32, values: &[(&str, &str)], functional: bool) -> Ontology {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let p = df.data_prop(format!("{EX}P"));
+    let datatype = values[0].1;
+    let le = ClassExpression::DataMaxCardinality {
+        property: p.clone(),
+        cardinality: n,
+        filler: df.data_range_dt(datatype),
+    };
+    let a_ind = df.named(format!("{EX}a"));
+    let mut axioms = vec![
+        df.sub_class_of(a_cls, le),
+        df.class_assertion(df.class_ce(format!("{EX}A")), a_ind.clone()),
+    ];
+    for (value, dt) in values {
+        axioms.push(df.data_property_assertion(
+            p.clone(),
+            a_ind.clone(),
+            df.typed_literal(*value, dt),
+        ));
+    }
+    if functional {
+        axioms.push(df.functional_data_property(p));
+    }
+    let mut ont = df.build_ontology(axioms);
+    df.auto_declare(&mut ont);
+    ont
+}
+
+/// R6 red-before fix: with two *value-distinct* data successors and `≤1`, the
+/// `≤n` rule must clash **on its own** — here there is no
+/// `FunctionalDataProperty`, so the §8b sweep has nothing to say and the whole
+/// verdict comes from the completion rule. Before R6 the rule merged the two
+/// successors (the survivor carried both `DataValue` labels, a shape no clash
+/// sweep enumerates) and the ontology answered `consistent`.
+#[test]
+fn r6_data_max_value_distinct_successors_clash_without_functional_property() -> Result<()> {
+    let ont = r6_max_ontology(1, &[("1", XSD_STRING), ("2", XSD_STRING)], false);
+
+    let r = reasoner_for(ont.clone())?;
+    assert!(
+        !r.is_consistent()?,
+        "A ⊑ ≤1 P.xsd:string with P(a,1) and P(a,2) must be inconsistent \
+         (two provably distinct data values cannot be identified)"
+    );
+
+    let mut tableau = build_tableau(ont, 5000)?;
+    let state = tableau.expand()?;
+    assert_eq!(
+        state,
+        TableauState::Unsatisfiable,
+        "the ≤n rule itself must close the branch"
+    );
+    // The clash must be the cardinality clash raised by `resolve_max_cardinality`
+    // (no functional property ⇒ §8b cannot have produced it).
+    assert!(
+        tableau.clash_detector().clashes().iter().any(|c| matches!(
+            c.clash_type,
+            oxidowl::core::tableau::ClashType::Cardinality { .. }
+        )),
+        "expected a ≤n cardinality clash from the completion rule; got {:?}",
+        tableau.clash_detector().clashes()
+    );
+    Ok(())
+}
+
+/// R6 order-independence: the *same* fixture must answer `inconsistent` whether
+/// or not `FunctionalDataProperty(P)` is declared. The role-rules pass
+/// (`apply_role_rules`, §8b) runs before the completion queue in every loop
+/// iteration, so before R6 the functional variant was decided by §8b winning
+/// the race while the non-functional one was decided by the `≤n` merge
+/// swallowing the violation — i.e. reversing the two rule passes would have
+/// flipped the non-functional verdict to `consistent`. Both orderings now agree
+/// because the `≤n` rule refuses the merge itself.
+#[test]
+fn r6_data_max_verdict_does_not_depend_on_the_functional_sweep() -> Result<()> {
+    for functional in [false, true] {
+        let ont = r6_max_ontology(1, &[("1", XSD_STRING), ("2", XSD_STRING)], functional);
+        let r = reasoner_for(ont.clone())?;
+        assert!(
+            !r.is_consistent()?,
+            "functional={functional}: value-distinct successors under ≤1 must clash \
+             regardless of the §8b sweep"
+        );
+
+        let mut tableau = build_tableau(ont, 5000)?;
+        assert_eq!(
+            tableau.expand()?,
+            TableauState::Unsatisfiable,
+            "functional={functional}: tableau verdict must match the reasoner"
+        );
+    }
+    Ok(())
+}
+
+/// R6 soundness control: successors whose literals are **value-equal** still
+/// collapse into one data value (they denote the same value), so `≤1` is
+/// satisfied and the ontology stays consistent — the value-distinction guard
+/// must never reject an equal pair (that would manufacture a clash).
+#[test]
+fn r6_data_max_value_equal_successors_stay_consistent() -> Result<()> {
+    // Same datatype, different lexical form: `"5"^^xsd:int` = `"05"^^xsd:int`.
+    for values in [
+        vec![("5", XSD_INT), ("05", XSD_INT)],
+        // Compatible datatypes sharing one value space.
+        vec![("5", XSD_INT), ("5", XSD_INTEGER)],
+    ] {
+        let ont = r6_max_ontology(1, &values, false);
+        let r = reasoner_for(ont.clone())?;
+        assert!(
+            r.is_consistent()?,
+            "value-equal literals {values:?} denote one data value; ≤1 must be satisfied"
+        );
+        let mut tableau = build_tableau(ont, 5000)?;
+        assert_eq!(tableau.expand()?, TableauState::Satisfiable);
+    }
+
+    // …and the `≤0` control proves the rule still fires on the collapsed count.
+    let ont = r6_max_ontology(0, &[("5", XSD_INT), ("05", XSD_INT)], false);
+    let r = reasoner_for(ont)?;
+    assert!(
+        !r.is_consistent()?,
+        "≤0 with one collapsed data value must still clash"
+    );
+    Ok(())
+}
+
+/// R6 over-trigger control: distinct values that *fit* the bound are never a
+/// reason to clash — the guard only rejects a merge the `≤n` rule would
+/// otherwise be forced to perform.
+#[test]
+fn r6_data_max_distinct_successors_that_fit_the_bound_stay_consistent() -> Result<()> {
+    let ont = r6_max_ontology(2, &[("1", XSD_STRING), ("2", XSD_STRING)], false);
+    let r = reasoner_for(ont.clone())?;
+    assert!(
+        r.is_consistent()?,
+        "≤2 with exactly two distinct data successors must stay consistent"
+    );
+    let mut tableau = build_tableau(ont, 5000)?;
+    assert_eq!(tableau.expand()?, TableauState::Satisfiable);
+    Ok(())
+}
+
+/// R6 soundness control: a literal the tableau **minted** for a range witness is
+/// a free choice, not told data — `≤n`/`=n` must still be able to identify that
+/// successor with a told value. Refusing the merge would manufacture a
+/// cardinality clash from a perfectly consistent ontology (the exact shape W3C
+/// `w3c_data_value_witness_tests::disjoint_witness_refuses_equal_values` pins:
+/// both sides forcing the *same* value, one of them through a minted witness).
+#[test]
+fn r6_data_max_minted_witness_still_identifies_with_a_told_value() -> Result<()> {
+    let df = DF::new();
+    let a_cls = df.class_ce(format!("{EX}A"));
+    let p = df.data_prop(format!("{EX}P"));
+    let str_range = df.data_range_dt(XSD_STRING);
+    let exact_one = ClassExpression::DataExactCardinality {
+        property: p.clone(),
+        cardinality: 1,
+        filler: str_range.clone(),
+    };
+    let mut ont = df.build_ontology(vec![
+        df.sub_class_of(a_cls.clone(), exact_one),
+        // Forces a successor whose value is *chosen* by the tableau…
+        df.sub_class_of(
+            a_cls.clone(),
+            df.data_some_values_from(p.clone(), str_range),
+        ),
+        // …while this one pins the value.
+        df.sub_class_of(
+            a_cls.clone(),
+            df.data_has_value(p, df.typed_literal("1", XSD_STRING)),
+        ),
+        df.class_assertion(a_cls, df.named(format!("{EX}a"))),
+    ]);
+    df.auto_declare(&mut ont);
+
+    let r = reasoner_for(ont.clone())?;
+    assert!(
+        r.is_consistent()?,
+        "a minted witness is a free choice and must be identifiable with the told \
+         value — `=1` is satisfied, not violated"
+    );
+    let mut tableau = build_tableau(ont, 5000)?;
+    assert_eq!(tableau.expand()?, TableauState::Satisfiable);
+    Ok(())
+}
