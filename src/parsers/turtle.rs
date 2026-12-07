@@ -3038,12 +3038,6 @@ impl TurtleParser {
         state: &ParseState,
         depth: usize,
     ) -> Result<Vec<Token>> {
-        if depth >= super::reifies::MAX_QUOTED_TRIPLE_DEPTH {
-            return Err(Error::excessive_quoted_triple_nesting(
-                depth,
-                super::reifies::MAX_QUOTED_TRIPLE_DEPTH,
-            ));
-        }
         if !self.config.parse_rdf_star {
             return Ok(tokens);
         }
@@ -3053,6 +3047,19 @@ impl TurtleParser {
 
         while i < tokens.len() {
             if matches!(tokens[i], Token::LeftAngleBrackets) {
+                // Depth cap on the `<<` actually being matched here (the
+                // recursion level of this call = nesting level - 1). Checked
+                // in the branch rather than at function entry so the
+                // boundary matches the N-Triples reader exactly: 64 levels
+                // accepted, the 65th rejected — a recursion triggered from
+                // here is the only recursion this function performs, so the
+                // stack stays bounded by the cap + 1 frames.
+                if depth >= super::reifies::MAX_QUOTED_TRIPLE_DEPTH {
+                    return Err(Error::excessive_quoted_triple_nesting(
+                        depth,
+                        super::reifies::MAX_QUOTED_TRIPLE_DEPTH,
+                    ));
+                }
                 // Find the matching RightAngleBrackets.
                 // NOTE: this bracket counter must NOT shadow the `depth`
                 // parameter — a shadowed `depth + 1` passed the *bracket*

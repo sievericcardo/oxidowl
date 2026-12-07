@@ -3,7 +3,7 @@
 Three workflows, each using **only the default `GITHUB_TOKEN`** — no PAT or
 other repository secrets are required.
 
-**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`. **Latest full workspace re-run (2026-12-07): 3 202 passed / 0 failed / 14 ignored** (201 `test result:` lines, `target/qa/full-test-topbottom-v2.log`); W3C `--engine both` **532/532 PASS**.
+**Final v3.0.0 suite evidence (2026-12-06 CI audit):** **128 test targets — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn child re-executions); doctests 8 / 0 / 7 — `target/qa/workspace-ci-final.log`. **Latest full workspace re-run (2026-12-07, after the security wave): 3 224 passed / 0 failed / 14 ignored**; W3C `--engine both` **532/532 PASS**, `--no-default-features` lib suite **836/0/0** (the earlier 3 202 / 0 / 14 run is `target/qa/full-test-topbottom-v2.log`).
 
 ## Action pinning (F14)
 
@@ -20,6 +20,24 @@ for that action the ref *is* the Rust toolchain selector, not an action
 release tag, and the guard allow-lists exactly `dtolnay/rust-toolchain@<toolchain>`.
 Bumping a pinned action means changing the SHA and its comment together.
 
+### Dependency tripwire: `oxrdfxml` ↔ `quick-xml-037` (F-2)
+
+The `supply-chain` job also runs an inline **DocType tripwire** for F-2
+(entity-expansion DoS): `src/parsers/rdf_xml.rs` reads the DocType extent with
+the `quick-xml-037` alias (`=0.37.5`) so the guard replays exactly the bytes
+`oxrdfxml` parses — correct **only** while both sides use the *same*
+`quick-xml` build. The step runs `cargo metadata --format-version 1 --locked`
+(offline-first; falls back to a networked `--locked` run on a cold runner; it
+never re-resolves) plus inline `python3`, and fails the PR when:
+
+1. `oxrdfxml` does not resolve `quick-xml` to **0.37.5**;
+2. the workspace's direct `quick-xml-037` alias is not **`=0.37.5`**;
+3. `oxrdfxml` gains any other `quick-xml` edge — `>= 0.41` or a second
+   `0.3x`/`0.4x` line (which would silently split guard from parser and reopen
+   the DoS with no test failing).
+
+No `scripts/` dependency; the failure messages name F-2 and the DocType extent.
+
 ## `ci.yml` — continuous integration (two tiers)
 
 Runs on pushes to `main`/`master`/`dev`/`develop`, on pull requests, on manual
@@ -35,7 +53,7 @@ and all build/check/test/doc commands pass `--locked`.
 | ----------------- | -------------- | ---------------------------------------------------------------------------- |
 | `quality-and-test`| ubuntu-latest  | ONE job so the native build is paid once: `cargo fmt --all -- --check`, `cargo clippy --locked` (lib+bins, **release**, `--tests -W clippy::correctness`), `timeout 1500 cargo test --locked --workspace --no-fail-fast -- --test-threads=8`, `cargo doc --locked --no-deps` |
 | `msrv`            | ubuntu-latest  | `cargo +1.88 check --locked --workspace` **+** `--features server,sparql` **+** `--features profiling` (no `ml`/`--all-features` — candle needs a post-1.88 toolchain) |
-| `supply-chain`    | ubuntu-latest  | **(1)** inline F14 mutable-ref guard: every `uses:` in `.github/workflows/**` must be a 40-hex commit SHA with a trailing version comment (fails on `@v4`, `@v4.2`, `@main`, `@master`, `@latest`, moving branches, a pin without a comment; sole exception `dtolnay/rust-toolchain@<toolchain>`) — no `scripts/` dependency, runs on the fresh checkout; **(2)** `cargo deny check advisories bans licenses sources` (cargo-deny pinned 0.20.2; metadata only, no compilation) |
+| `supply-chain`    | ubuntu-latest  | **(1)** inline F14 mutable-ref guard: every `uses:` in `.github/workflows/**` must be a 40-hex commit SHA with a trailing version comment (fails on `@v4`, `@v4.2`, `@main`, `@master`, `@latest`, moving branches, a pin without a comment; sole exception `dtolnay/rust-toolchain@<toolchain>`) — no `scripts/` dependency, runs on the fresh checkout; **(2)** inline F-2 DocType tripwire: `cargo metadata --locked` + `python3` asserts `oxrdfxml` and the `quick-xml-037` alias share the one `quick-xml 0.37.5` build; **(3)** `cargo deny check advisories bans licenses sources` (cargo-deny pinned 0.20.2; metadata only, no compilation) |
 | `windows-check`   | windows-latest | `cargo check --locked --workspace` (best-effort, `continue-on-error`, RocksDB/MSVC) |
 
 **Nightly depth — `schedule` / `workflow_dispatch` only, never on a PR**

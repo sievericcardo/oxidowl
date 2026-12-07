@@ -136,6 +136,14 @@ warp = { version = "0.4.3", features = ["server", "test"], optional = true }
 bytes = { version = "1.12.1", optional = true }
 futures = { version = "0.3.34", optional = true }
 quick-xml = { version = "0.42.0", features = ["serialize"] }
+# Same *version* of quick-xml that `oxrdfxml` parses with (already in the
+# lock as its dependency). Used only to read the `Event::DocType` text for
+# the RDF/XML entity-expansion guard: taking it from this crate version makes
+# the guard's view of the DOCTYPE extent byte-identical to oxrdfxml's by
+# construction (the 0.42 reader ends the event at a different `>` on some
+# constructs — lone `]`, CDATA-in-subset — which would re-open the F-2
+# bypasses). Renamed so both versions can coexist.
+quick-xml-037 = { package = "quick-xml", version = "=0.37.5" }
 
 # JSON and XML parsing for ontology formats
 roxmltree = "0.21.1"

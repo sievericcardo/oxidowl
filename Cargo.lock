@@ -2754,6 +2754,7 @@ dependencies = [
  "oxttl",
  "phf",
  "pprof",
+ "quick-xml 0.37.5",
  "quick-xml 0.42.0",
  "rayon",
  "regex",

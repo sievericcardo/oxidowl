@@ -114,160 +114,300 @@ pub struct RdfXmlParser {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Entity-expansion guard (billion laughs — security review F-2)
+// Entity-expansion guard (billion laughs — security review F-2, rev. 4)
 //
-// `oxrdfxml`'s custom DOCTYPE entity table expands `&name;` references with
-// no size limit, so a ~1.5 KB declaration block (lol9) can grow to ~3 GB
-// (or abort the process on allocation failure). The guard below computes
-// each internal general entity's *transitive* expanded length **without
-// materializing it** (memoized DFS over the declaration map) and rejects
-// the document past the caps. DOCTYPE/ENTITY itself is never rejected —
-// the W3C corpus's DOCTYPE/ENTITY cases depend on it.
+// `oxrdfxml 0.2.5` materializes every `<!ENTITY>` value at *declaration
+// time* (`parse_doctype`, oxrdfxml/src/parser.rs:864-896): declarations are
+// walked in document order, an optional `%` is stripped (parameter entities
+// live in the *same* `custom_entities` map), each value's `&refs;` are
+// resolved in a **single non-rescanning pass** (quick-xml `unescape_with`)
+// against the map as it stands at that moment, and `HashMap::insert` makes a
+// later declaration of the same name overwrite earlier ones — but the
+// earlier value has already been allocated. Two reproduced bypasses of the
+// first guard version followed: a duplicate declaration hid a 50 MB
+// resolution behind a 1-byte final map, and a `%`-declared entity was
+// counted as 4 literal bytes while ox expands it.
+//
+// This guard replays exactly those semantics, **computing lengths and never
+// materializing**: per-declaration resolved length against the then-current
+// map, a cumulative total over *every* declaration (each one is allocated by
+// ox, overwritten or not), plus a declared-reference-graph check for cycles
+// and chains. DOCTYPE/ENTITY itself is never rejected, and any declaration
+// shape ox itself rejects (malformed name/value, unknown forward reference →
+// `UnrecognizedEntity`, which sends the document down the legacy extractor)
+// is *not* rejected here either: the guard only rejects expansions.
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Maximum bytes a single internal entity may expand to (transitively).
+/// Maximum bytes a single entity declaration may materialize to (its
+/// declaration-time resolved length).
 const MAX_ENTITY_EXPANDED_BYTES: usize = 1024 * 1024; // 1 MiB
 
-/// Maximum entity reference-chain depth; also the cycle guard (a cyclic
-/// pair `a → b → a` would otherwise never terminate).
+/// Maximum cumulative materialized bytes over *all* entity declarations, as
+/// a multiple of the document length. Every declaration is allocated by ox
+/// even when a later declaration of the same name overwrites it (the
+/// duplicate-declaration bypass).
+const MAX_ENTITY_TOTAL_FACTOR: usize = 2;
+
+/// Maximum depth of the declared-entity reference graph; also the cycle
+/// guard (a cyclic reference pair is rejected as well).
 const MAX_ENTITY_CHAIN_DEPTH: usize = 64;
 
-/// Reject documents whose internal-entity expansion exceeds the caps
-/// (per entity: 1 MiB; overall: twice the document length). Cheap when the
-/// document declares no entities (the common case).
+/// The raw `Event::DocType` texts of the document — **the exact bytes
+/// `oxrdfxml` feeds to `decode(dt).split('<').skip(1)`** (its `parse_doctype`,
+/// oxrdfxml/src/parser.rs:867-896). Obtained from a `quick_xml::Reader`
+/// configured like ox's (`expand_empty_elements`; neither that nor the
+/// Ns/plain-reader difference affects the DocType event), so the guard's
+/// view of the extent can never drift from ox's: hand-modelled extent
+/// scanning is gone by construction (F-2 rev. 4 — the previous scanner
+/// under-counted quick-xml's open-until-`>` behaviour after a lone `]` and
+/// at `<![CDATA[ … ]]` inside the subset). Returns an empty list when there
+/// is no DocType event or the reader errors before it — ox rejects such
+/// documents anyway, so the guard stays out (the same fallback the review
+/// prescribes).
+fn doctype_event_texts(content: &str) -> Vec<String> {
+    use quick_xml_037::Reader;
+    use quick_xml_037::events::Event;
+
+    // Same crate *version* oxrdfxml parses with (quick-xml 0.37.5, the
+    // `oxrdfxml` dependency already in the lock) — so the DocType event
+    // bytes, *including where the event ends*, are identical to ox's by
+    // construction. The reader is configured like ox's
+    // (`expand_empty_elements`), which does not affect the DocType event.
+    // (The workspace's own quick-xml 0.42 ends the event at the first `>`
+    // after `]` / at `<![CDATA[ … ]]` — i.e. *earlier* than ox reads — and
+    // using it here re-opened the lone-`]` bypass.)
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().expand_empty_elements = true;
+    let mut texts = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::DocType(dt)) => match std::str::from_utf8(dt.as_ref()) {
+                // ox decodes with its decoder and rejects invalid UTF-8;
+                // mirror by stopping (no text → guard stays out, ox errors).
+                Ok(text) => texts.push(text.to_owned()),
+                Err(_) => break,
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => break, // reader error: ox rejects the document anyway
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// Reject documents whose entity declarations would materialize past the
+/// caps (per declaration 1 MiB; cumulative 2× the document length; reference
+/// chains > 64 / cycles). Cheap when the document has no internal subset
+/// (the common case). Never builds the expanded strings.
 fn check_entity_expansion_limits(content: &str) -> Result<()> {
-    let entities = collect_internal_entities(content);
-    if entities.is_empty() {
+    let doctypes = doctype_event_texts(content);
+    if doctypes.is_empty() {
         return Ok(());
     }
 
-    let mut memo: HashMap<String, usize> = HashMap::new();
-    let mut visiting: Vec<String> = Vec::new();
+    // Declaration replay, mirroring `oxrdfxml::parse_doctype` line for line
+    // over the *same* DocType text quick-xml delivered to ox: `split('<').
+    // skip(1)`, `!ENTITY`, optional `%`, name up to the first ASCII
+    // whitespace, double-quoted value ending before `>`. A declaration that
+    // does not match this shape is one ox itself rejects (the document then
+    // falls back to the legacy extractor), so the guard skips it instead of
+    // failing it.
+    let mut resolved: HashMap<String, usize> = HashMap::new(); // name → resolved byte length
+    let mut refs: HashMap<String, Vec<String>> = HashMap::new(); // last-decl reference graph
     let mut total: usize = 0;
-    let total_limit = content.len().saturating_mul(2);
-    for name in entities.keys() {
-        let len = expanded_entity_len(name, &entities, &mut memo, &mut visiting)?;
-        if len > MAX_ENTITY_EXPANDED_BYTES {
-            return Err(Error::xml_parsing(format!(
-                "XML entity '{name}' expands beyond {MAX_ENTITY_EXPANDED_BYTES} bytes — \
-                 entity expansion limit exceeded"
-            )));
+    let total_limit = content.len().saturating_mul(MAX_ENTITY_TOTAL_FACTOR);
+
+    for doctype in &doctypes {
+        for input in doctype.split('<').skip(1) {
+            let Some(rest) = input.strip_prefix("!ENTITY") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix('%').unwrap_or(rest);
+            let Some((name, rest)) = rest
+                .trim_start()
+                .split_once(|c: char| c.is_ascii_whitespace())
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some((value, after)) = rest.split_once('"') else {
+                continue;
+            };
+            if !after.trim_start().starts_with('>') {
+                continue;
+            }
+
+            let len = resolved_decl_len(name, value, &resolved)?;
+            if len > MAX_ENTITY_EXPANDED_BYTES {
+                return Err(entity_too_large(name, len));
+            }
+            total = total.saturating_add(len);
+            if total > total_limit {
+                return Err(entity_total_too_large(total, total_limit));
+            }
+            // ox: `custom_entities.insert(...)` — last declaration wins, and the
+            // reference graph of a name tracks its (last) declared value.
+            resolved.insert(name.to_owned(), len);
+            refs.insert(
+                name.to_owned(),
+                value_references(value).filter(|r| r != name).collect(),
+            );
         }
-        total = total.saturating_add(len);
     }
-    if total > total_limit {
-        return Err(Error::xml_parsing(format!(
-            "total XML entity expansion ({total} bytes) exceeds twice the document length \
-             ({total_limit} bytes) — entity expansion limit exceeded"
-        )));
-    }
+
+    check_reference_graph_caps(&refs)?;
     Ok(())
 }
 
-/// Collect the *internal general* entities (`<!ENTITY name "value">`) of a
-/// document. Parameter entities (`<!ENTITY % … >`) and external ones
-/// (`SYSTEM`/`PUBLIC`) carry no locally expandable value and are skipped.
-/// Only the first declaration of a name wins (XML semantics). Junk
-/// `<!ENTITY` text inside comments/CDATA degrades to a harmless small
-/// entry — it can only ever trip the caps if it really is huge.
-fn collect_internal_entities(content: &str) -> HashMap<String, String> {
-    let mut entities = HashMap::new();
-    let mut rest = content;
-    while let Some(pos) = rest.find("<!ENTITY") {
-        rest = &rest[pos + "<!ENTITY".len()..];
-        let tail = rest.trim_start();
-        if tail.starts_with('%') {
-            continue; // parameter entity — not expanded in content
+/// One entity reference of a declared value.
+fn value_references(value: &str) -> impl Iterator<Item = String> + '_ {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        while cursor < value.len() {
+            let start = value[cursor..].find('&')? + cursor;
+            let rel_end = value[start..].find(';')?;
+            let reference = &value[start + 1..start + rel_end];
+            cursor = start + rel_end + 1;
+            if !reference.is_empty() && !reference.starts_with('#') {
+                return Some(reference.to_owned());
+            }
         }
-        let name_end = tail.find(|c: char| c.is_whitespace()).unwrap_or(tail.len());
-        if name_end == 0 {
-            continue;
-        }
-        let name = &tail[..name_end];
-        let after_name = tail[name_end..].trim_start();
-        if after_name.starts_with("SYSTEM") || after_name.starts_with("PUBLIC") {
-            continue; // external entity: no internal value to expand
-        }
-        let Some(quote) = after_name
-            .chars()
-            .next()
-            .filter(|c| *c == '"' || *c == '\'')
-        else {
-            continue;
-        };
-        let value_region = &after_name[1..];
-        let Some(end) = value_region.find(quote) else {
-            continue;
-        };
-        entities
-            .entry(name.to_string())
-            .or_insert_with(|| value_region[..end].to_string());
-    }
-    entities
+        None
+    })
 }
 
-/// Transitive expanded byte length of `name`, computed **without building
-/// the expanded string** (memoized DFS). Errors on reference cycles,
-/// chains deeper than [`MAX_ENTITY_CHAIN_DEPTH`], lengths over
-/// [`MAX_ENTITY_EXPANDED_BYTES`] and `usize` overflow — never returns a
-/// number the caller could not have afforded to materialize.
-fn expanded_entity_len(
-    name: &str,
-    entities: &HashMap<String, String>,
-    memo: &mut HashMap<String, usize>,
-    visiting: &mut Vec<String>,
-) -> Result<usize> {
-    if let Some(&len) = memo.get(name) {
-        return Ok(len);
-    }
-    if visiting.iter().any(|v| v == name) {
-        return Err(Error::xml_parsing(format!(
-            "cyclic XML entity reference '&{name};' — entity expansion limit exceeded"
-        )));
-    }
-    if visiting.len() >= MAX_ENTITY_CHAIN_DEPTH {
-        return Err(Error::xml_parsing(format!(
-            "XML entity reference chain deeper than {MAX_ENTITY_CHAIN_DEPTH} — \
-             entity expansion limit exceeded"
-        )));
-    }
-    let value = entities
-        .get(name)
-        .expect("callers only pass declared entity names");
-    visiting.push(name.to_string());
-
+/// Declaration-time resolved byte length of `value` against the
+/// *then-current* `resolved` map, mirroring quick-xml's non-rescanning
+/// `unescape_with` pass (single substitution, output never rescanned — which
+/// is why cycles and chains cannot inflate anything here and are checked on
+/// the reference graph instead). Numeric character references count as their
+/// 4-byte UTF-8 maximum; unknown references — which ox rejects with
+/// `UnrecognizedEntity`, sending the document down the legacy extractor —
+/// count as their literal token bytes. Never builds the expanded string;
+/// returns `Err` as soon as the per-entity cap is exceeded.
+fn resolved_decl_len(name: &str, value: &str, resolved: &HashMap<String, usize>) -> Result<usize> {
+    let bytes = value.as_bytes();
     let mut len: usize = 0;
     let mut i = 0;
-    while i < value.len() {
-        if value.as_bytes()[i] == b'&'
+    while i < bytes.len() {
+        if bytes[i] == b'&'
             && let Some(rel_end) = value[i..].find(';')
-            && let ref_name = &value[i + 1..i + rel_end]
-            && entities.contains_key(ref_name)
         {
-            let sub = expanded_entity_len(ref_name, entities, memo, visiting)?;
-            len = len.checked_add(sub).ok_or_else(|| {
-                Error::xml_parsing(
-                    "XML entity expansion length overflow — entity expansion limit exceeded"
-                        .to_string(),
-                )
-            })?;
+            let token_len = rel_end + 1;
+            let reference = &value[i + 1..i + rel_end];
+            let add = if reference.starts_with('#') {
+                4 // `A`/`A` decode to at most one UTF-8 scalar (≤ 4 bytes)
+            } else if matches!(reference, "amp" | "lt" | "gt" | "quot" | "apos") {
+                1 // quick-xml's predefined replacements are single characters
+            } else if let Some(&sub) = resolved.get(reference) {
+                sub
+            } else {
+                token_len // unresolved → ox errors (legacy fallback); count literally
+            };
+            len = len
+                .checked_add(add)
+                .ok_or_else(|| entity_too_large(name, usize::MAX))?;
             if len > MAX_ENTITY_EXPANDED_BYTES {
-                visiting.pop();
-                return Err(Error::xml_parsing(format!(
-                    "XML entity '{name}' expands beyond {MAX_ENTITY_EXPANDED_BYTES} bytes — \
-                     entity expansion limit exceeded"
-                )));
+                return Err(entity_too_large(name, len));
             }
-            i += rel_end + 1; // past `&ref_name;`
+            i += token_len;
             continue;
         }
         len += 1;
         i += 1;
     }
-
-    visiting.pop();
-    memo.insert(name.to_string(), len);
     Ok(len)
+}
+
+/// Caps over the *declared* reference graph: reference chains deeper than
+/// [`MAX_ENTITY_CHAIN_DEPTH`] and cycles are rejected (defense in depth —
+/// with declaration-time, non-rescanning substitution neither can inflate a
+/// value, but both are rejected outright per the security review).
+///
+/// Only references to names that are themselves declared are followed, each
+/// node's subtree height is memoized, and the walk itself is depth-capped at
+/// the same constant — so the check never recurses deeper than 64 frames no
+/// matter how deep the attacker's chain is (an earlier version memoized
+/// *completed* nodes without a walk-depth cap, which made the cap depend on
+/// HashMap iteration order: a shallow first walk cleaned the tail and every
+/// later walk stopped at the clean boundary without ever reaching 64).
+fn check_reference_graph_caps(refs: &HashMap<String, Vec<String>>) -> Result<()> {
+    fn chain_height(
+        name: &str,
+        refs: &HashMap<String, Vec<String>>,
+        depth: usize,
+        visiting: &mut Vec<String>,
+        memo: &mut HashMap<String, usize>,
+    ) -> Result<usize> {
+        if visiting.iter().any(|v| v == name) {
+            return Err(entity_cycle(name));
+        }
+        if let Some(&height) = memo.get(name) {
+            return Ok(height);
+        }
+        if depth > MAX_ENTITY_CHAIN_DEPTH {
+            return Err(entity_chain_too_deep(MAX_ENTITY_CHAIN_DEPTH));
+        }
+        visiting.push(name.to_owned());
+        let mut deepest_child = 0;
+        if let Some(edges) = refs.get(name) {
+            for next in edges {
+                if refs.contains_key(next) {
+                    let child = chain_height(next, refs, depth + 1, visiting, memo)?;
+                    deepest_child = deepest_child.max(child);
+                }
+            }
+        }
+        visiting.pop();
+        let height = 1 + deepest_child;
+        // Order-independent cap: the subtree height *is* the chain length
+        // below this node, so a 70-node chain is rejected no matter which
+        // HashMap key the walk started from (the recursion-depth guard above
+        // only bounds the *stack*).
+        if height > MAX_ENTITY_CHAIN_DEPTH {
+            return Err(entity_chain_too_deep(MAX_ENTITY_CHAIN_DEPTH));
+        }
+        memo.insert(name.to_owned(), height);
+        Ok(height)
+    }
+
+    let mut memo: HashMap<String, usize> = HashMap::new();
+    let mut visiting: Vec<String> = Vec::new();
+    for name in refs.keys() {
+        chain_height(name, refs, 1, &mut visiting, &mut memo)?;
+    }
+    Ok(())
+}
+
+fn entity_too_large(name: &str, len: usize) -> Error {
+    Error::xml_parsing(format!(
+        "XML entity '{name}' would materialize {len} bytes (limit {MAX_ENTITY_EXPANDED_BYTES}) — entity expansion limit exceeded"
+    ))
+}
+
+fn entity_total_too_large(total: usize, limit: usize) -> Error {
+    Error::xml_parsing(format!(
+        "total XML entity expansion ({total} bytes) exceeds twice the document length ({limit} bytes) — entity expansion limit exceeded"
+    ))
+}
+
+fn entity_cycle(name: &str) -> Error {
+    Error::xml_parsing(format!(
+        "cyclic XML entity reference '&{name};' — entity expansion limit exceeded"
+    ))
+}
+
+fn entity_chain_too_deep(max: usize) -> Error {
+    Error::xml_parsing(format!(
+        "XML entity reference chain deeper than {max} — entity expansion limit exceeded"
+    ))
 }
 
 impl RdfXmlParser {

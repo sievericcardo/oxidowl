@@ -83,13 +83,40 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
   longer fully inert** — `Traditional` and `Hypertableau` remain inert for
   engine choice.
 - **Security hardening — verdict PASS WITH HARDENING NOTES (release-ready,
-  zero Medium+)**: remote `owl:imports` default-deny with DNS pinning and
+  zero Medium+, no open findings)**: remote `owl:imports` default-deny with DNS pinning and
   IP-range blocking, bearer auth with fail-closed non-loopback binds, CORS
   origin allowlist, SPARQL/body limits, `cargo deny` advisory gate in CI, and
   [`SECURITY.md`](SECURITY.md) — F5–F9 closed, F10 accepted, F13 (`im` → `imbl 7.0.2`) closed, F14
   action-pinning implemented (full-SHA `uses:` pins + an inline mutable-ref CI guard; the
   `dtolnay/rust-toolchain` ref is the documented exception) with the advisory-ignore
   calendar under the 2027-03-31 review date.
+- **Security hardening wave (2026-12-07) — the single remaining note is
+  closed**: the F-2 version-coupling tripwire is implemented and tested, so
+  the verdict is **PASS WITH HARDENING NOTES with no open findings**.
+  **F-1** — RDF-star quoted-triple nesting capped at **64** in N-Triples /
+  Turtle and on the write side: the crash input (`<<` × 2000) now returns
+  `Err`. **F-2** — the RDF/XML entity-expansion guard takes the **exact
+  `Event::DocType` extent from `quick-xml 0.37.5`** (the same build
+  `oxrdfxml` uses) via the renamed direct dependency `quick-xml-037 =
+  "=0.37.5"` (**adds no new version; +1 lock edge**) and replays oxrdfxml's
+  declaration semantics (1 MiB per declaration, 2× input, cycles, 64-chain);
+  all six historical bypass classes — duplicate declarations, parameter
+  entity, comment-anchored DOCTYPE, comment `]`, lone `]`, CDATA — are
+  rejected **before `ox` runs**, while legitimate DOCTYPE/ENTITY still
+  parses; a **CI tripwire** asserts the guard and `oxrdfxml` share one
+  quick-xml build and fails on divergence. **F-3** —
+  `max_real_tableau_time_ms = 0` (documented unlimited) now uses
+  `checked_add` (`None` = no deadline), guarded by
+  `ReasonerConfig::validate()` and the regression
+  `unlimited_real_tableau_budget_does_not_panic_classify`. **Nits N-1…N-4** —
+  the SHA guard compacts whitespace (`-  uses:`, `uses :` are counted and
+  rejected), the JSON-LD reifying decode is indexed O(N), `release.yml` runs
+  least-privilege (`contents: read` workflow-level, `write` on the `release`
+  job only), JSON-LD gains `strict_rdf11_mode`. Evidence: W3C **532/532**,
+  full workspace **3224 passed / 0 failed / 14 ignored**,
+  `parser_hardening_tests` **19/0**, `cargo deny` exit 0 (6 time-boxed
+  ignores, 2027-03-31), fmt + clippy debug/release clean, release build/doc,
+  `--no-default-features` **836/0/0**.
 - **Datatype / parser / query completeness**: exact numeric + temporal +
   `rdf:langString` datatype soundness; OWL/XML and Turtle/RDF fidelity (W3C
   parser-UNSUPPORTED 88 → 0); the B1–B5 soundness and API waves
@@ -459,7 +486,7 @@ and correctness — the enforced ceilings live in `tests/platform_perf_smoke_tes
 
 ## Testing
 
-- **Tests (v3.0.0 final, CI audit): 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; the earlier `all-binaries-summary.txt` 126/2923 snapshot is historical). **Latest full workspace re-run (2026-12-07, after the R3/R6, trail, top/bottom and F25/F33/F4 waves): `cargo test --no-fail-fast` EXIT 0 — 3 202 passed / 0 failed / 14 ignored** (201 `test result:` lines; `target/qa/full-test-topbottom-v2.log`), W3C `--engine both` **532/532 PASS**.
+- **Tests (v3.0.0 final, CI audit): 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; the earlier `all-binaries-summary.txt` 126/2923 snapshot is historical). **Latest full workspace re-run (2026-12-07, after the R3/R6, trail, top/bottom, F25/F33/F4 and security waves): `cargo test --no-fail-fast` EXIT 0 — 3 224 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **836/0/0** (the earlier 3 202 / 0 / 14 run is `target/qa/full-test-topbottom-v2.log`).
 - **Harnesses are local-only**: `scripts/oracle/` + `scripts/w3c/` (differential + W3C conformance loops) are git-ignored and not shipped (owner decision); `tests/fixtures/` remains tracked.
 - **Lint/format (v3.0.0 final):** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
 - **MSRV after the sweep:** `clippy.toml` now carries **`msrv = "1.88"`** (clippy's standard MSRV mechanism — not an `#[allow]`); **MSRV 1.88 `cargo check --workspace`** and **`cargo check --workspace --features server,sparql`** pass after the clippy sweep, whose only 1.88-incompatible suggestion (`Duration::from_secs(1800)` → `Duration::from_mins(30)`) was reverted to `from_secs`. All **four clippy gates are 0 warnings**: debug/release × CI-exact `-D warnings` and pedantic+correctness.
@@ -550,7 +577,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 - [x] Official W3C OWL 2 DL conformance corpus + HermiT/Konclude differential oracle — **266/266 (100 %) PASS, both engines, zero divergence** (sound finite-model pre-check `src/core/finite/` decides the 3 former residuals; HermiT/Konclude may be wrong/time out on those — we match the W3C expected verdicts)
 - [x] Traditional default (correctness-first) with `OXIDOWL_HYPER=1` opt-in at full W3C parity (266/266 per engine) + fast-decline fallback; `ProfileOptimised` selects EL/RL with sound guards (EL 32.7×, RL 56.2×); `tableau_algorithm` not fully inert
 - [x] GitHub issues **#37–#40 fixed** (fixtures + tests) and cyclic blocking **solved** (F37: successor-correspondence, `tableau_blocking_tests` 12/0/0); clippy pedantic/correctness sweep (32 files / ~113 fixes → 0 warnings) with a fmt-clean tree
-- [x] Security hardening to PASS WITH HARDENING NOTES — release-ready, zero Medium+ (SSRF default-deny + DNS pinning, server auth/CORS/limits, `cargo deny` CI gate, `SECURITY.md`)
+- [x] Security hardening to PASS WITH HARDENING NOTES — release-ready, zero Medium+, **no open findings** (SSRF default-deny + DNS pinning, server auth/CORS/limits, `cargo deny` CI gate, `SECURITY.md`; 2026-12-07: F-1 nesting cap, F-2 version-coupling tripwire + entity-expansion guard, F-3 unlimited-budget fix, N-1…N-4)
 - [x] Datatype / parser / query completeness waves (exact numerics + temporal + `rdf:langString`, syntax fidelity UNSUPPORTED 88 → 0, unsatisfiable classes → `owl:Nothing`, tri-state `is_instance_of`, real horned-owl adapter)
 
 **Implemented in 2.1.1**
@@ -595,6 +622,7 @@ This project is licensed under the GNU Lesser General Public License v3.0 or lat
 - Inspired by the [HermiT](https://github.com/owlcs/hermit-reasoner/) and [Konclude](https://github.com/konclude/Konclude) reasoners; built on [horned-owl](https://github.com/phillord/horned-owl)
 - Thanks to Eduard Kamburjan for his insightful feedback, and to Tobias John for the valuable discussions on language-based and mutation-based testing
 - Thanks to the OWL and Semantic Web communities
+- Thanks to [@leechuck](https://github.com/leechuck) for their contributions in spotting some issues and providing valuable feedback on the project
 
 ## Support
 

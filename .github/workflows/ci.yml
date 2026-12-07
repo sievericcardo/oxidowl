@@ -215,6 +215,138 @@ jobs:
           echo "checked $checked 'uses:' refs: all 40-hex (or documented dtolnay toolchain-selector exception)"
           exit "$fail"
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
+      # F-2 tripwire (entity-expansion DoS): src/parsers/rdf_xml.rs reads the
+      # DocType extent with the `quick-xml-037` alias (`=0.37.5`) so the guard
+      # replays exactly the bytes `oxrdfxml` parses — that only holds while
+      # oxrdfxml resolves quick-xml to the SAME build. A dependency bump that
+      # moves either side (>= 0.41, or a second 0.3x/0.4x line) splits the guard
+      # from the parser and reopens the DoS with no test failing; this step fails
+      # the build instead. Offline-first, always `--locked`, no scripts/ dep.
+      - name: "Guard: oxrdfxml and quick-xml-037 share one quick-xml build"
+        shell: bash
+        run: |
+          set -uo pipefail
+          META="${RUNNER_TEMP:-/tmp}/cargo-metadata-f2.json"
+          # Offline-first: no network is needed when the registry index is already cached;
+          # fall back to a normal --locked run on a cold runner. Never without --locked:
+          # the point of the tripwire is the graph that is actually committed.
+          if ! cargo metadata --format-version 1 --locked --offline > "$META" 2>/dev/null; then
+            echo "note: 'cargo metadata --offline' unavailable (cold registry cache or lock mismatch) — retrying with network, still --locked"
+            if ! cargo metadata --format-version 1 --locked > "$META"; then
+              echo "::error::cargo metadata --locked failed — Cargo.toml and Cargo.lock are out of sync (a dependency bump must update the lock in the same commit). The F-2 DocType tripwire cannot verify the quick-xml build."
+              exit 1
+            fi
+          fi
+          python3 - "$META" <<'PY'
+          import json, re, sys
+
+          TARGET = "0.37.5"  # the build both the DocType guard and oxrdfxml must share
+          msg = lambda text: print(f"::error::{text}")
+
+          try:
+              md = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception as e:  # noqa: BLE001
+              msg(f"F-2 DocType tripwire: cannot read cargo metadata: {e}")
+              sys.exit(1)
+
+          pkgs = md.get("packages", [])
+          by_id = {p["id"]: p for p in pkgs}
+          nodes = {n["id"]: n for n in (md.get("resolve") or {}).get("nodes", [])}
+          errors = []
+
+
+          def ver_tuple(v):
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+          def edges(src, dst):
+              """Resolved versions of package `dst` that `src` depends on directly."""
+              found = []
+              for p in pkgs:
+                  if p["name"] != src:
+                      continue
+                  node = nodes.get(p["id"])
+                  if not node:
+                      continue
+                  for d in node.get("deps", []):
+                      q = by_id.get(d.get("pkg"))
+                      if q and q["name"] == dst:
+                          found.append(q["version"])
+              return sorted(set(found))
+
+
+          # 1 + 3: oxrdfxml must parse with exactly the one shared quick-xml build.
+          ox = edges("oxrdfxml", "quick-xml")
+          if not ox:
+              errors.append(
+                  "F-2 DocType tripwire: oxrdfxml has no quick-xml edge at all — the "
+                  "dependency graph changed shape; re-validate the DocType guard "
+                  "(src/parsers/rdf_xml.rs) before trusting it."
+              )
+          for v in ox:
+              if v == TARGET:
+                  continue
+              kind = (
+                  ">= 0.41" if ver_tuple(v) >= (0, 41)
+                  else "a second 0.3x/0.4x line"
+              )
+              errors.append(
+                  f"F-2 DocType tripwire: oxrdfxml resolves quick-xml to {v} ({kind}), "
+                  f"but the entity-expansion guard reads the DocType extent with "
+                  f"quick-xml-037 = {TARGET} — guard and parser MUST be the same "
+                  f"quick-xml build, otherwise the guard reads a different extent than "
+                  f"oxrdfxml parses and the entity-expansion DoS reopens with no test "
+                  f"failing. Pin oxrdfxml's quick-xml back to {TARGET} (or move the "
+                  f"alias with it and re-run the F-2 fixtures)."
+              )
+          if len(ox) > 1:
+              errors.append(
+                  f"F-2 DocType tripwire: oxrdfxml pulls quick-xml on {len(ox)} lines "
+                  f"({', '.join(ox)}) — a second 0.3x/0.4x line splits the parser from "
+                  f"the DocType guard; exactly one line ({TARGET}) is allowed."
+              )
+
+          # 2: the workspace's direct quick-xml-037 alias must still be pinned to it.
+          root_id = (md.get("resolve") or {}).get("root")
+          root = by_id.get(root_id)
+          if root is None:
+              cand = [p for p in pkgs if any(
+                  d.get("rename") == "quick-xml-037" for d in p.get("dependencies", []))]
+              root = cand[0] if cand else None
+          if root is None:
+              errors.append(
+                  "F-2 DocType tripwire: no workspace package declares the "
+                  "`quick-xml-037` alias — the DocType guard lost its pinned build."
+              )
+          else:
+              aliased = [d for d in root.get("dependencies", [])
+                         if d.get("rename") == "quick-xml-037"]
+              if not aliased:
+                  errors.append(
+                      f"F-2 DocType tripwire: {root['name']} no longer declares the "
+                      f"`quick-xml-037` alias (package = \"quick-xml\", version = "
+                      f"\"={TARGET}\") — src/parsers/rdf_xml.rs cannot pin the DocType "
+                      f"extent build any more."
+                  )
+              for d in aliased:
+                  if d.get("req") != f"={TARGET}":
+                      errors.append(
+                          f"F-2 DocType tripwire: {root['name']} declares "
+                          f"quick-xml-037 {d.get('req')} (expected ={TARGET}) — the "
+                          f"alias must stay on the same build oxrdfxml parses with."
+                      )
+
+          if errors:
+              for e in errors:
+                  msg(e)
+              sys.exit(1)
+
+          print(
+              f"F-2 DocType tripwire OK: oxrdfxml -> quick-xml {'/'.join(ox)} "
+              f"(single line), {root['name']} alias quick-xml-037 ={TARGET}; "
+              f"no >= 0.41 and no second 0.3x/0.4x edge."
+          )
+          PY
       # Exact version pin (no mutable action tag, no `latest`): deny.toml
       # validates against the 0.20.x config schema — bump deliberately and
       # re-run `cargo deny check` locally before changing this line.
