@@ -223,9 +223,10 @@ pub struct ReasoningConfig {
     /// Target OWL profile for optimization.
     ///
     /// Under `TableauAlgorithm::ProfileOptimised` it selects which profile
-    /// reasoner may run: `Auto` auto-detects (EL first, then RL), `EL`/`RL`
-    /// pin one specialised engine, `QL` always falls back (no QL reasoner is
-    /// implemented) and `DL` opts out of the specialised engines entirely.
+    /// reasoner may run: `Auto` auto-detects (EL first, then RL, then QL),
+    /// `EL`/`RL`/`QL` pin one specialised engine (the QL engine answers
+    /// conjunctive queries by rewriting and falls back per ontology/query)
+    /// and `DL` opts out of the specialised engines entirely.
     /// Under `Traditional` it keeps its historical role (an explicit
     /// `DL`/`QL`/`RL` target disables the automatic EL fast path).
     pub target_profile: OWLProfile,
@@ -269,15 +270,19 @@ impl ReasoningConfig {
 ///   the real hypertableau engine is selected with `OXIDOWL_HYPER=1`.
 /// * [`Self::ProfileOptimised`] — **profile-optimised engine selection**
 ///   (`crate::profiles::selection`): the matching specialised profile
-///   reasoner (OWL 2 EL or OWL 2 RL, chosen from `target_profile` or by
+///   reasoner (OWL 2 EL, RL or QL — chosen from `target_profile` or by
 ///   auto-detection) classifies the ontology when it *conforms* to the
 ///   profile **and** every axiom is covered by that reasoner, with a sound
 ///   completeness guard (told-subsumption check + consistency gate) and an
-///   automatic fallback to the general engine otherwise.  `target_profile =
-///   QL` and non-conforming ontologies fall back — no OWL 2 QL reasoner is
-///   implemented.  The engine that actually ran is reported in
+///   automatic fallback to the general engine otherwise.  The OWL 2 QL
+///   engine additionally answers conjunctive queries by rewriting them into
+///   unions of told queries (`Reasoner::answer_conjunctive_query`), falling
+///   back per query when the query lies outside the supported QL fragment;
+///   non-conforming ontologies fall back entirely.  The engine that actually
+///   ran is reported in
 ///   [`crate::core::reasoner::statistics::ReasoningStatistics::last_engine`]
-///   (`"traditional"`, `"hypertableau"`, `"el-profile"`, `"rl-profile"`).
+///   (`"traditional"`, `"hypertableau"`, `"el-profile"`, `"rl-profile"`,
+///   `"ql-profile"`).
 ///
 /// Selectable from a TOML config file (`--config`), e.g.:
 ///
@@ -553,6 +558,11 @@ pub struct PerformanceConfig {
     /// milliseconds.  `0` disables it (a probe then runs unbounded, which is
     /// the pre-F4 behaviour).
     ///
+    /// The *effective* deadline of a probe is the smaller of this budget and
+    /// what is left of [`Self::max_real_tableau_time_ms`], so the sweep's own
+    /// time cap bounds the probe in flight — not only the gaps between
+    /// probes.
+    ///
     /// The sweep's contract is *incomplete but never wrong*: a probe that
     /// cannot decide within this budget aborts as `Unknown` and the class is
     /// simply **left unflagged** — a `C ⊑ owl:Nothing` edge is only ever
@@ -568,12 +578,61 @@ pub struct PerformanceConfig {
     /// first (it stops the sweep after any probe that already overran), so
     /// this is the outer bound for configurations that raise that budget.
     pub unsat_sweep_total_deadline_ms: u64,
+    /// Cap on the **full-tableau probes** the phase-3 fallback and the F-32
+    /// unsatisfiable-class sweep may run per classification (was the
+    /// compile-time `512` in `ClassificationService::new`).  `0` = unlimited.
+    ///
+    /// The cap is a completeness/performance trade, not a speed preset: it
+    /// bounds how long one classification can spend in real-tableau probes
+    /// on a very large ontology.  When it truncates, the sweep **signals**
+    /// the truncation (`counters.bottom_sweep_truncated` + a `warn!` naming
+    /// this key) and the classes beyond the budget keep their pre-existing,
+    /// unflagged taxonomy row — *incomplete, never wrong*: only a proven
+    /// `Unsatisfiable` verdict ever becomes a `C ⊑ owl:Nothing` edge.
+    pub max_real_tableau_checks: usize,
+    /// Total wall-clock budget for the **full-tableau probes** of the
+    /// phase-3 fallback / F-32 sweep, in milliseconds (was the
+    /// compile-time `250 ms` in `ClassificationService::new`).  `0` =
+    /// unlimited.
+    ///
+    /// Same contract as [`Self::max_real_tableau_checks`]: an aborted or
+    /// skipped probe leaves the class unflagged and the truncation is
+    /// recorded, never silently dropped.  The budget is checked between
+    /// probes **and** bounds the probe in flight — a probe may not start with
+    /// less than the budget left, and its effective deadline is the smaller
+    /// of this budget and [`Self::unsat_sweep_probe_deadline_ms`].  Raise it
+    /// together with [`Self::unsat_sweep_total_deadline_ms`] when
+    /// completeness of the unsatisfiable-class list matters more than
+    /// bounding a run.
+    pub max_real_tableau_time_ms: u64,
+    /// Explicit bound of the **bounded type-candidate policy** used by
+    /// `Reasoner::get_types` and realisation: at most this many *derived
+    /// candidate classes* (the named operands of complex `EquivalentClasses`
+    /// definitions plus the named heads of complex GCIs —
+    /// `SubClassOf(∃R.C, D)`, `SubClassOf(A ⊓ B, D)`, …) are checked against
+    /// one individual per call.  `0` = unlimited.
+    ///
+    /// The bound is a completeness/performance trade: when it truncates the
+    /// candidate list, the query **signals** the truncation instead of
+    /// dropping the remaining entailed types silently — a `warn!` log line
+    /// plus [`crate::core::reasoner::statistics::ReasoningStatistics::type_candidate_truncations`]
+    /// in `Reasoner::get_statistics()`.  Raise the value (or set `0`) when
+    /// completeness of the type list matters more than bounding a query on
+    /// very large ontologies; see README *Known Limitations*,
+    /// "bounded type-candidate policy".
+    pub max_type_candidates: usize,
 }
 
 /// Default per-probe deadline for the F-32 sweep (5 s).
 pub const DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS: u64 = 5_000;
 /// Default total budget for the F-32 sweep (60 s).
 pub const DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS: u64 = 60_000;
+/// Default cap on full-tableau probes per classification (512 checks).
+pub const DEFAULT_MAX_REAL_TABLEAU_CHECKS: usize = 512;
+/// Default total budget for those probes (250 ms).
+pub const DEFAULT_MAX_REAL_TABLEAU_TIME_MS: u64 = 250;
+/// Default bound of the bounded type-candidate policy (`0` = unlimited).
+pub const DEFAULT_MAX_TYPE_CANDIDATES: usize = 1024;
 
 impl PerformanceConfig {
     /// Check if a specific feature is enabled
@@ -715,6 +774,9 @@ impl Default for PerformanceConfig {
             max_parallel_classification_tasks: Some(profile.max_parallel_classification_tasks()),
             unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
             unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
+            max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
+            max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
+            max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
         }
     }
 }
@@ -734,6 +796,14 @@ impl PerformanceConfig {
             // speed knob: every profile gets the same default.
             unsat_sweep_probe_deadline_ms: DEFAULT_UNSAT_SWEEP_PROBE_DEADLINE_MS,
             unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
+            // Same reasoning: the type-candidate bound is a completeness
+            // trade with a loud truncation signal, not a speed preset.
+            max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
+            // The real-tableau caps bound one classification run on a large
+            // ontology; they are a completeness trade with a loud
+            // truncation signal, so every profile gets the same default.
+            max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
+            max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
         }
     }
 
@@ -751,6 +821,28 @@ impl PerformanceConfig {
     pub fn unsat_sweep_total_deadline(&self) -> Option<std::time::Duration> {
         (self.unsat_sweep_total_deadline_ms > 0)
             .then(|| std::time::Duration::from_millis(self.unsat_sweep_total_deadline_ms))
+    }
+
+    /// Effective cap on the full-tableau probes of the phase-3 fallback /
+    /// F-32 sweep (`performance.max_real_tableau_checks`; `0` = unlimited).
+    #[must_use]
+    pub fn real_tableau_check_limit(&self) -> usize {
+        if self.max_real_tableau_checks == 0 {
+            usize::MAX
+        } else {
+            self.max_real_tableau_checks
+        }
+    }
+
+    /// Effective total budget for those probes
+    /// (`performance.max_real_tableau_time_ms`; `0` = unlimited).
+    #[must_use]
+    pub fn real_tableau_time_limit(&self) -> std::time::Duration {
+        if self.max_real_tableau_time_ms == 0 {
+            std::time::Duration::MAX
+        } else {
+            std::time::Duration::from_millis(self.max_real_tableau_time_ms)
+        }
     }
 
     /// Get the effective number of worker threads

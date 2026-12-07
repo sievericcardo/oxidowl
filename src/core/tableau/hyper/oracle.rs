@@ -1,5 +1,5 @@
 //! Hyper engine implementation of [`SubsumptionOracle`] (M3 phase 3,
-//! `docs/HYPERTABLEAU.md` §14.1/§14.2).
+//! `wiki backend/oxidowl-hypertableau-design` §14.1/§14.2).
 //!
 //! This is the only place where a *query* is translated into an engine run.
 //! The engine itself only answers satisfiability of a label configuration

@@ -10,6 +10,7 @@ use crate::{
     core::{
         lock_helpers::read_lock,
         reasoner::{
+            Reasoner,
             datatype_validation::DatatypeValidator,
             results::{
                 ClassificationCounters, ClassificationResult, PropertyClassificationResult,
@@ -832,9 +833,12 @@ pub struct ClassificationService {
     /// Enforced by a [`crate::performance::MemoryGuard`] owned by the
     /// `classify` loops (see `set_max_memory_mb`).
     max_memory_mb: Option<u64>,
-    /// Maximum number of full-tableau checks in the phase-3 fallback.
+    /// Maximum number of full-tableau checks in the phase-3 fallback and the
+    /// F-32 sweep (`performance.max_real_tableau_checks`, `0` = unlimited).
     max_real_tableau_checks: usize,
-    /// Total time budget for full-tableau checks in the phase-3 fallback.
+    /// Total time budget for full-tableau checks in the phase-3 fallback and
+    /// the F-32 sweep (`performance.max_real_tableau_time_ms`, `0` =
+    /// unlimited).
     max_real_tableau_time: std::time::Duration,
 }
 
@@ -842,16 +846,19 @@ impl ClassificationService {
     /// Create a new classification service
     #[must_use]
     pub fn new(task_service: ReasoningTaskService) -> Self {
+        let performance_config = PerformanceConfig::from_env();
+        let max_real_tableau_checks = performance_config.real_tableau_check_limit();
+        let max_real_tableau_time = performance_config.real_tableau_time_limit();
         Self {
             task_service,
             datatype_validator: DatatypeValidator::new(),
             saturation_engine: SaturationEngine::new(SaturationConfig::default()),
-            performance_config: PerformanceConfig::from_env(),
+            performance_config,
             classification_cache: None,
             absorption_enabled: true,
             max_memory_mb: None,
-            max_real_tableau_checks: 512,
-            max_real_tableau_time: std::time::Duration::from_millis(250),
+            max_real_tableau_checks,
+            max_real_tableau_time,
         }
     }
 
@@ -861,21 +868,31 @@ impl ClassificationService {
         task_service: ReasoningTaskService,
         saturation_config: SaturationConfig,
     ) -> Self {
+        let performance_config = PerformanceConfig::from_env();
+        let max_real_tableau_checks = performance_config.real_tableau_check_limit();
+        let max_real_tableau_time = performance_config.real_tableau_time_limit();
         Self {
             task_service,
             datatype_validator: DatatypeValidator::new(),
             saturation_engine: SaturationEngine::new(saturation_config),
-            performance_config: PerformanceConfig::from_env(),
+            performance_config,
             classification_cache: None,
             absorption_enabled: true,
             max_memory_mb: None,
-            max_real_tableau_checks: 512,
-            max_real_tableau_time: std::time::Duration::from_millis(250),
+            max_real_tableau_checks,
+            max_real_tableau_time,
         }
     }
 
     /// Set the performance configuration
+    ///
+    /// Also re-derives the real-tableau probe caps
+    /// (`performance.max_real_tableau_checks` / `max_real_tableau_time_ms`)
+    /// so a config file, an environment default and a programmatic override
+    /// all drive the same budget.
     pub fn set_performance_config(&mut self, config: PerformanceConfig) {
+        self.max_real_tableau_checks = config.real_tableau_check_limit();
+        self.max_real_tableau_time = config.real_tableau_time_limit();
         self.performance_config = config;
     }
 
@@ -1303,6 +1320,7 @@ impl ClassificationService {
             tableau_checks,
             real_tableau_checks
         );
+        let mut f4gap = Instant::now();
 
         // Project the elementary axiomatic consequences the three classification
         // engines do not all materialise (GitHub #37) — must happen while the
@@ -1314,6 +1332,8 @@ impl ClassificationService {
             "Axiomatic subsumption projection derived {projected} edges in {:?}",
             projection_start.elapsed()
         );
+        info!("F4GAP projection {projected} edges {:?}", f4gap.elapsed());
+        f4gap = Instant::now();
 
         // Extract ontology IRI before dropping the read lock
         let ontology_iri = ontology_guard
@@ -1344,6 +1364,8 @@ impl ClassificationService {
             props.dedup();
             props
         };
+        info!("F4GAP iri+properties {:?}", f4gap.elapsed());
+        f4gap = Instant::now();
 
         // Drop the read lock before creating result
         drop(ontology_guard);
@@ -1352,6 +1374,8 @@ impl ClassificationService {
         result.object_properties = object_properties;
         result.data_properties = data_properties;
         result.counters = counters;
+        info!("F4GAP result-ctor {:?}", f4gap.elapsed());
+        f4gap = Instant::now();
 
         // Equivalence map: classes mutually subsuming each other.
         for (sub, sups) in &result.hierarchy {
@@ -1370,6 +1394,8 @@ impl ClassificationService {
                 }
             }
         }
+        info!("F4GAP equivalence-map {:?}", f4gap.elapsed());
+        f4gap = Instant::now();
 
         // ── F-32: publish the `C ⊑ owl:Nothing` edge for unsatisfiable classes ──
         // `unsat` (below) is *derived* from this very edge, and every consumer
@@ -1408,8 +1434,9 @@ impl ClassificationService {
         // `Unknown` → `Err`, the class is left unflagged (never a wrong
         // verdict) and `bottom_sweep_truncated` is set.
         //
-        // The pre-existing 512-check / 250 ms budgets below are untouched and
-        // normally bind first: one probe over 250 ms already stops the sweep.
+        // The real-tableau caps below (`performance.max_real_tableau_checks`
+        // / `performance.max_real_tableau_time_ms`, 512 checks / 250 ms by
+        // default) bind first: one probe over 250 ms already stops the sweep.
         let probe_deadline = self.performance_config.unsat_sweep_probe_deadline();
         let total_deadline = self.performance_config.unsat_sweep_total_deadline();
         let mut probe_budget_warned = false;
@@ -1466,6 +1493,8 @@ impl ClassificationService {
                 }
                 empty
             };
+            info!("F4GAP thing-disjoint scan {:?}", f4gap.elapsed());
+            f4gap = Instant::now();
 
             // Deterministic order: `HashMap` iteration is not, and the sweep is
             // time-budgeted, so a stable sequence is what keeps the (truncated)
@@ -1477,8 +1506,15 @@ impl ClassificationService {
                 .cloned()
                 .collect();
             candidates.sort_by_key(std::string::ToString::to_string);
+            info!(
+                "F4GAP candidates {} {:?}",
+                candidates.len(),
+                f4gap.elapsed()
+            );
+            f4gap = Instant::now();
 
             'sweep: for class in candidates {
+                let f4pre = Instant::now();
                 let Some(sups) = result.hierarchy.get(&class) else {
                     continue;
                 };
@@ -1524,9 +1560,10 @@ impl ClassificationService {
                     bottom_truncated = true;
                     break 'sweep;
                 }
-                // Outer bound on the whole sweep.  The 250 ms inter-probe
-                // budget above normally fires first; this is the guarantee when
-                // that budget is raised.
+                // Outer bound on the whole sweep.  The inter-probe budget
+                // (`performance.max_real_tableau_time_ms`, 250 ms by
+                // default) above normally fires first; this is the guarantee
+                // when that budget is raised.
                 if let Some(total) = total_deadline
                     && bottom_time >= total
                 {
@@ -1543,14 +1580,36 @@ impl ClassificationService {
                 // Hoisted so the two `warn!` arms below format a *binding*
                 // rather than calling `.to_string()` inside format arguments
                 // (clippy::to_string_in_format_args). Same rendered output.
+                info!(
+                    "F4GAP sweep pre-filter {} {:?}",
+                    {
+                        let s = class.to_string();
+                        s
+                    },
+                    f4pre.elapsed()
+                );
                 let class_name = class.to_string();
+                // The sweep's own time cap must bound the probe *in flight*,
+                // not only the gaps between probes: otherwise the first probe
+                // overshoots the very cap that is supposed to bound the sweep
+                // (`ore_ont_10006`: one 3.9 s probe against a 250 ms budget,
+                // which is why a single probe always ended the run).  The
+                // effective deadline is the smaller of the per-probe budget
+                // and what is left of `performance.max_real_tableau_time_ms`
+                // — phase 3 already bounds its probes the same way — and an
+                // abort is recorded exactly like any other budget abort: the
+                // class stays unflagged (incomplete, never wrong).
+                let remaining_time_budget =
+                    self.max_real_tableau_time.saturating_sub(bottom_time);
+                let effective_probe_deadline =
+                    probe_deadline.map(|budget| budget.min(remaining_time_budget));
                 let probe_start = Instant::now();
                 let satisfiable = self.task_service.check_satisfiability_with_deadline(
                     &class_name,
                     ontology,
                     statistics,
                     cache,
-                    probe_deadline,
+                    effective_probe_deadline,
                 );
                 let probe_elapsed = probe_start.elapsed();
                 bottom_time += probe_elapsed;
@@ -1569,7 +1628,7 @@ impl ClassificationService {
                         // Soundness first: a probe that could not decide must
                         // not become a published bottom edge — that holds for an
                         // abort exactly as for any other `Unknown`.
-                        match probe_deadline {
+                        match effective_probe_deadline {
                             Some(budget) if probe_elapsed >= budget => {
                                 bottom_truncated = true;
                                 probe_deadline_hits += 1;
@@ -1579,7 +1638,8 @@ impl ClassificationService {
                                          exceeded its {budget:?} budget and was aborted; \
                                          the class stays unflagged — incomplete, never \
                                          wrong. Raise \
-                                         `performance.unsat_sweep_probe_deadline_ms` for \
+                                         `performance.unsat_sweep_probe_deadline_ms` or \
+                                         `performance.max_real_tableau_time_ms` for \
                                          completeness"
                                     );
                                     probe_budget_warned = true;
@@ -1596,10 +1656,17 @@ impl ClassificationService {
         }
         if bottom_truncated {
             warn!(
-                "unsatisfiable-class sweep truncated after {bottom_checks}/{} checks in \
-                 {bottom_time:?} (budgets: probe {probe_deadline:?}, total {total_deadline:?}) — \
-                 classes beyond the budget keep their pre-existing, unflagged taxonomy row",
-                self.max_real_tableau_checks
+                "unsatisfiable-class sweep truncated after {bottom_checks}/{limit} checks in \
+                 {bottom_time:?} (budgets: performance.max_real_tableau_checks = {}, \
+                 performance.max_real_tableau_time_ms = {}, \
+                 performance.unsat_sweep_probe_deadline_ms = {probe_deadline:?}, \
+                 performance.unsat_sweep_total_deadline_ms = {total_deadline:?}) — \
+                 classes beyond the budget keep their pre-existing, unflagged taxonomy row \
+                 (incomplete, never wrong); raise `performance.max_real_tableau_checks` / \
+                 `performance.max_real_tableau_time_ms` for completeness",
+                self.performance_config.max_real_tableau_checks,
+                self.performance_config.max_real_tableau_time_ms,
+                limit = self.max_real_tableau_checks,
             );
         }
         info!("Unsatisfiable-class sweep: {bottom_checks} checks in {bottom_time:?}");
@@ -1609,7 +1676,10 @@ impl ClassificationService {
         if probe_deadline_hits > 0 {
             info!(
                 "Unsatisfiable-class sweep: {probe_deadline_hits} probe(s) aborted by the \
-                 {probe_deadline:?} per-probe budget"
+                 effective per-probe budget (min of performance.unsat_sweep_probe_deadline_ms \
+                 = {probe_deadline:?} and the remaining performance.max_real_tableau_time_ms \
+                 = {:?} budget)",
+                self.max_real_tableau_time
             );
         }
 
@@ -2168,31 +2238,37 @@ impl ClassificationService {
                         ontology,
                     )
                 });
+                // Invert the lookup: `strict_subs` walks the whole
+                // reachability map and returns a freshly allocated set, so
+                // calling `supers(property)` once per (class, subsumer, domain)
+                // triple made rule (5) the dominant cost of a classification —
+                // 606 s of a 608 s run on `ore_ont_10006`. Resolve each
+                // *domain* property once instead (`P ⊑ P0` is symmetric with
+                // `P0 ∈ strict_subs(P)`), leaving the inner loop a hash lookup.
+                //
+                // The map depends only on `object_domains` and `roles`, never
+                // on the class under consideration: building it **outside**
+                // the per-class loop (it used to sit inside) is a pure
+                // loop-invariant hoist — identical seeds, one construction
+                // instead of one per named class (29 611 on `ore_ont_10006`).
+                let mut domains_by_property: HashMap<
+                    ObjectPropertyExpression,
+                    Vec<&ClassExpression>,
+                > = HashMap::new();
+                for (domain_property, domain) in &object_domains {
+                    let mut allowed = roles.subs(domain_property);
+                    allowed.insert(domain_property.clone());
+                    for property in allowed {
+                        domains_by_property
+                            .entry(property)
+                            .or_default()
+                            .push(domain);
+                    }
+                }
                 for (sub, sups) in hierarchy.iter() {
                     let mut properties: Vec<ObjectPropertyExpression> = Vec::new();
                     for sup in sups {
                         collect_object_value_properties(sup, &mut properties);
-                    }
-                    // Invert the lookup: `strict_subs` walks the whole
-                    // reachability map and returns a freshly allocated set, so
-                    // calling `supers(property)` once per (class, subsumer, domain)
-                    // triple made rule (5) the dominant cost of a classification —
-                    // 606 s of a 608 s run on `ore_ont_10006`. Resolve each
-                    // *domain* property once instead (`P ⊑ P0` is symmetric with
-                    // `P0 ∈ strict_subs(P)`), leaving the inner loop a hash lookup.
-                    let mut domains_by_property: HashMap<
-                        ObjectPropertyExpression,
-                        Vec<&ClassExpression>,
-                    > = HashMap::new();
-                    for (domain_property, domain) in &object_domains {
-                        let mut allowed = roles.subs(domain_property);
-                        allowed.insert(domain_property.clone());
-                        for property in allowed {
-                            domains_by_property
-                                .entry(property)
-                                .or_default()
-                                .push(domain);
-                        }
                     }
                     for property in &properties {
                         for domain in domains_by_property.get(property).into_iter().flatten() {
@@ -2465,16 +2541,39 @@ impl ClassificationService {
         for axiom in ontology_guard.axioms() {
             match axiom {
                 crate::ontology::axioms::Axiom::SubClassOf(ax)
-                    if matches!(&ax.subclass, ClassExpression::Class(_))
-                        && matches!(&ax.superclass, ClassExpression::Class(_)) =>
+                    if matches!(&ax.subclass, ClassExpression::Class(_)) =>
                 {
-                    if let (ClassExpression::Class(sub), ClassExpression::Class(sup)) =
-                        (&ax.subclass, &ax.superclass)
-                    {
-                        superclass_map
-                            .entry(sub.iri.clone())
-                            .or_default()
-                            .push(sup.iri.clone());
+                    match &ax.superclass {
+                        ClassExpression::Class(superclass) => {
+                            if let ClassExpression::Class(sub) = &ax.subclass {
+                                superclass_map
+                                    .entry(sub.iri.clone())
+                                    .or_default()
+                                    .push(superclass.iri.clone());
+                            }
+                        }
+                        // `D ⊑ E ⊓ F` (and nested intersections) also entail
+                        // `D ⊑ E` / `D ⊑ F`: the *named* conjuncts are
+                        // named-superclass edges the upward BFS must walk
+                        // (ISSUE "Realisation/query residuals").  Union /
+                        // existential / universal / data-restriction
+                        // superclasses are deliberately not decomposed — no
+                        // named consequence follows from them.
+                        ClassExpression::ObjectIntersectionOf(_) => {
+                            if let ClassExpression::Class(sub) = &ax.subclass {
+                                let mut conjuncts: Vec<IRI> = Vec::new();
+                                Reasoner::named_conjuncts(&ax.superclass, &mut conjuncts);
+                                for conjunct in conjuncts {
+                                    if conjunct != sub.iri {
+                                        superclass_map
+                                            .entry(sub.iri.clone())
+                                            .or_default()
+                                            .push(conjunct);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 crate::ontology::axioms::Axiom::EquivalentClasses(ax) => {
@@ -2518,31 +2617,25 @@ impl ClassificationService {
             })
             .collect();
 
-        // ── Defined-class candidates ────────────────────────────────────────────
-        // Named operands of `EquivalentClasses` groups that contain a *complex*
-        // operand (`A ≡ {a}`, `C ≡ D[int ≥ 18]`, …).  Membership in such a class
-        // never appears as a `ClassAssertion`, yet it is a genuine type — the
-        // individual that occurs inside the definition (e.g. the nominal `a` of
-        // `A ≡ {a}`) must be realised with it.  Same bounded candidate policy as
-        // `Reasoner::get_types` (core.rs): only *defined* classes are scanned so
-        // the cost stays O(#defined × #individuals), not O(#classes × #individuals).
-        let mut defined_candidates: Vec<ClassExpression> = Vec::new();
-        let mut seen_candidates: HashSet<IRI> = HashSet::new();
-        for axiom in ontology_guard.axioms() {
-            if let crate::ontology::axioms::Axiom::EquivalentClasses(equivalent) = axiom
-                && equivalent
-                    .classes
-                    .iter()
-                    .any(|operand| !matches!(operand, ClassExpression::Class(_)))
-            {
-                for operand in &equivalent.classes {
-                    if let ClassExpression::Class(cls) = operand
-                        && seen_candidates.insert(cls.iri.clone())
-                    {
-                        defined_candidates.push(ClassExpression::Class(cls.clone()));
-                    }
-                }
-            }
+        // ── Derived type candidates (bounded candidate policy) ─────────────────
+        // The shared set from `Reasoner::derived_type_candidates`: named
+        // operands of `EquivalentClasses` groups that contain a *complex*
+        // operand (`A ≡ {a}`, `C ≡ ≥1 p.int`, …) **plus** the named heads of
+        // complex GCIs (`∃R.C ⊑ D`, `A ⊓ B ⊑ D`) — membership in such a
+        // class never appears as a `ClassAssertion`, yet it is a genuine type:
+        // the individual that occurs inside the definition (e.g. the nominal
+        // `a` of `A ≡ {a}`) or satisfies the GCI's left-hand side must be
+        // realised with it.  Same bounded candidate policy as
+        // `Reasoner::get_types` (core.rs): the list is capped by
+        // `performance.max_type_candidates` and a truncation is signalled
+        // (warn + `type_candidate_truncations`), never silent.
+        let (defined_candidates, candidates_truncated) = Reasoner::bounded_type_candidates(
+            Reasoner::derived_type_candidates(&ontology_guard),
+            self.performance_config.max_type_candidates,
+            "realize",
+        );
+        if candidates_truncated {
+            statistics.type_candidate_truncations += 1;
         }
 
         // Classes with complex (non-named) expressions — always need structural or tableau check
@@ -3843,6 +3936,25 @@ impl ClassificationService {
                     }
                 }
 
+                // Strategy 7: told property-assertion domain/range
+                // consequences.  `ObjectPropertyDomain(Q, D)` (or
+                // `ObjectPropertyRange(Q, D)`) plus a told assertion whose
+                // property is below `Q` makes the assertion's source (resp.
+                // target) an instance of `D`.  Evaluated against the *told*
+                // ABox with the role-inclusion closure closed under
+                // duality, so it is sound by construction and it covers the
+                // inverse shapes the tableau's domain/range rule does not
+                // project: `ObjectPropertyDomain(inverse(P), D)` with told
+                // `P(b, a)` entails `D(a)`, and
+                // `ObjectPropertyRange(inverse(P), D)` with the same told
+                // assertion entails `D(b)`.  `D ⊑* cls` is then checked
+                // through the told subclass closure (the BFS above already
+                // walks `cls` downward, but `D` is discovered *here*, so the
+                // direction is reversed).
+                if self.told_property_domain_range_type(individual, &cls.iri, ontology)? {
+                    return Ok(true);
+                }
+
                 // Couldn't determine membership
                 Ok(false)
             }
@@ -3906,6 +4018,9 @@ impl ClassificationService {
                             | ClassExpression::ObjectOneOf(_)
                             | ClassExpression::DataSomeValuesFrom { .. }
                             | ClassExpression::DataHasValue { .. }
+                            // F32: `C ≡ ≥n p.D` is decidable from the told
+                            // values alone (the tableau never counts them).
+                            | ClassExpression::DataMinCardinality { .. }
                                 if self.check_complex_expression(
                                     individual,
                                     equiv_class,
@@ -4069,9 +4184,26 @@ impl ClassificationService {
                 Ok(individuals.iter().any(|ind| ind == individual))
             }
             ClassExpression::DataSomeValuesFrom { property, filler } => {
-                // Check if individual has a data property value that satisfies the restriction
-                self.check_datatype_restriction_satisfaction(individual, property, filler, ontology)
+                // Check if individual has a data property value that satisfies the restriction.
+                // F32: the told-data witness runs first so values asserted on
+                // a *sub*-property (which the structural scan does not match)
+                // also settle `∃p.D`.
+                Ok(self
+                    .task_service
+                    .told_data_witnesses_instance(individual, class_expr, ontology)
+                    || self.check_datatype_restriction_satisfaction(
+                        individual, property, filler, ontology,
+                    )?)
             }
+            // F32: `≥n p.D` membership that follows from *asserted* data
+            // values — the instance tableau collapses the data successors of
+            // one `(individual, property)` pair into a single node however
+            // many distinct literals the ABox tells, so the told values
+            // themselves are the proof (sub-properties and fillers included;
+            // value-equal literals count once).
+            ClassExpression::DataMinCardinality { .. } => Ok(self
+                .task_service
+                .told_data_witnesses_instance(individual, class_expr, ontology)),
             ClassExpression::DataHasValue { property, value } => {
                 // Check if individual has this specific data property value
                 // (whole-`Individual` identity: anonymous individuals match).
@@ -4118,6 +4250,156 @@ impl ClassificationService {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Strategy 7 helper: membership from a **told** property-assertion
+    /// domain/range consequence.
+    ///
+    /// `ObjectPropertyDomain(Q, D)` means every pair satisfying `Q` has its
+    /// *source* in `D`; `ObjectPropertyRange(Q, D)` puts its *target* there.
+    /// A told assertion already supplies such a pair whenever its property
+    /// node is below `Q` in the role-inclusion closure (closed under duality,
+    /// so `P ⊑ inv(Q)`, `InverseObjectProperties` and symmetric roles are
+    /// all covered) — and likewise for `DataPropertyDomain` below a told data
+    /// property.  The discovered class `D` only counts when `D ⊑* cls`.
+    ///
+    /// This is what makes the **inverse** shapes work without touching the
+    /// tableau: `ObjectPropertyDomain(inverse(P), D)` with told `P(b, a)`
+    /// reads `inv(P)(a, b)`, whose source `a` is in `D` (the tableau's
+    /// domain/range rule does not project inverse expressions); dually
+    /// `ObjectPropertyRange(inverse(P), D)` yields `D(b)`.
+    ///
+    /// Sound by construction: every `true` is backed by told assertions plus
+    /// role inclusions alone, which hold in every model.  Anything that
+    /// cannot be decided here (chains, transitive roles, derived edges) is
+    /// left to the tableau paths of the caller.
+    fn told_property_domain_range_type(
+        &self,
+        individual: &Individual,
+        class_iri: &IRI,
+        ontology: &Ontology,
+    ) -> Result<bool> {
+        use crate::profiles::ql_reasoner::{inclusion_closures, query_role_node};
+
+        type RoleNode = (String, bool);
+        fn flip(node: &RoleNode) -> RoleNode {
+            (node.0.clone(), !node.1)
+        }
+        fn reaches(
+            closure: &std::collections::HashMap<RoleNode, HashSet<RoleNode>>,
+            from: &RoleNode,
+            to: &RoleNode,
+        ) -> bool {
+            from == to
+                || closure
+                    .get(from)
+                    .is_some_and(|reached| reached.contains(to))
+        }
+
+        // (1) Collect the domain/range axioms whose class is `cls` itself or
+        // lies below it (`D ⊑ cls` makes a `D`-consequence a `cls`-type).
+        fn below(
+            expr: &ClassExpression,
+            class_iri: &IRI,
+            ontology: &Ontology,
+            this: &ClassificationService,
+        ) -> bool {
+            match expr {
+                ClassExpression::Class(cls) => this
+                    .is_subclass_of_iri(&cls.iri, class_iri, ontology)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        let mut object_domains: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut object_ranges: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut data_domains: Vec<DataPropertyExpression> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::axioms::Axiom::ObjectPropertyDomain(ax)
+                    if below(&ax.domain, class_iri, ontology, self) =>
+                {
+                    object_domains.push(ax.property.clone());
+                }
+                crate::ontology::axioms::Axiom::ObjectPropertyRange(ax)
+                    if below(&ax.range, class_iri, ontology, self) =>
+                {
+                    object_ranges.push(ax.property.clone());
+                }
+                crate::ontology::axioms::Axiom::DataPropertyDomain(ax)
+                    if below(&ax.domain, class_iri, ontology, self) =>
+                {
+                    data_domains.push(ax.property.clone());
+                }
+                _ => {}
+            }
+        }
+        if object_domains.is_empty() && object_ranges.is_empty() && data_domains.is_empty() {
+            return Ok(false);
+        }
+
+        let Ok(closures) = inclusion_closures(ontology) else {
+            // A chain in an exotic position makes the closure builder fail;
+            // decline (the tableau remains the caller's fallback).
+            return Ok(false);
+        };
+
+        // (2) Told object assertions with `individual` as an endpoint.
+        for axiom in ontology.axioms() {
+            if let crate::ontology::axioms::Axiom::ObjectPropertyAssertion(assertion) = axiom
+                && (assertion.source == *individual || assertion.target == *individual)
+                && let Ok(node) = query_role_node(&assertion.property)
+            {
+                for property in &object_domains {
+                    let Ok(query) = query_role_node(property) else {
+                        continue;
+                    };
+                    // Written pair `(source, target)` satisfies `query` when
+                    // the node is below it; the flipped pair satisfies it
+                    // when the node is below `flip(query)`.
+                    if (reaches(&closures.roles, &node, &query) && assertion.source == *individual)
+                        || (reaches(&closures.roles, &node, &flip(&query))
+                            && assertion.target == *individual)
+                    {
+                        return Ok(true);
+                    }
+                }
+                for property in &object_ranges {
+                    let Ok(query) = query_role_node(property) else {
+                        continue;
+                    };
+                    if (reaches(&closures.roles, &node, &query) && assertion.target == *individual)
+                        || (reaches(&closures.roles, &node, &flip(&query))
+                            && assertion.source == *individual)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // (3) Told data assertions below a data-domain property: the data
+        // value lives in the domain class (no inverse exists for data
+        // properties, and a `DataPropertyRange` constrains a *value*, never
+        // an individual, so it contributes no class membership).
+        if !data_domains.is_empty() {
+            for axiom in ontology.axioms() {
+                if let crate::ontology::axioms::Axiom::DataPropertyAssertion(assertion) = axiom
+                    && assertion.individual == *individual
+                {
+                    let reached = closures.data.get(&assertion.property.to_string());
+                    for property in &data_domains {
+                        if assertion.property == *property
+                            || reached.is_some_and(|r| r.contains(&property.to_string()))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(false)
     }
 

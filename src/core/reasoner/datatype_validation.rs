@@ -1353,6 +1353,11 @@ impl DatatypeValidator {
         let mut length: Option<usize> = None;
         let mut min_len: Option<usize> = None;
         let mut max_len: Option<usize> = None;
+        // Digit facets discretise an otherwise dense value space; a present
+        // but malformed value keeps `None`, which simply disables the
+        // emptiness claim below (the sound fallback).
+        let mut fraction_digits: Option<u32> = None;
+        let mut total_digits: Option<u32> = None;
 
         for r in restrictions {
             let v = r.value.value.as_str();
@@ -1369,6 +1374,10 @@ impl DatatypeValidator {
                 "http://www.w3.org/2001/XMLSchema#length" => length = v.parse().ok(),
                 "http://www.w3.org/2001/XMLSchema#minLength" => min_len = v.parse().ok(),
                 "http://www.w3.org/2001/XMLSchema#maxLength" => max_len = v.parse().ok(),
+                "http://www.w3.org/2001/XMLSchema#fractionDigits" => {
+                    fraction_digits = v.parse().ok()
+                }
+                "http://www.w3.org/2001/XMLSchema#totalDigits" => total_digits = v.parse().ok(),
                 _ => {}
             }
         }
@@ -1395,6 +1404,31 @@ impl DatatypeValidator {
         if let (Some(lo), Some(hi)) = (&min_inc, &max_exc)
             && not_less(lo.cmp(hi))
         {
+            return RangeValue::Empty;
+        }
+
+        // ── Digit facets discretise the interval (F25 decimal residual) ─────
+        //
+        // `fractionDigits f` admits exactly the multiples of `10^-f` and
+        // `totalDigits t` bounds every admissible value by `|v| < 10^t`
+        // (positive ones by `v ≥ 10^-(t-1)`), so an interval holding no
+        // admissible value is *provably* empty — e.g. decimal `(0.1, 0.2)`
+        // exclusive with `fractionDigits 0` has no integral value inside and
+        // must report `RangeValue::Empty` (an `∃` over it clashes), instead
+        // of minting forever or falling through to `RangeValue::Witness`.
+        // Every comparison is exact (`i128` ratios); an overflow or an
+        // IEEE-family bound abstains, so a range the implementation cannot
+        // decide keeps the sound `Witness` fallback — only a *provably*
+        // empty interval may become `Empty`.
+        if Self::digit_facets_preclude_values(
+            base_dt.as_ref(),
+            &min_inc,
+            &max_inc,
+            &min_exc,
+            &max_exc,
+            fraction_digits,
+            total_digits,
+        ) {
             return RangeValue::Empty;
         }
 
@@ -1449,13 +1483,41 @@ impl DatatypeValidator {
                             return RangeValue::Value(candidate);
                         }
                     }
-                    // Four consecutive integers above the lower bound all fail:
-                    // with no *other* facet constraining the range the interval
-                    // is empty (e.g. `[1000, …]` over `xsd:unsignedByte`).
+                    // The lower end of the interval holds no admissible value:
+                    // try the *upper* end before giving up.  Digit facets bind
+                    // the large end of a negative-to-positive interval
+                    // (`[-1000, 5]` with `totalDigits 3` has nothing near
+                    // `-1000`, but `5` fits), and so does a bounded base
+                    // (`[-5, 3]` over `xsd:unsignedByte` fails below `0`).
+                    // Every candidate is re-verified against the bounds, the
+                    // facets and the base datatype, so this only ever *adds*
+                    // a proven value.
+                    if let Some(hi) = upper_int {
+                        for extra in 0..4 {
+                            let value = hi.saturating_sub(offset).saturating_sub(extra);
+                            if value < lo {
+                                break;
+                            }
+                            let candidate =
+                                Literal::with_datatype(value.to_string(), datatype.clone());
+                            if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                                return RangeValue::Value(candidate);
+                            }
+                        }
+                    }
+                    // Four consecutive integers at each end all fail: with no
+                    // *other* facet constraining the range the interval is
+                    // empty (e.g. `[1000, …]` over `xsd:unsignedByte`).
+                    // Digit facets are *not* proof of emptiness here — the
+                    // interval may still hold an admissible value in its
+                    // middle (`totalDigits` was already decided exactly by
+                    // `digit_facets_preclude_values` above).
                     return if pattern.is_none()
                         && length.is_none()
                         && min_len.is_none()
                         && max_len.is_none()
+                        && fraction_digits.is_none()
+                        && total_digits.is_none()
                     {
                         RangeValue::Empty
                     } else {
@@ -1566,6 +1628,31 @@ impl DatatypeValidator {
                 // "next" value, so candidates are minted from the lower bound
                 // and *verified* — an overshoot is a witness, never a clash.
                 let lo = min_inc.as_ref().or(min_exc.as_ref()).expect("present");
+                // A `fractionDigits` grid decides the interval exactly, so
+                // mint from it first: the generic candidates below step in
+                // the *bound's* scale and would all miss an integral grid
+                // (`(0.1, 5.5)` + `fractionDigits 0` needs an integer, not
+                // `0.2`).  Every candidate is still verified against the
+                // bounds, the facets and the base datatype.
+                if let Some(f) = fraction_digits
+                    && let Some((k_min, k_max)) =
+                        Self::fraction_grid_index_range(f, &min_inc, &min_exc, &max_inc, &max_exc)
+                {
+                    let offset = i128::try_from(seed).unwrap_or(0);
+                    for extra in 0..8i128 {
+                        let k = k_min.saturating_add(offset).saturating_add(extra);
+                        if k > k_max {
+                            break;
+                        }
+                        let candidate = Literal::with_datatype(
+                            Self::grid_value_lexical(k, f),
+                            datatype.clone(),
+                        );
+                        if self.minted_witness_satisfies(&candidate, restrictions, datatype) {
+                            return RangeValue::Value(candidate);
+                        }
+                    }
+                }
                 for extra in 0..4 {
                     let candidate =
                         Literal::with_datatype(lo.advanced(extra).to_lexical(), datatype.clone());
@@ -1638,6 +1725,226 @@ impl DatatypeValidator {
             && restrictions
                 .iter()
                 .all(|r| Self::evaluate_facet_restriction(candidate, r).unwrap_or(false))
+    }
+
+    /// Whether the digit facets leave **no** admissible value in the interval
+    /// the ordering facets describe (the decimal half of F25: the float
+    /// analogue already reported `RangeValue::Empty`).
+    ///
+    /// Only *exact* numeric bases are decided — `xsd:decimal`,
+    /// `owl:rational`, `owl:real` and the `xsd:integer` family — because
+    /// their spellings are finite decimal expansions:
+    ///
+    /// * `fractionDigits ≤ f` holds for a value iff some spelling of it has
+    ///   at most `f` fraction digits, i.e. iff the value is a multiple of
+    ///   `10^-f`.  Inside an interval those form an integer grid, so
+    ///   `k_min > k_max` proves emptiness exactly.
+    /// * `totalDigits ≤ t` holds iff the value's minimal spelling carries at
+    ///   most `t` digits, which bounds it to `|v| < 10^t` — and, when
+    ///   positive, to `v ≥ 10^-(t-1)`.
+    ///
+    /// Every comparison runs on exact `i128` ratios; an overflow, an
+    /// IEEE-family bound or a non-numeric base abstains (`false`), so a range
+    /// the implementation cannot decide keeps the sound `Witness` fallback.
+    /// `Witness` is never widened to `Empty` here — only a *provably* empty
+    /// interval may become `Empty`.
+    #[must_use]
+    fn digit_facets_preclude_values(
+        base_dt: Option<&OWL2Datatype>,
+        min_inc: &Option<Numeric>,
+        max_inc: &Option<Numeric>,
+        min_exc: &Option<Numeric>,
+        max_exc: &Option<Numeric>,
+        fraction_digits: Option<u32>,
+        total_digits: Option<u32>,
+    ) -> bool {
+        // Digit facets reason over *exact* value spaces only: `xsd:float` /
+        // `xsd:double` spellings use exponent notation (their facet reading
+        // is not this grid), and a string base is no proof either — a
+        // string can hold zero digits, so `totalDigits 0` empties nothing.
+        let exact_base = base_dt.is_some_and(|dt| {
+            Self::integer_bounds(dt).is_some()
+                || matches!(
+                    dt,
+                    OWL2Datatype::Decimal | OWL2Datatype::Rational | OWL2Datatype::Real
+                )
+        });
+        if !exact_base {
+            return false;
+        }
+
+        // `totalDigits 0`: every exact numeric spelling carries at least one
+        // digit, so no value satisfies it — with or without bounds.
+        if total_digits == Some(0) {
+            return true;
+        }
+
+        // `fractionDigits f`: admissible values are the multiples of
+        // `10^-f`; both ends of the interval are needed to bound the grid.
+        if let Some(f) = fraction_digits
+            && let Some((k_min, k_max)) =
+                Self::fraction_grid_index_range(f, min_inc, min_exc, max_inc, max_exc)
+            && k_min > k_max
+        {
+            return true;
+        }
+
+        let Some(t) = total_digits.filter(|t| *t > 0) else {
+            return false;
+        };
+        // `10^t` must fit the exact model; `t > 38` cannot, so it abstains.
+        let Some(ten_pow_t) = 10i128.checked_pow(t) else {
+            return false;
+        };
+        let above = Numeric::Int(ten_pow_t);
+        let below = Numeric::Int(-ten_pow_t);
+        let at_least = |b: &Numeric, limit: &Numeric| {
+            matches!(b.cmp(limit), Some(Ordering::Greater | Ordering::Equal))
+        };
+        let at_most = |b: &Numeric, limit: &Numeric| {
+            matches!(b.cmp(limit), Some(Ordering::Less | Ordering::Equal))
+        };
+
+        // Every admissible value is `< 10^t` and `> -10^t`: a lower bound at
+        // or above `10^t`, or an upper bound at or below `-10^t`, leaves
+        // none — the bound alone decides, the other end may be unbounded.
+        if min_inc.as_ref().is_some_and(|b| at_least(b, &above))
+            || min_exc.as_ref().is_some_and(|b| at_least(b, &above))
+            || max_inc.as_ref().is_some_and(|b| at_most(b, &below))
+            || max_exc.as_ref().is_some_and(|b| at_most(b, &below))
+        {
+            return true;
+        }
+
+        // A positive interval lying below the smallest positive admissible
+        // value `10^-(t-1)` (`t = 0` already returned above).
+        let floor_positive = Numeric::Dec {
+            coeff: 1,
+            scale: t - 1,
+        };
+        let lower_forces_positive = (min_inc.is_some() || min_exc.is_some())
+            && min_inc
+                .as_ref()
+                .is_none_or(|b| matches!(b.cmp(&Numeric::Int(0)), Some(Ordering::Greater)))
+            && min_exc
+                .as_ref()
+                .is_none_or(|b| !matches!(b.cmp(&Numeric::Int(0)), Some(Ordering::Less)));
+        if !lower_forces_positive {
+            return false;
+        }
+        // Effective upper bound = the stricter of `maxInclusive`/`maxExclusive`;
+        // unbounded above proves nothing (large values stay admissible).
+        let effective_upper: Option<(Numeric, bool)> = match (max_inc, max_exc) {
+            (None, None) => None,
+            (Some(a), None) => Some((*a, false)),
+            (None, Some(b)) => Some((*b, true)),
+            (Some(a), Some(b)) => match b.cmp(a) {
+                Some(Ordering::Less) => Some((*b, true)),
+                Some(Ordering::Greater) => Some((*a, false)),
+                _ => Some((*a, true)), // equal: the exclusive bound is stricter
+            },
+        };
+        effective_upper.is_some_and(|(ub, exclusive)| match ub.cmp(&floor_positive) {
+            Some(Ordering::Less) => true,
+            Some(Ordering::Equal) => exclusive,
+            // Greater or indeterminate: no emptiness claim.
+            _ => false,
+        })
+    }
+
+    /// The `[k_min, k_max]` grid-index range of the multiples of `10^-f` that
+    /// satisfy every ordering bound (`value = k × 10^-f`), or `None` when
+    /// either end of the interval is absent (an unbounded interval holds
+    /// infinitely many grid points) or an exact conversion overflows.
+    fn fraction_grid_index_range(
+        f: u32,
+        min_inc: &Option<Numeric>,
+        min_exc: &Option<Numeric>,
+        max_inc: &Option<Numeric>,
+        max_exc: &Option<Numeric>,
+    ) -> Option<(i128, i128)> {
+        let step = 10i128.checked_pow(f)?;
+        let mut k_min: Option<i128> = None;
+        let mut k_max: Option<i128> = None;
+        // Lower bounds: `k ≥ x` (inclusive) / `k > x` (exclusive).
+        for (bound, exclusive) in [(min_inc, false), (min_exc, true)] {
+            let Some(b) = bound else { continue };
+            let (num, den) = Self::exact_ratio(b)?;
+            let scaled = num.checked_mul(step)?;
+            let k = if exclusive {
+                Self::floor_div(scaled, den).checked_add(1)?
+            } else {
+                Self::ceil_div(scaled, den)?
+            };
+            k_min = Some(match k_min {
+                Some(cur) => cur.max(k),
+                None => k,
+            });
+        }
+        // Upper bounds: `k ≤ x` (inclusive) / `k < x` (exclusive).
+        for (bound, exclusive) in [(max_inc, false), (max_exc, true)] {
+            let Some(b) = bound else { continue };
+            let (num, den) = Self::exact_ratio(b)?;
+            let scaled = num.checked_mul(step)?;
+            let k = if exclusive {
+                Self::ceil_div(scaled, den)?.checked_sub(1)?
+            } else {
+                Self::floor_div(scaled, den)
+            };
+            k_max = Some(match k_max {
+                Some(cur) => cur.min(k),
+                None => k,
+            });
+        }
+        Some((k_min?, k_max?))
+    }
+
+    /// The value as an exact ratio `(numerator, denominator)` with
+    /// `denominator > 0`, or `None` for the IEEE families or a
+    /// non-positive denominator.
+    fn exact_ratio(value: &Numeric) -> Option<(i128, i128)> {
+        match *value {
+            Numeric::Int(v) => Some((v, 1)),
+            Numeric::Dec { coeff, scale } => {
+                let den = 10u128
+                    .checked_pow(scale)
+                    .and_then(|d| i128::try_from(d).ok())?;
+                Some((coeff, den))
+            }
+            Numeric::Rat { num, den } if den > 0 => Some((num, den)),
+            _ => None,
+        }
+    }
+
+    /// `ceil(a / b)` for `b > 0`, `None` on overflow.
+    fn ceil_div(a: i128, b: i128) -> Option<i128> {
+        debug_assert!(b > 0);
+        let q = a.div_euclid(b);
+        if a.rem_euclid(b) == 0 {
+            Some(q)
+        } else {
+            q.checked_add(1)
+        }
+    }
+
+    /// `floor(a / b)` for `b > 0` (`div_euclid` already floors).
+    fn floor_div(a: i128, b: i128) -> i128 {
+        debug_assert!(b > 0);
+        a.div_euclid(b)
+    }
+
+    /// The `xsd:decimal`-style spelling of the grid value `k × 10^-f`
+    /// (`k = 15`, `f = 2` → `"0.15"`; `k = -15`, `f = 0` → `"-15"`).
+    fn grid_value_lexical(k: i128, fraction_digits: u32) -> String {
+        if fraction_digits == 0 {
+            return k.to_string();
+        }
+        let scale = fraction_digits as usize;
+        let digits = k.unsigned_abs().to_string();
+        let padded = format!("{digits:0>width$}", width = scale + 1);
+        let split = padded.len() - scale;
+        let body = format!("{}.{}", &padded[..split], &padded[split..]);
+        if k < 0 { format!("-{body}") } else { body }
     }
 
     /// The next representable IEEE-754 value above `v` in the base's

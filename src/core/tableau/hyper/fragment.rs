@@ -32,7 +32,9 @@
 //! pre-scan mirrors):
 //!
 //! * plain named classes and their complements (`¬A`), intersections,
-//!   top-level unions on a **named** node, single-individual nominals;
+//!   top-level unions on a **named** node, single-individual nominals
+//!   (multi-individual nominals are decided by the direct engine API but
+//!   declined here — the split search is exponential, see the table below);
 //! * `∃R.C` / `∀R.C` over a simple (atomic or inverse) role, functional
 //!   markers, `≥n` object cardinalities within
 //!   [`MAX_CARDINALITY_BOUND`](crate::core::tableau::MAX_CARDINALITY_BOUND);
@@ -44,13 +46,14 @@
 //!
 //! | declined construct | why (runtime guard / gap) |
 //! |---|---|
-//! | `DataMin/Max/ExactCardinality` | data counting is not decided: the fixpoint loop re-expands until the budget dies (`engine::reexpand_data_cardinality`) — this is the W3C timeout family |
+//! | `DataMin/Max/ExactCardinality` | data counting is not decided on the product path: the engine's label guard accepts small simple-datatype shapes, but the W3C timeout family burns the whole budget (measured: all 14 fixtures exhaust an 8 s release budget with thousands of sweeps), so the pre-scan declines before any engine work |
 //! | `owl:topObjectProperty` / `owl:bottomObjectProperty` | no top/bottom role semantics in the clause set (`New-Feature-Top/BottomObjectProperty-001`) |
 //! | `ObjectComplementOf` of anything but a plain class, a single nominal or an object cardinality | `expand_label` has no complement case: `¬∃R.C`, `¬∀R.C`, `¬(B ⊓ C)`, `¬¬A` are stored inert and could answer `Satisfiable` on a clash (a negated cardinality is fine — the parser dualises it) |
-//! | `ObjectOneOf` with ≠ 1 individual | head-position multi-nominal declines (`heads::add_class`), and `¬{a,b}` is inert |
+//! | multi-individual `ObjectOneOf` (any position) | the split search is exponential — W3C `description-logic-501`/`-502` (ten `owl:oneOf`s) burn the whole harness budget in the loop (measured 10 s timeouts after the accept-relaxation was tried, 2026-12-07), so the product path declines and the traditional engine answers; the *direct engine API* decides small shapes on a named carrier (the `{a,b}` label splits into single-name merges), and in a restriction filler the split cannot name the anonymous witness anyway (`add_class`); its complement is inert |
 //! | a union in a **restriction filler** | the label lands on an anonymous witness, which `engine::process_pending_unions` default-denies |
 //! | a nominal in a restriction filler | `035` spy-point shape: the witness/merge path is not decided end-to-end |
 //! | `ObjectHasSelf` | no `Self` clause exists |
+//! | `ObjectHasValue` | the value witness must merge with the named individual's node; the *seeded* label renders as an opaque `Complex_*` marker the engine cannot decide, so the construct is declined up front with its name |
 //! | a property chain in a restriction/cardinality | outside OWL 2 DL, and the counting fragment rejects it |
 //! | a cardinality bound above `MAX_CARDINALITY_BOUND` | E28: quadratic witness/`neq` allocation |
 //! | SWRL `Rule` | outside the DL clause language |
@@ -321,14 +324,30 @@ fn classify(expr: &ClassExpression, position: Position) -> Option<String> {
         }
 
         // A multi-individual enumeration is a disjunction over which individual
-        // the node denotes: head position declines it, and its complement is
-        // inert. A single nominal is decided (merge on the head side, clash
-        // check on the negated side).
+        // the node denotes. The **engine** decides it on a named carrier (the
+        // `{a,b}` label splits into single-name merges at the top level), but
+        // the *product* path still declines it: the split search is
+        // exponential and the classic 3-SAT W3C fixtures
+        // (`WebOnt-description-logic-501`/`-502`, ten `owl:oneOf`s) burn the
+        // whole harness budget when they reach the loop (measured: 10 s
+        // timeout each after the relaxation was tried, 2026-12-07 — the
+        // pre-scan decline is the fast-decline contract). Its complement is
+        // inert, and an enumeration in a restriction filler lands on an
+        // anonymous witness the split cannot name.
         ClassExpression::ObjectOneOf(individuals) => {
             if individuals.len() != 1 {
+                if position == Position::Witness {
+                    return Some(format!(
+                        "unsupported fragment: ObjectOneOf with {} individuals in a restriction \
+                         filler — the split cannot name an anonymous witness",
+                        individuals.len()
+                    ));
+                }
                 return Some(format!(
-                    "unsupported fragment: ObjectOneOf with {} individuals — the disjunction \
-                     over which one the node denotes is not decided (and ¬{{a,b}} is inert)",
+                    "unsupported fragment: ObjectOneOf with {} individuals — the multi-nominal \
+                     split search is exponential (W3C description-logic-501/502 time out in the \
+                     loop), so the product path declines and the traditional engine answers \
+                     (the direct engine API decides small shapes)",
                     individuals.len()
                 ));
             }
@@ -347,7 +366,20 @@ fn classify(expr: &ClassExpression, position: Position) -> Option<String> {
             unsupported_property(property, true).or_else(|| classify(filler, Position::Witness))
         }
 
-        ClassExpression::ObjectHasValue { property, .. } => unsupported_property(property, true),
+        // `ObjectHasValue(R, b)` compiles to `∃R.{b}` whose witness must merge
+        // with the named individual's node, but the *seeded* label renders as
+        // an opaque `Complex_*` marker, so the engine declines whenever the
+        // construct meets an ABox. Decline up front with the construct's name
+        // instead of letting the run discover the opaque label later.
+        ClassExpression::ObjectHasValue { property, .. } => unsupported_property(property, true)
+            .or_else(|| {
+                Some(
+                    "unsupported fragment: ObjectHasValue — the value witness must merge with the \
+                     named individual and the seeded label renders as an opaque marker, so the \
+                     construct is declined instead of answered"
+                        .to_string(),
+                )
+            }),
 
         // No `Self` clause exists in the clause set: the label would be inert.
         ClassExpression::ObjectHasSelf { .. } => Some(
@@ -669,7 +701,29 @@ mod tests {
         ));
         assert_declines(&witness_union, "witness union", "union filler");
 
-        // Two individuals: a disjunction over the node's denotation.
+        // A multi-individual enumeration in a restriction filler lands on an
+        // anonymous witness, which the top-level split cannot name.
+        let mut witness_multi = Ontology::new();
+        witness_multi.add_axiom(sub(
+            class("A"),
+            ClassExpression::ObjectSomeValuesFrom {
+                property: prop("R"),
+                filler: Box::new(ClassExpression::ObjectOneOf(vec![
+                    Individual::named(IRI::new(&format!("{EX}a"))),
+                    Individual::named(IRI::new(&format!("{EX}b"))),
+                ])),
+            },
+        ));
+        assert_declines(
+            &witness_multi,
+            "in a restriction filler",
+            "multi-nominal filler",
+        );
+
+        // Two individuals decline on the product path: the split search is
+        // exponential (W3C description-logic-501/502 time out in the loop),
+        // so the pre-scan keeps declining even though the direct engine API
+        // decides small shapes on a named carrier.
         let mut multi = Ontology::new();
         multi.add_axiom(sub(
             class("A"),
@@ -678,7 +732,34 @@ mod tests {
                 Individual::named(IRI::new(&format!("{EX}b"))),
             ]),
         ));
-        assert_declines(&multi, "2 individuals", "multi-nominal");
+        assert_declines(&multi, "multi-nominal split search is exponential", "multi-nominal");
+
+        // …but its complement is inert and still declines.
+        let mut negated_multi = Ontology::new();
+        negated_multi.add_axiom(sub(
+            ClassExpression::ObjectComplementOf(Box::new(ClassExpression::ObjectOneOf(vec![
+                Individual::named(IRI::new(&format!("{EX}a"))),
+                Individual::named(IRI::new(&format!("{EX}b"))),
+            ]))),
+            class("B"),
+        ));
+        assert_declines(&negated_multi, "negated composite", "negated multi-nominal");
+    }
+
+    /// `ObjectHasValue` is declined up front with the construct's name: the
+    /// value witness must merge with the named individual, and the seeded
+    /// label renders as an opaque `Complex_*` marker the engine cannot decide.
+    #[test]
+    fn has_value_declines_up_front_with_the_construct_name() {
+        let mut ontology = Ontology::new();
+        ontology.add_axiom(sub(
+            class("A"),
+            ClassExpression::ObjectHasValue {
+                property: prop("R"),
+                value: Individual::named(IRI::new(&format!("{EX}b"))),
+            },
+        ));
+        assert_declines(&ontology, "ObjectHasValue", "has value");
     }
 
     #[test]

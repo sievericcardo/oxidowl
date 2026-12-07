@@ -344,7 +344,7 @@ fn bind_or_check(binding: &mut Binding, var: &str, term: Term) -> bool {
     }
 }
 
-/// E25 premise provenance of one activation (`docs/HYPERTABLEAU.md` §13.9.2).
+/// E25 premise provenance of one activation (`wiki backend/oxidowl-hypertableau-design` §13.9.2).
 ///
 /// `prov` is the maximum decision id over the store facts that grounded the
 /// body; `degraded` is the conservative fallback: any premise this helper

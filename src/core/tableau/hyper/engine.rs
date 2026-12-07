@@ -35,7 +35,7 @@ use crate::core::reasoner::tableau::TableauSnapshot;
 use crate::core::tableau::node::NodeId;
 use crate::core::tableau::{Tableau, TableauState};
 use crate::dl_clauses::{DLClause, DLClauseGenerator};
-use crate::ontology::{ClassExpression, DataRange, IRI, Individual, Literal, Ontology};
+use crate::ontology::{Axiom, ClassExpression, DataRange, IRI, Individual, Literal, Ontology};
 use crate::performance::MemoryGuard;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -382,7 +382,21 @@ impl HyperTableauEngine {
         // whole run *before* the loop so the factory falls back to the
         // traditional engine. The dynamic guard in `heads::add_class` covers
         // labels that only appear through existential fillers.
-        let unsupported = super::support::scan_unsupported(&store, &clauses);
+        let unsupported =
+            super::support::scan_unsupported(&store, &clauses).or_else(|| {
+                // SWRL rules are outside the DL clause language the loop
+                // saturates: safe builtin-free rules do compile to clauses, but
+                // non-safe and builtin-carrying rules are *silently dropped* at
+                // compilation, so the direct engine must decline any ontology
+                // carrying a rule rather than answer as if it did not exist
+                // (accepted but undecided). The product path declines the same
+                // shape earlier, in the fragment pre-scan.
+                ontology.axioms().iter().any(|ax| matches!(ax, Axiom::Rule(_))).then(|| {
+                "unsupported fragment: SWRL rule axiom — the hypertableau engine saturates DL \
+                 clauses only, so a rule cannot be decided by it"
+                    .to_string()
+            })
+            });
 
         let mut engine = Self {
             config,
@@ -440,17 +454,41 @@ impl HyperTableauEngine {
         {
             engine.clash = Some(reason);
         }
-        // Seeded data facts outside a declared range.
-        if engine.clash.is_none()
-            && let Some(reason) = seeding::store_range_violation(
+        // Seeded data facts outside a declared range. F26: an unknown range
+        // (`Err`) records a decline (`engine.unsupported` → `HyperResult::Unknown`
+        // → factory fallback) instead of being read as "in range".
+        if engine.clash.is_none() {
+            match seeding::store_range_violation(
                 &engine.tableau.datatype_validator,
                 &engine.ranges,
                 &engine.store,
-            )
-        {
-            engine.clash = Some(reason);
+            ) {
+                Ok(Some(reason)) => engine.clash = Some(reason),
+                Ok(None) => {}
+                Err(e) => {
+                    engine.unsupported = Some(format!(
+                        "unknown data range while checking a seeded data fact: {e}"
+                    ));
+                }
+            }
         }
 
+        // A seeded *single-nominal* label `{x}` on a node that is not `x`'s
+        // own node is a forced identification (`ClassAssertion(ObjectOneOf(x),
+        // c)` means `c ≡ x`). Seeded labels never pass through
+        // `heads::add_class`, so without this pass the merge — and the
+        // `DifferentIndividuals` clash it can raise — would be bypassed and
+        // the engine would answer `Satisfiable` on an inconsistent
+        // ontology (accepted but undecided). Skipped when the fragment guard
+        // already declined the run.
+        if engine.clash.is_none() && engine.unsupported.is_none() {
+            // `merge_nodes` asserts the §11.4 checkpoint invariant
+            // (`pending_queue ≡ ∅`). The queue accumulated by
+            // `load_ontology` is dropped anyway at the end of `new` (the hyper
+            // loop never drains it), so clear it before the first merge.
+            engine.tableau.pending_queue_mut().clear();
+            heads::apply_seeded_nominal_merges(&mut engine)?;
+        }
         // Initial pseudo-label expansion for seeded structural labels
         // (`ClassAssertion(∃R.C, a)` and friends). Skipped when the fragment
         // guard already declined the run.
@@ -523,7 +561,7 @@ impl HyperTableauEngine {
         engine.run()
     }
 
-    /// Namespace for fresh query witnesses (`docs/HYPERTABLEAU.md` §14.1.3).
+    /// Namespace for fresh query witnesses (`wiki backend/oxidowl-hypertableau-design` §14.1.3).
     /// Deliberately the same out-of-the-way namespace the A7 entailment
     /// reductions use, with its own counter: a witness is never a real
     /// individual, and its IRI cannot collide with an ontology individual.
@@ -846,7 +884,7 @@ impl HyperTableauEngine {
     }
 
     /// Record the E25 conflict set of the live clash from premise provenance
-    /// maxima (`docs/HYPERTABLEAU.md` §13.9.3). `degraded` (unattributable
+    /// maxima (`wiki backend/oxidowl-hypertableau-design` §13.9.3). `degraded` (unattributable
     /// premise) clears the set so the resolver falls back to chronological
     /// backtracking (I-BJ4).
     pub(crate) fn record_clash_conflict(&mut self, maxes: &[u32], degraded: bool) {
@@ -1078,24 +1116,30 @@ impl HyperTableauEngine {
         clause.head.len() > 1
     }
 
-    /// Post-saturation cardinality check (`≤0`/`≤1`/`≥n`) (E22 bounded
-    /// increment + equality-disjunction residual).
+    /// Post-saturation cardinality check (E22 bounded increment, closed
+    /// 2026-11-29).
     ///
     /// Runs only at the `!progressed` fixpoint, so all filler labels and role
     /// facts of the branch are final and no new work can be missed by the
     /// decision.
     ///
     /// * `≤0` (and the `≤` half of `=0`): any filler-successor is a clash.
-    /// * `≤1` (and the `≤` half of `=1`): `k ≤ 1` is fine; `k ≥ 2` with a
-    ///   provable `neq` pair is a clash; **exactly** `k == 2` without one is
-    ///   the equality-disjunction case and is **decided** by merging the pair
-    ///   (see [`Self::merge_excess_successors`]); `k ≥ 3` still declines.
+    /// * `≤n`/`=n` (any `n`): `k ≤ n` is fine; `k > n` with provable `neq`
+    ///   pairs is a clash; without them the equality-disjunction case is
+    ///   **decided** by the pairwise merge search over the excess successors
+    ///   (see [`Self::merge_successors_to_bound`], cap
+    ///   `MAX_CARDINALITY_MERGE_SUCCESSORS` — above it the run declines with
+    ///   an actionable reason).
     /// * `≥n`: merges can drop the live count below `n` after the one-shot
-    ///   expansion; re-expansion at the fixpoint is not implemented, so this
-    ///   declines (`Unknown`) rather than reporting a verdict.
+    ///   expansion; the fixpoint **re-expands**
+    ///   ([`Self::reexpand_min_cardinality`]) and a repeat at the same count
+    ///   becomes a genuine clash (a fresh witness forced equal by
+    ///   functionality/inverse functionality/`HasKey`); blocked nodes are
+    ///   discharged by their blocker.
     ///
-    /// `≤n`/`=n` for `n ≥ 2` never reach the engine (the fragment guard
-    /// rejects them at `add_class`).
+    /// The only declines left here are the above-`MAX_CARDINALITY_BOUND`
+    /// cap, a chain role (outside OWL 2 DL) and complex data ranges — every
+    /// other cardinality shape is decided (see `hyper/mod.rs` §fragment).
     /// Whether `clause` contains a unary, non-equality body atom whose
     /// predicate is a cardinality restriction.
     fn clause_has_body_cardinality(clause: &DLClause) -> bool {
@@ -1329,7 +1373,7 @@ impl HyperTableauEngine {
                     }
                     self.total_activations += 1;
                     // A body-cardinality premise is the equality/`neq` fallback
-                    // (`docs/HYPERTABLEAU.md` §13.9.2): its derived facts carry
+                    // (`wiki backend/oxidowl-hypertableau-design` §13.9.2): its derived facts carry
                     // the unattributable sentinel, so conflicts stay
                     // chronological.
                     self.current_decision = None;
@@ -1453,6 +1497,11 @@ impl HyperTableauEngine {
 
     /// The distinct live data values of `node` under `card.property` that lie
     /// in `card.range` (value-space equality, mirroring `literal_values_equal`).
+    ///
+    /// Returns `None` when the range cannot be counted — a complex data range
+    /// **or** an unknown datatype IRI/facet (`Err` from the shared validator,
+    /// F26): an unknown range must not be read as "every value is in it", so
+    /// the callers decline exactly as they do for a complex range.
     fn data_cardinality_values(
         &self,
         node: NodeId,
@@ -1465,12 +1514,20 @@ impl HyperTableauEngine {
             if self.store.rep(*from) != node {
                 continue;
             }
-            let in_range = literal.datatype.is_none()
-                || self
+            let in_range = if literal.datatype.is_none() {
+                // The clause layer strips tags (see `data_range_satisfied`).
+                true
+            } else {
+                match self
                     .tableau
                     .datatype_validator
                     .literal_satisfies_data_range(literal, &range)
-                    .unwrap_or(true);
+                {
+                    Ok(in_range) => in_range,
+                    // F26: unknown range → cannot count → `None` → decline.
+                    Err(_) => return None,
+                }
+            };
             if !in_range {
                 continue;
             }

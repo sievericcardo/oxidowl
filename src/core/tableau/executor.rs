@@ -567,6 +567,7 @@ impl TableauExecutor {
             if tableau.state != TableauState::Unknown {
                 break;
             }
+            tableau.statistics.expansion_iterations += 1;
 
             // Process pending clashes from dirty nodes. This also covers clashes introduced
             // by a merge applied during backtracking, even when the rule queue is empty.
@@ -750,6 +751,10 @@ impl TableauExecutor {
             debug!("Tableau finished with no pending rules and no clashes - satisfiable");
             tableau.state = TableauState::Satisfiable;
         }
+
+        // R3: publish this run's signature-rebuild count (the regression handle
+        // for "unread signatures are never rebuilt").
+        tableau.statistics.signature_recomputations = blocking_checker.signature_recomputations();
 
         tableau.statistics.finalize();
         debug!(
@@ -1558,8 +1563,10 @@ impl TableauExecutor {
     /// Compute the valid (survivor, merged-away) merge candidate pairs among `successors`.
     ///
     /// A pair is invalid if the two nodes are already known distinct (an inequality atom),
-    /// or if they carry *different* nominal labels `{a}` vs `{b}` (distinct named
-    /// individuals). Nominal-avoidance is applied: when exactly one node of a pair carries a
+    /// if they carry *different* nominal labels `{a}` vs `{b}` (distinct named
+    /// individuals), or — **R6** — if both are data successors carrying *provably
+    /// distinct* concrete values (see [`Self::data_values_provably_distinct`]).
+    /// Nominal-avoidance is applied: when exactly one node of a pair carries a
     /// nominal label, it is kept as the survivor.
     fn merge_candidates(tableau: &super::Tableau, successors: &[NodeId]) -> Vec<(NodeId, NodeId)> {
         let mut out: Vec<(NodeId, NodeId)> = Vec::new();
@@ -1571,6 +1578,10 @@ impl TableauExecutor {
                     continue;
                 }
                 if tableau.are_inequal(a, b) {
+                    continue;
+                }
+                // R6: value-distinct data successors are never mergeable.
+                if Self::data_values_provably_distinct(tableau, a, b) {
                     continue;
                 }
                 let nom_a = tableau.node_nominal(a);
@@ -1596,6 +1607,80 @@ impl TableauExecutor {
         out
     }
 
+    /// R6: whether `a` and `b` are data successors whose concrete literals are
+    /// **provably distinct *fixed* values**, i.e. neither may be identified with
+    /// the other.
+    ///
+    /// Both nodes must carry at least one [`ConceptLabel::DataValue`], **neither
+    /// may be a range witness** (see [`Self::is_range_witness_value`]), and *every*
+    /// cross pair must fail [`DatatypeValidator::literal_values_equal`] — the same
+    /// value-equality notion the §8b functional-data sweep and the `≤n` duplicate
+    /// dedup ([`Self::merge_duplicate_data_value_successors`]) already use, so the
+    /// three paths can no longer disagree. A node without a concrete literal (an
+    /// untyped placeholder) stays mergeable for the same reason as a witness —
+    /// incomplete, never unsound.
+    ///
+    /// # Why the range-witness exclusion is load-bearing
+    ///
+    /// A literal the tableau *minted* for a witness (`≥n`/`∃P.D`, stamped by
+    /// [`Self::add_range_witness_marker`]) is a **free choice**, not told data: the
+    /// model may set that successor to any value of the range, so identifying it
+    /// with a told value is exactly what `=1`/`≤1` is entitled to do. W3C
+    /// `w3c_data_value_witness_tests::disjoint_witness_refuses_equal_values` is
+    /// that shape: both classes force `f = "x"` and one side reaches it through a
+    /// minted witness — refusing the merge would manufacture a cardinality clash
+    /// from a perfectly consistent ontology.
+    ///
+    /// # Why this belongs in the merge filter (rule-order independence)
+    ///
+    /// Merging two successors asserts they denote the same thing. Two *fixed* data
+    /// values that differ never do, and the survivor of such a merge simply carries
+    /// both `DataValue` labels — a shape no clash sweep enumerates
+    /// (`node_concept_clash` ignores `DataValue`), so the merge silently swallowed
+    /// the `≤n` violation. Before R6 the wrong verdict was masked only because
+    /// `apply_role_rules` (§8b: `FunctionalDataProperty`) runs *before* the
+    /// completion queue in every loop iteration: with a functional property the
+    /// §8b clash won the race, without one the ontology answered `consistent`.
+    /// Rejecting the pair here leaves [`Self::resolve_max_cardinality`] with no
+    /// candidate, which raises the cardinality clash itself — the verdict no
+    /// longer depends on which rule sees the two values first.
+    fn data_values_provably_distinct(tableau: &super::Tableau, a: NodeId, b: NodeId) -> bool {
+        use crate::core::reasoner::datatype_validation::DatatypeValidator;
+
+        // Both successors must carry a concrete literal; a placeholder with no
+        // value to compare stays mergeable.
+        let (Some(la), Some(lb)) = (
+            tableau.nodes.get(a).and_then(Self::data_value_of),
+            tableau.nodes.get(b).and_then(Self::data_value_of),
+        ) else {
+            return false;
+        };
+        if Self::is_range_witness_value(tableau, a) || Self::is_range_witness_value(tableau, b) {
+            return false;
+        }
+        !DatatypeValidator::literal_values_equal(la, lb)
+    }
+
+    /// Whether `id` is a data successor whose literal was **minted** by the
+    /// tableau as a range witness (`≥n`/`∃P.D`) instead of being told by an ABox
+    /// assertion or a `DataHasValue`/`DataOneOf` axiom.
+    ///
+    /// The signal is the `∃P.D` label [`Self::add_range_witness_marker`] stamps
+    /// onto exactly the nodes it creates (all four call sites run on a freshly
+    /// `add_node`ed value node); told value nodes never receive it — the `∃P.D`
+    /// reuse path returns before minting.
+    fn is_range_witness_value(tableau: &super::Tableau, id: NodeId) -> bool {
+        tableau.nodes.get(id).is_some_and(|n| {
+            n.concepts.iter().any(|c| {
+                matches!(
+                    c,
+                    ConceptLabel::Complex(expr)
+                        if matches!(expr.as_ref(), ClassExpression::DataSomeValuesFrom { .. })
+                )
+            })
+        })
+    }
+
     /// Merge two nodes in the tableau
     ///
     /// Merges `source` into `target`: source's concepts are copied into target, edges
@@ -1615,7 +1700,7 @@ impl TableauExecutor {
     }
 
     /// Additive trail-aware sibling of [`Self::merge_nodes`] (E24 Phase B2,
-    /// design `docs/HYPERTABLEAU.md` §11.3).
+    /// design `wiki backend/oxidowl-hypertableau-design` §11.3).
     ///
     /// Runs the **same forward sequence** as [`Self::merge_nodes`] and journals
     /// every mutation into `trail` in forward order, so the trail's LIFO undo
@@ -4204,6 +4289,47 @@ impl TableauExecutor {
         )
     }
 
+    /// Phase D2: fingerprint of the state the pairwise blocking scan reads.
+    ///
+    /// Folds the node count plus, for every blocker-*eligible* node (the
+    /// `Root`/`Nominal` exclusions of `blocking::may_be_blocker`), its
+    /// `node_type` and `label_version`:
+    ///
+    /// * a **label change** bumps that node's `label_version` (the Phase-A
+    ///   invariant every signature reader already relies on), so any eligible
+    ///   node's mutation moves the fingerprint;
+    /// * **node creation/truncation** changes the node count;
+    /// * a **`node_type` flip** only happens at creation and in
+    ///   `undo_merges` (backtrack restore), and is folded explicitly because
+    ///   it changes *eligibility* itself;
+    /// * `Root`/`Nominal` labels are deliberately **not** folded: neither can
+    ///   ever be read by a blocking decision (`may_be_blocked` ⇒ eligible, and
+    ///   eligible nodes are the only candidates), so a TBox-encoding label
+    ///   churn must not force the O(n²) pairwise pass.
+    ///
+    /// A false *match* would skip a pass that should have run. Like
+    /// [`Self::role_pass_fingerprint`], that needs a genuine 64-bit FNV
+    /// collision over the same bytes; a false *mismatch* only costs one extra
+    /// pass, exactly like bumping `label_revision` too often.
+    fn blocking_content_fingerprint(tableau: &super::Tableau) -> u64 {
+        use core::hash::Hasher;
+        let mut h = crate::core::fast_hash::FastHasher::new();
+        h.write_usize(tableau.nodes.len());
+        for n in &tableau.nodes {
+            if matches!(n.node_type, NodeType::Root | NodeType::Nominal) {
+                continue;
+            }
+            h.write_usize(n.id);
+            h.write_u8(match n.node_type {
+                NodeType::Individual => 0,
+                NodeType::Generated => 1,
+                NodeType::Nominal | NodeType::Root => 2, // unreachable (filtered above)
+            });
+            h.write_u64(n.label_version);
+        }
+        h.finish()
+    }
+
     /// Update blocking information for all nodes.
     ///
     /// Delegates to the configured `BlockingChecker` (built once per run from the
@@ -4221,10 +4347,14 @@ impl TableauExecutor {
     /// Blocked nodes are marked `fully_expanded` so `is_complete` can recognise that
     /// the tableau has exhausted all unblocked expansion.
     ///
-    /// **Phase D:** returns early — without touching `blocking_info`/`fully_expanded`
-    /// — when [`super::Tableau::label_revision`] is unchanged since the previous
+    /// **Phase D / D2:** returns early — without touching `blocking_info`/`fully_expanded`
+    /// — when nothing that a pairwise decision can read changed since the previous
     /// recomputation, so iterations that only added edges (role closure, property
-    /// chains) never pay the O(n²) pairwise comparison. The guards above run only
+    /// chains) never pay the O(n²) pairwise comparison. Two levels: the O(1)
+    /// [`super::Tableau::label_revision`] compare (Phase D — *nothing* changed),
+    /// then the `blocking_content_fingerprint` compare (Phase D2 — only
+    /// `Root`/`Nominal` labels moved, and neither is ever read by the scan, see
+    /// [`Self::blocking_content_fingerprint`]). The guards above run only
     /// when a recomputation actually happened; on a skipped pass the existing flags
     /// already satisfy them, because they were derived from the same node ids and
     /// label sets.
@@ -4236,12 +4366,27 @@ impl TableauExecutor {
             return Ok(());
         }
 
-        if tableau.label_revision == tableau.blocking_revision
-            && Self::blocking_depends_only_on_labels(checker.as_ref())
-        {
-            return Ok(());
+        let depends_only = Self::blocking_depends_only_on_labels(checker.as_ref());
+        if depends_only {
+            // Phase D fast path: nothing at all changed since the previous
+            // recomputation (O(1) compare — no fold needed).
+            if tableau.label_revision == tableau.blocking_revision {
+                tableau.statistics.blocking_skips += 1;
+                return Ok(());
+            }
+            // Phase D2: the coarse revision moved, but the *blocking-relevant*
+            // state may not have — a `Root`/`Nominal` label churn (the TBox
+            // encoding accumulates the whole ontology's label set) cannot be
+            // read by any pairwise decision, so the O(n²) pass is skipped too.
+            let content = Self::blocking_content_fingerprint(tableau);
+            if tableau.blocking_content_fingerprint == Some(content) {
+                tableau.statistics.blocking_skips += 1;
+                return Ok(());
+            }
+            tableau.blocking_content_fingerprint = Some(content);
         }
         tableau.blocking_revision = tableau.label_revision;
+        tableau.statistics.blocking_passes += 1;
 
         // Recompute blocking from the current node labels. Each checker is stateful
         // across calls (e.g. signature caches, compared-pair sets) but recomputes the

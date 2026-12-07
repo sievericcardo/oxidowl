@@ -1,5 +1,5 @@
 //! Undo/trailing log for the hypertableau engine (design
-//! `docs/HYPERTABLEAU.md` §11 — E24).
+//! `wiki backend/oxidowl-hypertableau-design` §11 — E24).
 //!
 //! **Phase A**: the record taxonomy and their exact inverse operations, plus
 //! the raw store helpers they need. The engine is **not wired** to this module
@@ -113,7 +113,7 @@ pub(crate) enum TrailRecord {
     /// in `hyper/`, and not captured by `BranchSnapshot` today. A merge rebuilds
     /// them wholesale, so restoring them here would be wrong (and could hit a
     /// stale `.expect`). They are left stale exactly like the current snapshot
-    /// ruler; see `docs/HYPERTABLEAU.md` §11.5.
+    /// ruler; see `wiki backend/oxidowl-hypertableau-design` §11.5.
     EdgeAdded {
         from: NodeId,
         to: NodeId,

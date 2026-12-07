@@ -146,7 +146,7 @@ impl HypertableauExpansion {
     /// not a hypertableau. Use
     /// [`crate::core::tableau::hyper::HyperTableauEngine`] instead
     /// (`src/core/tableau/hyper/`); see the module note in
-    /// `src/core/hypergraph/mod.rs` and `docs/HYPERTABLEAU.md` §0.
+    /// `src/core/hypergraph/mod.rs` and `wiki backend/oxidowl-hypertableau-design` §0.
     #[must_use]
     #[deprecated(note = "prototype hypergraph engine, not a hypertableau; use \
                 crate::core::tableau::hyper::HyperTableauEngine (src/core/tableau/hyper/)")]

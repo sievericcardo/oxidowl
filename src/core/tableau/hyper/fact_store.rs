@@ -54,7 +54,7 @@ impl Fact {
 }
 
 /// `u32` provenance sentinel for an **unattributable** derivation cone
-/// (`docs/HYPERTABLEAU.md` §13.9.2): a conflict that touches this must degrade
+/// (`wiki backend/oxidowl-hypertableau-design` §13.9.2): a conflict that touches this must degrade
 /// to chronological backtracking (`conflict := top`).
 pub(crate) const PROVENANCE_TOP: u32 = u32::MAX;
 
@@ -149,7 +149,7 @@ pub(crate) struct ProvenanceMergeOp {
 }
 
 /// Exact pre-merge delta of [`GroundFactStore::merge_trail`] (design
-/// `docs/HYPERTABLEAU.md` §11.3, invariant U3).
+/// `wiki backend/oxidowl-hypertableau-design` §11.3, invariant U3).
 ///
 /// Only the entries that actually changed are journaled: class/role/data
 /// entries mentioning the source (with their bucket positions), the two
@@ -695,7 +695,7 @@ impl GroundFactStore {
     }
 }
 
-/// Journaled merge path (E24 Phase B1, design `docs/HYPERTABLEAU.md` §11.3).
+/// Journaled merge path (E24 Phase B1, design `wiki backend/oxidowl-hypertableau-design` §11.3).
 impl GroundFactStore {
     /// Merge `source` into `target` exactly like [`Self::merge`], but journal
     /// the delta into `trail` so the operation is invertible.
@@ -1589,7 +1589,7 @@ impl GroundFactStore {
 }
 
 /// Raw, index-level undo helpers for the E24 trailing log (design
-/// `docs/HYPERTABLEAU.md` §11 / §10.3, invariants U3/U4).
+/// `wiki backend/oxidowl-hypertableau-design` §11 / §10.3, invariants U3/U4).
 ///
 /// **Trail-only.** These methods deliberately bypass representative
 /// normalisation and dedup bookkeeping: the caller (a `TrailRecord` undo)

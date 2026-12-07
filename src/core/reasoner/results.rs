@@ -80,7 +80,9 @@ pub struct ClassificationCounters {
     /// Of the above, how many actually invoked a full tableau.
     pub real_tableau_checks: usize,
     /// Probes whose per-probe budget was exhausted (`Unknown`), as opposed to
-    /// the 512-check/250 ms caps silently skipping them. Must be `0` in every
+    /// the `performance.max_real_tableau_checks` /
+    /// `performance.max_real_tableau_time_ms` caps (512 checks / 250 ms by
+    /// default) skipping them. Must be `0` in every
     /// differential run (`docs/HYPERTABLEAU.md` §14.5.4).
     pub real_tableau_budget_exhausted: usize,
     /// Satisfiability probes run by the bottom-edge sweep (F-32) that publishes
@@ -90,10 +92,13 @@ pub struct ClassificationCounters {
     /// named class — classes beyond the budget keep an unflagged row (an
     /// *incomplete* answer, never a wrong one).
     pub bottom_sweep_truncated: bool,
-    /// How many sweep probes were **aborted** by
-    /// `performance.unsat_sweep_probe_deadline_ms` (distinct from
-    /// `bottom_sweep_truncated`, which is also set by the 512-check/250 ms
-    /// caps *before* a probe starts). An aborted probe surfaces as `Unknown`
+    /// How many sweep probes were **aborted** by their effective deadline —
+    /// the smaller of `performance.unsat_sweep_probe_deadline_ms` and the
+    /// remaining `performance.max_real_tableau_time_ms` budget (distinct from
+    /// `bottom_sweep_truncated`, which is also set by the
+    /// `performance.max_real_tableau_checks` /
+    /// `performance.max_real_tableau_time_ms` caps *before* a probe starts).
+    /// An aborted probe surfaces as `Unknown`
     /// and the class stays unflagged — incomplete, never a wrong
     /// `C ⊑ owl:Nothing`.
     pub bottom_sweep_probe_deadline_hits: usize,

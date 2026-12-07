@@ -10,7 +10,6 @@ use crate::{
     core::{
         lock_helpers::{read_lock, write_lock},
         reasoner::{
-            abox_rules::abox_classification_rules,
             classification::{
                 ClassificationService, ComplementGraph, ProbeTableau, prove_top_equivalent_classes,
             },
@@ -29,12 +28,19 @@ use crate::{
         ClassExpression, DataPropertyExpression, Individual, ObjectPropertyExpression, OntologyRef,
         axioms::AxiomTrait,
     },
+    query::advanced::{
+        conjunctive::{ConjunctiveQuery, QueryAtom, QueryVariable},
+        execution::{BoundValue, ConjunctiveQueryResult, ExecutionMetadata, QueryBinding},
+    },
 };
 use serde_json;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
 };
+// Used only by the `sparql-store`-gated SPARQL ABox classification path.
+#[cfg(feature = "sparql-store")]
+use crate::core::reasoner::abox_rules::abox_classification_rules;
 
 /// Statistics returned by `ABox` materialization operations.
 #[derive(Debug, Default, Clone)]
@@ -95,6 +101,31 @@ struct TriplePattern {
     predicate: String,
     /// Object (variable or IRI)
     object: String,
+}
+
+/// Shared read-only context for one general-engine conjunctive-query run:
+/// the told `ABox` indexed by role, the inclusion closures used as a sound
+/// shortcut (no probe needed for closure-provable pairs), the individual
+/// universe and the literal pool for unbound literal variables.
+#[derive(Debug, Clone)]
+struct GeneralQueryContext {
+    /// Told individuals of the ontology signature.
+    individuals: Vec<Individual>,
+    /// Every literal mentioned by the ontology (`None` = SWRL rules present,
+    /// literal enumeration refused).
+    literals: Option<Vec<crate::ontology::Literal>>,
+    /// Told object-property assertions by forward role IRI (inverses
+    /// normalised).
+    told_object: HashMap<String, Vec<(Individual, Individual)>>,
+    /// Told data-property assertions by data property IRI.
+    told_data: HashMap<String, Vec<(Individual, crate::ontology::Literal)>>,
+    /// Role-inclusion closure over `(role, inverted)` nodes.
+    role_closure: HashMap<
+        crate::profiles::ql_reasoner::RoleNode,
+        HashSet<crate::profiles::ql_reasoner::RoleNode>,
+    >,
+    /// Data-property-inclusion closure.
+    data_closure: HashMap<String, HashSet<String>>,
 }
 
 /// Main reasoner interface
@@ -1907,46 +1938,47 @@ impl Reasoner {
                 }
             }
 
-            // Derive types from *defined* classes: the named class operand of an
-            // `EquivalentClasses` axiom whose other operand is a complex class
-            // expression (nominals, datatype restrictions, role restrictions, …).
-            // The assertion scan above only sees `ClassAssertion` axioms, so
-            // memberships that follow from a class *definition* — `A ≡ {a}`,
-            // `Adult ≡ ∃age.(int ⊓ [≥ 18])` — would otherwise be invisible here
-            // even though `get_instances` / `is_instance_of` already compute them
-            // through the classification service (locked in by the C2
-            // differential fixtures diff_005 / diff_012).
+            // Derive the *bounded type-candidate set* — the explicit form of
+            // the bounded candidate policy (ISSUE "Realisation/query
+            // residuals"):
             //
-            // The candidate set is deliberately bounded to *defined* classes
-            // rather than every named class in the signature: each membership
-            // check scans the axioms, so an unbounded scan would cost
-            // O(n_classes × n_axioms) per query (ORE-sized ontologies carry
-            // ~10^5 classes).  Classes introduced only by `SubClassOf` /
-            // `ClassAssertion` are already covered by the assertion scan plus
-            // the superclass closure below.
-            let mut candidates: Vec<ClassExpression> = Vec::new();
-            let mut seen_candidates: std::collections::HashSet<crate::ontology::IRI> =
-                std::collections::HashSet::new();
-            for axiom in ontology.axioms() {
-                if let crate::ontology::Axiom::EquivalentClasses(equivalent) = axiom
-                    && equivalent
-                        .classes
-                        .iter()
-                        .any(|operand| !matches!(operand, ClassExpression::Class(_)))
-                {
-                    for operand in &equivalent.classes {
-                        if let ClassExpression::Class(cls) = operand
-                            && seen_candidates.insert(cls.iri.clone())
-                        {
-                            candidates.push(ClassExpression::Class(cls.clone()));
-                        }
-                    }
-                }
-            }
-            // Derived defined-class memberships are candidates for the result
-            // set; a failing derivation must not fail the whole query — the
-            // asserted types above remain authoritative (same error policy as
-            // `get_instances`).
+            //  1. *defined* classes: the named class operand of an
+            //     `EquivalentClasses` axiom whose other operand is a complex
+            //     class expression (nominals, datatype restrictions, role
+            //     restrictions, …).  The assertion scan above only sees
+            //     `ClassAssertion` axioms, so memberships that follow from a
+            //     class *definition* — `A ≡ {a}`,
+            //     `Adult ≡ ∃age.(int ⊓ [≥ 18])` — would otherwise be
+            //     invisible here even though `get_instances` /
+            //     `is_instance_of` already compute them through the
+            //     classification service (locked in by the C2 differential
+            //     fixtures diff_005 / diff_012);
+            //  2. *complex-GCI heads*: the named superclass (and the named
+            //     conjuncts of an intersection superclass) of every
+            //     `SubClassOf` whose **subclass is anonymous/complex** —
+            //     `∃R.C ⊑ D`, `A ⊓ B ⊑ D`, `∃R.C ⊑ D ⊓ E`.  Those
+            //     memberships follow from a GCI that neither the assertion
+            //     scan nor the superclass closure below can see (the
+            //     individual may carry no asserted type at all), yet they are
+            //     entailed types of the individual.
+            //
+            // Classes introduced only by `SubClassOf` / `ClassAssertion` with
+            // a *named* subclass stay covered by the assertion scan plus the
+            // superclass closure below (whose intersection expansion now also
+            // decomposes `E ⊑ D ⊓ F` into `D` and `F`).  Each membership
+            // check scans the axioms, so the candidate list is bounded by
+            // `performance.max_type_candidates` (`0` = unlimited): the bound
+            // truncates the list and *signals* (warn + statistics counter)
+            // instead of silently dropping entailed types.
+            let (candidates, truncated) = Self::bounded_type_candidates(
+                Self::derived_type_candidates(&ontology),
+                self.config.performance.max_type_candidates,
+                "get_types",
+            );
+            // Derived defined-class / complex-GCI memberships are candidates
+            // for the result set; a failing derivation must not fail the
+            // whole query — the asserted types above remain authoritative
+            // (same error policy as `get_instances`).
             for candidate in &candidates {
                 if let Ok(true) = self
                     .classification_service
@@ -1954,6 +1986,13 @@ impl Reasoner {
                 {
                     types.push(candidate.clone());
                 }
+            }
+            if truncated {
+                // Signalled inside `bounded_type_candidates`; counted here.
+                self.statistics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .type_candidate_truncations += 1;
             }
 
             if direct {
@@ -2034,6 +2073,142 @@ impl Reasoner {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    // ── Bounded type-candidate policy (get_types / realisation) ──────────────
+
+    /// The **bounded type-candidate set**: named classes whose membership in
+    /// an individual can only be derived from a *definition* or a *complex
+    /// GCI*, i.e. exactly the classes the assertion scan plus the told
+    /// superclass closure of [`Reasoner::get_types`] cannot see:
+    ///
+    ///  1. named operands of an `EquivalentClasses` axiom that has a complex
+    ///     operand (`A ≡ {a}`, `C ≡ ≥2 p.xsd:string`, …);
+    ///  2. named superclasses — and named conjuncts of an intersection
+    ///     superclass — of every `SubClassOf` whose **subclass is
+    ///     anonymous/complex** (`∃R.C ⊑ D`, `A ⊓ B ⊑ D`,
+    ///     `∃R.C ⊑ D ⊓ E`).  `D` is an entailed type of every individual
+    ///     satisfying the left-hand side even when that individual carries no
+    ///     asserted type at all;
+    ///  3. the named class of every `ObjectPropertyDomain` /
+    ///     `ObjectPropertyRange` / `DataPropertyDomain` axiom — reachable
+    ///     only from property assertions (Strategy 7 of the instance
+    ///     checker), never from the assertion scan.
+    ///
+    /// Named-subclass GCIs (`A ⊑ B`, `A ⊑ D ⊓ F`) are deliberately *not*
+    /// candidates: they are reached through the superclass closure instead.
+    /// The returned order is deterministic (axiom order), which keeps the
+    /// [`Reasoner::bounded_type_candidates`] truncation reproducible.
+    pub(crate) fn derived_type_candidates(
+        ontology: &crate::ontology::Ontology,
+    ) -> Vec<ClassExpression> {
+        let mut candidates: Vec<ClassExpression> = Vec::new();
+        let mut seen: HashSet<crate::ontology::IRI> = HashSet::new();
+        let mut push = |iri: crate::ontology::IRI, candidates: &mut Vec<ClassExpression>| {
+            if seen.insert(iri.clone()) {
+                candidates.push(ClassExpression::Class(crate::ontology::Class { iri }));
+            }
+        };
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::Axiom::EquivalentClasses(equivalent)
+                    if equivalent
+                        .classes
+                        .iter()
+                        .any(|operand| !matches!(operand, ClassExpression::Class(_))) =>
+                {
+                    for operand in &equivalent.classes {
+                        if let ClassExpression::Class(cls) = operand {
+                            push(cls.iri.clone(), &mut candidates);
+                        }
+                    }
+                }
+                crate::ontology::Axiom::SubClassOf(subclass_axiom)
+                    if !matches!(&subclass_axiom.subclass, ClassExpression::Class(_)) =>
+                {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&subclass_axiom.superclass, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                // Domain/range consequences: the class of an
+                // `ObjectPropertyDomain` / `ObjectPropertyRange` /
+                // `DataPropertyDomain` axiom can only become an individual's
+                // type through a property assertion (Strategy 7 of the
+                // instance checker), which the assertion scan above never
+                // sees — so its named head is a candidate too.  Complex
+                // domain/range classes are *not* enumerated (same policy as
+                // every other complex derived type: answered by
+                // `is_instance_of` / `get_instances`, never by `get_types`).
+                crate::ontology::Axiom::ObjectPropertyDomain(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.domain, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                crate::ontology::Axiom::ObjectPropertyRange(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.range, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                crate::ontology::Axiom::DataPropertyDomain(ax) => {
+                    let mut heads = Vec::new();
+                    Self::named_conjuncts(&ax.domain, &mut heads);
+                    for head in heads {
+                        push(head, &mut candidates);
+                    }
+                }
+                _ => {}
+            }
+        }
+        candidates
+    }
+
+    /// The *named* conjuncts of a class expression: the expression itself
+    /// when it is named, the (recursively flattened) named operands of an
+    /// intersection, and nothing for any other constructor — `D ⊓ (E ⊓ F)`
+    /// yields `D, E, F`, while `D ⊔ E` and `∃R.D` yield nothing (no named
+    /// consequence follows from a union or an existential).
+    pub(crate) fn named_conjuncts(expr: &ClassExpression, out: &mut Vec<crate::ontology::IRI>) {
+        match expr {
+            ClassExpression::Class(cls) => out.push(cls.iri.clone()),
+            ClassExpression::ObjectIntersectionOf(operands) => {
+                for operand in operands {
+                    Self::named_conjuncts(operand, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply the explicit bound of the bounded type-candidate policy
+    /// (`performance.max_type_candidates`, `0` = unlimited) to a candidate
+    /// list.  Returns the (possibly truncated) list plus whether the bound
+    /// dropped candidates: the truncation is **always** signalled with a
+    /// `warn!` naming the caller, the bound and the total, so an entailed
+    /// type is never lost silently — callers additionally count it in
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::type_candidate_truncations`].
+    pub(crate) fn bounded_type_candidates(
+        candidates: Vec<ClassExpression>,
+        limit: usize,
+        origin: &str,
+    ) -> (Vec<ClassExpression>, bool) {
+        let total = candidates.len();
+        if limit == 0 || total <= limit {
+            return (candidates, false);
+        }
+        log::warn!(
+            "{origin}: type-candidate bound hit — checking {limit}/{total} candidate classes; \
+             some entailed types may be missing. Raise performance.max_type_candidates \
+             (0 = unlimited) when completeness matters more than bounding the query."
+        );
+        let mut bounded = candidates;
+        bounded.truncate(limit);
+        (bounded, true)
     }
 
     // ── Materialised property-value closure (OWLAPI / HermiT parity) ─────────
@@ -2494,6 +2669,826 @@ impl Reasoner {
         }
     }
 
+    /// Answer a conjunctive query over the loaded ontology.
+    ///
+    /// Engine selection mirrors [`Reasoner::classify`]: with
+    /// [`crate::config::TableauAlgorithm::ProfileOptimised`] and a
+    /// `target_profile` that selects the QL engine (`QL`, or `Auto` on a
+    /// QL-conforming ontology), the query is answered by OWL 2 QL rewriting
+    /// over the told `ABox` and the statistics report `ql-profile`.  Every
+    /// other case — a non-QL ontology, a query outside the supported QL
+    /// fragment, no profile selection — answers through the general engine
+    /// and logs the decline reason.  The QL path never returns a partial
+    /// answer: it either returns the complete answer set or declines, so a
+    /// fallback can never be a *wrong* answer.
+    ///
+    /// Like every other query API, consistency is a precondition
+    /// ([`Reasoner::ensure_consistent_for_query`]): an inconsistent ontology
+    /// is an error, not an answer set.
+    pub fn answer_conjunctive_query(
+        &mut self,
+        query: &ConjunctiveQuery,
+    ) -> Result<ConjunctiveQueryResult> {
+        self.ensure_consistent_for_query()?;
+        let start = std::time::Instant::now();
+        let answered = self.conjunctive_query_answers(query);
+        let elapsed = start.elapsed();
+        {
+            let mut statistics = self
+                .statistics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            statistics.instance_queries += 1;
+            statistics.add_reasoning_time(elapsed);
+            if let Ok((engine, _)) = &answered {
+                statistics.last_engine = engine;
+            }
+        }
+        let (engine, bindings) = answered?;
+        Ok(ConjunctiveQueryResult {
+            bindings,
+            metadata: ExecutionMetadata {
+                execution_time: elapsed,
+                strategy_used: engine.to_string(),
+                ..Default::default()
+            },
+            complete: true,
+        })
+    }
+
+    /// Body of [`Reasoner::answer_conjunctive_query`]: returns the engine
+    /// that produced the answers together with the bindings.
+    fn conjunctive_query_answers(
+        &mut self,
+        query: &ConjunctiveQuery,
+    ) -> Result<(&'static str, Vec<QueryBinding>)> {
+        use crate::profiles::selection::{ProfileEngine, Selection, select};
+        use crate::profiles::{QLReasoner, QlQueryOutcome};
+
+        let Some(ontology_ref) = self.ontology.clone() else {
+            return Ok((
+                crate::profiles::selection::general_engine_name(),
+                Vec::new(),
+            ));
+        };
+
+        // ── QL path (profile-optimised selection only) ────────────────────
+        if self.config.reasoning.tableau_algorithm
+            == crate::config::TableauAlgorithm::ProfileOptimised
+        {
+            let selection = {
+                let guard = read_lock(&ontology_ref, "query: profile engine selection")?;
+                select(&self.config.reasoning, &guard)
+            };
+            match selection {
+                Selection::Engine {
+                    engine: ProfileEngine::Ql,
+                    ..
+                } => {
+                    let outcome = {
+                        let guard = read_lock(&ontology_ref, "query: QL rewriting")?;
+                        let mut ql = QLReasoner::new();
+                        ql.initialize(&guard).map(|()| ql.answer(query))
+                    };
+                    match outcome {
+                        Ok(QlQueryOutcome::Answered(bindings)) => {
+                            log::debug!(
+                                "Conjunctive query answered by the OWL 2 QL rewriting engine"
+                            );
+                            return Ok((ProfileEngine::Ql.name(), bindings));
+                        }
+                        Ok(QlQueryOutcome::OutOfFragment(reason)) => {
+                            log::info!(
+                                "Conjunctive query outside the OWL 2 QL query fragment ({reason}); \
+                                 answering with the general engine"
+                            );
+                        }
+                        Err(err) => {
+                            log::info!(
+                                "The OWL 2 QL engine declined the conjunctive query ({err}); \
+                                 answering with the general engine"
+                            );
+                        }
+                    }
+                }
+                Selection::Fallback { reason } => {
+                    log::info!(
+                        "Profile-optimised conjunctive query falls back to the general engine: \
+                         {reason}"
+                    );
+                }
+                Selection::Engine { engine, .. } => {
+                    // EL/RL were selected for *classification*; conjunctive
+                    // queries stay on the general engine (the QL engine only
+                    // serves queries when it is the selected engine).
+                    log::debug!(
+                        "Conjunctive query runs on the general engine (profile selection \
+                         chose {})",
+                        engine.name()
+                    );
+                }
+                Selection::NotRequested => {}
+            }
+        }
+
+        // ── General engine (tableau-backed instance checks + entailment ──
+        //                    probes; the `DL` certain answers).
+        let bindings = self.evaluate_conjunctive_query_general(query, &ontology_ref)?;
+        Ok((crate::profiles::selection::general_engine_name(), bindings))
+    }
+
+    /// General-engine conjunctive query evaluation: every atom is decided by
+    /// the general reasoner (instance checks and tableau-backed entailment
+    /// probes), so the answers are the `DL` certain answers of the query.
+    ///
+    /// An object/data property atom whose variables are not yet bound
+    /// enumerates candidate pairs; a pair the told assertions already prove
+    /// (directly or through the role hierarchy — a sound shortcut that costs
+    /// no probe) is answered as-is, every other pair needs a tableau-backed
+    /// entailment probe, bounded by [`Reasoner::MAX_GENERAL_PROBE_BUDGET`].
+    /// Past the budget the method returns an error instead of guessing.
+    fn evaluate_conjunctive_query_general(
+        &mut self,
+        query: &ConjunctiveQuery,
+        ontology_ref: &OntologyRef,
+    ) -> Result<Vec<QueryBinding>> {
+        if query.body_atoms.is_empty() {
+            return Err(Error::reasoning("query has no body atoms"));
+        }
+        if !query.is_well_formed() {
+            return Err(Error::reasoning(
+                "query is not well-formed (an answer variable does not appear in the body)",
+            ));
+        }
+        if !query.constraints.type_constraints.is_empty()
+            || !query.constraints.value_constraints.is_empty()
+        {
+            return Err(Error::reasoning(
+                "type and value constraints are not supported by the general conjunctive-query \
+                 path",
+            ));
+        }
+
+        let ctx = {
+            let guard = read_lock(
+                ontology_ref,
+                "query: reading ontology for conjunctive answers",
+            )?;
+            Self::general_query_context(&guard)?
+        };
+
+        let mut bindings = vec![QueryBinding::new()];
+        let mut probes = 0usize;
+        for atom in &query.body_atoms {
+            let mut next: Vec<QueryBinding> = Vec::new();
+            for binding in &bindings {
+                next.extend(self.dl_atom_matches(
+                    atom,
+                    binding,
+                    &ctx,
+                    ontology_ref,
+                    &mut probes,
+                )?);
+            }
+            bindings = next;
+            if bindings.is_empty() {
+                break;
+            }
+        }
+
+        // Projection onto the answer variables + `distinct` + dedup.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut answer: Vec<QueryBinding> = Vec::new();
+        for binding in bindings {
+            let mut projected = QueryBinding::new();
+            let mut key = String::new();
+            let mut complete = true;
+            for var in &query.answer_variables {
+                match binding.get_binding(var) {
+                    Some(value) => {
+                        projected
+                            .variable_bindings
+                            .insert(var.clone(), value.clone());
+                        key.push_str(&var.name);
+                        key.push('\u{1}');
+                        key.push_str(&format!("{value:?}"));
+                        key.push('\u{2}');
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete
+                && crate::profiles::QLReasoner::distinct_ok(&binding.variable_bindings, query)
+                && seen.insert(key)
+            {
+                answer.push(projected);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Build the [`GeneralQueryContext`] for one query run (told assertions
+    /// indexed by role, inclusion closures, universe, literal pool).
+    fn general_query_context(ontology: &crate::ontology::Ontology) -> Result<GeneralQueryContext> {
+        use crate::ontology::Axiom;
+        use crate::profiles::ql_reasoner::{RoleNode, inclusion_closures};
+
+        let signature = ontology.signature()?;
+        let mut individuals = signature.individuals;
+        individuals.sort_by_key(std::string::ToString::to_string);
+        individuals.dedup();
+
+        let closures = inclusion_closures(ontology)?;
+        let role_closure: HashMap<RoleNode, HashSet<RoleNode>> = closures.roles;
+        let data_closure: HashMap<String, HashSet<String>> = closures.data;
+
+        let mut told_object: HashMap<String, Vec<(Individual, Individual)>> = HashMap::new();
+        let mut told_data: HashMap<String, Vec<(Individual, crate::ontology::Literal)>> =
+            HashMap::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::ObjectPropertyAssertion(assertion) => match &assertion.property {
+                    ObjectPropertyExpression::ObjectProperty(property) => {
+                        told_object
+                            .entry(property.iri.to_string())
+                            .or_default()
+                            .push((assertion.source.clone(), assertion.target.clone()));
+                    }
+                    ObjectPropertyExpression::InverseObjectProperty(property) => {
+                        // `inverse(P)(source, target)` is told as `P(target, source)`.
+                        told_object
+                            .entry(property.iri.to_string())
+                            .or_default()
+                            .push((assertion.target.clone(), assertion.source.clone()));
+                    }
+                    ObjectPropertyExpression::PropertyChain(_) => {}
+                },
+                Axiom::DataPropertyAssertion(assertion) => {
+                    told_data
+                        .entry(assertion.property.to_string())
+                        .or_default()
+                        .push((assertion.individual.clone(), assertion.value.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(GeneralQueryContext {
+            individuals,
+            literals: Self::literal_pool(ontology)?,
+            told_object,
+            told_data,
+            role_closure,
+            data_closure,
+        })
+    }
+
+    /// Decide one query atom under an existing partial binding with the
+    /// general engine (see [`Reasoner::evaluate_conjunctive_query_general`]).
+    fn dl_atom_matches(
+        &mut self,
+        atom: &QueryAtom,
+        binding: &QueryBinding,
+        ctx: &GeneralQueryContext,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<Vec<QueryBinding>> {
+        match atom {
+            QueryAtom::ClassAtom {
+                variable,
+                class_expression,
+            } => {
+                let mut out = Vec::new();
+                match binding.get_binding(variable) {
+                    Some(BoundValue::Individual(individual)) => {
+                        if self.is_instance_of_ontology(
+                            individual,
+                            class_expression,
+                            ontology_ref,
+                        )? {
+                            out.push(binding.clone());
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        for individual in &ctx.individuals {
+                            if self.is_instance_of_ontology(
+                                individual,
+                                class_expression,
+                                ontology_ref,
+                            )? {
+                                let mut merged = binding.clone();
+                                merged.variable_bindings.insert(
+                                    variable.clone(),
+                                    BoundValue::Individual(individual.clone()),
+                                );
+                                out.push(merged);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::ObjectPropertyAtom {
+                subject,
+                property,
+                object,
+            } => {
+                if matches!(property, ObjectPropertyExpression::PropertyChain(_)) {
+                    return Err(Error::reasoning(
+                        "property-chain atoms are not supported by the general \
+                         conjunctive-query path",
+                    ));
+                }
+                // Told assertions + role-inclusion closure are entailed
+                // without a probe; every other candidate pair needs a
+                // tableau-backed entailment check.
+                let shortcut = Self::object_shortcut_pairs(property, ctx);
+                let subject_candidates =
+                    Self::candidate_individuals(binding, subject, &ctx.individuals);
+                let object_candidates =
+                    Self::candidate_individuals(binding, object, &ctx.individuals);
+                let mut out = Vec::new();
+                for source in &subject_candidates {
+                    for target in &object_candidates {
+                        let pair = (source.clone(), target.clone());
+                        let entailed = if shortcut.contains(&pair) {
+                            true
+                        } else {
+                            self.probe_object_assertion(
+                                property,
+                                source,
+                                target,
+                                ontology_ref,
+                                probes,
+                            )?
+                        };
+                        if !entailed {
+                            continue;
+                        }
+                        let mut merged = binding.clone();
+                        if Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            subject,
+                            BoundValue::Individual(source.clone()),
+                        ) && Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            object,
+                            BoundValue::Individual(target.clone()),
+                        ) {
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::DataPropertyAtom {
+                subject,
+                property,
+                literal,
+            } => {
+                let shortcut = Self::data_shortcut_pairs(property, ctx);
+                let subject_candidates =
+                    Self::candidate_individuals(binding, subject, &ctx.individuals);
+                let literal_candidates: Vec<crate::ontology::Literal> = match binding
+                    .get_binding(literal)
+                {
+                    Some(BoundValue::Literal(value)) => vec![value.clone()],
+                    Some(_) => Vec::new(),
+                    None => match &ctx.literals {
+                        Some(pool) => pool.clone(),
+                        None => {
+                            return Err(Error::reasoning(
+                                "cannot enumerate literal answers for an ontology that contains \
+                                 SWRL rules",
+                            ));
+                        }
+                    },
+                };
+                let mut out = Vec::new();
+                for individual in &subject_candidates {
+                    for value in &literal_candidates {
+                        let pair = (individual.clone(), value.clone());
+                        let entailed = if shortcut.contains(&pair) {
+                            true
+                        } else {
+                            self.probe_data_assertion(
+                                property,
+                                individual,
+                                value,
+                                ontology_ref,
+                                probes,
+                            )?
+                        };
+                        if !entailed {
+                            continue;
+                        }
+                        let mut merged = binding.clone();
+                        if Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            subject,
+                            BoundValue::Individual(individual.clone()),
+                        ) && Self::cq_insert(
+                            &mut merged.variable_bindings,
+                            literal,
+                            BoundValue::Literal(value.clone()),
+                        ) {
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            QueryAtom::ConcreteIndividualAtom {
+                variable,
+                individual,
+            } => Self::cq_bind_constant(
+                binding,
+                variable,
+                BoundValue::Individual(individual.clone()),
+            ),
+            QueryAtom::ConcreteLiteralAtom { variable, literal } => {
+                Self::cq_bind_constant(binding, variable, BoundValue::Literal(literal.clone()))
+            }
+            QueryAtom::SameIndividualAtom { left, right } => {
+                let left_value = binding.get_binding(left).cloned();
+                let right_value = binding.get_binding(right).cloned();
+                match (left_value, right_value) {
+                    (Some(lhs), Some(rhs)) => Ok(if lhs == rhs {
+                        vec![binding.clone()]
+                    } else {
+                        Vec::new()
+                    }),
+                    (Some(value), None) => {
+                        let mut merged = binding.clone();
+                        merged.variable_bindings.insert(right.clone(), value);
+                        Ok(vec![merged])
+                    }
+                    (None, Some(value)) => {
+                        let mut merged = binding.clone();
+                        merged.variable_bindings.insert(left.clone(), value);
+                        Ok(vec![merged])
+                    }
+                    (None, None) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let value = BoundValue::Individual(individual.clone());
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(left.clone(), value.clone());
+                            merged.variable_bindings.insert(right.clone(), value);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            QueryAtom::DifferentIndividualsAtom { left, right } => {
+                let left_value = binding.get_binding(left).cloned();
+                let right_value = binding.get_binding(right).cloned();
+                match (left_value, right_value) {
+                    (Some(lhs), Some(rhs)) => Ok(if lhs != rhs {
+                        vec![binding.clone()]
+                    } else {
+                        Vec::new()
+                    }),
+                    (Some(value), None) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let candidate = BoundValue::Individual(individual.clone());
+                            if candidate == value {
+                                continue;
+                            }
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(right.clone(), candidate);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                    (None, Some(value)) => {
+                        let mut out = Vec::new();
+                        for individual in &ctx.individuals {
+                            let candidate = BoundValue::Individual(individual.clone());
+                            if candidate == value {
+                                continue;
+                            }
+                            let mut merged = binding.clone();
+                            merged.variable_bindings.insert(left.clone(), candidate);
+                            out.push(merged);
+                        }
+                        Ok(out)
+                    }
+                    (None, None) => {
+                        let mut out = Vec::new();
+                        for source in &ctx.individuals {
+                            for target in &ctx.individuals {
+                                if source == target {
+                                    continue;
+                                }
+                                let mut merged = binding.clone();
+                                merged
+                                    .variable_bindings
+                                    .insert(left.clone(), BoundValue::Individual(source.clone()));
+                                merged
+                                    .variable_bindings
+                                    .insert(right.clone(), BoundValue::Individual(target.clone()));
+                                out.push(merged);
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The told object-property pairs that provably satisfy the query's
+    /// property expression — told assertions of roles `P` with `P ⊑ query`
+    /// (in-order) or `P ⊑ query⁻` (reversed).  A sound shortcut: every pair
+    /// is an entailment of the role axioms alone, in any ontology.
+    fn object_shortcut_pairs(
+        property: &ObjectPropertyExpression,
+        ctx: &GeneralQueryContext,
+    ) -> HashSet<(Individual, Individual)> {
+        use crate::profiles::ql_reasoner::RoleNode;
+        let Ok((role, flipped)) = crate::profiles::ql_reasoner::query_role_node(property) else {
+            return HashSet::new();
+        };
+        let forwards: RoleNode = (role.clone(), flipped);
+        let reversed: RoleNode = (role, !flipped);
+        let mut pairs: HashSet<(Individual, Individual)> = HashSet::new();
+        for (told_role, told_pairs) in &ctx.told_object {
+            let from: RoleNode = (told_role.clone(), false);
+            let role_forwards = Self::role_reaches(&ctx.role_closure, &from, &forwards);
+            let role_reversed = Self::role_reaches(&ctx.role_closure, &from, &reversed);
+            if role_forwards {
+                pairs.extend(told_pairs.iter().cloned());
+            }
+            if role_reversed {
+                pairs.extend(
+                    told_pairs
+                        .iter()
+                        .map(|(source, target)| (target.clone(), source.clone())),
+                );
+            }
+        }
+        pairs
+    }
+
+    /// The told data-property pairs that provably satisfy the query's data
+    /// property (`dp' ⊑ dp` ⇒ told `dp'` pairs are `dp` pairs).
+    fn data_shortcut_pairs(
+        property: &DataPropertyExpression,
+        ctx: &GeneralQueryContext,
+    ) -> HashSet<(Individual, crate::ontology::Literal)> {
+        let target = property.to_string();
+        let mut pairs: HashSet<(Individual, crate::ontology::Literal)> = HashSet::new();
+        for (told_role, told_pairs) in &ctx.told_data {
+            let reaches = told_role == &target
+                || ctx
+                    .data_closure
+                    .get(told_role)
+                    .is_some_and(|reached| reached.contains(&target));
+            if reaches {
+                pairs.extend(told_pairs.iter().cloned());
+            }
+        }
+        pairs
+    }
+
+    fn role_reaches(
+        closure: &HashMap<
+            crate::profiles::ql_reasoner::RoleNode,
+            HashSet<crate::profiles::ql_reasoner::RoleNode>,
+        >,
+        from: &crate::profiles::ql_reasoner::RoleNode,
+        to: &crate::profiles::ql_reasoner::RoleNode,
+    ) -> bool {
+        from == to
+            || closure
+                .get(from)
+                .is_some_and(|reached| reached.contains(to))
+    }
+
+    /// Maximum tableau-backed entailment probes one conjunctive query may
+    /// spend in the general (non-QL) evaluation path.  Past the budget the
+    /// query is refused (an error, never a partial answer).
+    const MAX_GENERAL_PROBE_BUDGET: usize = 4_096;
+
+    /// Candidate individuals for one side of a property/equality atom: the
+    /// bound value (if it is an individual), else the told universe.
+    fn candidate_individuals(
+        binding: &QueryBinding,
+        var: &QueryVariable,
+        individuals: &[Individual],
+    ) -> Vec<Individual> {
+        match binding.get_binding(var) {
+            Some(BoundValue::Individual(individual)) => vec![individual.clone()],
+            Some(_) => Vec::new(),
+            None => individuals.to_vec(),
+        }
+    }
+
+    /// Bind `var = value` in `binding` (one answer when compatible, none when
+    /// the variable already holds a different value).
+    fn cq_bind_constant(
+        binding: &QueryBinding,
+        var: &QueryVariable,
+        value: BoundValue,
+    ) -> Result<Vec<QueryBinding>> {
+        match binding.get_binding(var) {
+            Some(existing) => Ok(if *existing == value {
+                vec![binding.clone()]
+            } else {
+                Vec::new()
+            }),
+            None => {
+                let mut merged = binding.clone();
+                merged.variable_bindings.insert(var.clone(), value);
+                Ok(vec![merged])
+            }
+        }
+    }
+
+    /// Compatible insertion into a partial binding (`false` = conflict).
+    fn cq_insert(
+        map: &mut HashMap<QueryVariable, BoundValue>,
+        var: &QueryVariable,
+        value: BoundValue,
+    ) -> bool {
+        match map.get(var) {
+            Some(existing) => *existing == value,
+            None => {
+                map.insert(var.clone(), value);
+                true
+            }
+        }
+    }
+
+    /// Tableau-backed `O ⊨ property(source, target)` probe (budgeted).
+    fn probe_object_assertion(
+        &mut self,
+        property: &ObjectPropertyExpression,
+        source: &Individual,
+        target: &Individual,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<bool> {
+        if *probes >= Self::MAX_GENERAL_PROBE_BUDGET {
+            return Err(Error::reasoning(format!(
+                "conjunctive query needs more than {} entailment probes; narrow the query",
+                Self::MAX_GENERAL_PROBE_BUDGET
+            )));
+        }
+        *probes += 1;
+        let axiom = crate::ontology::Axiom::ObjectPropertyAssertion(
+            crate::ontology::axioms::ObjectPropertyAssertionAxiom {
+                id: 0,
+                source: source.clone(),
+                target: target.clone(),
+                property: property.clone(),
+                annotations: Vec::new(),
+            },
+        );
+        let mut scratch = ReasoningStatistics::new();
+        self.check_entailment(&axiom, ontology_ref, &mut scratch)
+    }
+
+    /// Tableau-backed `O ⊨ property(individual, value)` probe (budgeted).
+    fn probe_data_assertion(
+        &mut self,
+        property: &DataPropertyExpression,
+        individual: &Individual,
+        value: &crate::ontology::Literal,
+        ontology_ref: &OntologyRef,
+        probes: &mut usize,
+    ) -> Result<bool> {
+        if *probes >= Self::MAX_GENERAL_PROBE_BUDGET {
+            return Err(Error::reasoning(format!(
+                "conjunctive query needs more than {} entailment probes; narrow the query",
+                Self::MAX_GENERAL_PROBE_BUDGET
+            )));
+        }
+        *probes += 1;
+        let axiom = crate::ontology::Axiom::DataPropertyAssertion(
+            crate::ontology::axioms::DataPropertyAssertionAxiom {
+                id: 0,
+                individual: individual.clone(),
+                property: property.clone(),
+                value: value.clone(),
+                annotations: Vec::new(),
+            },
+        );
+        let mut scratch = ReasoningStatistics::new();
+        self.check_entailment(&axiom, ontology_ref, &mut scratch)
+    }
+
+    /// Every literal mentioned by the ontology: the candidate pool for an
+    /// unbound literal variable.  Every literal an ontology can entail on a
+    /// data property must be *mentioned* somewhere (told values, `hasValue`
+    /// / enumerated fillers — a data range alone never mints a value), so the
+    /// pool is complete as soon as no SWRL rule can compute new values; for
+    /// rule-bearing ontologies returns `None`, which makes the caller refuse
+    /// enumeration instead of guessing.
+    fn literal_pool(
+        ontology: &crate::ontology::Ontology,
+    ) -> Result<Option<Vec<crate::ontology::Literal>>> {
+        use crate::ontology::{Axiom, ClassExpression, DataRange, Literal};
+
+        if ontology
+            .axioms()
+            .iter()
+            .any(|axiom| matches!(axiom, Axiom::Rule(_)))
+        {
+            return Ok(None);
+        }
+
+        fn push_literal(pool: &mut Vec<Literal>, literal: &Literal) {
+            if !pool.contains(literal) {
+                pool.push(literal.clone());
+            }
+        }
+
+        fn collect_range(range: &DataRange, pool: &mut Vec<Literal>) {
+            match range {
+                DataRange::Datatype(_) => {}
+                DataRange::DataIntersectionOf(ranges) | DataRange::DataUnionOf(ranges) => {
+                    for inner in ranges {
+                        collect_range(inner, pool);
+                    }
+                }
+                DataRange::DataComplementOf(inner) => collect_range(inner, pool),
+                DataRange::DataOneOf(literals) => {
+                    for literal in literals {
+                        push_literal(pool, literal);
+                    }
+                }
+                DataRange::DatatypeRestriction { restrictions, .. } => {
+                    for restriction in restrictions {
+                        push_literal(pool, &restriction.value);
+                    }
+                }
+            }
+        }
+
+        fn collect_expr(expr: &ClassExpression, pool: &mut Vec<Literal>) {
+            match expr {
+                ClassExpression::Class(_) => {}
+                ClassExpression::ObjectIntersectionOf(operands)
+                | ClassExpression::ObjectUnionOf(operands) => {
+                    for operand in operands {
+                        collect_expr(operand, pool);
+                    }
+                }
+                ClassExpression::ObjectOneOf(_) | ClassExpression::ObjectHasSelf { .. } => {}
+                ClassExpression::ObjectSomeValuesFrom { filler, .. }
+                | ClassExpression::ObjectAllValuesFrom { filler, .. }
+                | ClassExpression::ObjectComplementOf(filler)
+                | ClassExpression::ObjectMinCardinality { filler, .. }
+                | ClassExpression::ObjectMaxCardinality { filler, .. }
+                | ClassExpression::ObjectExactCardinality { filler, .. } => {
+                    collect_expr(filler, pool);
+                }
+                ClassExpression::ObjectHasValue { .. } => {}
+                ClassExpression::DataSomeValuesFrom { filler, .. }
+                | ClassExpression::DataAllValuesFrom { filler, .. }
+                | ClassExpression::DataMinCardinality { filler, .. }
+                | ClassExpression::DataMaxCardinality { filler, .. }
+                | ClassExpression::DataExactCardinality { filler, .. } => {
+                    collect_range(filler, pool);
+                }
+                ClassExpression::DataHasValue { value, .. } => push_literal(pool, value),
+            }
+        }
+
+        let mut pool: Vec<Literal> = Vec::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(ax) => {
+                    collect_expr(&ax.subclass, &mut pool);
+                    collect_expr(&ax.superclass, &mut pool);
+                }
+                Axiom::EquivalentClasses(ax) => {
+                    for class in &ax.classes {
+                        collect_expr(class, &mut pool);
+                    }
+                }
+                Axiom::DisjointClasses(ax) => {
+                    for class in &ax.classes {
+                        collect_expr(class, &mut pool);
+                    }
+                }
+                Axiom::ClassAssertion(ax) => collect_expr(&ax.class, &mut pool),
+                Axiom::DataPropertyAssertion(ax) => push_literal(&mut pool, &ax.value),
+                Axiom::NegativeDataPropertyAssertion(ax) => push_literal(&mut pool, &ax.value),
+                _ => {}
+            }
+        }
+        Ok(Some(pool))
+    }
+
     /// Classify the ontology (compute class hierarchy).
     ///
     /// When the ontology conforms to the OWL 2 EL profile **and** the
@@ -2780,6 +3775,15 @@ impl Reasoner {
                 let ont = read_lock(ontology, "classify: profile RL")?;
                 let mut reasoner =
                     crate::profiles::rl_reasoner::RLReasoner::new(self.config.clone());
+                let outcome = match reasoner.initialize(&ont) {
+                    Ok(()) => reasoner.classify(),
+                    Err(err) => Err(err),
+                };
+                outcome.map(|result| (None, result))
+            }
+            ProfileEngine::Ql => {
+                let ont = read_lock(ontology, "classify: profile QL")?;
+                let mut reasoner = crate::profiles::ql_reasoner::QLReasoner::new();
                 let outcome = match reasoner.initialize(&ont) {
                     Ok(()) => reasoner.classify(),
                     Err(err) => Err(err),
@@ -4466,11 +5470,16 @@ impl Reasoner {
     /// Get all inferred superclasses through transitive closure
     fn get_all_inferred_superclasses(
         &self,
-        _class: &ClassExpression,
+        class: &ClassExpression,
         direct_superclasses: Vec<ClassExpression>,
     ) -> Result<Vec<ClassExpression>> {
         let mut all_superclasses = direct_superclasses;
+        // Seed the walk with the class itself: an axiom `class ⊑ D ⊓ F` is
+        // also a source of consequences, and processing `class` is what lets
+        // the intersection decomposition below fire for it (the direct
+        // superclasses it produced are already in the list and dedup out).
         let mut to_process = all_superclasses.clone();
+        to_process.push(class.clone());
         let mut processed = std::collections::HashSet::new();
 
         while let Some(current) = to_process.pop() {
@@ -4490,12 +5499,27 @@ impl Reasoner {
                         && self.classes_equivalent(&subclass_axiom.subclass, &current)?
                     {
                         let superclass = &subclass_axiom.superclass;
-                        if !all_superclasses
-                            .iter()
-                            .any(|c| self.classes_equivalent(c, superclass).unwrap_or(false))
-                        {
-                            all_superclasses.push(superclass.clone());
-                            to_process.push(superclass.clone());
+                        // `current ⊑ D ⊓ F` also entails `current ⊑ D` and
+                        // `current ⊑ F`: the *named* conjuncts of an
+                        // intersection superclass are superclasses too
+                        // (ISSUE "Realisation/query residuals" — a complex
+                        // superclass must deliver its named consequences).
+                        let mut consequences: Vec<&ClassExpression> = vec![superclass];
+                        let mut conjunct_iris: Vec<crate::ontology::IRI> = Vec::new();
+                        Self::named_conjuncts(superclass, &mut conjunct_iris);
+                        let conjuncts: Vec<ClassExpression> = conjunct_iris
+                            .into_iter()
+                            .map(|iri| ClassExpression::Class(crate::ontology::Class { iri }))
+                            .collect();
+                        consequences.extend(conjuncts.iter());
+                        for consequence in consequences {
+                            if !all_superclasses
+                                .iter()
+                                .any(|c| self.classes_equivalent(c, consequence).unwrap_or(false))
+                            {
+                                all_superclasses.push(consequence.clone());
+                                to_process.push(consequence.clone());
+                            }
                         }
                     }
                 }

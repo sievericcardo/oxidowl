@@ -6,6 +6,11 @@
 
 pub mod absorption;
 pub mod config;
+// DashMap-backed cycle guard for existential expansion; its only consumer is
+// `core::reasoner::parallel_tableau` (gated `parallel` + `cache`), but the
+// module itself only needs `dashmap`, so it is gated on `cache` alone to keep
+// its unit tests running in every combination that has the dependency.
+#[cfg(feature = "cache")]
 pub mod cycle_detection;
 pub mod dependency_graph;
 pub mod engine;

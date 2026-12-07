@@ -30,7 +30,7 @@
 //! it. The supported engine is
 //! [`crate::core::tableau::hyper`] (`src/core/tableau/hyper/`), a clause-driven
 //! hyperresolution engine over the traditional `Tableau` state. See
-//! `docs/HYPERTABLEAU.md` §0 and §9 M4. Removal is deferred; do not add new
+//! `wiki backend/oxidowl-hypertableau-design` §0 and §9 M4. Removal is deferred; do not add new
 //! callers.
 
 pub mod expansion;

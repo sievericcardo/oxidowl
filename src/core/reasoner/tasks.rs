@@ -1811,6 +1811,18 @@ impl ReasoningTaskService {
             }
             _ => {}
         }
+        // Role-inclusion shortcut: a told assertion whose role is *below* the
+        // queried role settles the probe without a tableau — directly,
+        // flipped (`P ⊑ inverse(Q)` ⇒ told `P(a,b)` satisfies `Q(b,a)`),
+        // through equivalents, inverse declarations or symmetry.  Every
+        // role-inclusion edge is entailed in any ontology, so this can only
+        // ever return `true`; the tableau below keeps deciding everything
+        // else (chains, transitive roles, derived edges).  The tableau's own
+        // `RBox` pass does not project `P ⊑ inverse(Q)` onto the materialised
+        // edge set, which is why the QL-wave probes saw false negatives here.
+        if self.told_role_inclusion_entails(&guard, assertion) {
+            return Ok(true);
+        }
         let endpoints = [
             self.class_assertion(assertion.source.clone(), ClassExpression::thing()),
             self.class_assertion(assertion.target.clone(), ClassExpression::thing()),
@@ -1828,6 +1840,59 @@ impl ReasoningTaskService {
             _ => false,
         };
         Ok(result)
+    }
+
+    /// Whether a **told** object-property assertion already entails the
+    /// queried one through the role-inclusion closure alone (see the shortcut
+    /// in [`Self::entails_object_property_assertion`]).
+    ///
+    /// The closure is the shared dual-closed role closure of
+    /// [`crate::profiles::ql_reasoner::inclusion_closures`]: reflexive over
+    /// `SubObjectPropertyOf` / `EquivalentObjectProperties` /
+    /// `InverseObjectProperties` / `SymmetricObjectProperty`, with every edge
+    /// closed under duality (`P ⊑ Q` also gives `P⁻ ⊑ Q⁻`).  A told pair
+    /// `(u, v)` satisfies the query `(s, t)` when its node reaches the query
+    /// node with `(s, t) == (u, v)`, or reaches the *dual* of the query node
+    /// with the pair flipped — which is exactly the `P ⊑ inv(Q)` case.
+    /// A failure (chains in exotic positions, …) declines conservatively and
+    /// the tableau decides.
+    fn told_role_inclusion_entails(
+        &self,
+        ontology: &crate::ontology::Ontology,
+        assertion: &ObjectPropertyAssertionAxiom,
+    ) -> bool {
+        use crate::profiles::ql_reasoner::{inclusion_closures, query_role_node};
+
+        type RoleNode = (String, bool);
+        let Ok(query) = query_role_node(&assertion.property) else {
+            return false; // property chain: no node, no shortcut
+        };
+        let Ok(closures) = inclusion_closures(ontology) else {
+            return false;
+        };
+        let flip = |node: &RoleNode| (node.0.clone(), !node.1);
+        for axiom in ontology.axioms() {
+            if let Axiom::ObjectPropertyAssertion(told) = axiom {
+                let Ok(node) = query_role_node(&told.property) else {
+                    continue;
+                };
+                let below = |to: &RoleNode| {
+                    node == *to
+                        || closures
+                            .roles
+                            .get(&node)
+                            .is_some_and(|reached| reached.contains(to))
+                };
+                let pair_as_written =
+                    told.source == assertion.source && told.target == assertion.target;
+                let pair_flipped =
+                    told.source == assertion.target && told.target == assertion.source;
+                if (pair_as_written && below(&query)) || (pair_flipped && below(&flip(&query))) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The inverse of a (possibly already inverted) named object property;

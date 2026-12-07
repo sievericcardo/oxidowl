@@ -415,6 +415,18 @@ pub struct Tableau {
     /// (Phase D skip). Only [`executor::TableauExecutor`] writes it.
     pub(crate) blocking_revision: u64,
 
+    /// Phase D2: fingerprint of the *blocking-relevant* node state as observed
+    /// by the last blocking recomputation (`None` before the first one).
+    ///
+    /// [`Tableau::label_revision`] also bumps when only a `Root`/`Nominal`
+    /// node's labels move — and neither of those can ever be read by a blocking
+    /// decision (they are neither blocker candidates nor blockable, see
+    /// `blocking::may_be_blocker`/`may_be_blocked`). This fingerprint folds
+    /// only what the pairwise scan actually depends on (node count, and for
+    /// every blocker-eligible node its `node_type` + `label_version`), so
+    /// passes whose only input change was a TBox-encoding label can be skipped
+    /// too. Only [`executor::TableauExecutor`] writes it.
+    pub(crate) blocking_content_fingerprint: Option<u64>,
     /// Search-state memo for the traditional DFS (visited-on-entry).
     ///
     /// Nominal-merge choice points can reach the *same* tableau state through
@@ -682,6 +694,7 @@ impl Tableau {
             ),
             label_revision: 0,
             blocking_revision: 0,
+            blocking_content_fingerprint: None,
             visited_states: std::collections::HashSet::new(),
             clause_check_versions: HashMap::default(),
             multi_successor_roles: HashSet::default(),
@@ -695,8 +708,10 @@ impl Tableau {
     /// Phase D: record a change to the blocking inputs (node set or labels).
     ///
     /// [`executor::TableauExecutor::update_blocking`] skips its pairwise
-    /// comparison pass while `label_revision == blocking_revision`; every
-    /// mutation that could change a blocking decision — node creation,
+    /// comparison pass while `label_revision == blocking_revision` (and, when
+    /// only `Root`/`Nominal` labels moved, through the Phase-D2
+    /// `blocking_content_fingerprint`); every mutation that could change a
+    /// blocking decision — node creation,
     /// node truncation, a new concept label, a merge clearing labels, a
     /// backtrack restoring them — must call this. Bumping more often than
     /// strictly necessary is safe (it only costs one extra recomputation);
@@ -3216,7 +3231,7 @@ impl Tableau {
         }
     }
 
-    /// Additive trail-aware merge (E24 Phase B2, design `docs/HYPERTABLEAU.md`
+    /// Additive trail-aware merge (E24 Phase B2, design `wiki backend/oxidowl-hypertableau-design`
     /// §11.3): merges `source` into `target` exactly like
     /// [`TableauExecutor::merge_nodes`] and journals the tableau-side delta
     /// into `trail`.

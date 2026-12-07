@@ -70,25 +70,50 @@ fn cardinality_budget_declined(engine: &mut HyperTableauEngine, iteration: usize
 /// Whether `value` satisfies the declared range(s) of data property `role`.
 ///
 /// Literals without a datatype tag cannot be decided here and pass (the
-/// clause layer renders values value-only; deciding on an untagged identity
-/// would invent clashes the traditional engine does not raise).
+/// clause layer renders values value-only — `literal_to_string` drops the
+/// tag — so deciding an untagged identity would invent clashes the
+/// traditional engine does not raise).
+///
+/// # F26 — an unknown range declines, it does not silently pass
+///
+/// `Err` from the shared validator means the *range* carries a datatype IRI
+/// or constraining facet this implementation does not know (OWL 2
+/// conformance §2.2.1: an **error**, never silent membership). The old
+/// `unwrap_or(true)` read that error as "the value satisfies the range", so
+/// the selected hypertableau answered `Satisfiable` itself instead of
+/// deferring. Now `Err` propagates so the caller **declines**
+/// (`engine.unsupported` → `HyperResult::Unknown` → the factory falls back
+/// to the strict traditional runner, which applies its own `Err` handling).
+///
+/// A definite `Ok(false)` (a real violation) still wins over an unknown
+/// range, exactly as the old `.all(…unwrap_or(true))` did, so no clash is
+/// lost by the change.
 pub(crate) fn data_range_satisfied(
     validator: &crate::core::reasoner::datatype_validation::DatatypeValidator,
     ranges: &[RangeDecl],
     role: &str,
     value: &Literal,
-) -> bool {
+) -> Result<bool> {
     if value.datatype.is_none() {
-        return true;
+        return Ok(true);
     }
-    ranges
+    let mut unknown: Option<crate::Error> = None;
+    for decl in ranges
         .iter()
         .filter(|decl| decl.role.as_deref() == Some(role))
-        .all(|decl| {
-            validator
-                .literal_satisfies_data_range(value, &decl.range)
-                .unwrap_or(true)
-        })
+    {
+        match validator.literal_satisfies_data_range(value, &decl.range) {
+            Ok(true) => {}
+            // A definite violation is certain — it outranks an unknown range
+            // (the old `.all` short-circuited to `false` on it too).
+            Ok(false) => return Ok(false),
+            Err(e) => unknown = Some(e),
+        }
+    }
+    match unknown {
+        Some(e) => Err(e),
+        None => Ok(true),
+    }
 }
 
 /// Apply `clause`'s head under `binding` (existential vars first, then the
@@ -322,40 +347,48 @@ pub(crate) fn add_class(
         engine.unsupported = Some(reason);
         return Ok(None);
     }
-    // A positive nominal `{a}` in *head* position identifies the node with the
-    // named individual: merge it (a multi-name nominal `{a,b}` is a disjunction
-    // and declines). A negated nominal is handled by the class-level clash
-    // check (`¬{a}` vs `{a}`) only; it does not merge.
+    // A positive nominal `{a}` in *head* position identifies the node with
+    // the named individual: merge it. A multi-name nominal `{a,b,…}` is a
+    // disjunction over which individual the node denotes: on a **named** node
+    // it is queued for the top-level split pre-pass (the same choice-point
+    // machinery as a `⊔` label — never branched here, inside head
+    // application); on an anonymous witness the split cannot name the node,
+    // so the run declines. A negated nominal is handled by the class-level
+    // clash check (`¬{a}` vs `{a}`) only; it does not merge.
     let mut node = engine.store.rep(node);
     if !predicate.starts_with('¬')
         && let Some(names) = nominal_filler_names(predicate)
     {
-        if names.len() != 1 {
+        if names.len() != 1 && !engine.store.has_individual(node) {
             engine.unsupported = Some(format!(
-                "unsupported fragment: nominal label {predicate} in head position names {} individuals — the disjunction over which one the node denotes is not implemented",
+                "unsupported fragment: nominal label {predicate} on unnamed node {node} names {} individuals — a disjunction over which individual an anonymous witness denotes is not decided",
                 names.len()
             ));
             return Ok(None);
         }
-        let name = &names[0];
-        let Some(individual) = engine.store.individual(name) else {
-            engine.unsupported = Some(format!(
-                "unsupported fragment: nominal label {predicate} — individual {name} has no tableau node"
-            ));
-            return Ok(None);
-        };
-        let target = engine.store.rep(individual);
-        if target != node {
-            if engine.store.is_neq(node, target) {
-                return Ok(Some(format!(
-                    "nominal {predicate} forces node {node} equal to known-distinct node {target}"
-                )));
+        if names.len() == 1 {
+            let name = &names[0];
+            let Some(individual) = engine.store.individual(name) else {
+                engine.unsupported = Some(format!(
+                    "unsupported fragment: nominal label {predicate} — individual {name} has no tableau node"
+                ));
+                return Ok(None);
+            };
+            let target = engine.store.rep(individual);
+            if target != node {
+                if engine.store.is_neq(node, target) {
+                    return Ok(Some(format!(
+                        "nominal {predicate} forces node {node} equal to known-distinct node {target}"
+                    )));
+                }
+                if let Some(clash) = merge_nodes(engine, node, target)? {
+                    return Ok(Some(clash));
+                }
+                node = engine.store.rep(node);
             }
-            if let Some(clash) = merge_nodes(engine, node, target)? {
-                return Ok(Some(clash));
-            }
-            node = engine.store.rep(node);
         }
+        // Multi-name on a named node: fall through — the label is inserted
+        // below and queued for the top-level split pre-pass.
     }
     let _ = engine.store.insert_class_trail_prov(
         node,
@@ -521,15 +554,25 @@ pub(crate) fn add_data(
     value: &Literal,
 ) -> Result<Option<String>> {
     let node = engine.store.rep(node);
-    if !data_range_satisfied(
+    match data_range_satisfied(
         &engine.tableau.datatype_validator,
         &engine.ranges,
         predicate,
         value,
     ) {
-        return Ok(Some(format!(
-            "value {value} of data property {predicate} at node {node} is outside its declared range"
-        )));
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Some(format!(
+                "value {value} of data property {predicate} at node {node} is outside its declared range"
+            )));
+        }
+        // F26: an unknown range declines instead of passing silently.
+        Err(e) => {
+            engine.unsupported = Some(format!(
+                "unknown data range while checking data property {predicate}: {e}"
+            ));
+            return Ok(None);
+        }
     }
     let _ = engine.store.insert_data_trail_prov(
         node,
@@ -980,6 +1023,67 @@ fn nominal_filler_names(filler: &str) -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// Apply the merge semantics of the **seeded** nominal labels once, at
+/// construction (`HyperTableauEngine::new`).
+///
+/// `ClassAssertion(ObjectOneOf(x), c)` seeds the `{x}` fact directly into the
+/// store — it never passes through [`add_class`], whose nominal-head branch is
+/// what performs the forced identification `c ≡ x` (and surfaces the
+/// `DifferentIndividuals` clash it can raise). Without this pass the seeded
+/// form would bypass the merge and the engine could answer `Satisfiable` on
+/// an inconsistent ontology (accepted but undecided). A node's own `{x}` label
+/// is a no-op; multi-name facts are left to the top-level split queue (they
+/// are queued by `new`'s union-seeding pass), and an unresolvable individual
+/// declines the run with an actionable reason.
+///
+/// Runs before the first choice point, so the merge is permanent state
+/// (the trail is inactive and drops the records — exactly like seeding).
+pub(crate) fn apply_seeded_nominal_merges(engine: &mut HyperTableauEngine) -> Result<()> {
+    let mut nominals: Vec<(NodeId, String)> = engine
+        .store
+        .class_facts()
+        .filter(|(_, pred)| pred.starts_with('{') && pred.ends_with('}'))
+        .map(|(node, pred)| (node, pred.to_string()))
+        .collect();
+    // The store iterates a `HashSet`; sort for run-to-run determinism.
+    nominals.sort();
+    for (node, predicate) in nominals {
+        if engine.clash.is_some() || engine.unsupported.is_some() {
+            break;
+        }
+        let Some(names) = nominal_filler_names(&predicate) else {
+            continue;
+        };
+        if names.len() != 1 {
+            // Multi-name: the top-level split pre-pass decides it (queued by
+            // `new`); an anonymous carrier is declined there too.
+            continue;
+        }
+        let name = &names[0];
+        let node = engine.store.rep(node);
+        let Some(individual) = engine.store.individual(name) else {
+            engine.unsupported.get_or_insert(format!(
+                "unsupported fragment: nominal label {predicate} — individual {name} has no tableau node"
+            ));
+            continue;
+        };
+        let target = engine.store.rep(individual);
+        if target == node {
+            continue;
+        }
+        if engine.store.is_neq(node, target) {
+            engine.clash.get_or_insert(format!(
+                "nominal {predicate} forces node {node} equal to known-distinct node {target}"
+            ));
+            continue;
+        }
+        if let Some(clash) = merge_nodes(engine, node, target)? {
+            engine.clash.get_or_insert(clash);
+        }
+    }
+    Ok(())
+}
+
 /// Satisfy `≥n R.{a,…}` without creating fresh witnesses: the filler names a
 /// finite set, so `n` greater than the number of **distinct** named individuals
 /// is a genuine clash. Each required individual is connected by `role`.
@@ -1053,17 +1157,23 @@ fn range_head_check(
     let open = predicate.rfind('(')?;
     let range_pred = &predicate[..open];
     let declared = engine.ranges.iter().find(|d| d.pred == range_pred)?;
-    let ok = engine
+    match engine
         .tableau
         .datatype_validator
         .literal_satisfies_data_range(value, &declared.range)
-        .unwrap_or(true);
-    if ok {
-        None
-    } else {
-        Some(format!(
+    {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
             "value {value} does not satisfy declared range {range_pred}"
-        ))
+        )),
+        // F26: an unknown range (unknown datatype IRI / facet) is an OWL 2
+        // conformance error — decline rather than read it as satisfied.
+        Err(e) => {
+            engine.unsupported = Some(format!(
+                "unknown data range {range_pred} while checking a range head: {e}"
+            ));
+            None
+        }
     }
 }
 
