@@ -1,0 +1,22 @@
+@prefix : <http://example.org/multiline#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+
+<http://example.org/multiline>
+    a owl:Ontology ;
+    rdfs:label "Multiline literal fixture"@en ;
+    rdfs:comment """A small OWL 2 DL ontology used to check that prose at the
+start of the continuation line is not mistaken for another Turtle statement.
+Every word on this line is plain text with no Turtle punctuation at all."""@en ;
+    skos:note """This note also spans more than one line and deliberately puts
+words at column zero so the line-oriented syntax heuristic sees several words
+without any angle brackets, colons, brackets or quotes."""@en .
+
+:Service a owl:Class ;
+    rdfs:label "Service"@en .
+
+:Instance a owl:Class ;
+    rdfs:subClassOf :Service .

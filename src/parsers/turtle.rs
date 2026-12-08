@@ -88,8 +88,8 @@ pub struct TurtleParserConfig {
     /// Whether to validate IRIs during parsing (default: true)
     pub validate_iris: bool,
 
-    /// Whether to ignore comments (default: true)
-    pub ignore_comments: bool,
+    /// Whether to perform strict Turtle compliance checking (default: false)
+    pub strict_mode: bool,
 
     /// Whether to allow blank node labels (default: true)
     pub allow_blank_nodes: bool,
@@ -97,8 +97,9 @@ pub struct TurtleParserConfig {
     /// Maximum prefix resolution depth (default: 10)
     pub max_prefix_depth: usize,
 
-    /// Whether to perform strict Turtle compliance checking (default: false)
-    pub strict_mode: bool,
+    /// Accepted for API compatibility but inert: comment handling is now
+    /// owned by oxttl. Will be removed in the next major release.
+    pub ignore_comments: bool,
 
     /// Whether to parse OWL constructs like disjoint unions (default: true)
     pub parse_owl_constructs: bool,
@@ -239,6 +240,19 @@ pub fn parse(content: &str) -> Result<Ontology> {
     parser.parse_string(content)
 }
 
+/// oxttl embeds the offending token verbatim in its error. A 10 KB bogus
+/// token used to produce a 10 KB error; keep the line/column prefix (the
+/// beginning of the message) and cap the tail.
+fn bounded_oxttl_error(message: &str) -> Error {
+    const MAX: usize = 200;
+    if message.chars().count() <= MAX {
+        Error::ParseError(format!("Turtle: {message}"))
+    } else {
+        let head: String = message.chars().take(MAX).collect();
+        Error::ParseError(format!("Turtle: {head}…"))
+    }
+}
+
 impl TurtleParser {
     /// Parse Turtle content into an ontology with enhanced OWL construct support
     pub fn parse_string(&self, content: &str) -> Result<Ontology> {
@@ -254,103 +268,29 @@ impl TurtleParser {
             ));
         }
 
-        // Validate syntax before parsing
-        let validator = super::validation::SyntaxValidator::new();
-        validator.validate_turtle(content)?;
-
-        // ── F-14: primary path — oxttl front-end → shared RDF→OWL mapper.
-        //    The whole-graph mapper reconstructs blank-node class
-        //    expressions (`owl:equivalentClass [ owl:onProperty … ]`,
-        //    `rdfs:subClassOf [ … ]`), RDF lists and every restriction
-        //    variant the legacy statement parser dropped. Exactly one path
-        //    emits axioms: when oxttl rejects a document (lenient legacy
-        //    inputs, RDF-star quoted triples, `@version` directives), the
-        //    statement parser below runs as fallback.
-        //
-        //    RDF 1.2 triple-term statements (`<<(` … `)>>`, i.e. the
-        //    `rdf:reifies` reifying triples this crate's Turtle writer emits)
-        //    make oxttl reject the whole document — its `rdf-12` feature is
-        //    off in this workspace (see `parsers::reifies`). Extract those
-        //    statements line-wise first, let oxttl parse the remaining
-        //    document with full fidelity, then merge the reifying statements
-        //    through the legacy statement parser. Anything that does not
-        //    extract cleanly falls through to the legacy path on the full
-        //    document, exactly as before.
-        let extracted = self.split_triple_term_statements(content);
+        // ── Option B pipeline: strict gate → preprocess (triple-term lines)
+        //    → oxttl read (ANY error is loud) → shared RDF→OWL mapper
+        //    (propagates) → scoped merge of the extracted triple-term lines.
+        //    There is no whole-document legacy fallback: grammar and mapping
+        //    errors go to the caller.
+        let extracted = Self::split_triple_term_statements(content);
         let main_content = extracted
             .as_ref()
             .map_or(content, |(main, _)| main.as_str());
-        match Self::parse_via_oxttl(main_content) {
-            Ok(mut ontology) => {
-                let merged = match &extracted {
-                    Some((_, statements)) => {
-                        let mut state = self.state_with_prefixes_of(content);
-                        statements.iter().try_for_each(|stmt| {
-                            self.parse_statement(stmt, &mut ontology, &mut state)
-                        })
-                    }
-                    None => Ok(()),
-                };
-                match merged {
-                    Ok(()) => {
-                        if ontology.get_iri().is_none()
-                            && let Some(iri) = Self::extract_ontology_iri_from_content(content)
-                        {
-                            ontology.set_ontology_iri(Some(iri));
-                        }
-                        return Ok(ontology);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Turtle: triple-term statement failed to parse ({e}); \
-                             falling back to the legacy statement parser"
-                        );
-                    }
-                }
-            }
-            Err(ox_err) => {
-                log::debug!(
-                    "Turtle: oxttl parse failed ({ox_err}); falling back to the legacy statement parser"
-                );
-            }
-        }
+        let triples = Self::read_oxttl_triples(main_content)?;
 
         let mut ontology = Ontology::new();
-        let mut state = ParseState {
-            prefixes: HashMap::new(),
-            base_uri: None,
-            current_subject: None,
-            current_predicate: None,
-            blank_node_counter: 0,
-        };
+        crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
 
-        // Add default prefixes
-        state.prefixes.insert(
-            "rdf".to_string(),
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#".to_string(),
-        );
-        state.prefixes.insert(
-            "rdfs".to_string(),
-            "http://www.w3.org/2000/01/rdf-schema#".to_string(),
-        );
-        state.prefixes.insert(
-            "owl".to_string(),
-            "http://www.w3.org/2002/07/owl#".to_string(),
-        );
-        state.prefixes.insert(
-            "xsd".to_string(),
-            "http://www.w3.org/2001/XMLSchema#".to_string(),
-        );
-
-        // Enhanced parsing with proper multi-line handling
-        let normalized_content = self.normalize_content(content);
-        let statements = self.split_into_statements(&normalized_content)?;
-
-        for statement in statements {
-            self.parse_statement(&statement, &mut ontology, &mut state)?;
+        // Only the extracted `<<( … )>>` lines use the legacy statement
+        // parser; they are a separate preprocessing path, not a fallback.
+        if let Some((_, statements)) = &extracted {
+            let mut state = self.state_with_prefixes_of(content);
+            for statement in statements {
+                self.parse_statement(statement, &mut ontology, &mut state)?;
+            }
         }
 
-        // Extract ontology IRI if present
         if ontology.get_iri().is_none()
             && let Some(iri) = Self::extract_ontology_iri_from_content(content)
         {
@@ -360,28 +300,36 @@ impl TurtleParser {
         Ok(ontology)
     }
 
-    /// Parse a Turtle document with **oxttl** and map the resulting triples
-    /// through the shared RDF→OWL mapper (F-14). Blank-node reconstruction,
-    /// RDF lists and restriction semantics all live in
-    /// `rdf_to_owl::map_rdf_triples` — this is the single mapping, not a
-    /// second one.
-    fn parse_via_oxttl(content: &str) -> Result<Ontology> {
+    /// Read a Turtle document with **oxttl** into triples.
+    ///
+    /// Read-only: every error (grammar or term conversion) is returned to
+    /// `parse_string` and reported to the caller. Mapping lives in the
+    /// separate `map_rdf_triples` step, which also propagates its errors.
+    fn read_oxttl_triples(content: &str) -> Result<Vec<crate::semantics::Triple>> {
         use oxttl::turtle::TurtleParser as OxTurtleParser;
 
         let parser = OxTurtleParser::new();
         let reader = parser.for_slice(content.as_bytes());
         let mut triples: Vec<crate::semantics::Triple> = Vec::new();
         for triple in reader {
-            let triple = triple.map_err(|e| Error::ParseError(format!("Turtle: {e}")))?;
+            let triple = triple.map_err(|e| bounded_oxttl_error(&e.to_string()))?;
             triples.push(crate::semantics::Triple {
                 subject: super::rdf_xml::ox_subject_to_term(&triple.subject)?,
                 predicate: super::rdf_xml::ox_node_to_term(&triple.predicate)?,
                 object: super::rdf_xml::ox_term_to_term(&triple.object)?,
             });
         }
-        let mut ontology = Ontology::new();
-        crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
-        Ok(ontology)
+        Ok(triples)
+    }
+
+    /// Front-end used by the public `SyntaxValidator::validate_turtle`: the
+    /// same preprocessing and oxttl read as `parse_string`, triples discarded.
+    pub(crate) fn read_turtle_triples(content: &str) -> Result<Vec<crate::semantics::Triple>> {
+        let extracted = Self::split_triple_term_statements(content);
+        let main_content = extracted
+            .as_ref()
+            .map_or(content, |(main, _)| main.as_str());
+        Self::read_oxttl_triples(main_content)
     }
 
     /// Best-effort split of complete single-line triple-term statements
@@ -390,10 +338,9 @@ impl TurtleParser {
     ///
     /// Returns `None` when the document carries no such line (the common
     /// case: no work, byte-identical behaviour) or when no line qualifies.
-    /// Candidates that later fail to parse are NOT silently dropped — the
-    /// caller falls back to the legacy statement parser on the **full**
-    /// document in that case.
-    fn split_triple_term_statements(&self, content: &str) -> Option<(String, Vec<String>)> {
+    /// Candidates that later fail to parse are reported to the caller — the
+    /// only legacy statement parsing left is scoped to these extracted lines.
+    fn split_triple_term_statements(content: &str) -> Option<(String, Vec<String>)> {
         if !content.contains("<<(") {
             return None;
         }
@@ -514,152 +461,6 @@ impl TurtleParser {
     }
 
     /// Normalize content by handling multi-line statements properly
-    fn normalize_content(&self, content: &str) -> String {
-        let mut normalized = String::new();
-        let mut in_string = false;
-        let mut in_comment = false;
-        let mut bracket_depth = 0;
-        let mut paren_depth = 0;
-
-        for line in content.lines() {
-            let mut line_content = String::new();
-            let chars: Vec<char> = line.chars().collect();
-            let mut i = 0;
-            let mut angle_depth = 0; // Track angle brackets for IRIs
-
-            while i < chars.len() {
-                let ch = chars[i];
-
-                match ch {
-                    '<' if !in_string && !in_comment => angle_depth += 1,
-                    '>' if !in_string && !in_comment => angle_depth -= 1,
-                    '#' if !in_string && angle_depth == 0 => {
-                        in_comment = true;
-                        if self.config.ignore_comments {
-                            break;
-                        }
-                    }
-                    '"' => in_string = !in_string,
-                    '[' if !in_string && !in_comment => bracket_depth += 1,
-                    ']' if !in_string && !in_comment => bracket_depth -= 1,
-                    '(' if !in_string && !in_comment => paren_depth += 1,
-                    ')' if !in_string && !in_comment => paren_depth -= 1,
-                    _ => {}
-                }
-
-                if !in_comment {
-                    line_content.push(ch);
-                }
-                i += 1;
-            }
-
-            if !line_content.trim().is_empty() {
-                // Check if statement continues on next line
-                if bracket_depth > 0
-                    || paren_depth > 0
-                    || (!line_content.trim_end().ends_with('.')
-                        && !line_content.trim_end().ends_with(';')
-                        && !line_content.contains("@prefix")
-                        && !line_content.contains("@base"))
-                {
-                    normalized.push_str(&line_content);
-                    normalized.push(' ');
-                } else {
-                    normalized.push_str(&line_content);
-                    normalized.push('\n');
-                }
-            }
-            in_comment = false;
-        }
-
-        normalized
-    }
-
-    /// Split content into individual statements
-    fn split_into_statements(&self, content: &str) -> Result<Vec<String>> {
-        let mut statements = Vec::new();
-        let mut current_statement = String::new();
-        let mut in_string = false;
-        let mut bracket_depth = 0;
-        let mut paren_depth = 0;
-        let mut angle_depth = 0; // Track < > brackets for IRIs
-
-        // Collect chars for lookahead on '.'
-        let chars: Vec<char> = content.chars().collect();
-        let len = chars.len();
-        let mut i = 0;
-
-        while i < len {
-            let ch = chars[i];
-            match ch {
-                '"' => {
-                    in_string = !in_string;
-                    current_statement.push(ch);
-                }
-                '[' if !in_string => {
-                    bracket_depth += 1;
-                    current_statement.push(ch);
-                }
-                ']' if !in_string => {
-                    bracket_depth -= 1;
-                    current_statement.push(ch);
-                }
-                '(' if !in_string => {
-                    paren_depth += 1;
-                    current_statement.push(ch);
-                }
-                ')' if !in_string => {
-                    paren_depth -= 1;
-                    current_statement.push(ch);
-                }
-                '<' if !in_string => {
-                    angle_depth += 1;
-                    current_statement.push(ch);
-                }
-                '>' if !in_string => {
-                    angle_depth -= 1;
-                    current_statement.push(ch);
-                }
-                '.' if !in_string && bracket_depth == 0 && paren_depth == 0 && angle_depth == 0 => {
-                    // Fix 1.6: A '.' is a statement terminator ONLY when followed by
-                    // whitespace, '#', or end-of-input.  If the next character is a
-                    // non-whitespace/non-comment character (e.g. a digit or letter in a
-                    // local name like bedreflyt:C71.2) treat the dot as an embedded
-                    // character within the token, NOT as a statement boundary.
-                    let next_is_continuation = if i + 1 < len {
-                        let next = chars[i + 1];
-                        !next.is_whitespace() && next != '#'
-                    } else {
-                        false
-                    };
-
-                    if next_is_continuation {
-                        // Embedded period in a prefixed-name local part
-                        current_statement.push(ch);
-                    } else {
-                        // Statement-ending period
-                        current_statement.push(ch);
-                        let stmt = current_statement.trim().to_string();
-                        if !stmt.is_empty() {
-                            statements.push(stmt);
-                        }
-                        current_statement.clear();
-                    }
-                }
-                _ => {
-                    current_statement.push(ch);
-                }
-            }
-            i += 1;
-        }
-
-        if !current_statement.trim().is_empty() {
-            statements.push(current_statement.trim().to_string());
-        }
-
-        Ok(statements)
-    }
-
     /// Parse an individual statement
     fn parse_statement(
         &self,
@@ -3318,9 +3119,16 @@ impl TurtleParser {
                 Ok(self.decode_escape_sequences(lit))
             }
             _ => {
-                let token_desc = format!("{token:?}");
+                // Plain, bounded description: a `{:?}` dump of a quoted
+                // triple exposed internal Url structures and 5 KB of text.
+                let description = match token {
+                    Token::QuotedTriple(_) => "unsupported quoted triple used as an individual",
+                    Token::Literal(_) => "unsupported literal",
+                    Token::Iri(_) => "unsupported IRI",
+                    _ => "unsupported token",
+                };
                 Err(Error::ontology_parsing(format!(
-                    "Cannot resolve token to URI: {token_desc:?}"
+                    "Cannot resolve token to URI: {description}"
                 )))
             }
         }
@@ -3630,6 +3438,7 @@ mod tests {
     fn test_enhanced_disjoint_union_parsing() {
         let content = r"
 @prefix ast: <http://www.smolang.org/greenhouseDT#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 
 ast:Pump rdf:type owl:Class ;

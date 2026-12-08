@@ -8,13 +8,15 @@
 #   `cargo kani list` (compile check of every harness module) and fail-closes
 #   if any smoke.txt OR fast.txt (53) entry disappeared — so the curated set
 #   stays validated whenever the tier runs; only 5 proofs are *executed*.
-# Tier 2 — `kani-full` (nightly schedule + workflow_dispatch):
-#   re-discovers every harness with `cargo kani list`, warns on drift against
-#   the `.github/kani/full.txt` snapshot (126 = 103 structural + 23 symbolic),
-#   and runs each with `timeout 600`; this is where fast.txt (53) is executed.
-#   whole job is capped at 300 minutes. Any counterexample or timeout fails
-#   the job — both jobs are strictly fail-closed (no error tolerance of any
-#   kind; a counterexample, a timeout or an incomplete run all fail the job).
+# Tier 2 — `kani-full` (nightly schedule + workflow_dispatch): a 4-way matrix
+#   (`shard` 0..3). Each shard re-discovers every harness with `cargo kani
+#   list`, selects its deterministic share with `awk 'NR % 4 == shard'`, warns
+#   once (shard 0) on drift against the `.github/kani/full.txt` snapshot
+#   (126 = 103 structural + 23 symbolic), and runs each with `timeout 600`.
+#   Each shard is capped at 90 minutes (4050 s in-step budget). Any
+#   counterexample, timeout or budget exhaustion fails its shard and therefore
+#   the workflow — both tiers are strictly fail-closed (no error tolerance of
+#   any kind; a counterexample, a timeout or an incomplete run all fail).
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
 # default GITHUB_TOKEN is used. No existing workflow (ci.yml, release.yml)
@@ -182,12 +184,22 @@ jobs:
           fi
 
   kani-full:
-    name: kani-full (all harnesses)
+    name: kani-full (shard ${{ matrix.shard }}/4)
     # Tier 2: nightly schedule and manual dispatch only.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Hard cap: 300 minutes for the whole job (install + build + all proofs).
-    timeout-minutes: 300
+    # Deterministic sharding with no generator job: every shard re-runs the
+    # same sorted `cargo kani list` discovery and takes `NR % 4 == shard`.
+    # Discovery doubles as the compile check of all harness modules, so a
+    # newly added harness is picked up without editing CI or any snapshot.
+    strategy:
+      fail-fast: false  # every shard reports; any failed shard fails the workflow
+      matrix:
+        shard: [0, 1, 2, 3]
+    # Hard cap per shard: 90 min. The run step itself is budgeted at 4050 s
+    # (67.5 min), leaving ~22.5 min for install + verification build, which
+    # are repeated per shard. Arithmetic for 4050 s is in the run step below.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: dtolnay/rust-toolchain@stable  # channel-ref exception (F14)
@@ -223,17 +235,35 @@ jobs:
           cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
-      - name: Verify every harness (timeout 600s each)
+      - name: Verify shard ${{ matrix.shard }}/4 (timeout 600s each)
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
         run: |
           set -uo pipefail
           snapshot=".github/kani/full.txt"
           budget=600         # per-harness timeout, seconds
-          step_budget=16200  # 270 min for the run step itself (job cap: 300 min)
+          step_budget=4050   # 67.5 min for this shard's run step (job cap: 90 min)
           start=$SECONDS
 
-          # Runtime discovery: verify what the tree actually contains, so a
-          # newly added harness is never silently skipped by CI.
+          # Budget arithmetic (2026-12-08, post-fix measurement):
+          #   126 harnesses / 4 shards ⇒ at most 32 per shard (NR % 4 == 1,2
+          #   gives 32; == 3,0 gives 31 — measured with a stubbed `cargo kani
+          #   list`: 31/32/32/31, sum 126). The six IRI harnesses that used to
+          #   take 28-600 s (four FAILED on `ptr_mask`, two hit the 600 s cap)
+          #   now PASS in 20-37 s (max 37 s) through the `cfg(kani)` no-intern
+          #   fallback. The four slowest symbolic harnesses are 485 + 286 +
+          #   215 + 93 = 1079 s (src/proofs/README.md). Even in the worst
+          #   plausible shard = 1079 + 28 × 37 = 2115 s, that leaves 4050 -
+          #   2115 = 1935 s headroom (48 % of the budget); 4050 = 16200 / 4,
+          #   the old whole-tier step budget divided evenly across shards.
+          #   The hard 600 s per-harness timeout and this in-step check are
+          #   fail-closed.
+
+          # Runtime discovery in every shard: verify what the tree actually
+          # contains, so a newly added harness is never silently skipped and
+          # each shard selects from the same deterministically sorted list.
           if ! cargo kani list > "$RUNNER_TEMP/kani-discovered.txt"; then
             echo "::error::cargo kani list failed — harness modules no longer compile"
             exit 1
@@ -245,20 +275,29 @@ jobs:
             echo "::error::could not parse any harness name out of cargo kani list"
             exit 1
           fi
-          echo "discovered $discovered harnesses"
+          echo "discovered $discovered harnesses; shard $SHARD/$SHARDS"
 
-          # Drift vs the tracked snapshot is a warning (the discovered list is
-          # what gets verified): regenerate .github/kani/full.txt locally with
+          awk -v n="$SHARDS" -v s="$SHARD" 'NR % n == s' \
+            "$RUNNER_TEMP/kani-names.txt" > "$RUNNER_TEMP/kani-shard.txt"
+          mine=$(wc -l < "$RUNNER_TEMP/kani-shard.txt")
+          echo "shard $SHARD owns $mine harnesses"
+
+          # Drift vs the tracked snapshot is a warning and is emitted once
+          # (shard 0): the check is identical on every shard, so repeating it
+          # would only produce four identical warnings. The discovered list —
+          # not the snapshot — is what gets verified. Regenerate locally with
           # `cargo kani list` (see src/proofs/README.md). Expected shape today:
           # 126 entries = 103 structural + 23 symbolic (abstract_el,
           # abstract_alc, blocking); fast.txt is the 53-entry curated subset
           # (41 structural + 12 bounded-symbolic rule-soundness).
-          grep -v '^#' "$snapshot" | grep -v '^[[:space:]]*$' | sort -u \
-            > "$RUNNER_TEMP/kani-snapshot.txt" || true
-          if ! diff -u "$RUNNER_TEMP/kani-snapshot.txt" "$RUNNER_TEMP/kani-names.txt" \
-               > "$RUNNER_TEMP/kani-drift.txt"; then
-            echo "::warning::full.txt drift vs 'cargo kani list' — regenerate it (see src/proofs/README.md)"
-            cat "$RUNNER_TEMP/kani-drift.txt"
+          if [ "$SHARD" -eq 0 ]; then
+            grep -v '^#' "$snapshot" | grep -v '^[[:space:]]*$' | sort -u \
+              > "$RUNNER_TEMP/kani-snapshot.txt" || true
+            if ! diff -u "$RUNNER_TEMP/kani-snapshot.txt" "$RUNNER_TEMP/kani-names.txt" \
+                 > "$RUNNER_TEMP/kani-drift.txt"; then
+              echo "::warning::full.txt drift vs 'cargo kani list' — regenerate it (see src/proofs/README.md)"
+              cat "$RUNNER_TEMP/kani-drift.txt"
+            fi
           fi
 
           fail=0
@@ -281,13 +320,13 @@ jobs:
               failed+=("$harness")
             fi
             if [ "$SECONDS" -ge "$((start + step_budget))" ]; then
-              echo "::error::full tier exceeded its ${step_budget}s in-step budget"
+              echo "::error::kani-full shard $SHARD exceeded its ${step_budget}s in-step budget"
               exit 1
             fi
-          done < "$RUNNER_TEMP/kani-names.txt"
+          done < "$RUNNER_TEMP/kani-shard.txt"
 
-          echo "kani-full: $pass passed, ${#failed[@]} failed (of $discovered discovered)"
+          echo "kani-full shard $SHARD/$SHARDS: $pass passed, ${#failed[@]} failed (of $mine assigned, $discovered discovered)"
           if [ "$fail" -ne 0 ]; then
-            printf 'failed: %s\n' "${failed[@]}"
+            printf 'failed (shard %s): %s\n' "$SHARD" "${failed[@]}"
             exit 1
           fi

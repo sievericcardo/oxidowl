@@ -10,12 +10,16 @@ use url::Url;
 /// Global IRI intern pool — deduplicates `Arc<str>` allocations across all ontologies.
 /// Maps IRI string → `Weak<str>` so interned IRIs are dropped when no longer referenced.
 ///
-/// Guarded by the `cache` feature because it depends on `dashmap`.
-#[cfg(feature = "cache")]
+/// Guarded by the `cache` feature because it depends on `dashmap`, and by
+/// `not(kani)` because Kani cannot model `OnceLock`/`DashMap` (`ptr_mask` is
+/// an unsupported construct). Under Kani the non-interning fallback below is
+/// used instead; proof semantics are string-based, so interning identity is
+/// never observed.
+#[cfg(all(feature = "cache", not(kani)))]
 static IRI_INTERN_POOL: std::sync::OnceLock<dashmap::DashMap<Box<str>, std::sync::Weak<str>>> =
     std::sync::OnceLock::new();
 
-#[cfg(feature = "cache")]
+#[cfg(all(feature = "cache", not(kani)))]
 fn get_intern_pool() -> &'static dashmap::DashMap<Box<str>, std::sync::Weak<str>> {
     IRI_INTERN_POOL.get_or_init(dashmap::DashMap::new)
 }
@@ -25,7 +29,7 @@ fn get_intern_pool() -> &'static dashmap::DashMap<Box<str>, std::sync::Weak<str>
 /// If an equal IRI already exists in the pool the existing `Arc` is returned,
 /// avoiding a new heap allocation.  Stale `Weak` entries are evicted lazily
 /// whenever a new value is inserted for the same key.
-#[cfg(feature = "cache")]
+#[cfg(all(feature = "cache", not(kani)))]
 #[must_use]
 pub fn intern_iri(s: &str) -> std::sync::Arc<str> {
     let pool = get_intern_pool();
@@ -40,6 +44,16 @@ pub fn intern_iri(s: &str) -> std::sync::Arc<str> {
     let weak = std::sync::Arc::downgrade(&arc);
     pool.insert(s.into(), weak);
     arc
+}
+
+/// Non-interning fallback: allocate a fresh `Arc<str>` without touching the
+/// global pool. Used when `cache` is disabled and under `cfg(kani)` (where the
+/// pool does not exist). Equality, hashing and ordering remain string-based,
+/// so this changes allocation identity only — never an IRI's meaning.
+#[cfg(any(not(feature = "cache"), kani))]
+#[must_use]
+pub fn intern_iri(s: &str) -> std::sync::Arc<str> {
+    std::sync::Arc::from(s)
 }
 
 pub mod axioms;
@@ -79,16 +93,17 @@ impl IRI {
     ///
     /// When the `cache` feature is enabled the string is deduplicated through
     /// the global IRI intern pool so that equal IRIs share a single `Arc`
-    /// allocation.  Without the feature a fresh `Arc` is allocated each time.
+    /// allocation.  Without the feature — and under `cfg(kani)`, where the
+    /// pool is compiled out — a fresh `Arc` is allocated each time.
     #[must_use]
     pub fn new(value: &str) -> Self {
-        #[cfg(feature = "cache")]
+        #[cfg(all(feature = "cache", not(kani)))]
         {
             Self {
                 value: intern_iri(value),
             }
         }
-        #[cfg(not(feature = "cache"))]
+        #[cfg(any(not(feature = "cache"), kani))]
         {
             Self {
                 value: std::sync::Arc::from(value),

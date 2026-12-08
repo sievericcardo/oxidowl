@@ -194,6 +194,7 @@ fn turtle_predicate_a_shorthand_in_semicolon_list() {
     let ont = parse_turtle(concat!(
         "@prefix : <http://example.org/> .\n",
         "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n",
         ":A a owl:Class ; rdfs:subClassOf :B .\n",
     ))
     .expect("Turtle `a` inside a semicolon list must parse");

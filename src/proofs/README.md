@@ -5,7 +5,7 @@ Two generations of harnesses live here:
 | Generation | Modules | Character |
 |---|---|---|
 | Structural (103 harnesses) | `core`, `ontology`, `owl_axioms`, `owl_expressions`, `owl_properties`, `rdf`, `swrl` | concrete inputs — compiled unit tests with CBMC's memory-safety/panic/overflow checks attached |
-| **Symbolic, bounded abstract methods (25 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces |
+| **Symbolic, bounded abstract methods (23 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces |
 
 > **Bounded, not all-n.** The three symbolic modules state theorems of the form
 > `∀ inputs within the stated bounds` — a PASS at bound `B` says nothing about
@@ -22,8 +22,19 @@ Pinned toolchain (same as CI — `kani-verifier 0.65.0`):
 ```bash
 cargo install --locked kani-verifier --version 0.65.0
 cargo kani setup
-cargo kani list                      # compile-checks every harness (128 total)
+cargo kani list                      # compile-checks every harness (126 total: 103 structural + 23 symbolic)
 ```
+
+> **IRI intern pool under Kani.** With the `cache` feature enabled, `IRI::new`
+> normally deduplicates strings through a global
+> `OnceLock<DashMap<Box<str>, Weak<str>>>`. Kani cannot model that lock
+> (`ptr_mask is not currently supported by Kani`), so the pool is compiled out
+> under `cfg(kani)` and `IRI::new` allocates its `Arc<str>` directly — the same
+> path as `--no-default-features`. Equality, hashing and ordering stay
+> string-based, so no proof changes meaning; outside Kani the pool is unchanged.
+> Measured effect: the six IRI-touching harnesses that previously FAILED or hit
+> the 600 s cap now PASS in 20–37 s each; `dep_set_new_is_empty` and the
+> `--no-default-features` control still PASS.
 
 One harness (the CI-style manual command; use a generous timeout — CBMC cost):
 
@@ -55,7 +66,13 @@ CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
   stays out of the fast tier.
 - **`.github/kani/full.txt` (nightly `kani-full`)** carries **all** of them
   (the snapshot is regenerated with `cargo kani list`); the
-  nightly re-discovers at runtime anyway.
+  nightly re-discovers at runtime anyway. The nightly job is a **4-way matrix**
+  (`shard` 0..3): each shard re-discovers the sorted list and runs the entries
+  with `NR % 4 == shard`, so no harness is skipped and a failure names its
+  shard in the job name. Per-shard limits: 600 s/harness, 4050 s in-step
+  budget, 90 min job cap; the `full.txt` drift warning is emitted once
+  (shard 0). `fail-fast: false` lets every shard report, and any shard
+  failure fails the workflow.
 - The two **disabled** harnesses (`el_completion_complete_wrt_enum`,
   `alc_tableau_iff_bounded_semantics`) carry no `#[kani::proof]` and therefore
   appear in neither list — they make no claim.
