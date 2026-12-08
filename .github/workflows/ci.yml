@@ -387,13 +387,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       # clang/Xcode CLT are preinstalled on macOS runners; only CMake is needed.
       - name: Install native dependencies (macOS)
-        run: brew install cmake
+        run: brew install cmake coreutils
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: Run workspace tests (macOS)
         env:
           RUST_BACKTRACE: "1"
-        run: timeout 1500 cargo test --locked --workspace --no-fail-fast
+        run: gtimeout 1500 cargo test --locked --workspace --no-fail-fast
 
   nightly-feature-matrix:
     name: nightly feature matrix + E24 trail

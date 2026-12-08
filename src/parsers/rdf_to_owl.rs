@@ -98,6 +98,7 @@ pub const OWL_COMPLEMENT_OF: &str = "http://www.w3.org/2002/07/owl#complementOf"
 pub const OWL_ONE_OF: &str = "http://www.w3.org/2002/07/owl#oneOf";
 pub const OWL_RESTRICTION: &str = "http://www.w3.org/2002/07/owl#Restriction";
 pub const OWL_ON_PROPERTY: &str = "http://www.w3.org/2002/07/owl#onProperty";
+pub const OWL_INVERSE_OF: &str = "http://www.w3.org/2002/07/owl#inverseOf";
 pub const OWL_SOME_VALUES_FROM: &str = "http://www.w3.org/2002/07/owl#someValuesFrom";
 pub const OWL_ALL_VALUES_FROM: &str = "http://www.w3.org/2002/07/owl#allValuesFrom";
 pub const OWL_HAS_VALUE: &str = "http://www.w3.org/2002/07/owl#hasValue";
@@ -1088,8 +1089,22 @@ fn term_to_individual(term: &RdfTerm) -> Option<Individual> {
         RdfTerm::BlankNode(id) => Some(Individual::Anonymous(AnonymousIndividual {
             id: id.clone(),
         })),
-        _ => None,
+        _ => {
+            log::warn!(
+                "rdf_to_owl: dropping individual: hasValue object is not an IRI or blank node"
+            );
+            None
+        }
     }
+}
+
+/// Short, bounded blank-node id for operator-facing warnings (no debug dumps).
+fn short_id(id: &str) -> String {
+    let mut out: String = id.chars().take(80).collect();
+    if id.chars().count() > 80 {
+        out.push('…');
+    }
+    out
 }
 
 /// Map a typed RDF triple into ontology axioms.  Blank nodes become
@@ -1325,6 +1340,327 @@ fn as_iri(term: &RdfTerm) -> Option<&str> {
     }
 }
 
+/// Plain-language description of a term kind (no `{:?}` debug dump of URLs).
+fn term_kind(term: &RdfTerm) -> &'static str {
+    match term {
+        RdfTerm::Iri(_) => "an IRI",
+        RdfTerm::BlankNode(_) => "a blank node",
+        RdfTerm::Literal { .. } => "a literal",
+        RdfTerm::QuotedTriple(_) => "a quoted triple",
+        RdfTerm::TripleTerm(_) => "a triple term",
+    }
+}
+
+/// Bound a user-facing value echo to ~100 characters.
+fn value_excerpt(value: &str) -> String {
+    let mut excerpt: String = value.chars().take(100).collect();
+    if value.chars().count() > 100 {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// A cardinality operand must be a non-negative integer lexical form.
+///
+/// The Option-based [`as_u32_literal`] below is used inside resolvers that
+/// return `Option`, where a bad value silently aborted the restriction and
+/// dropped the axiom (F-2). This Result-returning helper backs the whole-graph
+/// pre-check in [`map_rdf_triples`], so *every* cardinality site — qualified,
+/// unqualified, object or data — fails loudly before any axiom is emitted.
+fn cardinality_value(term: &RdfTerm, predicate: &str) -> crate::Result<u32> {
+    let value = match term {
+        RdfTerm::Literal { value, .. } => value.as_str(),
+        other => {
+            return Err(crate::Error::ontology_parsing(format!(
+                "Invalid cardinality value for {predicate}: expected a non-negative integer literal, got {}",
+                term_kind(other)
+            )));
+        }
+    };
+    value.parse::<u32>().map_err(|_| {
+        crate::Error::ontology_parsing(format!(
+            "Invalid cardinality value for {predicate}: '{}' is not a non-negative integer",
+            value_excerpt(value)
+        ))
+    })
+}
+
+/// `owl:hasSelf` requires a boolean literal. A language-tagged literal such
+/// as `"true"@en` is not a boolean: the old resolver silently skipped the
+/// restriction, so the whole-graph pre-check makes it a loud parse error.
+fn validate_has_self_value(term: &RdfTerm) -> crate::Result<()> {
+    match term {
+        RdfTerm::Literal {
+            value,
+            language: None,
+            ..
+        } if value == "true" || value == "false" => Ok(()),
+        RdfTerm::Literal {
+            value,
+            language: Some(tag),
+            ..
+        } => Err(crate::Error::ontology_parsing(format!(
+            "Invalid owl:hasSelf value '{}'@{tag}: must be true or false without a language tag",
+            value_excerpt(value)
+        ))),
+        RdfTerm::Literal { value, .. } => Err(crate::Error::ontology_parsing(format!(
+            "Invalid owl:hasSelf value '{}': must be true or false",
+            value_excerpt(value)
+        ))),
+        other => Err(crate::Error::ontology_parsing(format!(
+            "Invalid owl:hasSelf value: expected true or false, got {}",
+            term_kind(other)
+        ))),
+    }
+}
+
+/// Loud pre-check for every `owl:hasSelf` triple, whichever prefix spawned it.
+fn validate_has_self_values(triples: &[RdfTriple]) -> crate::Result<()> {
+    for triple in triples {
+        if as_iri(&triple.predicate) == Some(OWL_HAS_SELF) {
+            validate_has_self_value(&triple.object)?;
+        }
+    }
+    Ok(())
+}
+
+/// A structural object must be an IRI (property/datatype) or an IRI/blank
+/// node (class expressions, data ranges and RDF list heads). A literal used
+/// here used to make `resolve_class_expression` / `resolve_data_range` return
+/// `None`, silently dropping the enclosing restriction and flipping verdicts.
+fn validate_node_valued_term(term: &RdfTerm, predicate: &str, iri_only: bool) -> crate::Result<()> {
+    let valid = if iri_only {
+        matches!(term, RdfTerm::Iri(_))
+    } else {
+        matches!(term, RdfTerm::Iri(_) | RdfTerm::BlankNode(_))
+    };
+    if valid {
+        return Ok(());
+    }
+    let got = match term {
+        RdfTerm::Literal { value, .. } => format!("literal '{}'", value_excerpt(value)),
+        other => term_kind(other).to_string(),
+    };
+    Err(crate::Error::ontology_parsing(format!(
+        "Invalid object for {predicate}: expected {}, got {got}",
+        if iri_only {
+            "an IRI"
+        } else {
+            "an IRI or blank node"
+        }
+    )))
+}
+
+const MAX_EXPRESSION_DEPTH: usize = 32;
+
+/// The one depth-error constructor used by both recursive resolvers.
+fn depth_error() -> crate::Error {
+    crate::Error::ontology_parsing(format!(
+        "Class/data expression nesting exceeds the {MAX_EXPRESSION_DEPTH}-level limit"
+    ))
+}
+
+/// Loud whole-graph pre-check for every resolver predicate whose malformed
+/// object would otherwise silently drop a class expression or data range.
+fn validate_structural_terms(triples: &[RdfTriple], index: &BNodeIndex<'_>) -> crate::Result<()> {
+    const IRI_VALUED: [&str; 2] = [OWL_ON_DATATYPE, OWL_INVERSE_OF];
+    // Lists that are the sole/operative description of the enclosing axiom:
+    // an empty or malformed list must be a loud error, never a dropped or
+    // partial axiom. `resolve_member_list` additionally accepts rdf:Seq.
+    const REQUIRED_LISTS: [&str; 8] = [
+        OWL_INTERSECTION_OF,
+        OWL_UNION_OF,
+        OWL_ONE_OF,
+        OWL_MEMBERS,
+        OWL_DISTINCT_MEMBERS,
+        OWL_WITH_RESTRICTIONS,
+        OWL_PROPERTY_CHAIN_AXIOM,
+        OWL_HAS_KEY,
+    ];
+    const RDF_SEQ_PREFIX: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#_";
+    const DATA_RANGE_SHAPES: [&str; 5] = [
+        OWL_ON_DATATYPE,
+        OWL_INTERSECTION_OF,
+        OWL_UNION_OF,
+        OWL_COMPLEMENT_OF,
+        OWL_ONE_OF,
+    ];
+
+    // Single-pass indexes: an O(n) build gives O(1) lookups in the main
+    // loop instead of rescanning all triples for every restriction (F-2).
+    let mut described_data_ranges: HashSet<&str> = HashSet::new();
+    let mut inverse_counts: HashMap<&str, usize> = HashMap::new();
+    let mut inverse_iri_nodes: HashSet<&str> = HashSet::new();
+    for triple in triples {
+        if let Some(predicate) = as_iri(&triple.predicate) {
+            if DATA_RANGE_SHAPES.contains(&predicate)
+                && let RdfTerm::BlankNode(id) = &triple.subject
+            {
+                described_data_ranges.insert(id.as_str());
+            }
+            if predicate == OWL_INVERSE_OF
+                && let RdfTerm::BlankNode(id) = &triple.subject
+            {
+                *inverse_counts.entry(id.as_str()).or_default() += 1;
+                if matches!(triple.object, RdfTerm::Iri(_)) {
+                    inverse_iri_nodes.insert(id.as_str());
+                }
+            }
+        }
+    }
+    const NODE_VALUED: [&str; 13] = [
+        OWL_ON_PROPERTY, // OWL 2 inverse properties: `[ owl:inverseOf :p ]`
+        OWL_ON_CLASS,
+        OWL_ON_DATA_RANGE,
+        OWL_SOME_VALUES_FROM,
+        OWL_ALL_VALUES_FROM,
+        OWL_COMPLEMENT_OF,
+        OWL_INTERSECTION_OF,
+        OWL_UNION_OF,
+        OWL_ONE_OF,
+        OWL_MEMBERS,
+        OWL_DISTINCT_MEMBERS,
+        OWL_PROPERTY_CHAIN_AXIOM,
+        OWL_WITH_RESTRICTIONS,
+    ];
+    for triple in triples {
+        if let Some(predicate) = as_iri(&triple.predicate) {
+            if REQUIRED_LISTS.contains(&predicate) {
+                // `owl:members` / `owl:distinctMembers` may use rdf:Seq;
+                // use the mapper's own resolver so the pre-pass sees exactly
+                // the same items the axiom builder will see.
+                let is_member_list = predicate == OWL_MEMBERS || predicate == OWL_DISTINCT_MEMBERS;
+                if is_member_list
+                    && let RdfTerm::BlankNode(seq_id) = &triple.object
+                    && index.entries(seq_id).is_some_and(|entries| {
+                        entries.iter().any(|(p, _)| {
+                            p.strip_prefix(RDF_SEQ_PREFIX)
+                                .is_some_and(|suffix| suffix.parse::<u32>().is_err())
+                        })
+                    })
+                {
+                    return Err(crate::Error::ontology_parsing(format!(
+                        "Invalid object for {predicate}: rdf:Seq member predicate needs a numeric suffix"
+                    )));
+                }
+                let items = if is_member_list {
+                    resolve_member_list(index, &triple.object)
+                } else {
+                    resolve_list(index, &triple.object)
+                };
+                if items.as_ref().is_none_or(|items| items.is_empty()) {
+                    return Err(crate::Error::ontology_parsing(format!(
+                        "Invalid object for {predicate}: required list is empty or malformed"
+                    )));
+                }
+
+                // Context-aware member kinds. A blanket "no literals" rule
+                // is wrong: a data owl:oneOf legitimately holds literals
+                // (W3C oneOf-004). The leading member selects the context:
+                // literal-first is a data oneOf (IRIs are then offending),
+                // otherwise it is a class oneOf (literals are offending).
+                if let Some(items) = items {
+                    let literal_first = items
+                        .first()
+                        .is_some_and(|item| matches!(item, RdfTerm::Literal { .. }));
+                    for member in items {
+                        let ok = if predicate == OWL_HAS_KEY {
+                            // F-17: an IRI remains skippable when undeclared;
+                            // only non-IRI members are invalid.
+                            matches!(member, RdfTerm::Iri(_))
+                        } else if predicate == OWL_ONE_OF {
+                            if literal_first {
+                                matches!(member, RdfTerm::Literal { .. })
+                            } else {
+                                matches!(member, RdfTerm::Iri(_) | RdfTerm::BlankNode(_))
+                            }
+                        } else if predicate == OWL_WITH_RESTRICTIONS {
+                            matches!(member, RdfTerm::BlankNode(_))
+                        } else {
+                            matches!(member, RdfTerm::Iri(_) | RdfTerm::BlankNode(_))
+                        };
+                        if !ok {
+                            let got = match member {
+                                RdfTerm::Literal { value, .. } => {
+                                    format!("literal '{}'", value_excerpt(value))
+                                }
+                                other => term_kind(other).to_string(),
+                            };
+                            return Err(crate::Error::ontology_parsing(format!(
+                                "Invalid member for {predicate}: {got} cannot be used in this list"
+                            )));
+                        }
+                    }
+                }
+            }
+            if IRI_VALUED.contains(&predicate) {
+                validate_node_valued_term(&triple.object, predicate, true)?;
+            } else if predicate == OWL_ON_PROPERTY
+                && let RdfTerm::BlankNode(property_id) = &triple.object
+            {
+                // OWL 2 inverse property expression: exactly one owl:inverseOf
+                // whose object is an IRI. Zero, several or a literal used to
+                // silently drop the restriction (F-1).
+                let well_formed = inverse_counts.get(property_id.as_str()) == Some(&1)
+                    && inverse_iri_nodes.contains(property_id.as_str());
+                if !well_formed {
+                    return Err(crate::Error::ontology_parsing(format!(
+                        "Invalid object for {predicate}: inverse property blank node must carry \
+                         exactly one owl:inverseOf IRI"
+                    )));
+                }
+            } else if predicate == OWL_ON_DATA_RANGE
+                && let RdfTerm::BlankNode(data_id) = &triple.object
+            {
+                // An empty blank node is syntactically valid but carries no
+                // data-range description: resolve_data_range returns None and
+                // silently drops the enclosing restriction (S-1).
+                if !described_data_ranges.contains(data_id.as_str()) {
+                    return Err(crate::Error::ontology_parsing(format!(
+                        "Invalid object for {predicate}: blank node has no data-range description \
+                         (owl:onDatatype, owl:intersectionOf, owl:unionOf, owl:complementOf or owl:oneOf)"
+                    )));
+                }
+            } else if NODE_VALUED.contains(&predicate) {
+                validate_node_valued_term(&triple.object, predicate, false)?;
+            } else if predicate == OWL_HAS_VALUE
+                && matches!(
+                    triple.object,
+                    RdfTerm::QuotedTriple(_) | RdfTerm::TripleTerm(_)
+                )
+            {
+                // Literals, IRIs and blank nodes are all legal hasValue
+                // objects; only triple terms cannot become an individual.
+                // On the Turtle path `<<( … )>>` lines are extracted into
+                // graph statements before mapping, so this guard is
+                // unreachable there — graph statements are not OWL axioms.
+                validate_node_valued_term(&triple.object, predicate, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Loud pre-check covering all six OWL cardinality predicates.
+fn validate_cardinality_values(triples: &[RdfTriple]) -> crate::Result<()> {
+    const CARDINALITY_PREDICATES: [&str; 6] = [
+        OWL_CARDINALITY,
+        OWL_MIN_CARDINALITY,
+        OWL_MAX_CARDINALITY,
+        OWL_QUALIFIED_CARDINALITY,
+        OWL_MIN_QUALIFIED_CARDINALITY,
+        OWL_MAX_QUALIFIED_CARDINALITY,
+    ];
+    for triple in triples {
+        if let Some(predicate) = as_iri(&triple.predicate)
+            && CARDINALITY_PREDICATES.contains(&predicate)
+        {
+            cardinality_value(&triple.object, predicate)?;
+        }
+    }
+    Ok(())
+}
+
 fn as_u32_literal(term: &RdfTerm) -> Option<u32> {
     match term {
         RdfTerm::Literal { value, .. } => value.parse::<u32>().ok(),
@@ -1342,16 +1678,40 @@ fn resolve_list<'a>(index: &BNodeIndex<'a>, head: &'a RdfTerm) -> Option<Vec<&'a
             RdfTerm::Iri(url) if url.as_str() == RDF_NIL => return Some(items),
             RdfTerm::BlankNode(id) => {
                 if !visited.insert(id.as_str()) {
-                    return None; // cycle guard
-                }
-                if items.len() > 10_000 {
+                    log::warn!(
+                        "rdf_to_owl: dropping RDF list at blank node '{}': cycle",
+                        short_id(id.as_str())
+                    );
                     return None;
                 }
-                let first = index.find(id, RDF_FIRST)?;
+                if items.len() > 10_000 {
+                    log::warn!(
+                        "rdf_to_owl: dropping RDF list at blank node '{}': over 10000 items",
+                        short_id(id.as_str())
+                    );
+                    return None;
+                }
+                let Some(first) = index.find(id, RDF_FIRST) else {
+                    log::warn!(
+                        "rdf_to_owl: dropping RDF list at blank node '{}': missing rdf:first",
+                        short_id(id.as_str())
+                    );
+                    return None;
+                };
                 items.push(first);
-                current = index.find(id, RDF_REST)?;
+                let Some(rest) = index.find(id, RDF_REST) else {
+                    log::warn!(
+                        "rdf_to_owl: dropping RDF list at blank node '{}': missing rdf:rest",
+                        short_id(id.as_str())
+                    );
+                    return None;
+                };
+                current = rest;
             }
-            _ => return None,
+            _ => {
+                log::warn!("rdf_to_owl: dropping RDF list: head is not an IRI or blank node");
+                return None;
+            }
         }
     }
 }
@@ -1362,7 +1722,13 @@ fn resolve_list<'a>(index: &BNodeIndex<'a>, head: &'a RdfTerm) -> Option<Vec<&'a
 /// members hang off `rdf:_1`, `rdf:_2`, … (OWL 1-era `distinctMembers`
 /// documents use both forms).
 fn resolve_member_list<'a>(index: &BNodeIndex<'a>, head: &'a RdfTerm) -> Option<Vec<&'a RdfTerm>> {
-    if let Some(items) = resolve_list(index, head) {
+    // Check the Seq shape first: probing a valid `rdf:Seq` with resolve_list
+    // would emit a spurious "missing rdf:first" warning.
+    let is_seq = matches!(head, RdfTerm::BlankNode(id)
+    if index.entries(id).is_some_and(|entries| {
+        entries.iter().any(|(p, _)| p.starts_with(RDF_SEQ_PRED))
+    }));
+    if !is_seq && let Some(items) = resolve_list(index, head) {
         return Some(items);
     }
     let RdfTerm::BlankNode(seq_id) = head else {
@@ -1408,57 +1774,75 @@ fn take_member_list_head<'a>(
 }
 
 /// Reconstruct a class expression from a term (named class IRI or blank node).
+///
+/// `Ok(None)` means "not a class expression"; depth overflow is `Err` so the
+/// enclosing axiom fails loudly instead of being silently weakened.
 fn resolve_class_expression(
     term: &RdfTerm,
     index: &BNodeIndex<'_>,
     depth: usize,
-) -> Option<ClassExpression> {
-    if depth > 32 {
-        return None;
+) -> crate::Result<Option<ClassExpression>> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(depth_error());
     }
     match term {
-        RdfTerm::Iri(url) => Some(ClassExpression::Class(Class::new(IRI::new(url.as_str())))),
+        RdfTerm::Iri(url) => Ok(Some(ClassExpression::Class(Class::new(IRI::new(
+            url.as_str(),
+        ))))),
         RdfTerm::BlankNode(id) => {
-            let entries = index.entries(id)?;
+            let Some(entries) = index.entries(id) else {
+                return Ok(None);
+            };
             let has = |p: &str| entries.iter().any(|(q, _)| *q == p);
             if has(OWL_ON_PROPERTY) {
                 return resolve_restriction(id, index, depth);
             }
-            if has(OWL_INTERSECTION_OF) {
-                let head = index.find(id, OWL_INTERSECTION_OF)?;
-                let items = resolve_list(index, head)?;
-                let exprs: Vec<ClassExpression> = items
-                    .into_iter()
-                    .filter_map(|i| resolve_class_expression(i, index, depth + 1))
-                    .collect();
-                return Some(ClassExpression::intersection_of(exprs));
-            }
-            if has(OWL_UNION_OF) {
-                let head = index.find(id, OWL_UNION_OF)?;
-                let items = resolve_list(index, head)?;
-                let exprs: Vec<ClassExpression> = items
-                    .into_iter()
-                    .filter_map(|i| resolve_class_expression(i, index, depth + 1))
-                    .collect();
-                return Some(ClassExpression::union_of(exprs));
+            for (predicate, union) in [(OWL_INTERSECTION_OF, false), (OWL_UNION_OF, true)] {
+                if has(predicate) {
+                    let Some(head) = index.find(id, predicate) else {
+                        return Ok(None);
+                    };
+                    let Some(items) = resolve_list(index, head) else {
+                        return Ok(None);
+                    };
+                    let mut exprs = Vec::new();
+                    for item in items {
+                        if let Some(expr) = resolve_class_expression(item, index, depth + 1)? {
+                            exprs.push(expr);
+                        }
+                    }
+                    return Ok(Some(if union {
+                        ClassExpression::union_of(exprs)
+                    } else {
+                        ClassExpression::intersection_of(exprs)
+                    }));
+                }
             }
             if let Some(inner) = index.find(id, OWL_COMPLEMENT_OF) {
-                let expr = resolve_class_expression(inner, index, depth + 1)?;
-                return Some(ClassExpression::ObjectComplementOf(Box::new(expr)));
+                let Some(expr) = resolve_class_expression(inner, index, depth + 1)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(ClassExpression::ObjectComplementOf(Box::new(expr))));
             }
             if has(OWL_ONE_OF) {
-                let head = index.find(id, OWL_ONE_OF)?;
-                let items = resolve_list(index, head)?;
+                let Some(head) = index.find(id, OWL_ONE_OF) else {
+                    return Ok(None);
+                };
+                let Some(items) = resolve_list(index, head) else {
+                    return Ok(None);
+                };
+                // Data `owl:oneOf` literals are valid and pre-validated;
+                // only individual members can form ObjectOneOf here.
                 let individuals: Vec<Individual> =
                     items.into_iter().filter_map(term_to_individual).collect();
                 if individuals.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                return Some(ClassExpression::ObjectOneOf(individuals));
+                return Ok(Some(ClassExpression::ObjectOneOf(individuals)));
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1501,15 +1885,42 @@ fn filler_is_data(
 }
 
 /// Reconstruct an `owl:Restriction` blank node into a class expression.
-fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option<ClassExpression> {
-    let entries = index.entries(id)?;
-    let prop_term = index.find(id, OWL_ON_PROPERTY)?;
-    let property_iri = as_iri(prop_term)?;
+fn resolve_restriction(
+    id: &str,
+    index: &BNodeIndex<'_>,
+    depth: usize,
+) -> crate::Result<Option<ClassExpression>> {
+    let Some(entries) = index.entries(id) else {
+        return Ok(None);
+    };
+    let Some(prop_term) = index.find(id, OWL_ON_PROPERTY) else {
+        return Ok(None);
+    };
+    // OWL 2 allows an inverse object property expression here, serialized
+    // as a blank node carrying `owl:inverseOf` — not just a named IRI.
+    let (object_property, property_iri) = match prop_term {
+        RdfTerm::Iri(url) => (
+            ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+                iri: IRI::new(url.as_str()),
+            }),
+            url.as_str(),
+        ),
+        RdfTerm::BlankNode(property_id) => {
+            let Some(inverse) = index.find(property_id, OWL_INVERSE_OF).and_then(as_iri) else {
+                return Err(crate::Error::ontology_parsing(
+                    "Invalid owl:onProperty: expected exactly one owl:inverseOf IRI",
+                ));
+            };
+            (
+                ObjectPropertyExpression::InverseObjectProperty(ObjectProperty {
+                    iri: IRI::new(inverse),
+                }),
+                inverse,
+            )
+        }
+        _ => return Ok(None),
+    };
     let is_data_prop = index.data_properties.contains(property_iri);
-
-    let object_property = ObjectPropertyExpression::ObjectProperty(ObjectProperty {
-        iri: IRI::new(property_iri),
-    });
     let data_property = DataPropertyExpression::DataProperty(DataProperty {
         iri: IRI::new(property_iri),
     });
@@ -1520,8 +1931,10 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
             let data = filler_is_data(entries, index, property_iri, filler_term);
             let is_some = predicate == OWL_SOME_VALUES_FROM;
             if data {
-                let filler = resolve_data_range(filler_term, index, depth + 1)?;
-                return Some(if is_some {
+                let Some(filler) = resolve_data_range(filler_term, index, depth + 1)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(if is_some {
                     ClassExpression::DataSomeValuesFrom {
                         property: data_property,
                         filler,
@@ -1531,10 +1944,12 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
                         property: data_property,
                         filler,
                     }
-                });
+                }));
             }
-            let filler = resolve_class_expression(filler_term, index, depth + 1)?;
-            return Some(if is_some {
+            let Some(filler) = resolve_class_expression(filler_term, index, depth + 1)? else {
+                return Ok(None);
+            };
+            return Ok(Some(if is_some {
                 ClassExpression::ObjectSomeValuesFrom {
                     property: object_property,
                     filler: Box::new(filler),
@@ -1544,7 +1959,7 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
                     property: object_property,
                     filler: Box::new(filler),
                 }
-            });
+            }));
         }
     }
 
@@ -1557,19 +1972,21 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
                 language,
                 ..
             } => {
-                return Some(ClassExpression::DataHasValue {
+                return Ok(Some(ClassExpression::DataHasValue {
                     property: data_property,
                     value: rdf_term_literal_to_literal(value, datatype, language),
-                });
+                }));
             }
             _ if !is_data_prop => {
-                let value = term_to_individual(value_term)?;
-                return Some(ClassExpression::ObjectHasValue {
+                let Some(value) = term_to_individual(value_term) else {
+                    return Ok(None);
+                };
+                return Ok(Some(ClassExpression::ObjectHasValue {
                     property: object_property,
                     value,
-                });
+                }));
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 
@@ -1577,9 +1994,9 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
     if let Some(true_term) = index.find(id, OWL_HAS_SELF)
         && matches!(true_term, RdfTerm::Literal { value, .. } if value == "true")
     {
-        return Some(ClassExpression::ObjectHasSelf {
+        return Ok(Some(ClassExpression::ObjectHasSelf {
             property: object_property,
-        });
+        }));
     }
 
     // ── cardinalities ───────────────────────────────────────────────────
@@ -1589,20 +2006,23 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
         (OWL_QUALIFIED_CARDINALITY, OWL_CARDINALITY),
     ];
     for (qualified, unqualified) in cardinality_predicates {
-        let card = if let Some(t) = index.find(id, qualified) {
-            as_u32_literal(t)?
-        } else if let Some(t) = index.find(id, unqualified) {
-            as_u32_literal(t)?
+        let card = if let Some(t) = index.find(id, qualified).and_then(as_u32_literal) {
+            t
+        } else if let Some(t) = index.find(id, unqualified).and_then(as_u32_literal) {
+            t
         } else {
             continue;
         };
         let is_data = is_data_prop || index.find(id, OWL_ON_DATA_RANGE).is_some();
         if is_data {
             let filler = match index.find(id, OWL_ON_DATA_RANGE) {
-                Some(t) => resolve_data_range(t, index, depth + 1)?,
+                Some(t) => match resolve_data_range(t, index, depth + 1)? {
+                    Some(range) => range,
+                    None => return Ok(None),
+                },
                 None => DataRange::Datatype(IRI::new(RDFS_LITERAL)),
             };
-            return Some(if qualified == OWL_MIN_QUALIFIED_CARDINALITY {
+            return Ok(Some(if qualified == OWL_MIN_QUALIFIED_CARDINALITY {
                 ClassExpression::DataMinCardinality {
                     property: data_property,
                     cardinality: card,
@@ -1620,13 +2040,16 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
                     cardinality: card,
                     filler,
                 }
-            });
+            }));
         }
         let filler = match index.find(id, OWL_ON_CLASS) {
-            Some(t) => resolve_class_expression(t, index, depth + 1)?,
+            Some(t) => match resolve_class_expression(t, index, depth + 1)? {
+                Some(expr) => expr,
+                None => return Ok(None),
+            },
             None => ClassExpression::Class(Class::new(IRI::new(OWL_THING))),
         };
-        return Some(if qualified == OWL_MIN_QUALIFIED_CARDINALITY {
+        return Ok(Some(if qualified == OWL_MIN_QUALIFIED_CARDINALITY {
             ClassExpression::ObjectMinCardinality {
                 property: object_property,
                 cardinality: card,
@@ -1644,34 +2067,53 @@ fn resolve_restriction(id: &str, index: &BNodeIndex<'_>, depth: usize) -> Option
                 cardinality: card,
                 filler: Box::new(filler),
             }
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 /// Reconstruct a data range from a term (datatype IRI or blank node).
-fn resolve_data_range(term: &RdfTerm, index: &BNodeIndex<'_>, depth: usize) -> Option<DataRange> {
-    if depth > 32 {
-        return None;
+fn resolve_data_range(
+    term: &RdfTerm,
+    index: &BNodeIndex<'_>,
+    depth: usize,
+) -> crate::Result<Option<DataRange>> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(depth_error());
     }
     match term {
-        RdfTerm::Iri(url) => Some(DataRange::Datatype(IRI::new(url.as_str()))),
+        RdfTerm::Iri(url) => Ok(Some(DataRange::Datatype(IRI::new(url.as_str())))),
         RdfTerm::BlankNode(id) => {
-            let entries = index.entries(id)?;
+            let Some(entries) = index.entries(id) else {
+                return Ok(None);
+            };
             let has = |p: &str| entries.iter().any(|(q, _)| *q == p);
             if has(OWL_ON_DATATYPE) {
-                let base = index.find(id, OWL_ON_DATATYPE)?;
-                let base_iri = as_iri(base)?;
-                let head = index.find(id, OWL_WITH_RESTRICTIONS)?;
-                let facets = resolve_list(index, head)?;
+                let (Some(base), Some(head)) = (
+                    index.find(id, OWL_ON_DATATYPE).and_then(as_iri),
+                    index.find(id, OWL_WITH_RESTRICTIONS),
+                ) else {
+                    return Ok(None);
+                };
+                let Some(facets) = resolve_list(index, head) else {
+                    return Ok(None);
+                };
                 let mut restrictions = Vec::new();
                 for facet_node in facets {
                     let RdfTerm::BlankNode(facet_id) = facet_node else {
-                        return None;
+                        return Err(crate::Error::ontology_parsing(
+                            "Invalid withRestrictions facet: expected a blank node with one literal value",
+                        ));
                     };
-                    let facet_entries = index.entries(facet_id)?;
-                    let (facet_pred, value) = facet_entries.first()?;
+                    let Some((facet_pred, value)) = index
+                        .entries(facet_id)
+                        .and_then(|entries| entries.first().copied())
+                    else {
+                        return Err(crate::Error::ontology_parsing(
+                            "Invalid withRestrictions facet: expected one literal value",
+                        ));
+                    };
                     if let RdfTerm::Literal {
                         value: lit_value,
                         datatype: lit_dt,
@@ -1684,39 +2126,57 @@ fn resolve_data_range(term: &RdfTerm, index: &BNodeIndex<'_>, depth: usize) -> O
                             value: rdf_term_literal_to_literal(lit_value, lit_dt, lit_lang),
                         });
                     } else {
-                        return None;
+                        return Err(crate::Error::ontology_parsing(
+                            "Invalid withRestrictions facet: expected a literal value",
+                        ));
                     }
                 }
-                return Some(DataRange::DatatypeRestriction {
-                    datatype: IRI::new(base_iri),
+                return Ok(Some(DataRange::DatatypeRestriction {
+                    datatype: IRI::new(base),
                     restrictions,
-                });
+                }));
             }
-            if has(OWL_INTERSECTION_OF) {
-                let head = index.find(id, OWL_INTERSECTION_OF)?;
-                let items = resolve_list(index, head)?;
-                let ranges: Vec<DataRange> = items
-                    .into_iter()
-                    .filter_map(|i| resolve_data_range(i, index, depth + 1))
-                    .collect();
-                return Some(DataRange::DataIntersectionOf(ranges));
-            }
-            if has(OWL_UNION_OF) {
-                let head = index.find(id, OWL_UNION_OF)?;
-                let items = resolve_list(index, head)?;
-                let ranges: Vec<DataRange> = items
-                    .into_iter()
-                    .filter_map(|i| resolve_data_range(i, index, depth + 1))
-                    .collect();
-                return Some(DataRange::DataUnionOf(ranges));
+            for (predicate, union) in [(OWL_INTERSECTION_OF, false), (OWL_UNION_OF, true)] {
+                if has(predicate) {
+                    let Some(head) = index.find(id, predicate) else {
+                        return Ok(None);
+                    };
+                    let Some(items) = resolve_list(index, head) else {
+                        return Ok(None);
+                    };
+                    let mut ranges = Vec::new();
+                    for item in items {
+                        let Some(range) = resolve_data_range(item, index, depth + 1)? else {
+                            return Err(crate::Error::ontology_parsing(format!(
+                                "Required data-range member is not resolvable: {}",
+                                term_kind(item)
+                            )));
+                        };
+                        ranges.push(range);
+                    }
+                    return Ok(Some(if union {
+                        DataRange::DataUnionOf(ranges)
+                    } else {
+                        DataRange::DataIntersectionOf(ranges)
+                    }));
+                }
             }
             if let Some(inner) = index.find(id, OWL_COMPLEMENT_OF) {
-                let range = resolve_data_range(inner, index, depth + 1)?;
-                return Some(DataRange::DataComplementOf(Box::new(range)));
+                let Some(range) = resolve_data_range(inner, index, depth + 1)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(DataRange::DataComplementOf(Box::new(range))));
             }
             if has(OWL_ONE_OF) {
-                let head = index.find(id, OWL_ONE_OF)?;
-                let items = resolve_list(index, head)?;
+                let Some(head) = index.find(id, OWL_ONE_OF) else {
+                    return Ok(None);
+                };
+                let Some(items) = resolve_list(index, head) else {
+                    return Ok(None);
+                };
+                // Required *literal* members: the structural pre-pass
+                // guarantees every member is a literal before this point, so
+                // the skip arm is unreachable for validated documents.
                 let literals: Vec<Literal> = items
                     .into_iter()
                     .filter_map(|i| match i {
@@ -1730,14 +2190,101 @@ fn resolve_data_range(term: &RdfTerm, index: &BNodeIndex<'_>, depth: usize) -> O
                     })
                     .collect();
                 if literals.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                return Some(DataRange::DataOneOf(literals));
+                return Ok(Some(DataRange::DataOneOf(literals)));
             }
-            None
+            Ok(None)
         }
-        _ => None,
+        _ => Ok(None),
     }
+}
+
+/// Resolve list members as class expressions; a depth error propagates.
+fn collect_class_exprs(
+    items: Vec<&RdfTerm>,
+    index: &BNodeIndex<'_>,
+) -> crate::Result<Vec<ClassExpression>> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some(expr) = resolve_class_expression(item, index, 1)? else {
+            return Err(crate::Error::ontology_parsing(format!(
+                "Required class-expression member is not resolvable: {}",
+                term_kind(item)
+            )));
+        };
+        out.push(expr);
+    }
+    Ok(out)
+}
+
+/// Resolve an object-property-expression member (IRI or blank node carrying
+/// exactly one IRI `owl:inverseOf`). Required members never skip: anything
+/// else is a loud, bounded error.
+fn resolve_object_property_expr(
+    term: &RdfTerm,
+    index: &BNodeIndex<'_>,
+) -> crate::Result<ObjectPropertyExpression> {
+    match term {
+        RdfTerm::Iri(iri) => Ok(ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+            iri: IRI::new(iri.as_str()),
+        })),
+        RdfTerm::BlankNode(id) => {
+            let inverses: Vec<_> = index
+                .entries(id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|(predicate, _)| *predicate == OWL_INVERSE_OF)
+                        .map(|(_, object)| object)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if inverses.len() != 1 || !matches!(inverses[0], RdfTerm::Iri(_)) {
+                return Err(crate::Error::ontology_parsing(format!(
+                    "Invalid object-property member: expected an IRI or one owl:inverseOf IRI, got {}",
+                    term_kind(term)
+                )));
+            }
+            let RdfTerm::Iri(iri) = inverses[0] else {
+                unreachable!()
+            };
+            Ok(ObjectPropertyExpression::InverseObjectProperty(
+                ObjectProperty {
+                    iri: IRI::new(iri.as_str()),
+                },
+            ))
+        }
+        other => Err(crate::Error::ontology_parsing(format!(
+            "Invalid object-property member: expected an IRI or inverse blank node, got {}",
+            term_kind(other)
+        ))),
+    }
+}
+
+/// Required individual members: never skip an unresolvable term.
+fn collect_individuals(items: Vec<&RdfTerm>) -> crate::Result<Vec<Individual>> {
+    items
+        .into_iter()
+        .map(|item| {
+            term_to_individual(item).ok_or_else(|| {
+                crate::Error::ontology_parsing(format!(
+                    "Invalid individual member: expected an IRI or blank node, got {}",
+                    term_kind(item)
+                ))
+            })
+        })
+        .collect()
+}
+
+fn collect_object_properties(
+    items: Vec<&RdfTerm>,
+    index: &BNodeIndex<'_>,
+) -> crate::Result<Vec<ObjectPropertyExpression>> {
+    items
+        .into_iter()
+        .map(|item| resolve_object_property_expr(item, index))
+        .collect()
 }
 
 /// Map a full RDF graph into an ontology, reconstructing blank-node class
@@ -1882,7 +2429,13 @@ fn process_negative_assertion_pattern(
 }
 
 pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result<()> {
+    // Malformed cardinality / hasSelf operands must be loud parse errors
+    // rather than silently dropped restrictions (which flip verdicts).
+    validate_cardinality_values(triples)?;
+    validate_has_self_values(triples)?;
     let index = BNodeIndex::build(triples);
+    validate_structural_terms(triples, &index)?;
+
     let mut processed = vec![false; triples.len()];
 
     // ── Pre-pass 0: oxidowl preservation triples (CR-011 M2) — SWRL rules
@@ -2019,10 +2572,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             processed[i] = true;
             match members_head.and_then(|head| resolve_member_list(&index, head)) {
                 Some(items) => {
-                    let classes: Vec<ClassExpression> = items
-                        .into_iter()
-                        .filter_map(|it| resolve_class_expression(it, &index, 1))
-                        .collect();
+                    let classes = collect_class_exprs(items, &index)?;
                     if classes.len() >= 2 {
                         ontology.add_axiom(Axiom::DisjointClasses(DisjointClassesAxiom {
                             id: generate_axiom_id(),
@@ -2063,8 +2613,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             let head = take_member_list_head(triples, subject, &mut processed);
             match head.and_then(|h| resolve_member_list(&index, h)) {
                 Some(items) if is_all_different => {
-                    let individuals: Vec<Individual> =
-                        items.into_iter().filter_map(term_to_individual).collect();
+                    let individuals = collect_individuals(items)?;
                     if individuals.len() >= 2 {
                         ontology.add_axiom(Axiom::DifferentIndividuals(
                             DifferentIndividualsAxiom {
@@ -2081,16 +2630,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                     }
                 }
                 Some(items) => {
-                    let properties: Vec<ObjectPropertyExpression> = items
-                        .into_iter()
-                        .filter_map(|i| {
-                            as_iri(i).map(|iri| {
-                                ObjectPropertyExpression::ObjectProperty(ObjectProperty {
-                                    iri: IRI::new(iri),
-                                })
-                            })
-                        })
-                        .collect();
+                    let properties = collect_object_properties(items, &index)?;
                     if properties.len() >= 2 {
                         ontology.add_axiom(Axiom::DisjointObjectProperties(
                             crate::ontology::DisjointObjectPropertiesAxiom {
@@ -2119,7 +2659,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
         // ── F-17: `:D owl:equivalentDatatype _:range` → `DatatypeDefinition`. ──
         if predicate == OWL_EQUIVALENT_DATATYPE
             && let RdfTerm::Iri(sub) = subject
-            && let Some(range) = resolve_data_range(object, &index, 0)
+            && let Some(range) = resolve_data_range(object, &index, 0)?
         {
             processed[i] = true;
             ontology.add_axiom(Axiom::DatatypeDefinition(
@@ -2146,7 +2686,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             let is_annotation = is_annotation_property(sub_iri, ontology);
             let is_data = index.data_properties.contains(sub_iri);
             if predicate == RDFS_DOMAIN {
-                match resolve_class_expression(object, &index, 0) {
+                match resolve_class_expression(object, &index, 0)? {
                     Some(domain) => {
                         let axiom = if is_annotation {
                             Axiom::AnnotationPropertyDomain(AnnotationPropertyDomainAxiom {
@@ -2185,7 +2725,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                     ),
                 }
             } else if is_data || is_annotation {
-                match resolve_data_range(object, &index, 0) {
+                match resolve_data_range(object, &index, 0)? {
                     Some(range) => {
                         let axiom = if is_annotation {
                             Axiom::AnnotationPropertyRange(AnnotationPropertyRangeAxiom {
@@ -2213,7 +2753,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                     ),
                 }
             } else {
-                match resolve_class_expression(object, &index, 0) {
+                match resolve_class_expression(object, &index, 0)? {
                     Some(range) => {
                         ontology.add_axiom(Axiom::ObjectPropertyRange(ObjectPropertyRangeAxiom {
                             id: generate_axiom_id(),
@@ -2250,7 +2790,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             RDF_TYPE => match object {
                 RdfTerm::BlankNode(_) => {
                     if let RdfTerm::Iri(sub) = subject
-                        && let Some(ce) = resolve_class_expression(object, &index, 0)
+                        && let Some(ce) = resolve_class_expression(object, &index, 0)?
                     {
                         let axiom = ClassAssertionAxiom {
                             id: generate_axiom_id(),
@@ -2279,8 +2819,8 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                 let obj_blank = matches!(object, RdfTerm::BlankNode(_));
                 if sub_blank || obj_blank {
                     if let (Some(sub_ce), Some(obj_ce)) = (
-                        resolve_class_expression(subject, &index, 0),
-                        resolve_class_expression(object, &index, 0),
+                        resolve_class_expression(subject, &index, 0)?,
+                        resolve_class_expression(object, &index, 0)?,
                     ) {
                         let id = generate_axiom_id();
                         match predicate {
@@ -2332,12 +2872,13 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             OWL_INTERSECTION_OF | OWL_UNION_OF | OWL_ONE_OF | OWL_COMPLEMENT_OF => {
                 if let RdfTerm::Iri(sub) = subject {
                     let expr = if predicate == OWL_COMPLEMENT_OF {
-                        resolve_class_expression(object, &index, 0)
+                        resolve_class_expression(object, &index, 0)?
                             .map(ClassExpression::complement_of)
                     } else {
                         // The object is an RDF list head; resolve its members.
-                        resolve_list(&index, object).and_then(|items| {
-                            if predicate == OWL_ONE_OF {
+                        match resolve_list(&index, object) {
+                            Some(items) if predicate == OWL_ONE_OF => {
+                                // Same data-vs-class oneOf distinction as above.
                                 let individuals: Vec<Individual> =
                                     items.into_iter().filter_map(term_to_individual).collect();
                                 if individuals.is_empty() {
@@ -2345,11 +2886,9 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                                 } else {
                                     Some(ClassExpression::ObjectOneOf(individuals))
                                 }
-                            } else {
-                                let exprs: Vec<ClassExpression> = items
-                                    .into_iter()
-                                    .filter_map(|it| resolve_class_expression(it, &index, 1))
-                                    .collect();
+                            }
+                            Some(items) => {
+                                let exprs = collect_class_exprs(items, &index)?;
                                 if exprs.is_empty() {
                                     None
                                 } else if predicate == OWL_INTERSECTION_OF {
@@ -2358,7 +2897,8 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                                     Some(ClassExpression::union_of(exprs))
                                 }
                             }
-                        })
+                            None => None,
+                        }
                     };
                     if let Some(expr) = expr {
                         ontology.add_axiom(Axiom::EquivalentClasses(EquivalentClassesAxiom {
@@ -2387,10 +2927,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                 if let (RdfTerm::Iri(sub), RdfTerm::BlankNode(_)) = (subject, object)
                     && let Some(items) = resolve_list(&index, object)
                 {
-                    let members: Vec<ClassExpression> = items
-                        .into_iter()
-                        .filter_map(|i| resolve_class_expression(i, &index, 1))
-                        .collect();
+                    let members = collect_class_exprs(items, &index)?;
                     if !members.is_empty() {
                         ontology.add_axiom(Axiom::DisjointUnion(DisjointUnionAxiom {
                             id: generate_axiom_id(),
@@ -2406,16 +2943,7 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
                 if let (RdfTerm::Iri(sub), RdfTerm::BlankNode(_)) = (subject, object)
                     && let Some(items) = resolve_list(&index, object)
                 {
-                    let chain: Vec<ObjectPropertyExpression> = items
-                        .into_iter()
-                        .filter_map(|i| {
-                            as_iri(i).map(|iri| {
-                                ObjectPropertyExpression::ObjectProperty(ObjectProperty {
-                                    iri: IRI::new(iri),
-                                })
-                            })
-                        })
-                        .collect();
+                    let chain = collect_object_properties(items, &index)?;
                     if !chain.is_empty() {
                         ontology.add_axiom(Axiom::SubObjectPropertyOf(SubObjectPropertyOfAxiom {
                             id: generate_axiom_id(),
@@ -2434,11 +2962,14 @@ pub fn map_rdf_triples(triples: &[RdfTriple], ontology: &mut Ontology) -> Result
             OWL_HAS_KEY => {
                 if let RdfTerm::BlankNode(_) = object
                     && let Some(items) = resolve_list(&index, object)
-                    && let Some(ce) = resolve_class_expression(subject, &index, 0)
+                    && let Some(ce) = resolve_class_expression(subject, &index, 0)?
                 {
                     let mut object_properties = Vec::new();
                     let mut data_properties = Vec::new();
                     for item in items {
+                        // Optional/decoration: an undeclared property is
+                        // skipped with a warning by F-17 design — it cannot
+                        // become an OWL property expression without a type.
                         if let Some(iri) = as_iri(item) {
                             if index.data_properties.contains(iri) {
                                 data_properties.push(DataPropertyExpression::DataProperty(
@@ -2607,5 +3138,115 @@ mod tests {
         let mut o = Ontology::new();
         map_rdf_triples(&triples, &mut o).expect("map");
         assert!(o.axioms().is_empty(), "got {:?}", o.axioms());
+    }
+}
+
+#[cfg(test)]
+mod warning_probe_tests {
+    use super::*;
+    use std::sync::{Mutex, Once};
+
+    struct Capture;
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static INIT: Once = Once::new();
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            LINES
+                .lock()
+                .expect("log lock")
+                .push(format!("{}: {}", record.level(), record.args()));
+        }
+        fn flush(&self) {}
+    }
+
+    /// Probe for S-3: these helpers still warn when called directly. In the
+    /// real pipeline the required-list pre-pass turns the equivalent document
+    /// into a loud error first, so the warning is only an operator signal for
+    /// non-required paths — never the sole handling of a required structure.
+    #[test]
+    fn silent_drop_sites_warn_without_debug_dumps() {
+        INIT.call_once(|| {
+            let _ = log::set_logger(&Capture);
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        LINES.lock().expect("log lock").clear();
+
+        let iri = |s: &str| RdfTerm::Iri(url::Url::parse(s).expect("valid test IRI"));
+        let bad_rest = RdfTerm::Literal {
+            value: "bad".to_string(),
+            datatype: None,
+            language: None,
+            direction: None,
+        };
+        let node = RdfTerm::BlankNode("badlist".to_string());
+        let list_triples = vec![
+            RdfTriple {
+                subject: node.clone(),
+                predicate: iri(RDF_FIRST),
+                object: iri("http://example.org/A"),
+            },
+            RdfTriple {
+                subject: node,
+                predicate: iri(RDF_REST),
+                object: bad_rest,
+            },
+        ];
+        let index = BNodeIndex::build(&list_triples);
+        assert!(resolve_list(&index, &list_triples[0].subject).is_none());
+        assert!(
+            resolve_class_expression(&iri("http://example.org/A"), &index, 33)
+                .expect_err("depth overflow must be an error")
+                .to_string()
+                .contains("32")
+        );
+        let quoted = RdfTriple {
+            subject: iri("http://example.org/a"),
+            predicate: iri("http://example.org/p"),
+            object: iri("http://example.org/b"),
+        };
+        assert!(term_to_individual(&RdfTerm::QuotedTriple(Box::new(quoted))).is_none());
+
+        let logs = LINES.lock().expect("log lock").join("\n");
+        assert!(logs.contains("dropping RDF list"), "logs: {logs}");
+        // Depth overflow is now a propagated error from the resolver, not a
+        // warn-and-drop; the warning test keeps only the other two sites.
+        assert!(logs.contains("dropping individual"), "logs: {logs}");
+        assert!(
+            !logs.contains("Url {") && !logs.contains("QuotedTriple("),
+            "logs: {logs}"
+        );
+
+        // n-1: a valid rdf:Seq must not emit the rdf:first warning. The Seq
+        // shape is checked before resolve_list is probed.
+        LINES.lock().expect("log lock").clear();
+        let seq_head = RdfTerm::BlankNode("seq".to_string());
+        let seq_triples = vec![
+            RdfTriple {
+                subject: seq_head.clone(),
+                predicate: iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#_1"),
+                object: iri("http://example.org/A"),
+            },
+            RdfTriple {
+                subject: seq_head.clone(),
+                predicate: iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#_2"),
+                object: iri("http://example.org/B"),
+            },
+        ];
+        let seq_index = BNodeIndex::build(&seq_triples);
+        assert_eq!(
+            resolve_member_list(&seq_index, &seq_head)
+                .expect("Seq")
+                .len(),
+            2
+        );
+        let logs = LINES.lock().expect("log lock").join("\n");
+        assert!(
+            !logs.contains("dropping RDF list"),
+            "spurious Seq warning: {logs}"
+        );
     }
 }
