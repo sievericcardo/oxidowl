@@ -23,7 +23,10 @@
 
 use crate::{
     Error, Result,
-    core::{reasoner::tableau::TableauFactory, tableau::TableauState},
+    core::{
+        reasoner::{statistics::TableauCounters, tableau::TableauFactory},
+        tableau::TableauState,
+    },
     ontology::{ClassExpression, Individual, Ontology},
 };
 use std::{
@@ -84,6 +87,9 @@ pub(crate) struct ProbeStats {
     pub backtracks: u64,
     /// Maximum tableau depth reached.
     pub max_depth: usize,
+    /// Per-run tableau work (signature rebuilds, expansions, blocking passes)
+    /// recorded once for each completed traditional probe.
+    pub work: TableauCounters,
     /// Probes that stopped because their budget (the classification probe
     /// deadline, or the engine's fact/activation cap) was exhausted. Surfaced
     /// as `ClassificationCounters::real_tableau_budget_exhausted`; must stay
@@ -97,6 +103,9 @@ impl ProbeStats {
         self.nodes += other.nodes;
         self.backtracks += other.backtracks;
         self.max_depth = self.max_depth.max(other.max_depth);
+        self.work.signature_recomputations += other.work.signature_recomputations;
+        self.work.expansion_iterations += other.work.expansion_iterations;
+        self.work.blocking_passes += other.work.blocking_passes;
         self.budget_exhausted += other.budget_exhausted;
     }
 }
@@ -169,7 +178,7 @@ impl TraditionalSubsumptionOracle {
         }
     }
 
-    fn record(&self, nodes: usize, backtracks: usize, max_depth: usize) {
+    fn record(&self, nodes: usize, backtracks: usize, max_depth: usize, work: TableauCounters) {
         let mut stats = self
             .stats
             .lock()
@@ -177,6 +186,9 @@ impl TraditionalSubsumptionOracle {
         stats.nodes += nodes as u64;
         stats.backtracks += backtracks as u64;
         stats.max_depth = stats.max_depth.max(max_depth);
+        stats.work.signature_recomputations += work.signature_recomputations;
+        stats.work.expansion_iterations += work.expansion_iterations;
+        stats.work.blocking_passes += work.blocking_passes;
     }
 
     /// `TableauState::Unknown` is a real error on the traditional path, exactly
@@ -202,6 +214,7 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
             tableau.get_node_count(),
             tableau.get_backtrack_count(),
             tableau.get_max_depth(),
+            tableau.tableau_counters(),
         );
         match state {
             TableauState::Satisfiable => Ok(ProbeVerdict::No),
@@ -222,6 +235,7 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
             tableau.get_node_count(),
             tableau.get_backtrack_count(),
             tableau.get_max_depth(),
+            tableau.tableau_counters(),
         );
         match state {
             TableauState::Satisfiable => Ok(ProbeVerdict::Yes),
@@ -245,6 +259,7 @@ impl SubsumptionOracle for TraditionalSubsumptionOracle {
             tableau.get_node_count(),
             tableau.get_backtrack_count(),
             tableau.get_max_depth(),
+            tableau.tableau_counters(),
         );
         match state {
             TableauState::Satisfiable => Ok(ProbeVerdict::No),

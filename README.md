@@ -35,6 +35,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
     - [Command Line](#command-line)
     - [Resource Caps](#resource-caps)
     - [Import \& local-path posture](#import--local-path-posture)
+  - [Observability](#observability)
   - [Library Usage](#library-usage)
   - [Algorithm Selection: Traditional vs Hypertableau](#algorithm-selection-traditional-vs-hypertableau)
   - [Performance](#performance)
@@ -283,6 +284,23 @@ local_root = "/srv/ontologies" # optional: confine local imports (service postur
 | `local_root` | *(unset)* | **Local-path confinement.** **Unset = local-CLI trust**: any `file://`, absolute or relative path a document declares in `owl:imports` is read as-is — the historical behaviour, right for an operator-driven CLI. **Set it for service deployments**: every local path is canonicalized (resolving `..` components *and* symlinks) and must live *under* the canonicalized root, otherwise the import is rejected with a clear error **before** the file is opened; a root that cannot be canonicalized refuses local imports (fail-closed). |
 
 The confinement applies to every local read performed by the import stack: `ImportManager` file resolution, the async `ImportResolver`, `OntologyLoader` (both the `owl:imports` closure and its explicit `load_file`/`load_gzip`/`load_xz` calls) and `FileDocumentSource`/`GzipDocumentSource` when a root is attached with `with_local_root`.
+
+## Observability
+
+OxidOWL can export reasoning and process metrics in Prometheus text format — request throughput, operation timings, errors by kind, tableau work, ontology size and memory/CPU. Metrics are opt-in: the `server` feature enables them (including an authenticated top-level `GET /metrics`); the default build does not. Batch runs write an atomic textfile with `--metrics-file`, suitable for the `node_exporter` textfile collector.
+
+```bash
+# Server: GET /metrics on 127.0.0.1:8080 (bearer token required when configured)
+OXIDOWL_AUTH_TOKEN='a-long-random-token' \
+  oxidowl --enable-server --server-bind 127.0.0.1 --server-port 8080 ontology.owl
+curl -H "Authorization: Bearer a-long-random-token" http://127.0.0.1:8080/metrics
+
+# Batch: write a textfile after a CLI run
+oxidowl --metrics-file /var/lib/node_exporter/textfile_collector/oxidowl.prom \
+  classification -i ontology.owl
+```
+
+Configuration lives in the `[observability]` section (`enabled`, `endpoint_enabled`, `textfile_path`). See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) for the full metric contract, limits, PromQL examples, alerts, scrape and `node_exporter` setup, and a ready-to-import [Grafana dashboard](docs/grafana/oxidowl-dashboard.json). Non-loopback servers require `OXIDOWL_AUTH_TOKEN`; see [SECURITY.md](SECURITY.md).
 
 ## Library Usage
 

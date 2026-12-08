@@ -86,6 +86,10 @@ pub mod import;
 pub mod inference;
 pub mod manager;
 pub mod modularity;
+// Prometheus metrics core. Empty feature, zero dependencies; compiling it out
+// leaves every existing code path byte-identical (F48-T1).
+#[cfg(feature = "metrics")]
+pub mod observability;
 pub mod ontology;
 pub mod owl_manager;
 pub mod parsers;

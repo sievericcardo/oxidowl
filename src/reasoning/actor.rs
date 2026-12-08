@@ -36,6 +36,12 @@ use tokio::sync::{mpsc, oneshot};
 /// All request variants the `ReasoningActor` can handle.
 /// Each variant carries a `oneshot::Sender` for returning the result.
 pub enum ReasoningRequest {
+    /// Replace the actor's ontology after a successful service-side load
+    /// (F48-T3). Additive: no existing variant or reply type changes.
+    LoadOntology {
+        ontology: crate::ontology::Ontology,
+        reply: oneshot::Sender<Result<()>>,
+    },
     IsConsistent {
         reply: oneshot::Sender<Result<bool>>,
     },
@@ -113,6 +119,11 @@ pub enum ReasoningRequest {
     },
     GetStatistics {
         reply: oneshot::Sender<Result<ReasoningStatistics>>,
+    },
+    /// Additive read-only accessor for the metrics projection (F48-T2).
+    #[cfg(feature = "metrics")]
+    GetObservabilityStatistics {
+        reply: oneshot::Sender<Result<crate::observability::ObservedStatistics>>,
     },
     GetSwrlStatistics {
         reply: oneshot::Sender<Result<crate::swrl::SWRLStatistics>>,
@@ -230,10 +241,27 @@ impl ReasoningActor {
         let _ = self.cache_manager.clear_all();
     }
 
+    /// Load a replacement ontology into every component that holds one.
+    ///
+    /// The reasoner and the SWRL engine are updated together so a later rule
+    /// execution cannot run against the previous ontology. Cache clearing is
+    /// fail-open: a load remains successful even if an expired entry could not
+    /// be purged.
+    fn handle_load_ontology(&mut self, ontology: crate::ontology::Ontology) -> Result<()> {
+        self.reasoner.load_ontology(ontology.clone())?;
+        self.swrl_engine
+            .set_ontology(std::sync::Arc::new(std::sync::RwLock::new(ontology)));
+        let _ = self.cache_manager.clear_all();
+        Ok(())
+    }
+
     // ─── dispatch ───────────────────────────────────────────
 
     fn handle(&mut self, request: ReasoningRequest) {
         match request {
+            ReasoningRequest::LoadOntology { ontology, reply } => {
+                let _ = reply.send(self.handle_load_ontology(ontology));
+            }
             ReasoningRequest::IsConsistent { reply } => {
                 let _ = reply.send(self.handle_is_consistent());
             }
@@ -322,6 +350,12 @@ impl ReasoningActor {
             }
             ReasoningRequest::GetStatistics { reply } => {
                 let _ = reply.send(self.handle_get_statistics());
+            }
+            #[cfg(feature = "metrics")]
+            ReasoningRequest::GetObservabilityStatistics { reply } => {
+                let _ = reply.send(Ok(crate::observability::ObservedStatistics {
+                    reasoning: self.reasoner.get_statistics(),
+                }));
             }
             ReasoningRequest::GetSwrlStatistics { reply } => {
                 let _ = reply.send(Ok(self.swrl_engine.get_statistics().clone()));

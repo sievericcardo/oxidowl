@@ -157,6 +157,50 @@ impl Default for ImportConfig {
     }
 }
 
+/// Prometheus observability settings — the `[observability]` config section.
+///
+/// This type has **no dependencies beyond `std`** and is compiled
+/// unconditionally: config files and the CLI parse identically whether or not
+/// the `metrics` feature is enabled. `#[serde(default)]` (container level)
+/// keeps every shipped/legacy config byte-compatible — an absent section or a
+/// partial table falls back to [`ObservabilityConfig::default()`].
+///
+/// ```toml
+/// [observability]
+/// enabled = true            # collection; false = no registry, route or textfile
+/// endpoint_enabled = true   # GET /metrics (top-level, inherits auth)
+/// textfile_path = "/var/lib/node_exporter/textfile_collector/oxidowl.prom"
+/// ```
+///
+/// A missing parent directory is **not** a parse-time error: it is warned and
+/// skipped at write time, so a collector directory created after startup works.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Collection switch, default `true`. When `false` nothing is installed:
+    /// no registry, no `GET /metrics` route and no textfile write. An explicit
+    /// `--metrics-file <PATH>` CLI flag overrides this to `true`.
+    pub enabled: bool,
+    /// `GET /metrics` route switch, default `true`. Only meaningful when
+    /// `enabled` is also true; disabled means the route is not registered
+    /// (404 through the server's existing rejection handler).
+    pub endpoint_enabled: bool,
+    /// Optional node_exporter textfile target, default `None`. Written
+    /// atomically at startup and graceful shutdown in server mode, and after
+    /// each batch command when configured (or via `--metrics-file`).
+    pub textfile_path: Option<PathBuf>,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint_enabled: true,
+            textfile_path: None,
+        }
+    }
+}
+
 /// Main configuration structure for Oxidowl
 ///
 /// `#[serde(default)]` (container level): any missing section/field is filled
@@ -180,6 +224,10 @@ pub struct ReasonerConfig {
     /// Import / remote-fetch network policy (`[import]` section).
     /// Remote `owl:imports` are **denied by default**; see [`ImportConfig`].
     pub import: ImportConfig,
+    /// Prometheus observability (`[observability]` section). Optional: absent
+    /// sections use [`ObservabilityConfig::default()`], so existing config
+    /// files need no new keys. See [`ObservabilityConfig`].
+    pub observability: ObservabilityConfig,
 }
 
 /// Configuration for core reasoning tasks
@@ -990,6 +1038,7 @@ impl Default for ReasonerConfig {
             },
             performance: PerformanceConfig::default(),
             import: ImportConfig::default(),
+            observability: ObservabilityConfig::default(),
         }
     }
 }
@@ -1109,6 +1158,20 @@ impl ReasonerConfig {
         {
             return Err(Error::config(
                 "import.local_root cannot be empty when set".to_string(),
+            ));
+        }
+
+        // An empty path can never be opened; reject it at parse time. A
+        // *missing parent* is deliberately accepted here and warned at write
+        // time (the collector directory may be created after startup).
+        if self
+            .observability
+            .textfile_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::config(
+                "observability.textfile_path cannot be empty when set".to_string(),
             ));
         }
 

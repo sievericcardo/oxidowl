@@ -535,3 +535,13 @@ let mut ttl_cache = LRUCache::with_ttl(1_000, Duration::from_secs(60));
 | `LRUFU` | Combine recency and frequency scoring |
 | `SizeBased` | Evict when aggregate byte size exceeds limit |
 | `TTL` | Evict entries older than a time-to-live threshold |
+
+## Observability
+
+Prometheus metrics can be exported from the server or written to a textfile by
+batch runs. Metrics are opt-in via the `metrics` Cargo feature (the `server`
+feature implies it; the default build does not).
+
+| Feature | Status | Notes |
+|---|---|---|
+| Prometheus metrics export | **Stable (opt-in)** | 29 frozen families: reasoning counters and gauges projected from cumulative statistics at scrape time, boundary operation durations, errors by bounded kind, last-success, last-loaded-ontology gauges and process metrics recorded when they happen. Authenticated top-level `GET /metrics` with the `server` feature; atomic textfile via `--metrics-file` (POSIX atomicity only) or `[observability] textfile_path`. Label values come from a fixed vocabulary — no ontology data is ever a label. See [OBSERVABILITY.md](OBSERVABILITY.md) for the contract, examples, alerts and limits, and [grafana/oxidowl-dashboard.json](grafana/oxidowl-dashboard.json) for a ready-to-import dashboard. |

@@ -95,6 +95,8 @@
 
 - **`performance`** / **`profiling`** - Performance monitoring and flamegraph/heap profiling
 
+- **`observability`** *(feature `metrics`, implied by `server`)* - Zero-dependency Prometheus metrics: a single frozen family contract (`contract.rs`), the registry and snapshot encoder (`registry.rs`, `snapshot.rs`, `prometheus.rs`), typed write handles (`handles.rs`, `instrument.rs`) and the atomic textfile exporter (`textfile.rs`). It is wired into the boundary operations in `reasoning.rs` and the CLI, and into the authenticated top-level `GET /metrics` route in `server/rest.rs`. See [OBSERVABILITY.md](OBSERVABILITY.md).
+
 - **`dl_clauses`** - DL clause generation and dumping
 
 - **`server`** *(feature `server`)* - Web interfaces

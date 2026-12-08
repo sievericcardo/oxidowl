@@ -155,9 +155,20 @@ reqwest = { version = "0.13.4", features = ["json", "blocking"], optional = true
 # Zip archive support for ontology imports
 zip = { version = "8.6.0", optional = true }
 
-# macOS: direct libproc `proc_pid_rusage` RSS sampling in `performance.rs`
-# (no target-specific API beyond libc, which is already in the dep tree).
-[target.'cfg(target_os = "macos")'.dependencies]
+# Runtime monitoring (F49): opt-in only via `--features runtime-monitoring`
+# (never in `default`). Exact pins are mandatory: published 0.12.0's API differs
+# from the docs.rs "latest", and these 0.x crates drift between patch releases.
+# `default-features = false` keeps the `queued-api` tree out. These exact pins
+# do NOT pull `psm`/`stacker` (pest stack guard, C toolchain); if a future pin
+# enables that guard, a C compiler becomes a build requirement again.
+rtlola-interpreter = { version = "=0.12.0", default-features = false, features = ["serde"], optional = true }
+rtlola-io-plugins  = { version = "=0.4.0",  default-features = false, optional = true }
+
+# Unix: macOS libproc `proc_pid_rusage` RSS sampling in `performance.rs` plus
+# `getrusage(RUSAGE_SELF)` CPU sampling in `observability::instrument`; Linux
+# RSS comes from `/proc/self/status`. Same package/target-independent lock edge:
+# widening the scope from macOS to all unix does not change Cargo.lock.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
@@ -183,10 +194,21 @@ parallel = ["rayon", "crossbeam"]
 cache = ["dashmap"]
 high-performance = ["mimalloc"]
 debug = []
+# Prometheus metrics core (in-house zero-dependency registry). Empty on
+# purpose: no `metrics`/`prometheus` crates and no new Cargo.lock entries.
+# Not in `default`: a plain build is byte-identical to the pre-F48 crate.
+# `server` enables it so `GET /metrics` is available in a server build.
+metrics = []
+# Runtime monitoring (F49): opt-in only, NOT in `default`. Pulls the pinned
+# rtlola crates above (no pest stack guard / C-toolchain requirement today).
+# No monitor/instrumentation code is enabled by this entry alone.
+runtime-monitoring = ["metrics", "rtlola-interpreter", "rtlola-io-plugins"]
 # `server` implies `sparql-store`: the REST surface exposes
 # `POST /shacl` (`ReasoningService::validate_shacl`), which is compiled only
 # with `sparql-store` (SHACL evaluates on the in-process SPARQL store).
-server = ["warp", "tokio-tungstenite", "bytes", "futures", "sparql-store"]
+# It also implies `metrics`: T2 wires the top-level `GET /metrics` route into
+# this server, so a server build without the registry cannot compile.
+server = ["warp", "tokio-tungstenite", "bytes", "futures", "sparql-store", "metrics"]
 sparql = ["oxigraph"]
 # sparql-store: in-process SPARQL (Oxigraph) without the HTTP server.
 # Enabled by default so the SMOL interpreter can query the semantic model

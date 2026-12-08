@@ -292,6 +292,7 @@ impl ReasoningTaskService {
                 probe_stats.nodes,
                 probe_stats.backtracks,
                 probe_stats.max_depth,
+                probe_stats.work,
             );
             result
         } else {
@@ -380,6 +381,7 @@ impl ReasoningTaskService {
             probe_stats.nodes,
             probe_stats.backtracks,
             probe_stats.max_depth,
+            probe_stats.work,
         );
 
         // Cache the result
@@ -435,6 +437,7 @@ impl ReasoningTaskService {
             probe_stats.nodes,
             probe_stats.backtracks,
             probe_stats.max_depth,
+            probe_stats.work,
         );
 
         // Store in cache
@@ -2378,6 +2381,7 @@ impl ReasoningTaskService {
             tableau.get_node_count() as u64,
             tableau.get_backtrack_count() as u64,
             tableau.get_max_depth(),
+            tableau.tableau_counters(),
         );
 
         match result {
@@ -2404,6 +2408,7 @@ impl ReasoningTaskService {
             tableau.get_node_count() as u64,
             tableau.get_backtrack_count() as u64,
             tableau.get_max_depth(),
+            tableau.tableau_counters(),
         );
 
         match result {

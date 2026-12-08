@@ -5,6 +5,33 @@
 
 use std::time::Duration;
 
+use crate::core::tableau::state::TableauStatistics;
+
+/// Per-completed-run tableau work folded into [`ReasoningStatistics`].
+///
+/// `TableauStatistics` is per-run and never projected as a Prometheus counter.
+/// These values are cumulative: every completed run contributes exactly once,
+/// at the same `update_tableau_stats` call that folds nodes/backtracks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TableauCounters {
+    /// `NodeSignature` rebuilds performed by the completed run's checker.
+    pub signature_recomputations: u64,
+    /// Main-loop expansion iterations of the completed run.
+    pub expansion_iterations: u64,
+    /// Blocking recomputation passes that actually ran.
+    pub blocking_passes: u64,
+}
+
+impl From<&TableauStatistics> for TableauCounters {
+    fn from(statistics: &TableauStatistics) -> Self {
+        Self {
+            signature_recomputations: statistics.signature_recomputations,
+            expansion_iterations: statistics.expansion_iterations as u64,
+            blocking_passes: statistics.blocking_passes as u64,
+        }
+    }
+}
+
 /// Statistics about reasoning operations
 #[derive(Debug, Default, Clone)]
 pub struct ReasoningStatistics {
@@ -28,6 +55,19 @@ pub struct ReasoningStatistics {
 
     /// Number of backtracking operations
     pub backtracking_operations: u64,
+
+    /// Cumulative `NodeSignature` rebuilds across all completed tableau runs
+    /// (F48-T3). Projected as an absolute counter at scrape time; never
+    /// incremented by instrumentation.
+    pub signature_recomputations: u64,
+
+    /// Cumulative tableau expansion iterations across all completed runs
+    /// (F48-T3). Projected as an absolute counter at scrape time.
+    pub expansion_iterations: u64,
+
+    /// Cumulative blocking recomputation passes across all completed runs
+    /// (F48-T3). Projected as an absolute counter at scrape time.
+    pub blocking_passes: u64,
 
     /// Maximum tableau depth reached
     pub max_tableau_depth: usize,
@@ -80,10 +120,24 @@ impl ReasoningStatistics {
         *self = Self::default();
     }
 
-    /// Update tableau statistics from a completed tableau run
-    pub fn update_tableau_stats(&mut self, nodes: u64, backtracks: u64, max_depth: usize) {
+    /// Update tableau statistics from a completed tableau run.
+    ///
+    /// This is the single accumulation site for both the existing cumulative
+    /// counters (nodes, backtracks) and the F48-T3 per-run tableau work. Each
+    /// caller folds one completed run exactly once, so a second run adds its
+    /// own values instead of replacing the first one's.
+    pub fn update_tableau_stats(
+        &mut self,
+        nodes: u64,
+        backtracks: u64,
+        max_depth: usize,
+        work: TableauCounters,
+    ) {
         self.tableau_nodes_created += nodes;
         self.backtracking_operations += backtracks;
+        self.signature_recomputations += work.signature_recomputations;
+        self.expansion_iterations += work.expansion_iterations;
+        self.blocking_passes += work.blocking_passes;
         self.max_tableau_depth = self.max_tableau_depth.max(max_depth);
     }
 
@@ -131,6 +185,9 @@ impl ReasoningStatistics {
         self.total_reasoning_time += other.total_reasoning_time;
         self.tableau_nodes_created += other.tableau_nodes_created;
         self.backtracking_operations += other.backtracking_operations;
+        self.signature_recomputations += other.signature_recomputations;
+        self.expansion_iterations += other.expansion_iterations;
+        self.blocking_passes += other.blocking_passes;
         self.max_tableau_depth = self.max_tableau_depth.max(other.max_tableau_depth);
         self.classification_runs += other.classification_runs;
         self.instance_queries += other.instance_queries;

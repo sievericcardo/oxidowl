@@ -4248,6 +4248,11 @@ impl Reasoner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .merge(local);
+        // F48-T2: batch CLI commands have no service handle at the exporter
+        // call site, so expose their cumulative counters process-locally.
+        // Gated: a build without `metrics` has no global state and no overhead.
+        #[cfg(feature = "metrics")]
+        crate::observability::record_statistics(local);
     }
 
     /// Get the size of the current ontology
