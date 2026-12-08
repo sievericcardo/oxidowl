@@ -1,0 +1,12 @@
+@prefix : <http://example.org/multiline#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<http://example.org/multiline/single>
+    a owl:Ontology ;
+    rdfs:comment '''A short document using single-quoted long literals.
+The second line contains plain prose with several words and no Turtle tokens
+so the old line-oriented validator rejected it as invalid syntax.'''@en .
+
+:Thing a owl:Class ;
+    rdfs:label "Thing"@en .

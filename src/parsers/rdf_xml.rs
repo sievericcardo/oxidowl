@@ -494,8 +494,13 @@ impl RdfXmlParser {
         //    relative-IRI resolution, `rdf:parseType="Collection"` lists and
         //    language literals — none of which the legacy extractor
         //    reconstructs. Exactly one path emits axioms.
-        match self.parse_via_oxrdf(&doc) {
-            Ok(mut ontology) => {
+        match self.read_oxrdf_triples(&doc) {
+            Ok(triples) => {
+                // Option B: mapping is a separate step and its semantic
+                // errors always propagate — never swallowed by the
+                // legacy-extractor fallback below.
+                let mut ontology = Ontology::new();
+                crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
                 // Reification extras (rdf:reifies / rdf:Statement) still come
                 // from the legacy content scanner, as in the fallback path.
                 self.extract_reifications(&doc, &mut ontology)?;
@@ -514,9 +519,11 @@ impl RdfXmlParser {
         Ok(ontology)
     }
 
-    /// Parse a full RDF/XML document with `oxrdfio` and map the resulting
-    /// triples through the shared RDF→OWL mapper (F-14).
-    fn parse_via_oxrdf(&self, doc: &str) -> Result<Ontology> {
+    /// Read a full RDF/XML document with `oxrdfio` into triples.
+    ///
+    /// Read-only: a failure here may fall back to the legacy extractor.
+    /// Mapping happens in the caller and always propagates its errors.
+    fn read_oxrdf_triples(&self, doc: &str) -> Result<Vec<crate::semantics::Triple>> {
         use oxrdfio::{RdfFormat, RdfParser};
 
         let parser = RdfParser::from_format(RdfFormat::RdfXml);
@@ -532,9 +539,7 @@ impl RdfXmlParser {
                 object: ox_term_to_term(&quad.object)?,
             });
         }
-        let mut ontology = Ontology::new();
-        crate::parsers::rdf_to_owl::map_rdf_triples(&triples, &mut ontology)?;
-        Ok(ontology)
+        Ok(triples)
     }
 
     /// Parse RDF/XML content and extract ontology elements
