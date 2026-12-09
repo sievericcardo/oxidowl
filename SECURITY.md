@@ -74,7 +74,18 @@ routes, deploy behind a TLS-terminating reverse proxy for remote scraping.
 
 - CI runs **`cargo deny check advisories bans licenses sources`**
   (pinned cargo-deny 0.20.2, fresh advisory database, fail-closed job — no
-  `continue-on-error`).
+  `continue-on-error`) on **four feature graphs**: default,
+  `runtime-monitoring`, `server` (the shipped release graph — `sparql-store`
+  is in `default`) and `all-features`, each linted through its own
+  `cargo metadata --locked --format-version 1` graph via `--metadata-path`;
+  the `all-features` step additionally denies
+  `license-exception-not-encountered`. Two **scoped, crate-and-licence**
+  exceptions exist, both for opt-in features absent from the release graph:
+  `inferno` under `CDDL-1.0` (opt-in `profiling`) and `libbz2-rs-sys` under
+  `bzip2-1.0.6` (opt-in `zip-imports`). Re-review these exceptions and all
+  time-boxed ignores on **2027-03-31**. Yanked crates are still rejected —
+  `yanked = "deny"` is unchanged — and advisories are fixed by upgrading
+  dependencies, never by widening allow-lists.
 - Acknowledged advisories are ignored only with an **ID-scoped reason and a
   time box**: quick-xml (fix blocked behind horned-owl/oxrdfxml),
   `chrono`, and other unmaintained transitive

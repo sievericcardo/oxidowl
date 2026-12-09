@@ -1632,6 +1632,13 @@ impl TableauExecutor {
             return Ok(());
         }
 
+        // B1/E35: the Root is not an individual, so it must not be counted or
+        // merged as a `≤n` successor even when an inverse/symmetry/chain edge
+        // put it in the list.
+        let successors: Vec<NodeId> = successors
+            .into_iter()
+            .filter(|&s| !Self::is_tbox_encoding(tableau, s))
+            .collect();
         if successors.len() <= max_count {
             return Ok(());
         }
@@ -1697,6 +1704,22 @@ impl TableauExecutor {
             remaining.retain(|&s| s != away);
         }
         Ok(())
+    }
+
+    /// Whether `id` is the virtual TBox-encoding `Root` node.
+    ///
+    /// `Root` is not an individual. It may appear in an edge list through
+    /// inverse pairs, symmetry or property chains, but it must never be a
+    /// *member* of an individual's successor/predecessor merge or clash list:
+    /// doing so merges the TBox encoding into a real individual and produces a
+    /// permanent false `Inconsistent` (E35). The same predicate guards the
+    /// `≤n` member list below; checked-node positions have their own guards
+    /// where the Root genuinely must be exempt.
+    fn is_tbox_encoding(tableau: &super::Tableau, id: NodeId) -> bool {
+        tableau
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.node_type == NodeType::Root)
     }
 
     /// Compute the valid (survivor, merged-away) merge candidate pairs among `successors`.
@@ -5551,6 +5574,10 @@ impl TableauExecutor {
                 if tableau.nodes[n].status.clashed {
                     continue;
                 }
+                // Root is the virtual TBox encoding, not an individual (E35).
+                if Self::is_tbox_encoding(tableau, n) {
+                    continue;
+                }
                 // (role, successor, literal) of every *concrete* data value of `n`.
                 // Sorted for a deterministic clash report.
                 let mut values: Vec<(String, NodeId, crate::ontology::Literal)> = Vec::new();
@@ -5785,6 +5812,8 @@ impl TableauExecutor {
                 .edges
                 .iter()
                 .filter(|e| e.role.is_role(a))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.from))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.to))
                 .filter(|e| Self::has_edge(tableau, e.to, e.from, a))
                 .map(|e| Clash {
                     clash_type: ClashType::ClauseViolation {
@@ -5815,6 +5844,7 @@ impl TableauExecutor {
                 .edges
                 .iter()
                 .filter(|e| e.from == e.to && e.role.is_role(irr))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.from))
                 .map(|e| Clash {
                     clash_type: ClashType::ClauseViolation {
                         clause_id: format!("irreflexive({irr})"),
@@ -5847,6 +5877,9 @@ impl TableauExecutor {
                 .map(|e| (e.from, e.to))
                 .collect();
             for (x, y) in p_edges {
+                if Self::is_tbox_encoding(tableau, x) || Self::is_tbox_encoding(tableau, y) {
+                    continue;
+                }
                 if Self::has_edge(tableau, x, y, q) {
                     let clash = Clash {
                         clash_type: ClashType::ClauseViolation {
@@ -6201,6 +6234,13 @@ impl TableauExecutor {
             if tableau.nodes[n].status.clashed {
                 continue;
             }
+            // The Root node is the virtual TBox encoding, not an individual
+            // (see `resolve_max_cardinality`): the witnesses a GCI materialises
+            // there are not an individual's property values, so a functional
+            // property must not merge/clash them.
+            if tableau.nodes[n].node_type == NodeType::Root {
+                continue;
+            }
             loop {
                 if stale {
                     buckets = Self::edges_by_source(tableau, role);
@@ -6224,6 +6264,7 @@ impl TableauExecutor {
                     .iter()
                     .map(|&idx| tableau.edges[idx].to)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
+                    .filter(|&g| !Self::is_tbox_encoding(tableau, g))
                     .collect();
                 // Duplicate *edges* behind a merge must not count as a
                 // second successor.
@@ -6303,6 +6344,12 @@ impl TableauExecutor {
             if tableau.nodes[t].status.clashed {
                 continue;
             }
+            // The Root node is the virtual TBox encoding, not an individual:
+            // inverse-functional enforcement on it would count GCI witnesses as
+            // real predecessors.
+            if tableau.nodes[t].node_type == NodeType::Root {
+                continue;
+            }
             loop {
                 if stale {
                     buckets = Self::edges_by_target(tableau, role);
@@ -6315,6 +6362,7 @@ impl TableauExecutor {
                     .iter()
                     .map(|&idx| tableau.edges[idx].from)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
+                    .filter(|&g| !Self::is_tbox_encoding(tableau, g))
                     .collect();
                 // Merge redirects may leave duplicate edges (two sources redirected onto the
                 // same survivor) — deduplicate so the same node is not counted twice.
@@ -6385,6 +6433,12 @@ impl TableauExecutor {
         let node_count = tableau.nodes.len();
         for n in 0..node_count {
             if tableau.nodes[n].status.clashed {
+                continue;
+            }
+            // The Root node is the virtual TBox encoding, not an individual:
+            // data values a GCI materialises there are not an individual's
+            // functional-property values.
+            if tableau.nodes[n].node_type == NodeType::Root {
                 continue;
             }
             // (successor, literal) pairs of *concrete* values, collected first so the

@@ -156,8 +156,10 @@ toml = "1.1.4"
 # HTTP client for fetching ontologies
 reqwest = { version = "0.13.4", features = ["json", "blocking"], optional = true }
 
-# Zip archive support for ontology imports
-zip = { version = "8.6.0", optional = true }
+# Zip archive support for ontology imports. 9.4.1 is the fixed line for the
+# zip extraction advisories (RUSTSEC-2026-0367/0368/0369/0429/0545-0548) and
+# matches candle-core 0.11.1's `zip ^9.1.3` requirement (F53).
+zip = { version = "9.4.1", optional = true }
 
 # Runtime monitoring (F49): opt-in only via `--features runtime-monitoring`
 # (never in `default`). Exact pins are mandatory: published 0.12.0's API differs

@@ -266,7 +266,20 @@ impl ZipIRIMapper {
 
                     for i in 0..archive.len() {
                         if let Ok(entry) = archive.by_index(i) {
-                            let name = entry.name().to_string();
+                            // zip 9.4.1 CP437-decodes malformed raw names
+                            // instead of erroring here, so this `Err` arm is
+                            // defensive/version-dependent (F53 8.6.0 -> 9.4.1
+                            // bump). No extraction happens in this crate, so
+                            // no content is lost by skipping such an entry.
+                            let name = match entry.name() {
+                                Ok(name) => name.to_string(),
+                                Err(_) => {
+                                    log::debug!(
+                                        "ZipIRIMapper: skipping ZIP entry index {i}: invalid entry name"
+                                    );
+                                    continue;
+                                }
+                            };
                             if ontology_extensions.iter().any(|ext| name.ends_with(ext)) {
                                 let local_name = std::path::Path::new(&name)
                                     .file_stem()

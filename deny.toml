@@ -115,6 +115,19 @@ exceptions = [
                                                     # transitive via horned-owl
     { crate = "ntriple",  allow = ["AFL-3.0"] },    # permissive + patent grant/termination;
                                                     # transitive via oxigraph/oxrdf stack
+    # F53: CDDL-1.0 is an OSI-approved, FSF free, file-level (weak) copyleft licence;
+    # FSF does not classify it as GPL-compatible, so no compatibility claim is made.
+    # inferno is reachable ONLY through the opt-in `profiling` feature
+    # (`pprof/flamegraph` -> inferno 0.11.21), used by the flamegraph profiling
+    # harness; it is not in `default`, `server`, `runtime-monitoring` or the
+    # `--features server,sparql` release binary, is not modified, and no inferno
+    # source is redistributed by this project. Scope: this crate and this licence.
+    { crate = "inferno", allow = ["CDDL-1.0"] },
+    # F53: bzip2-1.0.6 is the permissive BSD-style bzip2/libbzip2 licence
+    # (LGPL/GPL-compatible). libbz2-rs-sys comes from the opt-in `zip-imports`
+    # feature (`zip 9.4.1` default feature `bzip2`), not from `default`, `server`
+    # or the release binary; dropping it would remove bzip2 ZIP support.
+    { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
     # priority-queue 1.4.0 (transitive via opt-in rtlola-interpreter) no longer has a
     # per-crate MPL-2.0 exception: it declares the dual licence "LGPL-3.0 OR MPL-2.0"
     # and the global allow list already permits LGPL-3.0, so the LGPL branch is covered.
