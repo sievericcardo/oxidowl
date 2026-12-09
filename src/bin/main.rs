@@ -915,8 +915,30 @@ async fn run_with_tokio() -> Result<()> {
     // The monitor thread starts only after config load and registry install.
     // Fail-open statuses simply leave `batch_monitor` as `None`; reasoning is
     // unaffected either way.
+    //
+    // Quiet CLI runs (including implicit quiet in HermiT-style flag mode) set
+    // the log level to ERROR, so the monitor's fail-open warning would be
+    // invisible. In that case start silently and print one short operator-facing
+    // stderr line here; non-quiet runs keep the existing tracing warning and do
+    // not print a second diagnostic (`--no-runtime-monitoring` and a disabled
+    // feature return `Disabled`, so neither path says anything).
     #[cfg(feature = "runtime-monitoring")]
-    let batch_monitor = oxidowl::observability::monitor::start(&config.observability).into_sink();
+    let monitor_start = if effective_quiet {
+        oxidowl::observability::monitor::start_silent(&config.observability)
+    } else {
+        oxidowl::observability::monitor::start(&config.observability)
+    };
+    #[cfg(feature = "runtime-monitoring")]
+    if effective_quiet
+        && let oxidowl::observability::monitor::MonitorStart::Failed(reason) = &monitor_start
+    {
+        eprintln!(
+            "warning: runtime monitoring disabled: {}",
+            monitor_failure_line(reason)
+        );
+    }
+    #[cfg(feature = "runtime-monitoring")]
+    let batch_monitor = monitor_start.into_sink();
 
     // Execute command
     let start_time = Instant::now();
@@ -1532,6 +1554,23 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Collapse a fail-open reason into one bounded, operator-facing stderr line.
+/// The monitor's reasons are already written for operators; flattening any
+/// embedded newline and bounding the length keeps a parser snippet from
+/// turning one diagnostic into several lines or dumping the spec text.
+#[cfg(feature = "runtime-monitoring")]
+fn monitor_failure_line(reason: &str) -> String {
+    const MAX_REASON_CHARS: usize = 200;
+    let flat = reason.replace(['\r', '\n'], " ");
+    if flat.chars().count() <= MAX_REASON_CHARS {
+        flat
+    } else {
+        let mut shortened: String = flat.chars().take(MAX_REASON_CHARS).collect();
+        shortened.push_str("...");
+        shortened
+    }
 }
 
 fn setup_logging(verbosity: u8, quiet: bool) {

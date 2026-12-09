@@ -161,26 +161,61 @@ impl RBoxCache {
                 }
                 Axiom::ReflexiveObjectProperty(a) => cache.reflexive.push(a.property.to_string()),
                 Axiom::FunctionalObjectProperty(a) => {
-                    let name = a.property.to_string();
-                    if data_property_iris.contains(&name) {
-                        // Functionality declared before the property's data
-                        // typing was known: enforce it on the *data* side
-                        // only. Leaving it in the object list as well would
-                        // let `merge_forced_equal_successors` treat the data
-                        // value nodes as object successors and collapse them
-                        // (source cleared + clashed) before
-                        // `check_functional_data_property` can see the two
-                        // distinct literals (W3C WebOnt-miscellaneous-203/204).
-                        cache.functional_data.push(name);
+                    // E37: `FunctionalObjectProperty(ObjectInverseOf(p))` is
+                    // exactly `InverseFunctionalObjectProperty(p)`. Storing
+                    // `a.property.to_string()` verbatim produced `inv(<iri>)`,
+                    // while ABox edges carry the plain IRI, so the
+                    // inverse-functional sweep matched nothing and the axiom
+                    // was silently unenforced (false `consistent`). Normalise
+                    // to the plain IRI in `inverse_functional`, which is the
+                    // intended home for this constraint. Never add the plain
+                    // IRI to `functional` too: that would enforce the wrong
+                    // direction (a single subject with two p-values).
+                    if let ObjectPropertyExpression::InverseObjectProperty(inverse) = &a.property {
+                        let name = inverse.iri.to_string();
+                        if !cache.inverse_functional.contains(&name) {
+                            cache.inverse_functional.push(name);
+                        }
                     } else {
-                        cache.functional.push(name);
+                        let name = a.property.to_string();
+                        if data_property_iris.contains(&name) {
+                            // Functionality declared before the property's data
+                            // typing was known: enforce it on the *data* side
+                            // only. Leaving it in the object list as well would
+                            // let `merge_forced_equal_successors` treat the data
+                            // value nodes as object successors and collapse them
+                            // (source cleared + clashed) before
+                            // `check_functional_data_property` can see the two
+                            // distinct literals (W3C WebOnt-miscellaneous-203/204).
+                            cache.functional_data.push(name);
+                        } else {
+                            cache.functional.push(name);
+                        }
                     }
                 }
                 Axiom::FunctionalDataProperty(a) => {
                     cache.functional_data.push(a.property.to_string());
                 }
                 Axiom::InverseFunctionalObjectProperty(a) => {
-                    cache.inverse_functional.push(a.property.to_string());
+                    // Symmetric E37 case: `InverseFunctional(inv(p))` ≡
+                    // `Functional(p)` (∀y,x,z p(y,x) ∧ p(y,z) → x=z). Route
+                    // it through the same data-typing decision as a named
+                    // `FunctionalObjectProperty(p)`.
+                    if let ObjectPropertyExpression::InverseObjectProperty(inverse) = &a.property {
+                        let name = inverse.iri.to_string();
+                        if data_property_iris.contains(&name) {
+                            if !cache.functional_data.contains(&name) {
+                                cache.functional_data.push(name);
+                            }
+                        } else if !cache.functional.contains(&name) {
+                            cache.functional.push(name);
+                        }
+                    } else {
+                        let name = a.property.to_string();
+                        if !cache.inverse_functional.contains(&name) {
+                            cache.inverse_functional.push(name);
+                        }
+                    }
                 }
                 Axiom::InverseObjectProperties(a) => {
                     cache
@@ -5507,6 +5542,22 @@ impl TableauExecutor {
         // alternative survivor. A pair that is already known distinct (DifferentIndividuals)
         // is a clash: the ontology asserts a ≠ b yet functionality forces a = b.
         //
+        // E36: TBox-only Root check, deliberately **outside** the Phase E
+        // `multi_successor_roles` gate below — a `⊤ ⊑ ∃R.C` GCI has no ABox
+        // edges at all, so the functional/inverse-functional sweeps would never
+        // be entered. This reads the Root's GCI encodings and raises a clash
+        // only for *provably* disjoint fillers; it never merges Root.
+        for p in functional {
+            if Self::check_root_functional_disjoint_gcis(tableau, p, false)? {
+                changed = true;
+            }
+        }
+        for p in inverse_functional {
+            if Self::check_root_functional_disjoint_gcis(tableau, p, true)? {
+                changed = true;
+            }
+        }
+
         // Phase E — merge gating: a role with at most one successor per node (resp. one
         // predecessor per target) has nothing to merge, and the scans below are
         // O(nodes)/O(edges) per role *per loop iteration*. `multi_successor_roles`
@@ -6218,6 +6269,125 @@ impl TableauExecutor {
             }
         }
         buckets
+    }
+
+    /// E36 — TBox-only functional/disjointness check on the virtual `Root`.
+    ///
+    /// E34 made `Root` exempt from functional *merging*: its successors are
+    /// GCI-encoding artifacts, not an individual's property values, and merging
+    /// them produced a false `INCONSISTENT` (SMOL witness). That exemption is
+    /// kept. But a GCI `⊤ ⊑ ∃R.C` is a real constraint on every individual: when
+    /// `R` is functional, two such GCIs with *provably disjoint* fillers have no
+    /// model. The tableau materialises no `Root` successor nodes for these GCIs
+    /// (there is no ABox individual to carry `owl:Thing`), so the check reads the
+    /// Root's encoding labels `Thing ⊓ ¬∃R.C` directly — those fillers are the
+    /// Root's conceptual `R`-successors — and raises a concept clash without
+    /// merging or equalising anything.
+    ///
+    /// Disjointness is decided only by the existing [`DisjointnessMap`] over
+    /// declared `DisjointClasses`/`DisjointUnion` axioms. Distinct nominal IRIs
+    /// are **not** disjoint: OWL has no unique-name assumption, so the E34
+    /// `∃p.{a}` / `∃p.{b}` witnesses (and the E36 nominal control) stay
+    /// consistent. Non-`Thing` antecedents are deliberately excluded: an empty
+    /// named class imposes no existence requirement.
+    ///
+    /// `inverse = true` covers the Root analogue for inverse-functional roles:
+    /// `⊤ ⊑ ∃inv(p).A` / `∃inv(p).B` describe incoming `p`-predecessors.
+    fn check_root_functional_disjoint_gcis(
+        tableau: &mut super::Tableau,
+        role: &str,
+        inverse: bool,
+    ) -> Result<bool> {
+        // Idempotent: the branch is already closed once a Root clash exists.
+        if !tableau.clash_detector.clashes_for_node(0).is_empty() {
+            return Ok(false);
+        }
+        let wanted = if inverse {
+            format!("inv({role})")
+        } else {
+            role.to_string()
+        };
+        let fillers: Vec<ClassExpression> = {
+            let Some(root) = tableau.nodes.first() else {
+                return Ok(false);
+            };
+            if root.node_type != NodeType::Root {
+                return Ok(false);
+            }
+            let thing = crate::ontology::vocabulary::owl::THING;
+            let mut found: Vec<ClassExpression> = Vec::new();
+            for label in &root.concepts {
+                let ConceptLabel::Complex(expr) = label else {
+                    continue;
+                };
+                let ClassExpression::ObjectIntersectionOf(operands) = &**expr else {
+                    continue;
+                };
+                if !operands
+                    .iter()
+                    .any(|op| matches!(op, ClassExpression::Class(c) if c.iri.as_str() == thing))
+                {
+                    continue;
+                }
+                for op in operands {
+                    let ClassExpression::ObjectComplementOf(inner) = op else {
+                        continue;
+                    };
+                    let ClassExpression::ObjectSomeValuesFrom { property, filler } = &**inner
+                    else {
+                        continue;
+                    };
+                    if property.to_string() == wanted && !found.contains(filler.as_ref()) {
+                        found.push((**filler).clone());
+                    }
+                }
+            }
+            found
+        };
+        if fillers.len() < 2 {
+            return Ok(false);
+        }
+        // Own the result so the immutable `clause_checker` borrow ends before
+        // the clash is registered.
+        let clash_pair = {
+            use super::equivalence::ConceptId;
+            let Some(checker) = &tableau.clause_checker else {
+                return Ok(false);
+            };
+            let Some(disjointness) = checker.disjointness_map() else {
+                return Ok(false);
+            };
+            let mut pair = None;
+            'pairs: for i in 0..fillers.len() {
+                for j in (i + 1)..fillers.len() {
+                    let left = ConceptId::from_class_expression(&fillers[i]);
+                    let right = ConceptId::from_class_expression(&fillers[j]);
+                    if disjointness.are_disjoint(&left, &right) {
+                        pair = Some((left.0, right.0));
+                        break 'pairs;
+                    }
+                }
+            }
+            pair
+        };
+        let Some((left, right)) = clash_pair else {
+            return Ok(false);
+        };
+        let clash = Clash {
+            clash_type: ClashType::Concept {
+                concept: format!("{left} ⊥ {right}"),
+                node: 0,
+            },
+            nodes: vec![0],
+            dependencies: Arc::new(DependencySet::new()),
+            explanation: format!(
+                "Root TBox GCI witnesses for functional {wanted} have disjoint fillers {left} and {right} (no model for ⊤ ⊑ ∃R.left ⊓ ∃R.right)"
+            ),
+        };
+        tableau.clash_detector.add_clash(clash);
+        tableau.statistics.increment_clashes();
+        log::warn!("E36 Root functional/disjointness clash: {left} ⊥ {right} for {wanted}");
+        Ok(true)
     }
 
     /// Enforce a functional object property `role`: merge every pair of `role`-successors of

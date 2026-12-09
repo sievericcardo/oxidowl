@@ -342,8 +342,25 @@ impl Drop for MonitorSink {
 
 /// Start the monitor when the feature, the parent switch and the child switch
 /// all allow it.  Any rejection is logged once and returned as `Failed`.
+///
+/// Library and server callers use this entry point: it keeps the existing
+/// `tracing::warn!` diagnostic and never writes to stderr directly.
 #[must_use]
 pub fn start(observability: &ObservabilityConfig) -> MonitorStart {
+    start_inner(observability, true)
+}
+
+/// Start without emitting the fail-open `warn!`. The caller owns the diagnostic
+/// and must present a `Failed` status to the operator. The CLI uses this in
+/// quiet mode, where the tracing warning is filtered out and a single stderr
+/// line is printed instead; non-quiet CLI runs use [`start`] and keep the
+/// warning. Either way the reasoning verdict is untouched.
+#[must_use]
+pub fn start_silent(observability: &ObservabilityConfig) -> MonitorStart {
+    start_inner(observability, false)
+}
+
+fn start_inner(observability: &ObservabilityConfig, warn_on_failure: bool) -> MonitorStart {
     let config = &observability.runtime_monitoring;
     if !observability.enabled || !config.enabled {
         return MonitorStart::Disabled;
@@ -354,7 +371,9 @@ pub fn start(observability: &ObservabilityConfig) -> MonitorStart {
         Some(path) => match read_spec_file(path) {
             Ok(text) => (text, false),
             Err(error) => {
-                warn!(target: "oxidowl::monitor", "runtime monitoring disabled: {error}");
+                if warn_on_failure {
+                    warn!(target: "oxidowl::monitor", "runtime monitoring disabled: {error}");
+                }
                 return MonitorStart::Failed(error.to_string());
             }
         },
@@ -365,7 +384,9 @@ pub fn start(observability: &ObservabilityConfig) -> MonitorStart {
     let ir = match validate_spec_text(&spec) {
         Ok(ir) => ir,
         Err(error) => {
-            warn!(target: "oxidowl::monitor", "runtime monitoring disabled: {error}");
+            if warn_on_failure {
+                warn!(target: "oxidowl::monitor", "runtime monitoring disabled: {error}");
+            }
             return MonitorStart::Failed(error.to_string());
         }
     };
@@ -389,7 +410,9 @@ pub fn start(observability: &ObservabilityConfig) -> MonitorStart {
         Ok(handle) => handle,
         Err(error) => {
             let message = format!("runtime monitor thread could not be started: {error}");
-            warn!(target: "oxidowl::monitor", "{message}");
+            if warn_on_failure {
+                warn!(target: "oxidowl::monitor", "{message}");
+            }
             return MonitorStart::Failed(message);
         }
     };

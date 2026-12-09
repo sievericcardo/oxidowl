@@ -175,7 +175,12 @@ limits are fixed, not configurable; a legitimate non-ASCII identifier consumes
 roughly one token per character. The dropped-event counter emits no numeric
 sample until the first drop. Quiet mode suppresses the fail-open warning, and
 at some verbosity levels that warning is one log record spanning several
-physical lines.
+physical lines. At default verbosity, monitor failure diagnostics are printed to
+**stderr**; `-c` and `-k` runs are quiet for ordinary logging, but this
+diagnostic is the exception and is still emitted. Failures after monitoring has
+started (thread setup or evaluation) are logged through `tracing` and, like all
+non-error diagnostics, are suppressed by the implicit quiet of `-c`/`-k`; they
+never affect the reasoning result.
 
 ## Metric families
 

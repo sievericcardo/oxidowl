@@ -15,7 +15,6 @@ use oxidowl::ontology::{
     DataPropertyExpression, DifferentIndividualsAxiom, DisjointClassesAxiom,
     FunctionalDataPropertyAxiom, FunctionalObjectPropertyAxiom, IRI, Individual,
     InverseFunctionalObjectPropertyAxiom, Literal, NamedIndividual, ObjectProperty,
-    SymmetricObjectPropertyAxiom, AsymmetricObjectPropertyAxiom,
     ObjectPropertyAssertionAxiom, ObjectPropertyExpression, Ontology, SubClassOfAxiom,
 };
 use oxidowl::{Reasoner, ReasonerConfig};
@@ -238,13 +237,11 @@ fn p11_two_tautologies_distinct_predecessors_stay_consistent() {
     let mut o = p2_ontology();
     o.add_axiom(tautology(d_and_has_value("a2"), 10));
     o.add_axiom(obj_assertion("c", "p", "a2", 11));
-    o.add_axiom(Axiom::DifferentIndividuals(
-        DifferentIndividualsAxiom {
-            id: 12,
-            annotations: vec![],
-            individuals: vec![ind(&format!("{R}b")), ind(&format!("{R}c"))],
-        },
-    ));
+    o.add_axiom(Axiom::DifferentIndividuals(DifferentIndividualsAxiom {
+        id: 12,
+        annotations: vec![],
+        individuals: vec![ind(&format!("{R}b")), ind(&format!("{R}c"))],
+    }));
     assert_consistent(&o, "P11 two tautologies + b ≠ c");
 }
 
@@ -262,16 +259,19 @@ fn tbox_only_control_ontology() -> Ontology {
         annotations: vec![],
         classes: vec![cls(&format!("{R}A")), cls(&format!("{R}B"))],
     }));
+    // E36 is a genuine TBox inconsistency only when the GCI antecedent is
+    // `owl:Thing` (a non-empty domain): a named `Thing` class could be empty.
+    let top = ClassExpression::Class(Class::thing());
     o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
         id: 3,
         annotations: vec![],
-        subclass: cls(&format!("{R}Thing")),
+        subclass: top.clone(),
         superclass: some(op(&format!("{R}p")), cls(&format!("{R}A"))),
     }));
     o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
         id: 4,
         annotations: vec![],
-        subclass: cls(&format!("{R}Thing")),
+        subclass: top,
         superclass: some(op(&format!("{R}p")), cls(&format!("{R}B"))),
     }));
     o
@@ -324,16 +324,12 @@ fn abox_functional_two_disjoint_exists_is_inconsistent() {
     );
 }
 
-/// Security negative control, TBox-only, no ABox. This is **logically
+/// E36 — Security negative control, TBox-only, no ABox. This is **logically
 /// inconsistent** (`⊤ ⊑ ∃p.A`, `⊤ ⊑ ∃p.B`, functional `p`, `A` disjoint `B`:
 /// every individual needs one p-successor in A and one in B, functionality
-/// identifies them, disjointness clashes). It is a **pre-existing false
-/// `consistent`** (unmodified HEAD returns `consistent` too): the `Root` is
-/// excluded from forward chaining (§12.3.3), so no node carries the
-/// unconditional `⊤` antecedent and the two existential consequents are never
-/// materialised. Tracked as ISSUE E36; not caused by, and not fixed in, this
-/// diff.
-#[ignore = "pre-existing false consistent (E36): Root excluded from forward chaining; no ABox witness to fire ⊤ ⊑ ∃p.A/∃p.B"]
+/// identifies them, disjointness clashes). RED-before: unmodified HEAD returns
+/// `consistent` — the `Root` is exempt from functional enforcement (E34) and
+/// carries no real `p`-successors, so the two GCI witnesses are never checked.
 #[test]
 fn tbox_only_functional_two_disjoint_exists_is_inconsistent() {
     let o = tbox_only_control_ontology();
@@ -355,9 +351,10 @@ fn tbox_only_functional_two_disjoint_exists_is_inconsistent() {
 fn hyper_declines_witness_and_product_path_falls_back() {
     use oxidowl::core::reasoner::tableau::TableauFactory;
     let factory = TableauFactory::new(ReasonerConfig::default()).unwrap();
-    let err = factory
-        .create_for_consistency_hyper(&witness())
-        .expect_err("hyper must decline ObjectHasValue");
+    let err = match factory.create_for_consistency_hyper(&witness()) {
+        Ok(_) => panic!("hyper must decline ObjectHasValue"),
+        Err(err) => err,
+    };
     let msg = err.to_string();
     assert!(
         msg.contains("ObjectHasValue") || msg.contains("unsupported fragment"),
@@ -387,4 +384,196 @@ fn asymmetric_role_root_witness_is_consistent() {
     ));
     o.add_axiom(tautology(d_and_has_value("a"), 3));
     assert_consistent(&o, "asymmetric role with a Root GCI witness");
+}
+
+// ── E36/E37 soundness regression suite ─────────────────────────────────────
+
+fn assert_inconsistent(o: &Ontology, label: &str) {
+    let mut reasoner = Reasoner::new(ReasonerConfig::default()).unwrap();
+    for axiom in o.axioms() {
+        reasoner.add_axiom(axiom.clone()).unwrap();
+    }
+    assert!(
+        !reasoner.is_consistent().unwrap(),
+        "{label} must be inconsistent"
+    );
+}
+
+fn inverse_op(i: &str) -> ObjectPropertyExpression {
+    ObjectPropertyExpression::InverseObjectProperty(ObjectProperty { iri: IRI::new(i) })
+}
+
+fn class_assertion(who: &str, class: &str, id: u64) -> Axiom {
+    Axiom::ClassAssertion(ClassAssertionAxiom {
+        id,
+        annotations: vec![],
+        individual: ind(&format!("{R}{who}")),
+        class: cls(&format!("{R}{class}")),
+    })
+}
+
+fn disjoint_ab(id: u64) -> Axiom {
+    Axiom::DisjointClasses(DisjointClassesAxiom {
+        id,
+        annotations: vec![],
+        classes: vec![cls(&format!("{R}A")), cls(&format!("{R}B"))],
+    })
+}
+
+/// Control: the same two disjoint `∃p.` GCIs *without* functionality can be
+/// satisfied by two different successors — the E36 clash must not be raised by
+/// disjointness alone.
+#[test]
+fn e36_control_two_disjoint_exists_without_functional_is_consistent() {
+    let mut o = tbox_only_control_ontology();
+    let kept: Vec<_> = o
+        .axioms()
+        .iter()
+        .filter(|a| !matches!(a, Axiom::FunctionalObjectProperty(_)))
+        .cloned()
+        .collect();
+    o = Ontology::new();
+    for a in kept {
+        o.add_axiom(a);
+    }
+    assert_consistent(&o, "E36 control without FunctionalObjectProperty");
+}
+
+/// E34 guard: two *nominal* fillers of distinct individuals are not provably
+/// disjoint (OWL has no UNA). A Root-level fix that re-merged Root would report
+/// this inconsistent; it must stay consistent.
+#[test]
+fn e36_control_root_two_distinct_nominal_exists_stay_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(Axiom::FunctionalObjectProperty(
+        FunctionalObjectPropertyAxiom {
+            id: 1,
+            annotations: vec![],
+            property: op(&format!("{R}p")),
+        },
+    ));
+    let top = ClassExpression::Class(Class::thing());
+    for (id, who) in [(2, "b"), (3, "c")] {
+        o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id,
+            annotations: vec![],
+            subclass: top.clone(),
+            superclass: ClassExpression::ObjectHasValue {
+                property: op(&format!("{R}p")),
+                value: ind(&format!("{R}{who}")),
+            },
+        }));
+    }
+    assert_consistent(&o, "E36 nominal-filler control (no UNA)");
+}
+
+/// E37: `FunctionalObjectProperty(ObjectInverseOf(p))` must be enforced exactly
+/// like `InverseFunctionalObjectProperty(p)` over plain ABox `p` edges.
+#[test]
+fn e37_functional_inverse_form_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(Axiom::FunctionalObjectProperty(
+        FunctionalObjectPropertyAxiom {
+            id: 1,
+            annotations: vec![],
+            property: inverse_op(&format!("{R}p")),
+        },
+    ));
+    o.add_axiom(obj_assertion("a", "p", "x", 2));
+    o.add_axiom(obj_assertion("b", "p", "x", 3));
+    o.add_axiom(class_assertion("a", "A", 4));
+    o.add_axiom(class_assertion("b", "B", 5));
+    o.add_axiom(disjoint_ab(6));
+    assert_inconsistent(&o, "E37 Functional(inverse(p))");
+}
+
+/// E37 symmetric form: `InverseFunctionalObjectProperty(ObjectInverseOf(p))`
+/// is `Functional(p)` and must clash on two distinct `p` values of one subject.
+#[test]
+fn e37_inverse_functional_inverse_form_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(Axiom::InverseFunctionalObjectProperty(
+        InverseFunctionalObjectPropertyAxiom {
+            id: 1,
+            annotations: vec![],
+            property: inverse_op(&format!("{R}p")),
+        },
+    ));
+    o.add_axiom(obj_assertion("a", "p", "x", 2));
+    o.add_axiom(obj_assertion("a", "p", "y", 3));
+    o.add_axiom(class_assertion("x", "A", 4));
+    o.add_axiom(class_assertion("y", "B", 5));
+    o.add_axiom(disjoint_ab(6));
+    assert_inconsistent(&o, "E37 InverseFunctional(inverse(p))");
+}
+
+/// Control 7a: the canonical `InverseFunctionalObjectProperty(p)` (no inverse
+/// expression) already works and must keep working.
+#[test]
+fn e37_control_canonical_inverse_functional_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(inverse_functional_p());
+    o.add_axiom(obj_assertion("a", "p", "x", 2));
+    o.add_axiom(obj_assertion("b", "p", "x", 3));
+    o.add_axiom(class_assertion("a", "A", 4));
+    o.add_axiom(class_assertion("b", "B", 5));
+    o.add_axiom(disjoint_ab(6));
+    assert_inconsistent(&o, "canonical InverseFunctional(p)");
+}
+
+/// Control: two `p` successors with nominal fillers, distinct IRIs but no
+/// `DifferentIndividuals` — OWL has no UNA, so they may denote the same object.
+#[test]
+fn e37_control_two_nominal_successors_without_una_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(Axiom::FunctionalObjectProperty(
+        FunctionalObjectPropertyAxiom {
+            id: 1,
+            annotations: vec![],
+            property: op(&format!("{R}p")),
+        },
+    ));
+    o.add_axiom(obj_assertion("a", "p", "b", 2));
+    o.add_axiom(obj_assertion("a", "p", "c", 3));
+    assert_consistent(&o, "two nominal successors without UNA");
+}
+
+/// Control: an explicit `DifferentIndividuals(b,c)` makes the same pair clash.
+#[test]
+fn e37_control_two_nominal_successors_with_una_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(Axiom::FunctionalObjectProperty(
+        FunctionalObjectPropertyAxiom {
+            id: 1,
+            annotations: vec![],
+            property: op(&format!("{R}p")),
+        },
+    ));
+    o.add_axiom(obj_assertion("a", "p", "b", 2));
+    o.add_axiom(obj_assertion("a", "p", "c", 3));
+    o.add_axiom(Axiom::DifferentIndividuals(DifferentIndividualsAxiom {
+        id: 4,
+        annotations: vec![],
+        individuals: vec![ind(&format!("{R}b")), ind(&format!("{R}c"))],
+    }));
+    assert_inconsistent(&o, "two nominal successors with b ≠ c");
+}
+
+/// E36 inverse analogue: `InverseFunctional(p)` plus two `⊤ ⊑ ∃inv(p).A/B`
+/// GCIs with disjoint fillers is inconsistent for the same reason as E36.
+#[test]
+fn e36_inverse_functional_root_two_disjoint_exists_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(inverse_functional_p());
+    o.add_axiom(disjoint_ab(2));
+    let top = ClassExpression::Class(Class::thing());
+    for (id, filler) in [(3, "A"), (4, "B")] {
+        o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+            id,
+            annotations: vec![],
+            subclass: top.clone(),
+            superclass: some(inverse_op(&format!("{R}p")), cls(&format!("{R}{filler}"))),
+        }));
+    }
+    assert_inconsistent(&o, "E36 inverse-functional Root GCI pair");
 }
