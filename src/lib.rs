@@ -104,6 +104,7 @@ pub mod render;
 pub mod searcher;
 pub mod semantics;
 pub mod swrl;
+pub mod time;
 pub mod transform;
 pub mod validation;
 pub mod visitor;

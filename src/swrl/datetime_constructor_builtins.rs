@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::ontology::{IRI, Literal};
 use crate::swrl::{SWRLBuiltIn, SWRLValue};
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::civil::{Date, DateTime as CivilDateTime, Time};
 use std::collections::HashMap;
 
 /// Registry for date/time constructor built-ins
@@ -124,27 +124,50 @@ fn extract_float(value: &SWRLValue) -> Result<f64> {
 }
 
 /// Create a date literal
-fn create_date_literal(date: NaiveDate) -> SWRLValue {
+fn create_date_literal(date: Date) -> SWRLValue {
     SWRLValue::Literal(Literal::with_datatype(
-        date.format("%Y-%m-%d").to_string(),
+        date.strftime("%Y-%m-%d").to_string(),
         IRI::new("http://www.w3.org/2001/XMLSchema#date"),
     ))
 }
 
 /// Create a time literal
-fn create_time_literal(time: NaiveTime) -> SWRLValue {
+fn create_time_literal(time: Time) -> SWRLValue {
     SWRLValue::Literal(Literal::with_datatype(
-        time.format("%H:%M:%S").to_string(),
+        time.strftime("%H:%M:%S").to_string(),
         IRI::new("http://www.w3.org/2001/XMLSchema#time"),
     ))
 }
 
 /// Create a dateTime literal
-fn create_datetime_literal(datetime: NaiveDateTime) -> SWRLValue {
+fn create_datetime_literal(datetime: CivilDateTime) -> SWRLValue {
     SWRLValue::Literal(Literal::with_datatype(
-        datetime.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        datetime.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
         IRI::new("http://www.w3.org/2001/XMLSchema#dateTime"),
     ))
+}
+
+/// Build a civil date, rejecting any component outside jiff's narrow integer
+/// types instead of wrapping them with an `as` cast (the old API rejected those too).
+fn civil_date(year: i64, month: i64, day: i64) -> Option<Date> {
+    Date::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()
+}
+
+/// Build a civil time; `24:00:00` was rejected by `from_hms_opt` and is
+/// rejected by `Time::new` as well.
+fn civil_time(hour: i64, minute: i64, second: i64) -> Option<Time> {
+    Time::new(
+        i8::try_from(hour).ok()?,
+        i8::try_from(minute).ok()?,
+        i8::try_from(second).ok()?,
+        0,
+    )
+    .ok()
 }
 
 /// Create a duration literal
@@ -167,11 +190,11 @@ impl SWRLBuiltIn for DateBuiltIn {
             ));
         }
 
-        let year = extract_integer(&args[1])? as i32;
-        let month = extract_integer(&args[2])? as u32;
-        let day = extract_integer(&args[3])? as u32;
+        let year = extract_integer(&args[1])?;
+        let month = extract_integer(&args[2])?;
+        let day = extract_integer(&args[3])?;
 
-        let date = NaiveDate::from_ymd_opt(year, month, day)
+        let date = civil_date(year, month, day)
             .ok_or_else(|| Error::reasoning("Invalid date components"))?;
 
         let expected_result = create_date_literal(date);
@@ -210,18 +233,18 @@ impl SWRLBuiltIn for DateTimeBuiltIn {
             ));
         }
 
-        let year = extract_integer(&args[1])? as i32;
-        let month = extract_integer(&args[2])? as u32;
-        let day = extract_integer(&args[3])? as u32;
-        let hour = extract_integer(&args[4])? as u32;
-        let minute = extract_integer(&args[5])? as u32;
-        let second = extract_integer(&args[6])? as u32;
+        let year = extract_integer(&args[1])?;
+        let month = extract_integer(&args[2])?;
+        let day = extract_integer(&args[3])?;
+        let hour = extract_integer(&args[4])?;
+        let minute = extract_integer(&args[5])?;
+        let second = extract_integer(&args[6])?;
 
-        let date = NaiveDate::from_ymd_opt(year, month, day)
+        let date = civil_date(year, month, day)
             .ok_or_else(|| Error::reasoning("Invalid date components"))?;
-        let time = NaiveTime::from_hms_opt(hour, minute, second)
+        let time = civil_time(hour, minute, second)
             .ok_or_else(|| Error::reasoning("Invalid time components"))?;
-        let datetime = NaiveDateTime::new(date, time);
+        let datetime = date.to_datetime(time);
 
         let expected_result = create_datetime_literal(datetime);
 
@@ -259,11 +282,11 @@ impl SWRLBuiltIn for TimeBuiltIn {
             ));
         }
 
-        let hour = extract_integer(&args[1])? as u32;
-        let minute = extract_integer(&args[2])? as u32;
-        let second = extract_integer(&args[3])? as u32;
+        let hour = extract_integer(&args[1])?;
+        let minute = extract_integer(&args[2])?;
+        let second = extract_integer(&args[3])?;
 
-        let time = NaiveTime::from_hms_opt(hour, minute, second)
+        let time = civil_time(hour, minute, second)
             .ok_or_else(|| Error::reasoning("Invalid time components"))?;
 
         let expected_result = create_time_literal(time);
@@ -398,12 +421,12 @@ impl SWRLBuiltIn for DateTimeStampBuiltIn {
             ));
         }
 
-        let year = extract_integer(&args[1])? as i32;
-        let month = extract_integer(&args[2])? as u32;
-        let day = extract_integer(&args[3])? as u32;
-        let hour = extract_integer(&args[4])? as u32;
-        let minute = extract_integer(&args[5])? as u32;
-        let second = extract_integer(&args[6])? as u32;
+        let year = extract_integer(&args[1])?;
+        let month = extract_integer(&args[2])?;
+        let day = extract_integer(&args[3])?;
+        let hour = extract_integer(&args[4])?;
+        let minute = extract_integer(&args[5])?;
+        let second = extract_integer(&args[6])?;
 
         // For timezone, we'll accept a string like "+05:00" or "Z"
         let timezone_str = match &args[7] {
@@ -412,14 +435,14 @@ impl SWRLBuiltIn for DateTimeStampBuiltIn {
             _ => return Err(Error::reasoning("Timezone must be a string")),
         };
 
-        let date = NaiveDate::from_ymd_opt(year, month, day)
+        let date = civil_date(year, month, day)
             .ok_or_else(|| Error::reasoning("Invalid date components"))?;
-        let time = NaiveTime::from_hms_opt(hour, minute, second)
+        let time = civil_time(hour, minute, second)
             .ok_or_else(|| Error::reasoning("Invalid time components"))?;
-        let datetime = NaiveDateTime::new(date, time);
+        let datetime = date.to_datetime(time);
 
         let datetime_stamp_str =
-            format!("{}{}", datetime.format("%Y-%m-%dT%H:%M:%S"), timezone_str);
+            format!("{}{}", datetime.strftime("%Y-%m-%dT%H:%M:%S"), timezone_str);
 
         let expected_result = SWRLValue::Literal(Literal::with_datatype(
             datetime_stamp_str,

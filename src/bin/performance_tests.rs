@@ -34,6 +34,7 @@ use oxidowl::{
     },
     parsers::turtle::TurtleParser,
     reasoning::ReasoningService,
+    time::{now_report_timestamp, now_rfc3339},
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -226,7 +227,7 @@ async fn run_all_tests(
 
     if let Some(output_path) = output {
         let results = serde_json::json!({
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": now_rfc3339(),
             "status": "completed",
             "config": {
                 "iterations": config.iterations,
@@ -724,7 +725,7 @@ fn generate_html_report(
 </body>
 </html>
 "#,
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+        now_report_timestamp(),
         serde_json::to_string_pretty(results)?
     );
 
@@ -756,7 +757,7 @@ Generated: {}
 
 This performance report demonstrates oxidowl's capabilities.
 ",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+        now_report_timestamp(),
         serde_json::to_string_pretty(results)?
     );
 

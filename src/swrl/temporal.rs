@@ -1,28 +1,42 @@
 use crate::error::Error;
 use crate::ontology::Literal;
 use crate::swrl::SWRLValue;
-use chrono::{
-    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike,
+use crate::time::{
+    format_civil_datetime, format_civil_time, format_rfc3339_utc, has_leap_second, parse_rfc3339,
 };
 use iso8601_duration::Duration as IsoDuration;
+use jiff::{
+    SignedDuration, Zoned,
+    civil::{Date, DateTime as CivilDateTime, Time},
+    tz::TimeZone,
+};
 use std::str::FromStr;
 use thiserror::Error as ThisError;
 
-/// Represents temporal values used in SWRL date/time built-ins
+/// jiff reports calendar components as `i8`; widen them to the public `u32`
+/// API (negative values cannot occur and map to zero, as before).
+fn as_u32(value: i8) -> u32 {
+    u32::try_from(value).unwrap_or(0)
+}
+
+/// Represents temporal values used in SWRL date/time built-ins.
+///
+/// Payload types are jiff-based since the chrono → jiff migration (public API
+/// change; recorded by the product owner as a release-note decision).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemporalValue {
     /// Date without time (e.g., 2023-12-25)
-    Date(NaiveDate),
+    Date(Date),
     /// Time without date (e.g., 14:30:00)
-    Time(NaiveTime),
+    Time(Time),
     /// `DateTime` without timezone (e.g., 2023-12-25T14:30:00)
-    DateTime(NaiveDateTime),
-    /// `DateTime` with timezone (e.g., 2023-12-25T14:30:00Z)
-    DateTimeWithTz(DateTime<FixedOffset>),
+    DateTime(CivilDateTime),
+    /// `DateTime` with timezone (e.g., 2023-12-25T14:30:00Z), normalised to UTC
+    DateTimeWithTz(Zoned),
     /// Year-month duration (e.g., P1Y2M)
     YearMonthDuration(IsoDuration),
     /// Day-time duration (e.g., P1DT2H30M)
-    DayTimeDuration(Duration),
+    DayTimeDuration(SignedDuration),
     /// Year only (e.g., 2023)
     GYear(i32),
     /// Year and month (e.g., 2023-12)
@@ -103,7 +117,7 @@ impl TemporalValue {
     /// Convert duration to total seconds (for comparison purposes)
     fn to_total_seconds(&self) -> f64 {
         match self {
-            TemporalValue::DayTimeDuration(duration) => duration.num_seconds() as f64,
+            TemporalValue::DayTimeDuration(duration) => duration.as_secs() as f64,
             _ => 0.0,
         }
     }
@@ -162,33 +176,46 @@ impl TemporalValue {
 
     /// Parse date from string
     fn parse_date(value: &str) -> Result<Self, TemporalError> {
-        NaiveDate::from_str(value)
+        Date::strptime("%Y-%m-%d", value)
             .map(TemporalValue::Date)
             .map_err(|e| TemporalError::InvalidDateFormat(format!("{value}: {e}")))
     }
 
     /// Parse time from string
     fn parse_time(value: &str) -> Result<Self, TemporalError> {
-        NaiveTime::from_str(value)
+        // XSD leap seconds unsupported after the migration: fail closed
+        // instead of folding `:60` into `:59`.
+        if has_leap_second(value) {
+            return Err(TemporalError::InvalidTimeFormat(value.to_string()));
+        }
+        Time::strptime("%H:%M:%S%.f", value)
+            .or_else(|_| Time::strptime("%H:%M:%S", value))
+            .or_else(|_| Time::strptime("%H:%M", value))
             .map(TemporalValue::Time)
             .map_err(|e| TemporalError::InvalidTimeFormat(format!("{value}: {e}")))
     }
 
     /// Parse datetime from string
     fn parse_datetime(value: &str) -> Result<Self, TemporalError> {
+        // XSD leap seconds unsupported after the migration: `:60` would be
+        // folded to `:59` and silently equate two distinct instants.
+        if has_leap_second(value) {
+            return Err(TemporalError::InvalidDateFormat(value.to_string()));
+        }
         // Try to detect timezone
         if Self::has_timezone(value) {
-            // Parse with timezone
-            let dt = DateTime::parse_from_rfc3339(value)
+            // Parse with timezone and normalise the instant to UTC, exactly as
+            // the former `with_timezone(FixedOffset::east_opt(0))` did.
+            let dt = parse_rfc3339(value)
                 .map_err(|e| TemporalError::InvalidDateFormat(format!("{value}: {e}")))?;
-
-            // Convert to UTC (offset 0) - this operation is infallible for valid DateTime
-            let utc_dt =
-                dt.with_timezone(&FixedOffset::east_opt(0).expect("Zero offset is always valid"));
-            Ok(TemporalValue::DateTimeWithTz(utc_dt))
+            Ok(TemporalValue::DateTimeWithTz(
+                dt.with_time_zone(TimeZone::UTC),
+            ))
         } else {
-            // Parse without timezone
-            NaiveDateTime::from_str(value)
+            // Parse without timezone. The old `FromStr` accepted a fractional
+            // `T`-separated timestamp but rejected a space separator.
+            CivilDateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", value)
+                .or_else(|_| CivilDateTime::strptime("%Y-%m-%dT%H:%M:%S", value))
                 .map(TemporalValue::DateTime)
                 .map_err(|e| TemporalError::InvalidDateFormat(format!("{value}: {e}")))
         }
@@ -196,12 +223,12 @@ impl TemporalValue {
 
     /// Check if a datetime string has timezone information
     fn has_timezone(value: &str) -> bool {
-        if value.len() < 20 {
-            return false;
-        }
-
-        let suffix = &value[19..];
-        suffix.starts_with('Z') || suffix.starts_with('+') || suffix.starts_with('-')
+        // Byte access avoids slicing through a multi-byte UTF-8 character:
+        // untrusted ontology literals must yield a verdict, never a panic.
+        value
+            .as_bytes()
+            .get(19)
+            .is_some_and(|b| matches!(b, b'Z' | b'+' | b'-'))
     }
 
     /// Parse duration from string
@@ -212,7 +239,7 @@ impl TemporalValue {
             if iso_duration.year > 0.0 || iso_duration.month > 0.0 {
                 Ok(TemporalValue::YearMonthDuration(iso_duration))
             } else {
-                // Convert to chrono Duration
+                // Convert to an exact signed duration
                 let mut total_seconds = 0i64;
 
                 if iso_duration.day > 0.0 {
@@ -228,9 +255,10 @@ impl TemporalValue {
                     total_seconds += iso_duration.second as i64;
                 }
 
-                Duration::try_seconds(total_seconds)
-                    .map(TemporalValue::DayTimeDuration)
-                    .ok_or(TemporalError::ArithmeticOverflow)
+                Ok(TemporalValue::DayTimeDuration(SignedDuration::new(
+                    total_seconds,
+                    0,
+                )))
             }
         } else {
             Err(TemporalError::InvalidDurationFormat(value.to_string()))
@@ -242,7 +270,7 @@ impl TemporalValue {
         let iso_duration = IsoDuration::from_str(value)
             .map_err(|e| TemporalError::InvalidDurationFormat(format!("{value}: {e:?}")))?;
 
-        // Convert to chrono Duration
+        // Convert to an exact signed duration
         let mut total_seconds = 0i64;
 
         if iso_duration.day > 0.0 {
@@ -258,9 +286,10 @@ impl TemporalValue {
             total_seconds += iso_duration.second as i64;
         }
 
-        Duration::try_seconds(total_seconds)
-            .map(TemporalValue::DayTimeDuration)
-            .ok_or(TemporalError::ArithmeticOverflow)
+        Ok(TemporalValue::DayTimeDuration(SignedDuration::new(
+            total_seconds,
+            0,
+        )))
     }
 
     /// Parse year-month duration from string
@@ -350,11 +379,13 @@ impl TemporalValue {
     pub fn to_swrl_value(&self) -> SWRLValue {
         match self {
             TemporalValue::Date(date) => SWRLValue::String(date.to_string()),
-            TemporalValue::Time(time) => SWRLValue::String(time.to_string()),
-            TemporalValue::DateTime(dt) => SWRLValue::String(dt.to_string()),
-            TemporalValue::DateTimeWithTz(dt) => SWRLValue::String(dt.to_rfc3339()),
+            TemporalValue::Time(time) => SWRLValue::String(format_civil_time(*time)),
+            TemporalValue::DateTime(dt) => SWRLValue::String(format_civil_datetime(*dt)),
+            TemporalValue::DateTimeWithTz(dt) => {
+                SWRLValue::String(format_rfc3339_utc(dt.timestamp()))
+            }
             TemporalValue::DayTimeDuration(duration) => {
-                SWRLValue::String(format!("PT{}S", duration.num_seconds()))
+                SWRLValue::String(format!("PT{}S", duration.as_secs()))
             }
             TemporalValue::YearMonthDuration(duration) => SWRLValue::String(duration.to_string()),
             TemporalValue::GYear(year) => SWRLValue::String(year.to_string()),
@@ -390,22 +421,22 @@ impl TemporalValue {
     #[must_use]
     pub fn year(&self) -> Option<i32> {
         match self {
-            TemporalValue::Date(date) => Some(date.year()),
-            TemporalValue::DateTime(dt) => Some(dt.year()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.year()),
+            TemporalValue::Date(date) => Some(i32::from(date.year())),
+            TemporalValue::DateTime(dt) => Some(i32::from(dt.year())),
+            TemporalValue::DateTimeWithTz(dt) => Some(i32::from(dt.datetime().year())),
             TemporalValue::GYear(year) => Some(*year),
             TemporalValue::GYearMonth(year, _) => Some(*year),
             _ => None,
         }
     }
 
-    /// Get month component
+    /// Get month component (jiff's `month()` is an `i8`; widen it to `u32`)
     #[must_use]
     pub fn month(&self) -> Option<u32> {
         match self {
-            TemporalValue::Date(date) => Some(date.month()),
-            TemporalValue::DateTime(dt) => Some(dt.month()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.month()),
+            TemporalValue::Date(date) => Some(as_u32(date.month())),
+            TemporalValue::DateTime(dt) => Some(as_u32(dt.month())),
+            TemporalValue::DateTimeWithTz(dt) => Some(as_u32(dt.datetime().month())),
             TemporalValue::GYearMonth(_, month) => Some(*month),
             TemporalValue::GMonthDay(month, _) => Some(*month),
             TemporalValue::GMonth(month) => Some(*month),
@@ -417,9 +448,9 @@ impl TemporalValue {
     #[must_use]
     pub fn day(&self) -> Option<u32> {
         match self {
-            TemporalValue::Date(date) => Some(date.day()),
-            TemporalValue::DateTime(dt) => Some(dt.day()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.day()),
+            TemporalValue::Date(date) => Some(as_u32(date.day())),
+            TemporalValue::DateTime(dt) => Some(as_u32(dt.day())),
+            TemporalValue::DateTimeWithTz(dt) => Some(as_u32(dt.datetime().day())),
             TemporalValue::GMonthDay(_, day) => Some(*day),
             TemporalValue::GDay(day) => Some(*day),
             _ => None,
@@ -430,9 +461,9 @@ impl TemporalValue {
     #[must_use]
     pub fn hour(&self) -> Option<u32> {
         match self {
-            TemporalValue::Time(time) => Some(time.hour()),
-            TemporalValue::DateTime(dt) => Some(dt.hour()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.hour()),
+            TemporalValue::Time(time) => Some(as_u32(time.hour())),
+            TemporalValue::DateTime(dt) => Some(as_u32(dt.hour())),
+            TemporalValue::DateTimeWithTz(dt) => Some(as_u32(dt.datetime().hour())),
             _ => None,
         }
     }
@@ -441,9 +472,9 @@ impl TemporalValue {
     #[must_use]
     pub fn minute(&self) -> Option<u32> {
         match self {
-            TemporalValue::Time(time) => Some(time.minute()),
-            TemporalValue::DateTime(dt) => Some(dt.minute()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.minute()),
+            TemporalValue::Time(time) => Some(as_u32(time.minute())),
+            TemporalValue::DateTime(dt) => Some(as_u32(dt.minute())),
+            TemporalValue::DateTimeWithTz(dt) => Some(as_u32(dt.datetime().minute())),
             _ => None,
         }
     }
@@ -452,9 +483,9 @@ impl TemporalValue {
     #[must_use]
     pub fn second(&self) -> Option<u32> {
         match self {
-            TemporalValue::Time(time) => Some(time.second()),
-            TemporalValue::DateTime(dt) => Some(dt.second()),
-            TemporalValue::DateTimeWithTz(dt) => Some(dt.second()),
+            TemporalValue::Time(time) => Some(as_u32(time.second())),
+            TemporalValue::DateTime(dt) => Some(as_u32(dt.second())),
+            TemporalValue::DateTimeWithTz(dt) => Some(as_u32(dt.datetime().second())),
             _ => None,
         }
     }
@@ -462,17 +493,20 @@ impl TemporalValue {
     /// Add a duration to this temporal value
     pub fn add_duration(&self, duration: &TemporalValue) -> Result<TemporalValue, TemporalError> {
         match (self, duration) {
-            (TemporalValue::DateTime(dt), TemporalValue::DayTimeDuration(dur)) => {
-                Ok(TemporalValue::DateTime(*dt + *dur))
-            }
+            (TemporalValue::DateTime(dt), TemporalValue::DayTimeDuration(dur)) => dt
+                .checked_add(*dur)
+                .map(TemporalValue::DateTime)
+                .map_err(|_| TemporalError::ArithmeticOverflow),
             (TemporalValue::Date(date), TemporalValue::DayTimeDuration(dur)) => {
-                let dt = date.and_hms_opt(0, 0, 0).ok_or_else(|| {
+                let midnight = Time::new(0, 0, 0, 0).map_err(|_| {
                     TemporalError::InvalidDateFormat(
                         "Failed to convert date to datetime".to_string(),
                     )
                 })?;
-                let result_dt = dt + *dur;
-                Ok(TemporalValue::Date(result_dt.date()))
+                date.to_datetime(midnight)
+                    .checked_add(*dur)
+                    .map(|dt| TemporalValue::Date(dt.date()))
+                    .map_err(|_| TemporalError::ArithmeticOverflow)
             }
             _ => Err(TemporalError::UnsupportedOperation(
                 "Unsupported duration addition".to_string(),
@@ -486,17 +520,20 @@ impl TemporalValue {
         duration: &TemporalValue,
     ) -> Result<TemporalValue, TemporalError> {
         match (self, duration) {
-            (TemporalValue::DateTime(dt), TemporalValue::DayTimeDuration(dur)) => {
-                Ok(TemporalValue::DateTime(*dt - *dur))
-            }
+            (TemporalValue::DateTime(dt), TemporalValue::DayTimeDuration(dur)) => dt
+                .checked_sub(*dur)
+                .map(TemporalValue::DateTime)
+                .map_err(|_| TemporalError::ArithmeticOverflow),
             (TemporalValue::Date(date), TemporalValue::DayTimeDuration(dur)) => {
-                let dt = date.and_hms_opt(0, 0, 0).ok_or_else(|| {
+                let midnight = Time::new(0, 0, 0, 0).map_err(|_| {
                     TemporalError::InvalidDateFormat(
                         "Failed to convert date to datetime".to_string(),
                     )
                 })?;
-                let result_dt = dt - *dur;
-                Ok(TemporalValue::Date(result_dt.date()))
+                date.to_datetime(midnight)
+                    .checked_sub(*dur)
+                    .map(|dt| TemporalValue::Date(dt.date()))
+                    .map_err(|_| TemporalError::ArithmeticOverflow)
             }
             _ => Err(TemporalError::UnsupportedOperation(
                 "Unsupported duration subtraction".to_string(),

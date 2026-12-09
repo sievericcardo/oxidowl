@@ -189,6 +189,61 @@ pub struct ObservabilityConfig {
     /// atomically at startup and graceful shutdown in server mode, and after
     /// each batch command when configured (or via `--metrics-file`).
     pub textfile_path: Option<PathBuf>,
+    /// RTLOla runtime monitor, default enabled (only active with the
+    /// `runtime-monitoring` feature). See [`RuntimeMonitoringConfig`].
+    #[serde(default)]
+    pub runtime_monitoring: RuntimeMonitoringConfig,
+}
+
+/// Opt-in RTLOla runtime monitoring (`[observability.runtime_monitoring]`).
+///
+/// This type is compiled unconditionally and is **inert** unless the
+/// `runtime-monitoring` feature is enabled: no thread, channel or spec file is
+/// touched in a build without it. `#[serde(default)]` keeps every existing
+/// config byte-compatible; an absent section enables monitoring by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeMonitoringConfig {
+    /// Collection switch, default `true` when the feature is on. Set `false`
+    /// here or use `--no-runtime-monitoring` to keep the monitor thread off.
+    pub enabled: bool,
+    /// Optional operator spec file. `None` uses the built-in spec. The file is
+    /// size-capped, bounded-read and parsed as text (never as a path/URL).
+    pub spec_path: Option<PathBuf>,
+}
+
+impl Default for RuntimeMonitoringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            spec_path: None,
+        }
+    }
+}
+
+impl RuntimeMonitoringConfig {
+    /// Apply the two monitor CLI overrides in a fixed, order-independent
+    /// precedence: a spec file opts in, but `--no-runtime-monitoring` wins
+    /// last regardless of flag order on the command line.
+    pub fn apply_cli_overrides(
+        &mut self,
+        spec_path: Option<PathBuf>,
+        disable: bool,
+    ) -> crate::Result<()> {
+        if let Some(path) = spec_path {
+            if path.as_os_str().is_empty() {
+                return Err(crate::Error::config(
+                    "--monitor-spec cannot be an empty path".to_string(),
+                ));
+            }
+            self.spec_path = Some(path);
+            self.enabled = true;
+        }
+        if disable {
+            self.enabled = false;
+        }
+        Ok(())
+    }
 }
 
 impl Default for ObservabilityConfig {
@@ -197,6 +252,7 @@ impl Default for ObservabilityConfig {
             enabled: true,
             endpoint_enabled: true,
             textfile_path: None,
+            runtime_monitoring: RuntimeMonitoringConfig::default(),
         }
     }
 }
@@ -1172,6 +1228,20 @@ impl ReasonerConfig {
         {
             return Err(Error::config(
                 "observability.textfile_path cannot be empty when set".to_string(),
+            ));
+        }
+
+        // The monitor spec is optional, but an explicitly set empty path can
+        // never be opened. Reject it here, exactly like the textfile path.
+        if self
+            .observability
+            .runtime_monitoring
+            .spec_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::config(
+                "observability.runtime_monitoring.spec_path cannot be empty when set".to_string(),
             ));
         }
 

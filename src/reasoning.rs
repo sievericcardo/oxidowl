@@ -187,9 +187,14 @@ impl ReasoningService {
 
     /// Check consistency of the ontology
     pub async fn is_consistent(&self) -> Result<bool> {
-        observed_send!(self, Consistency, |r| ReasoningRequest::IsConsistent {
+        let result = observed_send!(self, Consistency, |r| ReasoningRequest::IsConsistent {
             reply: r
-        })
+        });
+        #[cfg(feature = "runtime-monitoring")]
+        if let Ok(consistent) = &result {
+            crate::observability::monitor::emit_consistency_result(*consistent);
+        }
+        result
     }
 
     /// Check satisfiability of a class expression

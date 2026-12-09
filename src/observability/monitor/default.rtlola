@@ -1,0 +1,46 @@
+// F49-T2 built-in runtime monitoring specification.
+//
+// INPUT CONTRACT (fixed six streams, in declaration order).  Producers always
+// supply all six values with every event; fields that do not apply to an event
+// carry 0 so unrelated rules cannot fire.
+//   op_duration_ms : duration of a completed boundary operation, 0 otherwise
+//   op_kind        : 0 = none, 1 = load, 2 = classify, 3 = realize,
+//                    4 = consistency, 5 = materialize
+//   op_ok          : 1 on a successful operation, 0 otherwise
+//   op_error       : 1 on a failed operation, 0 otherwise
+//   memory_bytes   : sampled resident memory, 0 otherwise
+//   consistency    : 0 = no sample, 1 = consistent, 2 = inconsistent
+//
+// Every rule below is event-driven (no wall-clock dependence): the caller
+// supplies a monotonic Duration timestamp with each event, so replay is
+// deterministic and no host clock or network access is involved.
+
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+// (a) a single boundary operation took longer than 1000 ms.
+output slow_op := op_duration_ms > 1000
+trigger slow_op "operation duration above 1000 ms"
+
+// (b) more than two failures among the last ten events (error burst).
+output error_burst := op_error.aggregate(over_discrete: 10, using: sum) > 2
+trigger error_burst "more than two failures within ten events"
+
+// (c) resident memory above 1 GiB on a process sample.
+output high_memory := memory_bytes > 1073741824
+trigger high_memory "resident memory above 1 GiB"
+
+// (d) a reasoning consistency result was inconsistent.
+output inconsistency := consistency == 2
+trigger inconsistency "inconsistent ontology observed"
+
+// (e) missed success / staleness: a failure was seen in the last ten events
+//     but no successful operation followed it in that window.
+output errors_recent := op_error.aggregate(over_discrete: 10, using: sum) > 0
+output success_recent := op_ok.aggregate(over_discrete: 10, using: sum) > 0
+output missed_success := errors_recent && !success_recent
+trigger missed_success "failure with no subsequent success (staleness)"

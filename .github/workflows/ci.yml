@@ -356,6 +356,21 @@ jobs:
         # Deliberately NOT --offline: hosted runners have no advisory-DB cache,
         # and fetching the RustSec DB fresh on every run is the point of the gate.
         run: cargo deny check advisories bans licenses sources
+      # F52: `cargo deny` builds its graph from DEFAULT features only, so the
+      # opt-in `runtime-monitoring` tree (and its RUSTSEC-2026-0542 humantime
+      # ignore / any opt-in licence entries) is invisible to the check above.
+      # Export the metadata with that feature enabled and run the same four
+      # checks against it so the `runtime-monitoring` opt-in crates are gated too. Fail-closed, advisory
+      # DB fetched fresh (no --offline). `server` / `--all-features` graphs are
+      # deliberately NOT added here: both are RED today on pre-existing debt
+      # tracked in F53 (yanked chacha20 via tokio-tungstenite; zip/zstd/bzip2/
+      # pprof advisories + CDDL/bzip2 licences).
+      - name: cargo deny check (opt-in runtime-monitoring feature graph)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --features runtime-monitoring > "$RUNNER_TEMP/runtime-monitoring-metadata.json"
+          cargo deny --metadata-path "$RUNNER_TEMP/runtime-monitoring-metadata.json" check advisories bans licenses sources
 
   windows-check:
     name: windows check

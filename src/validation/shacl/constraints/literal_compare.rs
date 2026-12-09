@@ -122,21 +122,31 @@ fn compare_same_type(
 }
 
 fn compare_datetimes(a: &str, b: &str) -> Option<Ordering> {
-    use chrono::{DateTime, FixedOffset};
-    let pa = DateTime::parse_from_rfc3339(a)
-        .or_else(|_| DateTime::parse_from_str(a, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
-    let pb = DateTime::parse_from_rfc3339(b)
-        .or_else(|_| DateTime::parse_from_str(b, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
-    let _: FixedOffset = *pa.offset(); // type inference helper
+    use crate::time::{has_leap_second, parse_rfc3339};
+    use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone};
+
+    // Fail closed before the no-offset fallback, which would fold :60 to :59.
+    if has_leap_second(a) || has_leap_second(b) {
+        return None;
+    }
+
+    // RFC 3339 first; a timestamp without offset is interpreted as UTC.
+    // Zoned ordering is by instant, as it was for the former offset-aware type.
+    let parse = |s: &str| {
+        parse_rfc3339(s).or_else(|_| {
+            CivilDateTime::strptime("%Y-%m-%dT%H:%M:%S", s)
+                .and_then(|dt| dt.to_zoned(TimeZone::UTC))
+        })
+    };
+    let pa = parse(a).ok()?;
+    let pb = parse(b).ok()?;
     Some(pa.cmp(&pb))
 }
 
 fn compare_dates(a: &str, b: &str) -> Option<Ordering> {
-    use chrono::NaiveDate;
-    let pa = NaiveDate::parse_from_str(a, "%Y-%m-%d").ok()?;
-    let pb = NaiveDate::parse_from_str(b, "%Y-%m-%d").ok()?;
+    use jiff::civil::Date;
+    let pa = Date::strptime("%Y-%m-%d", a).ok()?;
+    let pb = Date::strptime("%Y-%m-%d", b).ok()?;
     Some(pa.cmp(&pb))
 }
 
@@ -197,6 +207,37 @@ mod tests {
             compare_terms(&str_lit("abc"), &str_lit("abc")),
             Some(Ordering::Equal)
         );
+    }
+
+    #[test]
+    fn datetime_compares_by_instant_not_lexical_offset() {
+        assert_eq!(
+            compare_datetimes("2024-01-15T10:30:00+02:00", "2024-01-15T08:30:00Z"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_datetimes("2024-01-15T10:30:00+02:00", "2024-01-15T10:30:00Z"),
+            Some(Ordering::Less)
+        );
+        // Offsets are optional on the pre-migration fallback path as well.
+        assert_eq!(
+            compare_datetimes("2024-01-15T08:30:00", "2024-01-15T10:30:00+02:00"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(compare_datetimes("bogus", "2024-01-15T10:30:00Z"), None);
+    }
+
+    #[test]
+    fn date_compares_in_value_space() {
+        assert_eq!(
+            compare_dates("2024-01-31", "2024-02-01"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_dates("2024-02-29", "2024-02-29"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(compare_dates("not-a-date", "2024-02-29"), None);
     }
 
     #[test]

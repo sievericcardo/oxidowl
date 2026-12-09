@@ -86,6 +86,8 @@ Other switches that affect metrics:
 | Setting | Effect |
 |---|---|
 | `--features metrics` | Compiles the metrics module. Nothing is wired into the server, but batch export via `--metrics-file` works. |
+| `--features runtime-monitoring` | Compiles the optional runtime monitor and its two metric families; implies `metrics`. See [Runtime monitoring](#runtime-monitoring). |
+| `--monitor-spec <PATH>` / `--no-runtime-monitoring` | Operator spec override and monitor disable switch; see [Runtime monitoring](#runtime-monitoring). |
 | `--features server` | Implies `metrics` and adds the authenticated `GET /metrics` route. |
 | `--metrics-file <PATH>` | Batch textfile target. An explicit flag overrides `[observability] enabled = false`. |
 | `OXIDOWL_AUTH_TOKEN` | When set, enables bearer authentication on **all** server routes including `/metrics`; required for a non-loopback bind. When unset, server auth is a no-op and the bind must be loopback. |
@@ -94,9 +96,90 @@ Other switches that affect metrics:
 You still need a Prometheus scrape target or a `node_exporter` textfile
 collector to actually collect the numbers — see below.
 
+## Runtime monitoring
+
+An optional runtime monitor can watch reasoner events while a command runs and
+report rule violations as log warnings and metric samples. It is compiled only
+with the `runtime-monitoring` Cargo feature (which implies `metrics` and is not
+in the default build). Without the feature there is no monitor thread, no event
+channel and no extra work on the reasoning path. Enabling it does not change
+reasoning verdicts or hierarchy output: the W3C OWL 2 DL corpus scores
+**532/532** with a feature-enabled release binary, byte-identical to a run with
+monitoring off.
+
+### Enabling and configuring
+
+```toml
+[observability.runtime_monitoring]
+enabled = true
+spec_path = "/etc/oxidowl/monitor.rtlola"   # optional; omit for the built-in spec
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Runs the monitor when the feature is compiled in. Set `false` to keep the monitor thread off. |
+| `spec_path` | *unset* | Path to an operator spec, read as text with a bounded read. Unset uses the built-in spec. |
+| `--monitor-spec <PATH>` | — | Command-line override that also enables monitoring. |
+| `--no-runtime-monitoring` | — | Disables monitoring; authoritative over the config and the spec flag in either flag order. |
+
+### Events and built-in rules
+
+Events are small and bounded — no ontology text crosses the channel. An
+operation end carries the operation kind, its duration in milliseconds and a
+success flag or bounded error kind; the other events are a resident-memory
+sample and a consistency verdict. They travel over a bounded channel of 4096
+slots: a full channel drops the event, increments
+`oxidowl_monitor_events_dropped_total` and warns once rather than blocking a
+verdict. The interpreter is owned by a dedicated thread with a 16 MiB stack;
+the spec is parsed exactly once, on the calling thread.
+
+| Rule (metric label `rule`) | Condition |
+|---|---|
+| `slow_operation` | A boundary operation took longer than 1000 ms. |
+| `error_burst` | More than two failures among the last ten events. |
+| `high_memory` | A memory sample exceeded 1 GiB. |
+| `inconsistency` | A consistency result was inconsistent. |
+| `missed_success` | A failure occurred within the last ten events with no success after it. |
+
+Violations increment `oxidowl_monitor_violations_total` and emit one
+rate-limited warning. Built-in rules use the static labels above. A rule from an
+operator spec is reported as `rule="custom"`; the operator's own rule name
+appears only in the log, never in a metric label.
+
+### Operator spec limits
+
+An operator spec is untrusted input. These limits are checked in the text
+**before** it is parsed; the window scan follows the spec grammar, so whitespace
+or comments around a window bound cannot bypass it, and every occurrence is
+checked.
+
+| Limit | Value |
+|---|---|
+| File size | 256 KiB |
+| Delimiter nesting depth | 32 |
+| `if` expressions | 128 |
+| Tokens | 2000 (each non-ASCII character outside strings counts as one token) |
+| `over_discrete` / `over_time` window bound | at most 10000 |
+| `include` | not allowed |
+
+A spec that exceeds a limit, cannot be read or is malformed disables the
+monitor, logs one warning and lets the reasoning command finish with its normal
+verdict — fail-open behaviour.
+
+**Residual limits.** Fail-open is precise, not absolute: a panic inside the
+upstream spec parser or lowering under a `panic = "abort"` release profile
+cannot be caught and still aborts the process; the text limits above are the
+mitigation. They are a whitelist tied to this version of the spec engine:
+**any engine upgrade requires re-running the adversarial probe matrix**. The
+limits are fixed, not configurable; a legitimate non-ASCII identifier consumes
+roughly one token per character. The dropped-event counter emits no numeric
+sample until the first drop. Quiet mode suppresses the fail-open warning, and
+at some verbosity levels that warning is one log record spanning several
+physical lines.
+
 ## Metric families
 
-There are **29 frozen families**. Names, types, label keys and their fixed label
+There are **30 frozen families**. Names, types, label keys and their fixed label
 values are a public contract. `HELP` text may change; changing histogram bucket
 boundaries is a breaking change. All values use base units (seconds, bytes,
 counts) — no scaling suffixes.
@@ -124,7 +207,8 @@ happens. A family is never both.
 | `oxidowl_reasoner_tableau_expansion_iterations_total` | counter | — | steps | Tableau expansion steps across all completed tableau runs, including checks and their retries. | projected at scrape |
 | `oxidowl_reasoner_tableau_blocking_passes_total` | counter | — | passes | Tableau blocking passes across all completed tableau runs, including checks and their retries. | projected at scrape |
 | `oxidowl_reasoner_errors_total` | counter | `kind=` `input`, `reasoning`, `config`, `network`, `resource`, `internal` | errors | Errors at the reasoner boundary, grouped by fixed kind. No error message or identifier is ever a label. | instrumented |
-| `oxidowl_monitor_violations_total` | counter | `rule` (fixed vocabulary) | violations | **Reserved.** Registered but carries no samples until runtime monitoring is delivered. Empty series are expected, not a fault. | instrumented (future) |
+| `oxidowl_monitor_violations_total` | counter | `rule` | violations | Emitted when runtime monitoring is enabled. `rule` is one of the five static built-in rule names (`slow_operation`, `error_burst`, `high_memory`, `inconsistency`, `missed_success`) or `custom` for an operator spec; the operator's rule name appears only in logs. | instrumented (feature `runtime-monitoring`) |
+| `oxidowl_monitor_events_dropped_total` | counter | — | events | Monitoring events dropped because the monitor queue was full. | instrumented (feature `runtime-monitoring`) |
 | `oxidowl_process_cpu_seconds_total` | counter | — | seconds | User plus system CPU seconds used by this process. Monotonic, but quantised to whole seconds. | instrumented (sampled at scrape/export) |
 
 ### Gauges
@@ -156,16 +240,17 @@ allows a `# TYPE` line without samples.
 
 ### Stability promise
 
-- The 29 family names, their types, their label keys and the values those keys
+- The 30 family names, their types, their label keys and the values those keys
   may take are fixed. No ontology data — no IRI, file path, class or individual
   name, and no error message — can ever become a label value; user-defined
   labels are not added.
 - `HELP` text is prose and may be reworded.
 - Histogram bucket boundaries are part of the contract; changing them is a
   breaking change and will be announced as such.
-- The reserved `oxidowl_monitor_violations_total` family is registered so
-  dashboards can be prepared ahead of time, but it has no samples until runtime
-  monitoring ships. Treat an empty series as "not available yet".
+- The two monitor families (violations and dropped events) emit only when the
+  opt-in `runtime-monitoring` feature is compiled in and the monitor is running.
+  Without it they are declared with no samples. The dropped-event counter has no
+  numeric sample until the first drop; do not assume a `0` series exists.
 
 ## Useful queries
 
@@ -331,8 +416,9 @@ Notes when editing it:
   `_sum`/`_count` series alone cannot give a percentile.
 - Use `rate()` on counters such as `oxidowl_process_cpu_seconds_total` so a
   process restart does not produce a huge spike.
-- The reserved `oxidowl_monitor_violations_total` family has no samples yet, so
-  it is deliberately not paneled.
+- Monitor families emit only with the opt-in `runtime-monitoring` feature; the
+  dropped-event family has no numeric series until the first drop, so neither is
+  paneled by default.
 - The dashboard JSON was validated by parsing it with `python3 -m json.tool`;
   it has not been imported into a live Grafana instance.
 

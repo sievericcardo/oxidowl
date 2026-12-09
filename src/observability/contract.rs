@@ -55,6 +55,7 @@ pub struct FamilySpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FamilyId {
     BuildInfo,
+    MonitorEventsDropped,
     MonitorViolations,
     OntologyAnnotationProperties,
     OntologyAxioms,
@@ -88,6 +89,7 @@ pub(crate) enum FamilyId {
 impl FamilyId {
     pub(crate) const ALL: &'static [Self] = &[
         Self::BuildInfo,
+        Self::MonitorEventsDropped,
         Self::MonitorViolations,
         Self::OntologyAnnotationProperties,
         Self::OntologyAxioms,
@@ -136,7 +138,14 @@ pub(crate) static FAMILY_TABLE: &[FamilySpec] = &[
         kind: MetricType::Gauge,
         buckets: &[],
     },
-    // INSTRUMENTED (reserved for F49; never written by T1)
+    // INSTRUMENTED (runtime monitor: bounded-channel drops, no labels)
+    FamilySpec {
+        name: "oxidowl_monitor_events_dropped_total",
+        help: "Number of runtime monitor events dropped because the bounded queue was full.",
+        kind: MetricType::Counter,
+        buckets: &[],
+    },
+    // INSTRUMENTED (runtime monitor: violations by frozen static rule label)
     FamilySpec {
         name: "oxidowl_monitor_violations_total",
         help: "Number of monitoring rule violations reported by the runtime monitor.",
@@ -414,7 +423,9 @@ pub struct ContractMetrics {
 
     // INSTRUMENTED — incremental writes
     pub build_info: Gauge,
-    /// Reserved for F49; defined here, deliberately not written by T1.
+    /// Runtime monitor: events dropped on a full bounded channel (no labels).
+    pub monitor_events_dropped: Counter,
+    /// Runtime monitor: violations by frozen static rule label.
     pub monitor_violations: Counter,
     pub ontology_annotation_properties: Gauge,
     pub ontology_axioms: Gauge,
@@ -508,6 +519,10 @@ impl ContractMetrics {
             },
 
             build_info: Gauge::from_family(at(families, FamilyId::BuildInfo)?)?,
+            monitor_events_dropped: Counter::from_family(at(
+                families,
+                FamilyId::MonitorEventsDropped,
+            )?)?,
             monitor_violations: Counter::from_family(at(families, FamilyId::MonitorViolations)?)?,
             ontology_annotation_properties: Gauge::from_family(at(
                 families,
@@ -553,8 +568,9 @@ mod tests {
     /// Independent, hardcoded snapshot of the frozen contract — deliberately
     /// NOT derived from `FAMILY_TABLE` or `FamilyId`, so a silent reordering or
     /// rename in either is caught by the two tests below.
-    const FROZEN_FAMILY_NAMES: [&str; 29] = [
+    const FROZEN_FAMILY_NAMES: [&str; 30] = [
         "oxidowl_build_info",
+        "oxidowl_monitor_events_dropped_total",
         "oxidowl_monitor_violations_total",
         "oxidowl_ontology_annotation_properties",
         "oxidowl_ontology_axioms",

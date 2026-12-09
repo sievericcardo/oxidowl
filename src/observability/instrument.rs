@@ -101,6 +101,36 @@ fn with_contract<T>(write: impl FnOnce(&ContractMetrics) -> T, skip: T) -> T {
     }
 }
 
+/// Increment `oxidowl_monitor_violations_total` with a **static** rule label.
+///
+/// Called only by the monitor thread. A missing registry is a no-op so a
+/// violation can never fail a reasoning run. Runtime rule names stay in logs.
+#[cfg(feature = "runtime-monitoring")]
+pub(crate) fn record_monitor_violation(label: &'static str) {
+    with_contract(
+        |handles| {
+            handles
+                .monitor_violations
+                .inc(&[Label::new(LabelKey::Rule, label)]);
+        },
+        (),
+    );
+}
+
+/// Increment `oxidowl_monitor_events_dropped_total` (no labels).
+///
+/// Called on every `try_send` failure in the runtime monitor. Missing metrics
+/// handles are a no-op so event loss can never fail a reasoning run.
+#[cfg(feature = "runtime-monitoring")]
+pub(crate) fn record_monitor_event_drop() {
+    with_contract(
+        |handles| {
+            handles.monitor_events_dropped.inc(&[]);
+        },
+        (),
+    );
+}
+
 /// Record one completed bounded operation.
 ///
 /// Deterministic: the caller supplies the `Duration`, so no clock is read
@@ -169,7 +199,16 @@ pub fn record_ontology_gauges(ontology: &Ontology) {
 /// Finish one bounded boundary operation: duration always, then one error or
 /// one success signal. Used by both the service and the batch CLI wrappers.
 pub fn finish_operation<T>(label: OperationLabel, started: Instant, result: &Result<T>) {
-    record_operation(label, started.elapsed());
+    let elapsed = started.elapsed();
+    record_operation(label, elapsed);
+    #[cfg(feature = "runtime-monitoring")]
+    {
+        let outcome = match result {
+            Ok(_) => super::monitor::MonitorOutcome::Ok,
+            Err(error) => super::monitor::MonitorOutcome::Err(ErrorKind::from(error.category())),
+        };
+        super::monitor::emit_op_end(label.into(), elapsed, outcome);
+    }
     match result {
         Ok(_) => record_last_success(),
         Err(error) => record_error(error.category()),
@@ -188,6 +227,8 @@ static LAST_CPU_SECONDS: AtomicU64 = AtomicU64::new(0);
 pub fn sample_process_metrics(handles: &ContractMetrics) {
     if let Some(bytes) = crate::performance::current_rss_bytes() {
         handles.process_resident_memory_bytes.set(&[], bytes as f64);
+        #[cfg(feature = "runtime-monitoring")]
+        super::monitor::emit_memory_sample(bytes as u64);
     }
     // Materialise the zero-valued series even before the first whole second
     // elapses, so the exposition always carries this family.

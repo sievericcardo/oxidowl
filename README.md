@@ -36,6 +36,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
     - [Resource Caps](#resource-caps)
     - [Import \& local-path posture](#import--local-path-posture)
   - [Observability](#observability)
+  - [Runtime monitoring (opt-in)](#runtime-monitoring-opt-in)
   - [Library Usage](#library-usage)
   - [Algorithm Selection: Traditional vs Hypertableau](#algorithm-selection-traditional-vs-hypertableau)
   - [Performance](#performance)
@@ -238,6 +239,7 @@ oxidowl = { version = "3.0", features = ["server", "sparql", "ml"] }
 | `zip-imports` | ❌ | Zip-archive ontology import support |
 | `debug` | ❌ | Compiles parser diagnostics into the crate: every format-detection/routing decision logs at `tracing` `DEBUG` (visible with the CLI's `-v` or `RUST_LOG=oxidowl::parsers=debug`); without the feature the probes compile out entirely |
 | `profiling` | ❌ | pprof flamegraph + dhat heap profiling |
+| `runtime-monitoring` | ❌ | Opt-in runtime verification of reasoning events; implies `metrics`; built-in spec plus `--monitor-spec` override. See [Runtime monitoring](#runtime-monitoring-opt-in). |
 
 > `explanations` is a **reserved, currently no-op** flag and is not listed above. `--no-default-features` is **supported**: the crate and the CLI compile with every default feature off, and CI runs `cargo check --no-default-features` + `cargo test --no-default-features --lib` (the lib suite is the documented minimal subset — integration tests assume the default feature set).
 
@@ -301,6 +303,39 @@ oxidowl --metrics-file /var/lib/node_exporter/textfile_collector/oxidowl.prom \
 ```
 
 Configuration lives in the `[observability]` section (`enabled`, `endpoint_enabled`, `textfile_path`). See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) for the full metric contract, limits, PromQL examples, alerts, scrape and `node_exporter` setup, and a ready-to-import [Grafana dashboard](docs/grafana/oxidowl-dashboard.json). Non-loopback servers require `OXIDOWL_AUTH_TOKEN`; see [SECURITY.md](SECURITY.md).
+
+## Runtime monitoring (opt-in)
+
+**Status: opt-in.** With `--features runtime-monitoring`, OxidOWL watches
+boundary operations, memory samples and consistency verdicts against a built-in
+five-rule specification (slow operations, error bursts, high memory,
+inconsistent results and missed successes). Violations appear as rate-limited
+warnings and as `oxidowl_monitor_violations_total`; overflow of the bounded
+event queue is counted by `oxidowl_monitor_events_dropped_total`. Enabling the
+feature does not change any verdict.
+
+```bash
+cargo build --release --features runtime-monitoring
+
+# Built-in rules; --no-runtime-monitoring turns the monitor off (wins in any flag order).
+./target/release/oxidowl consistency -i ontology.owl
+./target/release/oxidowl --no-runtime-monitoring consistency -i ontology.owl
+
+# Operator spec (256 KiB, 2000 tokens, window bounds ≤10000; `include` forbidden).
+./target/release/oxidowl --monitor-spec /etc/oxidowl/monitor.rtlola consistency -i ontology.owl
+```
+
+Configuration lives in `[observability.runtime_monitoring]` (`enabled`,
+`spec_path`); the monitor is off without the feature. The full rule table,
+spec-author limits, behaviour and limits are in
+[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md#runtime-monitoring).
+
+**Limits:** a malformed or oversized spec fails open (the reasoning verdict is
+still produced), but fail-open is not absolute: under a `panic = "abort"` release
+profile an upstream spec-parser panic can still abort the process. The spec
+limits are fixed, not configurable, and are tied to the bundled specification
+engine — an engine upgrade requires re-running the adversarial probes. The
+dropped-event counter has no numeric series until the first drop.
 
 ## Library Usage
 

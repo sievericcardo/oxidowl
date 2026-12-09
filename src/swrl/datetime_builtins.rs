@@ -2,11 +2,15 @@ use crate::error::{Error, Result};
 use crate::ontology::Literal;
 use crate::swrl::temporal::{TemporalError, TemporalValue, utils};
 use crate::swrl::{SWRLBuiltIn, SWRLValue};
-use chrono::{Datelike, NaiveDate, Timelike};
+use crate::time::has_leap_second;
+use jiff::{
+    SignedDuration, Span,
+    civil::{Date, Time},
+};
 use std::collections::HashMap;
 
 /// Parse a day-time duration from a string
-fn parse_day_time_duration(duration_str: &str) -> Result<chrono::Duration> {
+fn parse_day_time_duration(duration_str: &str) -> Result<SignedDuration> {
     // Parse ISO 8601 duration format PT[n]H[n]M[n]S
     let cleaned = duration_str.trim_start_matches("PT");
 
@@ -40,14 +44,15 @@ fn parse_day_time_duration(duration_str: &str) -> Result<chrono::Duration> {
         seconds = s;
     }
 
-    Ok(chrono::Duration::hours(hours)
-        + chrono::Duration::minutes(minutes)
-        + chrono::Duration::seconds(seconds))
+    SignedDuration::try_from_hours(hours)
+        .and_then(|d| d.checked_add(SignedDuration::try_from_mins(minutes)?))
+        .and_then(|d| d.checked_add(SignedDuration::from_secs(seconds)))
+        .ok_or_else(|| Error::reasoning("Duration overflow"))
 }
 
 /// Format a duration as day-time duration string
-fn format_day_time_duration(duration: chrono::Duration) -> String {
-    let total_seconds = duration.num_seconds();
+fn format_day_time_duration(duration: SignedDuration) -> String {
+    let total_seconds = duration.as_secs();
     let hours = total_seconds / 3600;
     let minutes = (total_seconds % 3600) / 60;
     let seconds = total_seconds % 60;
@@ -264,14 +269,14 @@ impl DateTimeBuiltInRegistry {
         self.builtins.keys().cloned().collect()
     }
 
-    /// Parse dayTimeDuration string into `chrono::Duration`
-    pub fn parse_day_time_duration(&self, duration_str: &str) -> crate::Result<chrono::Duration> {
+    /// Parse dayTimeDuration string into an exact `SignedDuration`
+    pub fn parse_day_time_duration(&self, duration_str: &str) -> crate::Result<SignedDuration> {
         // Parse ISO 8601 duration format like PT1H30M45S
         if !duration_str.starts_with('P') {
             return Err(crate::Error::reasoning("Invalid duration format"));
         }
 
-        let mut duration = chrono::Duration::zero();
+        let mut duration = SignedDuration::new(0, 0);
         let mut current_number = String::new();
         let mut in_time_part = false;
 
@@ -282,28 +287,47 @@ impl DateTimeBuiltInRegistry {
                     let days = current_number
                         .parse::<i64>()
                         .map_err(|_| crate::Error::reasoning("Invalid day value in duration"))?;
-                    duration += chrono::Duration::days(days);
+                    let days = days
+                        .checked_mul(24)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
+                    let add = SignedDuration::try_from_hours(days)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
+                    duration = duration
+                        .checked_add(add)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
                     current_number.clear();
                 }
                 'H' if in_time_part => {
                     let hours = current_number
                         .parse::<i64>()
                         .map_err(|_| crate::Error::reasoning("Invalid hour value in duration"))?;
-                    duration += chrono::Duration::hours(hours);
+                    let add = SignedDuration::try_from_hours(hours)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
+                    duration = duration
+                        .checked_add(add)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
                     current_number.clear();
                 }
                 'M' if in_time_part => {
                     let minutes = current_number
                         .parse::<i64>()
                         .map_err(|_| crate::Error::reasoning("Invalid minute value in duration"))?;
-                    duration += chrono::Duration::minutes(minutes);
+                    let add = SignedDuration::try_from_mins(minutes)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
+                    duration = duration
+                        .checked_add(add)
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
                     current_number.clear();
                 }
                 'S' if in_time_part => {
                     let seconds = current_number
                         .parse::<f64>()
                         .map_err(|_| crate::Error::reasoning("Invalid second value in duration"))?;
-                    duration += chrono::Duration::nanoseconds((seconds * 1_000_000_000.0) as i64);
+                    duration = duration
+                        .checked_add(SignedDuration::from_nanos(
+                            (seconds * 1_000_000_000.0) as i64,
+                        ))
+                        .ok_or_else(|| crate::Error::reasoning("Duration overflow"))?;
                     current_number.clear();
                 }
                 ch if ch.is_ascii_digit() || ch == '.' => {
@@ -316,10 +340,10 @@ impl DateTimeBuiltInRegistry {
         Ok(duration)
     }
 
-    /// Format `chrono::Duration` as dayTimeDuration string
+    /// Format an exact `SignedDuration` as a dayTimeDuration string
     #[must_use]
-    pub fn format_day_time_duration(&self, duration: chrono::Duration) -> String {
-        let total_seconds = duration.num_seconds();
+    pub fn format_day_time_duration(&self, duration: SignedDuration) -> String {
+        let total_seconds = duration.as_secs();
         let days = total_seconds / 86400;
         let remaining = total_seconds % 86400;
         let hours = remaining / 3600;
@@ -954,13 +978,12 @@ impl SWRLBuiltIn for SubtractDatesYieldingDayTimeDurationBuiltIn {
         // Calculate duration in days between dates
         let duration_days = match (&date1, &date2) {
             (TemporalValue::Date(d1), TemporalValue::Date(d2)) => {
-                let dt1 = d1.and_hms_opt(0, 0, 0).ok_or_else(|| {
-                    crate::Error::reasoning("Invalid date for datetime conversion")
-                })?;
-                let dt2 = d2.and_hms_opt(0, 0, 0).ok_or_else(|| {
-                    crate::Error::reasoning("Invalid date for datetime conversion")
-                })?;
-                (dt1 - dt2).num_days()
+                let midnight = Time::new(0, 0, 0, 0)
+                    .map_err(|_| crate::Error::reasoning("Invalid date for datetime conversion"))?;
+                d1.to_datetime(midnight)
+                    .duration_since(d2.to_datetime(midnight))
+                    .as_secs()
+                    / 86_400
             }
             _ => return Err(crate::Error::reasoning("Both arguments must be dates")),
         };
@@ -999,9 +1022,13 @@ impl SWRLBuiltIn for SubtractTimesYieldingDayTimeDurationBuiltIn {
         // Calculate duration between times
         let duration_seconds = match (&time1, &time2) {
             (TemporalValue::Time(t1), TemporalValue::Time(t2)) => {
-                let t1_seconds = t1.hour() * 3600 + t1.minute() * 60 + t1.second();
-                let t2_seconds = t2.hour() * 3600 + t2.minute() * 60 + t2.second();
-                i64::from(t1_seconds) - i64::from(t2_seconds)
+                let t1_seconds = i64::from(t1.hour()) * 3600
+                    + i64::from(t1.minute()) * 60
+                    + i64::from(t1.second());
+                let t2_seconds = i64::from(t2.hour()) * 3600
+                    + i64::from(t2.minute()) * 60
+                    + i64::from(t2.second());
+                t1_seconds - t2_seconds
             }
             _ => return Err(crate::Error::reasoning("Both arguments must be times")),
         };
@@ -1038,8 +1065,8 @@ impl SWRLBuiltIn for SubtractDayTimeDurationsBuiltIn {
                 let dur1 = parse_day_time_duration(&duration1.value)?;
                 let dur2 = parse_day_time_duration(&duration2.value)?;
 
-                let result_seconds = dur1.num_seconds() - dur2.num_seconds();
-                let result_duration = chrono::Duration::seconds(result_seconds);
+                let result_seconds = dur1.as_secs() - dur2.as_secs();
+                let result_duration = SignedDuration::from_secs(result_seconds);
 
                 let result_str = format_day_time_duration(result_duration);
                 Ok(SWRLValue::Literal(Literal::new(result_str)))
@@ -1080,8 +1107,8 @@ impl SWRLBuiltIn for MultiplyDayTimeDurationBuiltIn {
                     .parse::<f64>()
                     .map_err(|_| crate::Error::reasoning("Invalid numeric factor"))?;
 
-                let result_seconds = (duration.num_seconds() as f64 * factor) as i64;
-                let result_duration = chrono::Duration::seconds(result_seconds);
+                let result_seconds = (duration.as_secs() as f64 * factor) as i64;
+                let result_duration = SignedDuration::from_secs(result_seconds);
 
                 let result_str = format_day_time_duration(result_duration);
                 Ok(SWRLValue::Literal(Literal::new(result_str)))
@@ -1126,8 +1153,8 @@ impl SWRLBuiltIn for DivideDayTimeDurationBuiltIn {
                     return Err(crate::Error::reasoning("Division by zero"));
                 }
 
-                let result_seconds = (duration.num_seconds() as f64 / divisor) as i64;
-                let result_duration = chrono::Duration::seconds(result_seconds);
+                let result_seconds = (duration.as_secs() as f64 / divisor) as i64;
+                let result_duration = SignedDuration::from_secs(result_seconds);
 
                 let result_str = format_day_time_duration(result_duration);
                 Ok(SWRLValue::Literal(Literal::new(result_str)))
@@ -1230,19 +1257,20 @@ impl SWRLBuiltIn for AddYearMonthDurationBuiltIn {
                 let duration_str = &duration_lit.value;
 
                 // Parse date (YYYY-MM-DD format)
-                let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                let date = Date::strptime("%Y-%m-%d", date_str)
                     .map_err(|e| Error::reasoning(format!("Invalid date format: {e}")))?;
 
                 // Parse yearMonth duration (P1Y2M format)
                 let (years, months) = parse_year_month_duration(duration_str)?;
 
-                // Add years and months
-                let new_date = date
-                    .checked_add_months(chrono::Months::new((years * 12 + months) as u32))
+                // Add years and months. The former `(total as u32)` cast made
+                // negative totals overflow; `checked_add_months` preserves that.
+                let total_months = i64::from(years) * 12 + i64::from(months);
+                let new_date = checked_add_months(date, total_months)
                     .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))?;
 
                 Ok(SWRLValue::Literal(Literal {
-                    value: new_date.format("%Y-%m-%d").to_string(),
+                    value: new_date.strftime("%Y-%m-%d").to_string(),
                     datatype: Some(
                         url::Url::parse("http://www.w3.org/2001/XMLSchema#date")
                             .map_err(|e| Error::reasoning(format!("Invalid URL: {e}")))?,
@@ -1327,28 +1355,76 @@ impl SWRLBuiltIn for AddYearMonthDurationsBuiltIn {
     }
 }
 
-/// Parse a date string (YYYY-MM-DD) into a `NaiveDate`
-fn parse_date(date_str: &str) -> Result<chrono::NaiveDate> {
-    chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+/// Parse a date string (YYYY-MM-DD) into a civil `Date`
+fn parse_date(date_str: &str) -> Result<Date> {
+    Date::strptime("%Y-%m-%d", date_str)
         .map_err(|e| Error::reasoning(format!("Invalid date '{date_str}': {e}")))
 }
 
-/// Parse a time string (HH:MM:SS) into a `NaiveTime`
-fn parse_time(time_str: &str) -> Result<chrono::NaiveTime> {
-    chrono::NaiveTime::parse_from_str(time_str, "%H:%M:%S")
-        .or_else(|_| chrono::NaiveTime::parse_from_str(time_str, "%H:%M"))
+/// Parse a time string (HH:MM:SS or HH:MM) into a civil `Time`
+fn parse_time(time_str: &str) -> Result<Time> {
+    if has_leap_second(time_str) {
+        return Err(Error::reasoning(format!(
+            "Invalid time '{time_str}': leap seconds are unsupported"
+        )));
+    }
+    Time::strptime("%H:%M:%S", time_str)
+        .or_else(|_| Time::strptime("%H:%M", time_str))
         .map_err(|e| Error::reasoning(format!("Invalid time '{time_str}': {e}")))
 }
 
-/// Parse a dateTime string (ISO 8601)
-fn parse_date_time(dt_str: &str) -> Result<chrono::NaiveDateTime> {
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(dt_str, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(dt);
+/// Parse a dateTime string (ISO 8601, without offset)
+fn parse_date_time(dt_str: &str) -> Result<jiff::civil::DateTime> {
+    if has_leap_second(dt_str) {
+        return Err(Error::reasoning(format!(
+            "Invalid dateTime '{dt_str}': leap seconds are unsupported"
+        )));
     }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(dt_str, "%Y-%m-%dT%H:%M") {
-        return Ok(dt);
+    jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", dt_str)
+        .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M", dt_str))
+        .map_err(|_| Error::reasoning(format!("Invalid dateTime '{dt_str}'")))
+}
+
+/// Calendar-unit addition, matching the former `checked_add_months(Months::new(total as u32))`:
+/// a negative total wraps to a huge `u32` and therefore fails instead of subtracting.
+fn checked_add_months(date: Date, months: i64) -> Option<Date> {
+    if months < 0 {
+        return None;
     }
-    Err(Error::reasoning(format!("Invalid dateTime '{dt_str}'")))
+    date.checked_add(Span::new().try_months(months).ok()?).ok()
+}
+
+/// Calendar-unit subtraction, matching `checked_sub_months(Months::new(total as u32))`.
+fn checked_sub_months(date: Date, months: i64) -> Option<Date> {
+    if months < 0 {
+        return None;
+    }
+    date.checked_sub(Span::new().try_months(months).ok()?).ok()
+}
+
+/// Calendar-unit arithmetic on a dateTime (same month-end clamping as dates).
+fn checked_add_months_datetime(
+    datetime: jiff::civil::DateTime,
+    months: i64,
+) -> Option<jiff::civil::DateTime> {
+    if months < 0 {
+        return None;
+    }
+    datetime
+        .checked_add(Span::new().try_months(months).ok()?)
+        .ok()
+}
+
+fn checked_sub_months_datetime(
+    datetime: jiff::civil::DateTime,
+    months: i64,
+) -> Option<jiff::civil::DateTime> {
+    if months < 0 {
+        return None;
+    }
+    datetime
+        .checked_sub(Span::new().try_months(months).ok()?)
+        .ok()
 }
 
 /// Format a year-month duration as ISO 8601
@@ -1381,7 +1457,11 @@ impl SWRLBuiltIn for SubtractDatesBuiltIn {
             (SWRLValue::Literal(d1), SWRLValue::Literal(d2)) => {
                 let date1 = parse_date(&d1.value)?;
                 let date2 = parse_date(&d2.value)?;
-                let duration = date1.signed_duration_since(date2);
+                let midnight =
+                    Time::new(0, 0, 0, 0).map_err(|_| Error::reasoning("Invalid date"))?;
+                let duration = date1
+                    .to_datetime(midnight)
+                    .duration_since(date2.to_datetime(midnight));
                 Ok(SWRLValue::Literal(Literal::new(format_day_time_duration(
                     duration,
                 ))))
@@ -1414,11 +1494,15 @@ impl SWRLBuiltIn for SubtractTimesBuiltIn {
             (SWRLValue::Literal(t1), SWRLValue::Literal(t2)) => {
                 let time1 = parse_time(&t1.value)?;
                 let time2 = parse_time(&t2.value)?;
-                let secs1 = i64::from(time1.num_seconds_from_midnight());
-                let secs2 = i64::from(time2.num_seconds_from_midnight());
+                let secs1 = i64::from(time1.hour()) * 3600
+                    + i64::from(time1.minute()) * 60
+                    + i64::from(time1.second());
+                let secs2 = i64::from(time2.hour()) * 3600
+                    + i64::from(time2.minute()) * 60
+                    + i64::from(time2.second());
                 let diff = secs1 - secs2;
                 Ok(SWRLValue::Literal(Literal::new(format_day_time_duration(
-                    chrono::Duration::seconds(diff),
+                    SignedDuration::from_secs(diff),
                 ))))
             }
             _ => Err(Error::reasoning(
@@ -1558,7 +1642,7 @@ impl SWRLBuiltIn for AddDayTimeDurationsBuiltIn {
                 let dur1 = parse_day_time_duration(&d1.value)?;
                 let dur2 = parse_day_time_duration(&d2.value)?;
                 let result = dur1
-                    .checked_add(&dur2)
+                    .checked_add(dur2)
                     .ok_or_else(|| Error::reasoning("Duration addition overflow"))?;
                 Ok(SWRLValue::Literal(Literal::new(format_day_time_duration(
                     result,
@@ -1592,15 +1676,17 @@ impl SWRLBuiltIn for SubtractYearMonthDurationFromDateTimeBuiltIn {
             (SWRLValue::Literal(dt), SWRLValue::Literal(dur)) => {
                 let datetime = parse_date_time(&dt.value)?;
                 let (y, m) = parse_year_month_duration(&dur.value)?;
-                let total_months = y * 12 + m;
+                let total_months = i64::from(y) * 12 + i64::from(m);
                 let result = if total_months >= 0 {
-                    datetime.checked_sub_months(chrono::Months::new(total_months as u32))
+                    checked_sub_months_datetime(datetime, total_months)
                 } else {
-                    datetime.checked_add_months(chrono::Months::new((-total_months) as u32))
+                    checked_add_months_datetime(datetime, total_months.unsigned_abs() as i64)
                 };
                 result
                     .map(|r| {
-                        SWRLValue::Literal(Literal::new(r.format("%Y-%m-%dT%H:%M:%S").to_string()))
+                        SWRLValue::Literal(Literal::new(
+                            r.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+                        ))
                     })
                     .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))
             }
@@ -1633,10 +1719,10 @@ impl SWRLBuiltIn for SubtractDayTimeDurationFromDateTimeBuiltIn {
                 let datetime = parse_date_time(&dt.value)?;
                 let duration = parse_day_time_duration(&dur.value)?;
                 let result = datetime
-                    .checked_sub_signed(duration)
-                    .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))?;
+                    .checked_sub(duration)
+                    .map_err(|_| Error::reasoning("Date arithmetic overflow"))?;
                 Ok(SWRLValue::Literal(Literal::new(
-                    result.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    result.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
                 )))
             }
             _ => Err(Error::reasoning(
@@ -1667,14 +1753,14 @@ impl SWRLBuiltIn for AddYearMonthDurationToDateBuiltIn {
             (SWRLValue::Literal(date), SWRLValue::Literal(dur)) => {
                 let d = parse_date(&date.value)?;
                 let (y, m) = parse_year_month_duration(&dur.value)?;
-                let total_months = y * 12 + m;
+                let total_months = i64::from(y) * 12 + i64::from(m);
                 let result = if total_months >= 0 {
-                    d.checked_add_months(chrono::Months::new(total_months as u32))
+                    checked_add_months(d, total_months)
                 } else {
-                    d.checked_sub_months(chrono::Months::new((-total_months) as u32))
+                    checked_sub_months(d, total_months.unsigned_abs() as i64)
                 };
                 result
-                    .map(|r| SWRLValue::Literal(Literal::new(r.format("%Y-%m-%d").to_string())))
+                    .map(|r| SWRLValue::Literal(Literal::new(r.strftime("%Y-%m-%d").to_string())))
                     .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))
             }
             _ => Err(Error::reasoning(
@@ -1705,14 +1791,14 @@ impl SWRLBuiltIn for AddDayTimeDurationToDateBuiltIn {
             (SWRLValue::Literal(date), SWRLValue::Literal(dur)) => {
                 let d = parse_date(&date.value)?;
                 let duration = parse_day_time_duration(&dur.value)?;
-                let dt = d
-                    .and_hms_opt(0, 0, 0)
-                    .ok_or_else(|| Error::reasoning("Invalid date"))?;
-                let result = dt
-                    .checked_add_signed(duration)
-                    .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))?;
+                let midnight =
+                    Time::new(0, 0, 0, 0).map_err(|_| Error::reasoning("Invalid date"))?;
+                let result = d
+                    .to_datetime(midnight)
+                    .checked_add(duration)
+                    .map_err(|_| Error::reasoning("Date arithmetic overflow"))?;
                 Ok(SWRLValue::Literal(Literal::new(
-                    result.date().format("%Y-%m-%d").to_string(),
+                    result.date().strftime("%Y-%m-%d").to_string(),
                 )))
             }
             _ => Err(Error::reasoning(
@@ -1743,14 +1829,14 @@ impl SWRLBuiltIn for SubtractYearMonthDurationFromDateBuiltIn {
             (SWRLValue::Literal(date), SWRLValue::Literal(dur)) => {
                 let d = parse_date(&date.value)?;
                 let (y, m) = parse_year_month_duration(&dur.value)?;
-                let total_months = y * 12 + m;
+                let total_months = i64::from(y) * 12 + i64::from(m);
                 let result = if total_months >= 0 {
-                    d.checked_sub_months(chrono::Months::new(total_months as u32))
+                    checked_sub_months(d, total_months)
                 } else {
-                    d.checked_add_months(chrono::Months::new((-total_months) as u32))
+                    checked_add_months(d, total_months.unsigned_abs() as i64)
                 };
                 result
-                    .map(|r| SWRLValue::Literal(Literal::new(r.format("%Y-%m-%d").to_string())))
+                    .map(|r| SWRLValue::Literal(Literal::new(r.strftime("%Y-%m-%d").to_string())))
                     .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))
             }
             _ => Err(Error::reasoning(
@@ -1781,14 +1867,14 @@ impl SWRLBuiltIn for SubtractDayTimeDurationFromDateBuiltIn {
             (SWRLValue::Literal(date), SWRLValue::Literal(dur)) => {
                 let d = parse_date(&date.value)?;
                 let duration = parse_day_time_duration(&dur.value)?;
-                let dt = d
-                    .and_hms_opt(0, 0, 0)
-                    .ok_or_else(|| Error::reasoning("Invalid date"))?;
-                let result = dt
-                    .checked_sub_signed(duration)
-                    .ok_or_else(|| Error::reasoning("Date arithmetic overflow"))?;
+                let midnight =
+                    Time::new(0, 0, 0, 0).map_err(|_| Error::reasoning("Invalid date"))?;
+                let result = d
+                    .to_datetime(midnight)
+                    .checked_sub(duration)
+                    .map_err(|_| Error::reasoning("Date arithmetic overflow"))?;
                 Ok(SWRLValue::Literal(Literal::new(
-                    result.date().format("%Y-%m-%d").to_string(),
+                    result.date().strftime("%Y-%m-%d").to_string(),
                 )))
             }
             _ => Err(Error::reasoning(
@@ -1819,7 +1905,10 @@ impl SWRLBuiltIn for AddDayTimeDurationToTimeBuiltIn {
             (SWRLValue::Literal(t), SWRLValue::Literal(dur)) => {
                 let time = parse_time(&t.value)?;
                 let duration = parse_day_time_duration(&dur.value)?;
-                let secs = i64::from(time.num_seconds_from_midnight()) + duration.num_seconds();
+                let secs = i64::from(time.hour()) * 3600
+                    + i64::from(time.minute()) * 60
+                    + i64::from(time.second())
+                    + duration.as_secs();
                 let wrapped = secs.rem_euclid(86400);
                 let h = wrapped / 3600;
                 let m = (wrapped % 3600) / 60;
@@ -1856,7 +1945,10 @@ impl SWRLBuiltIn for SubtractDayTimeDurationFromTimeBuiltIn {
             (SWRLValue::Literal(t), SWRLValue::Literal(dur)) => {
                 let time = parse_time(&t.value)?;
                 let duration = parse_day_time_duration(&dur.value)?;
-                let secs = i64::from(time.num_seconds_from_midnight()) - duration.num_seconds();
+                let secs = i64::from(time.hour()) * 3600
+                    + i64::from(time.minute()) * 60
+                    + i64::from(time.second())
+                    - duration.as_secs();
                 let wrapped = secs.rem_euclid(86400);
                 let h = wrapped / 3600;
                 let m = (wrapped % 3600) / 60;
@@ -1893,9 +1985,8 @@ impl SWRLBuiltIn for SubtractDateTimesYieldingYearMonthDurationBuiltIn {
             (SWRLValue::Literal(dt1), SWRLValue::Literal(dt2)) => {
                 let d1 = parse_date_time(&dt1.value)?;
                 let d2 = parse_date_time(&dt2.value)?;
-                let months_diff = (d1.year() - d2.year()) * 12
-                    + (i32::try_from(d1.month()).unwrap_or(0)
-                        - i32::try_from(d2.month()).unwrap_or(0));
+                let months_diff = (i32::from(d1.year()) - i32::from(d2.year())) * 12
+                    + (i32::from(d1.month()) - i32::from(d2.month()));
                 Ok(SWRLValue::Literal(Literal::new(
                     format_year_month_duration(months_diff / 12, months_diff % 12),
                 )))
@@ -1945,5 +2036,102 @@ pub fn parse_year_month_duration(duration_str: &str) -> Result<(i32, i32)> {
         }
     }
 
+    // Trailing digits without a Y/M designator used to be silently discarded.
+    if !current_num.is_empty() {
+        return Err(Error::reasoning(
+            "Missing Y or M designator in yearMonthDuration",
+        ));
+    }
+
     Ok((years, months))
+}
+
+#[cfg(test)]
+mod f51_semantics_tests {
+    use super::*;
+
+    fn date(s: &str) -> Date {
+        Date::strptime("%Y-%m-%d", s).expect("valid test date")
+    }
+
+    #[test]
+    fn month_end_clamping_matches_the_old_calendar_arithmetic() {
+        // Before the swap: Jan 31 + 1 month = Feb 29 in a leap year and Feb 28
+        // in a common year; March 31 + 1 month = April 30.
+        assert_eq!(
+            checked_add_months(date("2024-01-31"), 1)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2024-02-29"
+        );
+        assert_eq!(
+            checked_add_months(date("2023-01-31"), 1)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2023-02-28"
+        );
+        assert_eq!(
+            checked_add_months(date("2024-03-31"), 1)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2024-04-30"
+        );
+        assert_eq!(
+            checked_sub_months(date("2024-03-31"), 1)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2024-02-29"
+        );
+    }
+
+    #[test]
+    fn calendar_months_and_exact_durations_are_distinct() {
+        // One calendar month clamps; 24 exact hours does not.
+        let start = date("2024-01-31").to_datetime(Time::new(0, 0, 0, 0).unwrap());
+        assert_eq!(
+            checked_add_months_datetime(start, 1)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2024-02-29"
+        );
+        assert_eq!(
+            start
+                .checked_add(SignedDuration::try_from_hours(24).unwrap())
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "2024-02-01"
+        );
+        assert_eq!(
+            format_day_time_duration(SignedDuration::from_secs(90)),
+            "PT1M30S"
+        );
+    }
+
+    #[test]
+    fn negative_and_overflowing_month_spans_fail_as_before() {
+        // The old `Months::new(total as u32)` cast wrapped negative totals to a
+        // huge value, which made `checked_*_months` return None.
+        assert_eq!(
+            checked_add_months(date("2024-01-31"), 0),
+            Some(date("2024-01-31"))
+        );
+        assert_eq!(checked_add_months(date("2024-01-31"), -1), None);
+        assert_eq!(checked_sub_months(date("2024-01-31"), -1), None);
+        assert_eq!(checked_add_months(date("2024-01-31"), i64::MAX), None);
+        // The signed cast paths subtract for negative totals.
+        assert_eq!(
+            checked_sub_months(date("2024-01-31"), 1),
+            Some(date("2023-12-31"))
+        );
+        assert_eq!(
+            checked_add_months(date("2024-01-31"), 1),
+            Some(date("2024-02-29"))
+        );
+    }
 }

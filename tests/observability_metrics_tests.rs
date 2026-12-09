@@ -740,7 +740,7 @@ fn user_facing_metric_text_has_no_internal_identifiers() {
 
     // Known-good samples: every shipped HELP string plus allowed standards.
     let specs = contract_specs();
-    assert_eq!(specs.len(), 29, "the frozen family count changed");
+    assert_eq!(specs.len(), 30, "the frozen family count changed");
     let mut good: Vec<String> = specs.iter().map(|spec| spec.help.to_owned()).collect();
     good.push("W3C GSP §5.1".to_owned());
     good.push("UTF-8 and US-ASCII and ISO-8859-1".to_owned());
@@ -772,7 +772,7 @@ fn user_facing_metric_text_has_no_internal_identifiers() {
     );
 
     // The process-wide registry is what real scrapes render. Sweep its full
-    // 29-family body too, so no process HELP string escapes the table checks.
+    // 30-family body too, so no process HELP string escapes the table checks.
     let global = install_global_registry();
     let global_body = encode(&global.snapshot());
     for name in [

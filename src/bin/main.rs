@@ -98,6 +98,22 @@ fn observed_load(reasoner: &mut Reasoner, path: &Path, format: OntologyFormat) -
     reasoner.load_ontology_from_file(path, format)
 }
 
+/// Batch consistency boundary: report the verdict to the runtime monitor
+/// without changing it. Without the feature this is the plain call.
+#[cfg(feature = "runtime-monitoring")]
+fn observed_consistency(reasoner: &Reasoner) -> Result<bool> {
+    let result = reasoner.is_consistent();
+    if let Ok(consistent) = &result {
+        oxidowl::observability::monitor::emit_consistency_result(*consistent);
+    }
+    result
+}
+
+#[cfg(not(feature = "runtime-monitoring"))]
+fn observed_consistency(reasoner: &Reasoner) -> Result<bool> {
+    reasoner.is_consistent()
+}
+
 /// Batch-mode metrics exporter, installed only when collection is active.
 ///
 /// `enabled = false` is a true no-op: no registry is created and no file is
@@ -292,6 +308,17 @@ struct Cli {
     #[cfg(feature = "metrics")]
     #[arg(long, value_name = "PATH")]
     metrics_file: Option<PathBuf>,
+
+    /// Override the built-in RTLOla spec with an operator file. Available only
+    /// with `--features runtime-monitoring`; implies monitoring is enabled.
+    #[cfg(feature = "runtime-monitoring")]
+    #[arg(long, value_name = "PATH")]
+    monitor_spec: Option<PathBuf>,
+
+    /// Keep the runtime monitor off even when the feature and config enable it.
+    #[cfg(feature = "runtime-monitoring")]
+    #[arg(long)]
+    no_runtime_monitoring: bool,
 
     /// Enable `OWLlink` server
     #[arg(long)]
@@ -851,6 +878,16 @@ async fn run_with_tokio() -> Result<()> {
         config.observability.enabled = true;
     }
 
+    // Runtime-monitoring overrides have fixed precedence: an explicit spec
+    // opts in, but `--no-runtime-monitoring` is authoritative and applied last
+    // regardless of flag order. An empty path is rejected before any
+    // filesystem call, the same rule as config validation.
+    #[cfg(feature = "runtime-monitoring")]
+    config
+        .observability
+        .runtime_monitoring
+        .apply_cli_overrides(cli.monitor_spec.clone(), cli.no_runtime_monitoring)?;
+
     // Apply CLI timeout override
     if let Some(timeout_secs) = cli.timeout {
         config.reasoning.timeout = Some(Duration::from_secs(timeout_secs));
@@ -875,6 +912,12 @@ async fn run_with_tokio() -> Result<()> {
     #[cfg(feature = "metrics")]
     let batch_metrics = BatchMetrics::install(&config);
 
+    // The monitor thread starts only after config load and registry install.
+    // Fail-open statuses simply leave `batch_monitor` as `None`; reasoning is
+    // unaffected either way.
+    #[cfg(feature = "runtime-monitoring")]
+    let batch_monitor = oxidowl::observability::monitor::start(&config.observability).into_sink();
+
     // Execute command
     let start_time = Instant::now();
     let result = if let Some(command) = &cli.command {
@@ -885,6 +928,13 @@ async fn run_with_tokio() -> Result<()> {
         execute_hermit_style_flags(cli, config)
     };
     let elapsed = start_time.elapsed();
+
+    // Flush the monitor before the textfile write so late violations are
+    // included. Shutdown is bounded; it never changes the reasoning result.
+    #[cfg(feature = "runtime-monitoring")]
+    if let Some(monitor) = batch_monitor {
+        monitor.shutdown();
+    }
 
     // Refresh the textfile after the command, whether reasoning succeeded or
     // failed. Metrics failures are warnings only and cannot change the exit code.
@@ -943,6 +993,11 @@ async fn run_server_mode(config: ReasonerConfig, quiet: bool) -> Result<()> {
     } else {
         None
     };
+
+    // Monitor starts after config load and registry install. Any rejection is
+    // already logged by `start`; a failed start leaves reasoning untouched.
+    #[cfg(feature = "runtime-monitoring")]
+    let server_monitor = oxidowl::observability::monitor::start(&config.observability).into_sink();
 
     // Create a basic ontology and reasoning service
     let ontology = oxidowl::Ontology::new();
@@ -1003,6 +1058,12 @@ async fn run_server_mode(config: ReasonerConfig, quiet: bool) -> Result<()> {
     }
 
     server_manager.stop_all().await?;
+
+    // Stop the monitor thread with a bounded join before returning.
+    #[cfg(feature = "runtime-monitoring")]
+    if let Some(monitor) = server_monitor {
+        monitor.shutdown();
+    }
 
     if !quiet {
         println!("Servers stopped successfully.");
@@ -1099,7 +1160,7 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
         if !cli.quiet {
             println!("Checking consistency...");
         }
-        let is_consistent = observed_call!(Consistency, reasoner.is_consistent())?;
+        let is_consistent = observed_call!(Consistency, observed_consistency(&reasoner))?;
 
         if is_consistent {
             if !cli.quiet {
@@ -1793,7 +1854,7 @@ fn execute_full_reasoning(
     // Step 2: Consistency check (-k equivalent)
     if !skip_consistency {
         info!("Step 2: Checking consistency...");
-        let consistency_result = observed_call!(Consistency, reasoner.is_consistent())?;
+        let consistency_result = observed_call!(Consistency, observed_consistency(&reasoner))?;
         println!(
             "Consistency check: {}",
             if consistency_result {
@@ -1944,7 +2005,7 @@ fn execute_consistency_check(
         reasoner.is_class_satisfiable(&class_expr)?
     } else {
         info!("Checking overall ontology consistency");
-        observed_call!(Consistency, reasoner.is_consistent())?
+        observed_call!(Consistency, observed_consistency(&reasoner))?
     };
 
     info!("Consistency check result: {}", result);

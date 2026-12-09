@@ -34,7 +34,7 @@
 //!   `last_success_timestamp_seconds`, ontology gauges, `build_info`, sampled
 //!   process metrics and later `monitor_violations_total` (F49).
 //!
-//! All 29 families — including the three process series — live in the single
+//! All 30 families — including the three process series — live in the single
 //! frozen table and are resolved as the typed handles in [`ContractMetrics`].
 //!
 //! A family must never be both projected and incremented.
@@ -58,6 +58,10 @@
 mod contract;
 mod handles;
 mod instrument;
+/// Opt-in RTLOla runtime monitor: actor thread, bounded sink and fail-open
+/// spec handling. Absent from the graph unless `runtime-monitoring` is on.
+#[cfg(feature = "runtime-monitoring")]
+pub mod monitor;
 mod prometheus;
 mod registry;
 mod snapshot;

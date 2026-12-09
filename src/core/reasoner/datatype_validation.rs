@@ -801,7 +801,7 @@ impl DatatypeValidator {
         static DATETIME_PATTERN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
                 regex::Regex::new(
-                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$",
+                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})?$",
                 )
                 .expect("Valid hardcoded regex pattern for datetime")
             });
@@ -813,7 +813,7 @@ impl DatatypeValidator {
         static DATETIME_STAMP_PATTERN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
                 regex::Regex::new(
-                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$",
+                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})$",
                 )
                 .expect("Valid hardcoded regex pattern for datetime stamp")
             });
@@ -832,7 +832,7 @@ impl DatatypeValidator {
     fn validate_time(value: &str) -> Result<bool> {
         // Format: HH:MM:SS(.sss)?(Z|[+-]HH:MM)?
         static TIME_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
+            regex::Regex::new(r"^\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
                 .expect("Valid hardcoded regex pattern for time")
         });
         Ok(TIME_PATTERN.is_match(value))

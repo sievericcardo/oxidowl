@@ -36,7 +36,8 @@ num_cpus = "1.17"
 crossbeam = { version = "0.8.4", optional = true }
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+# 1.0.229 is yanked (2026-12); floor at a non-yanked release so the lock cannot resolve back to it.
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"   # >=1.0.157 required: RUSTSEC-2026-0649 / RUSTSEC-2026-0650
 enumset = { version = "1.1.14", features = ["serde"] }  # Type-safe bitflag-like enums for configuration
 
@@ -47,7 +48,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
 # CLI (for binary)
 clap = { version = "4.6.6", features = ["derive"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+# jiff replaces chrono (RUSTSEC-2026-0543, unmaintained). Default features only:
+# no jiff type crosses a serde boundary (all wire timestamps are String), and
+# no C toolchain is needed. The 0.2.15 caret keeps the already-locked 0.2.28.
+jiff = "0.2.15"
 iso8601-duration = "0.2"
 
 # Hash computation and advanced data structures

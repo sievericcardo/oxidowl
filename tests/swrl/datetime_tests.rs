@@ -2,7 +2,7 @@
 //!
 //! Tests for SWRL date/time functionality
 
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 use oxidowl::ontology::{IRI, Literal};
 use oxidowl::swrl::SWRLValue;
 use oxidowl::swrl::datetime_builtins::{
@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn test_temporal_value_creation() {
-        let date = NaiveDate::from_ymd_opt(2023, 12, 25).expect("Test operation failed");
+        let date = Date::new(2023, 12, 25).expect("Test operation failed");
         let temporal_value = TemporalValue::Date(date);
 
         assert_eq!(temporal_value.year(), Some(2023));

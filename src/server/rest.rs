@@ -5,6 +5,7 @@
 use crate::{
     Error, Result, explanation::ExplanationService, ontology::ClassExpression,
     reasoning::ReasoningService, server::security::within, server_guards::SecurityConfig,
+    time::now_rfc3339,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
@@ -222,7 +223,7 @@ impl RestApiServer {
                         serde_json::json!({
                             "status": "healthy",
                             "version": env!("CARGO_PKG_VERSION"),
-                            "timestamp": chrono::Utc::now().to_rfc3339()
+                            "timestamp": now_rfc3339()
                         }),
                     )))
                 })
@@ -498,7 +499,7 @@ impl<T> ApiResponse<T> {
             data: Some(data),
             error: None,
             code: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
@@ -508,7 +509,7 @@ impl<T> ApiResponse<T> {
             data: None,
             error: Some(error),
             code: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
@@ -519,7 +520,7 @@ impl<T> ApiResponse<T> {
             data: None,
             error: Some(message.to_string()),
             code: Some(code.to_string()),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
