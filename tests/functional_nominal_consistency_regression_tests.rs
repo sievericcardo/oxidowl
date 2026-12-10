@@ -1,8 +1,6 @@
 //! Regression: functional object property + nominal (`ObjectHasValue`) witness
 //! must not be reported as inconsistent.
 //!
-//! See `docs/FALSE-POSITIVE-FUNCTIONAL-NOMINAL.md`.
-//!
 //! The ontology is satisfiable: `hasQoSKind` has no edges, `QoSRequirement`
 //! has no instances, and each subject has a single `higherIsBetter` value.
 //! A functional *object* property constrains at most one value **per subject**;
