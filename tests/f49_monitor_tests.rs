@@ -23,7 +23,8 @@ use oxidowl::{
             BUILTIN_RULE_LABELS, BUILTIN_SPEC, BUILTIN_TRIGGER_LABELS, CUSTOM_RULE_LABEL,
             MAX_IF_KEYWORDS, MAX_TOKENS, MAX_WINDOW_BOUND, MonitorEvent, MonitorOutcome,
             MonitorSink, MonitorStart, MonitorStats, Operation, SpecError, detached_sink_for_tests,
-            dropped_events, start, validate_spec_text,
+            dropped_events, reset_runtime_failure_for_tests, start, take_runtime_failure,
+            validate_spec_text,
         },
     },
 };
@@ -707,6 +708,47 @@ fn ascii_token_accounting_is_unchanged() {
         "built-in spec should use a modest token budget: {builtin_tokens}"
     );
     assert!(validate_spec_text(BUILTIN_SPEC).is_ok());
+}
+
+#[test]
+fn post_start_setup_failure_is_recorded_once_for_the_quiet_cli() {
+    // No log capture here: the global subscriber is shared with parallel
+    // tests, and the CLI visibility suite already pins the tracing warning.
+    reset_runtime_failure_for_tests();
+
+    // Seven input streams cannot be served by the six-slot ArrayFactory, but
+    // the spec parses and passes every lexical cap: `start` therefore returns
+    // `Running` and the setup error happens on the monitor thread afterwards.
+    let mut file = NamedTempFile::new().expect("temp spec");
+    write!(file, "{BUILTIN_SPEC}\ninput extra_input: UInt64\n").expect("write spec");
+    file.flush().expect("flush spec");
+    let config = config_with_spec(Some(file));
+    let sink = match start(&config.observability) {
+        MonitorStart::Running(sink) => sink,
+        other => panic!("seven-input spec must start, got {other:?}"),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reason = loop {
+        if let Some(reason) = take_runtime_failure() {
+            break reason;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "setup failure was never recorded"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        reason.starts_with("monitor setup failed:") && reason.contains("cannot be served"),
+        "concise setup reason expected: {reason}"
+    );
+    assert!(!reason.contains('\n') && !reason.contains('\r'));
+    assert!(!reason.contains('/'), "no path may leak: {reason}");
+    assert_eq!(take_runtime_failure(), None, "slot must be single-shot");
+
+    sink.shutdown();
+    reset_runtime_failure_for_tests();
 }
 
 #[test]

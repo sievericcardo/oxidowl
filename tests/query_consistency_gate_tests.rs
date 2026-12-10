@@ -9,8 +9,9 @@
 //! * `Reasoner::get_instances` / `Reasoner::get_types` → `Err` on an
 //!   inconsistent ontology, unchanged answers on a consistent one;
 //! * the same gate on the OWL API surface (`TableauOWLReasoner`);
-//! * `is_instance_of` / `is_entailed` stay **vacuous** on purpose (an
-//!   inconsistent ontology really does entail every axiom);
+//! * internal `is_instance_of` stays **vacuous** on purpose (an inconsistent
+//!   ontology really does entail every axiom), while the OWLAPI `has_type` /
+//!   `is_entailed` boundary now throws under the default global toggle;
 //! * `explain_inconsistency` keeps working (it must answer precisely on the
 //!   inconsistent ontologies it explains — it uses the unchecked variant);
 //! * the consistency answer is memoised across gated queries.
@@ -131,14 +132,19 @@ fn consistent_ontology_queries_are_unaffected() -> Result<()> {
     Ok(())
 }
 
-/// Class membership checks stay **vacuous** on an inconsistent ontology: an
-/// inconsistent ontology entails every axiom, so `is_instance_of` is `true`.
+/// Internal `is_instance_of` stays **vacuous** even with the global gate on:
+/// the HermiT-parity gate applies at the public OWLAPI boundary (`has_type`)
+/// and to the public `classify`/`realize`/entailment entry points, never to
+/// the internal helpers used by explanation, realisation and profile selection.
 #[test]
-fn inconsistent_ontology_instance_check_stays_vacuous() -> Result<()> {
+fn inconsistent_ontology_instance_check_stays_vacuous_under_default_gate() -> Result<()> {
     let (ont, _a, _b, c) = inconsistent_fixture();
     let individual = DF::new().named(format!("{EX}i"));
     let reasoner = reasoner_for(ont)?;
 
+    // Default is the throwing mode; the internal helper is deliberately exempt.
+    assert!(ReasoningConfig::default().throw_inconsistent_ontology_exception);
+    assert!(reasoner.is_consistent().is_ok());
     assert!(
         reasoner.is_instance_of(&individual, &c)?,
         "an inconsistent ontology entails every membership (vacuous truth)"
@@ -201,10 +207,13 @@ fn consistency_answer_is_memoised_across_gated_queries() -> Result<()> {
 // OWL API surface (`TableauOWLReasoner`)
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// The OWL API contract: `getInstances` / `getTypes` fail on an inconsistent
-/// ontology, while entailment stays vacuously true.
+/// Full OWL API HermiT contract: on an inconsistent ontology every query
+/// throws (including `hasType` and both `isEntailed` axiom shapes); only
+/// `isConsistent` answers `false`.
 #[test]
 fn owl_api_reasoner_gates_get_instances_and_get_types() -> Result<()> {
+    use oxidowl::OWLReasoner;
+
     let df = DF::new();
     let (mut ont, a, _b, c) = inconsistent_fixture();
     let individual = df.named(format!("{EX}i"));
@@ -217,25 +226,39 @@ fn owl_api_reasoner_gates_get_instances_and_get_types() -> Result<()> {
     )?;
 
     assert!(!reasoner.is_consistent()?, "fixture must be inconsistent");
-    assert!(
-        reasoner.get_instances(&a, false).is_err(),
-        "OWL API getInstances must fail on an inconsistent ontology"
-    );
-    assert!(
-        reasoner.get_types(&individual, false).is_err(),
-        "OWL API getTypes must fail on an inconsistent ontology"
-    );
-
-    // Vacuous truth is preserved for the entailment / membership surface.
-    assert!(
-        reasoner.has_type(&individual, &c)?,
-        "has_type stays vacuous (inconsistent ontologies entail every membership)"
-    );
-    let unrelated = df.class_assertion(c, other);
-    assert!(
-        reasoner.is_entailed(&unrelated)?,
-        "an inconsistent ontology entails every axiom"
-    );
+    for (name, outcome) in [
+        (
+            "getInstances",
+            reasoner.get_instances(&a, false).map(|_| ()),
+        ),
+        (
+            "getTypes",
+            reasoner.get_types(&individual, false).map(|_| ()),
+        ),
+        ("isSatisfiable", reasoner.is_satisfiable(&a).map(|_| ())),
+        ("hasType", reasoner.has_type(&individual, &c).map(|_| ())),
+        (
+            "isEntailed(ClassAssertion)",
+            reasoner
+                .is_entailed(&df.class_assertion(c.clone(), other))
+                .map(|_| ()),
+        ),
+        (
+            "isEntailed(SubClassOf)",
+            reasoner
+                .is_entailed(&df.sub_class_of(a.clone(), c))
+                .map(|_| ()),
+        ),
+    ] {
+        let err = outcome
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be gated"));
+        assert!(
+            err.to_string()
+                .contains("Inconsistent ontology: this query cannot be answered"),
+            "{name} returned {err:?}"
+        );
+    }
 
     Ok(())
 }

@@ -1,0 +1,5 @@
+Prefix(:=<http://ex.org/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://ex.org/rl_superset>
+Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C)) Declaration(Class(:D)) Declaration(Class(:E)) EquivalentClasses(:D ObjectIntersectionOf(:A :C)) SubClassOf(ObjectIntersectionOf(:A :C) :E)
+)

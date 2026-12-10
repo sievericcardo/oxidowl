@@ -652,6 +652,9 @@ impl Tableau {
     /// Create a new tableau with the given configuration and ontology
     #[must_use]
     pub fn new(config: ReasoningConfig, ontology: Arc<Ontology>) -> Self {
+        // One wiring point for the shared concrete-domain validator: the core
+        // / CLI default is strict (`false`); the OWLAPI factory sets `true`.
+        let ignore_unsupported_datatypes = config.ignore_unsupported_datatypes;
         Self {
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -691,7 +694,8 @@ impl Tableau {
             negative_object_assertions: Vec::new(),
             negative_data_assertions: Vec::new(),
             datatype_validator: crate::core::reasoner::datatype_validation::DatatypeValidator::new(
-            ),
+            )
+            .with_ignore_unsupported_datatypes(ignore_unsupported_datatypes),
             label_revision: 0,
             blocking_revision: 0,
             blocking_content_fingerprint: None,
@@ -2386,8 +2390,7 @@ impl Tableau {
                     if self.datatype_validator.is_defined_datatype(&iri) {
                         !self
                             .datatype_validator
-                            .validate_literal(&assertion.value)
-                            .unwrap_or(false)
+                            .literal_is_well_typed_for_clash_check(&assertion.value)
                     } else {
                         false
                     }

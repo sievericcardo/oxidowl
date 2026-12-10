@@ -937,6 +937,15 @@ async fn run_with_tokio() -> Result<()> {
             monitor_failure_line(reason)
         );
     }
+    // Keep this before `into_sink()` consumes the status: only a monitor that
+    // actually started can fail later on its own thread. A start-time `Failed`
+    // was already reported above, and `--no-runtime-monitoring` returns
+    // `Disabled`, so neither path may produce a second line below.
+    #[cfg(feature = "runtime-monitoring")]
+    let monitor_running = matches!(
+        &monitor_start,
+        oxidowl::observability::monitor::MonitorStart::Running(_)
+    );
     #[cfg(feature = "runtime-monitoring")]
     let batch_monitor = monitor_start.into_sink();
 
@@ -956,6 +965,27 @@ async fn run_with_tokio() -> Result<()> {
     #[cfg(feature = "runtime-monitoring")]
     if let Some(monitor) = batch_monitor {
         monitor.shutdown();
+    }
+
+    // Failures inside the monitor thread happen after `start` returned
+    // `Running` (thread setup, or an evaluation error that disables it).
+    // Quiet runs filter the tracing warning at ERROR level, so drain the
+    // single recorded reason now that the thread has joined and print one
+    // flattened stderr line. Non-quiet runs keep the warning emitted at
+    // failure time; draining also prevents a duplicate there. The reason is
+    // used verbatim (re-flattened by `monitor_failure_line`) and the exit
+    // status below is untouched.
+    #[cfg(feature = "runtime-monitoring")]
+    let runtime_failure = oxidowl::observability::monitor::take_runtime_failure();
+    #[cfg(feature = "runtime-monitoring")]
+    if effective_quiet
+        && monitor_running
+        && let Some(reason) = runtime_failure
+    {
+        eprintln!(
+            "warning: runtime monitoring disabled: {}",
+            monitor_failure_line(&reason)
+        );
     }
 
     // Refresh the textfile after the command, whether reasoning succeeded or

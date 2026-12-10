@@ -48,6 +48,21 @@ fn reasoner(algorithm: TableauAlgorithm, target: OWLProfile) -> Reasoner {
     .expect("reasoner")
 }
 
+/// Opt-out reasoner for the cases whose purpose is engine selection / ex-falso
+/// hierarchy parity rather than the throwing inconsistency contract.
+fn reasoner_opt_out(algorithm: TableauAlgorithm, target: OWLProfile) -> Reasoner {
+    Reasoner::new(ReasonerConfig {
+        reasoning: ReasoningConfig {
+            tableau_algorithm: algorithm,
+            target_profile: target,
+            throw_inconsistent_ontology_exception: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("reasoner")
+}
+
 fn build(axioms: Vec<oxidowl::ontology::axioms::Axiom>) -> Ontology {
     let df = DF::new();
     let mut onto = df.new_ontology();
@@ -97,6 +112,23 @@ fn classify_profile(
 /// Classify with the general engine (`target_profile = DL`) for comparison.
 fn classify_general(ontology: &Ontology) -> Result<ClassificationResult> {
     let mut general = reasoner(TableauAlgorithm::Traditional, OWLProfile::DL);
+    general.load_ontology(ontology.clone())?;
+    general.classify()
+}
+
+/// Profile / general classification under the explicit global opt-out.
+fn classify_profile_opt_out(
+    target: OWLProfile,
+    ontology: &Ontology,
+) -> Result<(String, ClassificationResult)> {
+    let mut profile = reasoner_opt_out(TableauAlgorithm::ProfileOptimised, target);
+    profile.load_ontology(ontology.clone())?;
+    let result = profile.classify()?;
+    Ok((profile.get_statistics().last_engine.to_string(), result))
+}
+
+fn classify_general_opt_out(ontology: &Ontology) -> Result<ClassificationResult> {
+    let mut general = reasoner_opt_out(TableauAlgorithm::Traditional, OWLProfile::DL);
     general.load_ontology(ontology.clone())?;
     general.classify()
 }
@@ -543,16 +575,18 @@ fn ql_profile_classification_equals_the_general_engine() -> Result<()> {
     Ok(())
 }
 
+/// Engine-selection parity on an inconsistent fixture: the opt-out keeps the
+/// ex-falso hierarchy observable (the throwing default is verified elsewhere).
 #[test]
 fn non_conforming_ontology_falls_back_and_matches_the_general_engine() -> Result<()> {
     let ontology = non_conforming();
-    let (engine, _) = classify_profile(OWLProfile::Auto, &ontology)?;
+    let (engine, _) = classify_profile_opt_out(OWLProfile::Auto, &ontology)?;
     assert_eq!(
         engine, "traditional",
         "fallback must run the general engine"
     );
-    let general = classify_general(&ontology)?;
-    let mut fallback = reasoner(TableauAlgorithm::ProfileOptimised, OWLProfile::Auto);
+    let general = classify_general_opt_out(&ontology)?;
+    let mut fallback = reasoner_opt_out(TableauAlgorithm::ProfileOptimised, OWLProfile::Auto);
     fallback.load_ontology(ontology.clone())?;
     let result = fallback.classify()?;
     assert_parity(&general, &result, "fallback");
@@ -562,9 +596,9 @@ fn non_conforming_ontology_falls_back_and_matches_the_general_engine() -> Result
 #[test]
 fn disjoint_ontology_falls_back_and_keeps_the_unsat_answer() -> Result<()> {
     let ontology = el_disjoint();
-    let (engine, profile) = classify_profile(OWLProfile::Auto, &ontology)?;
+    let (engine, profile) = classify_profile_opt_out(OWLProfile::Auto, &ontology)?;
     assert_eq!(engine, "traditional", "DisjointClasses must fall back");
-    let general = classify_general(&ontology)?;
+    let general = classify_general_opt_out(&ontology)?;
     assert_parity(&general, &profile, "disjoint fallback");
     assert!(
         !profile.unsat.is_empty(),
@@ -579,7 +613,7 @@ fn inconsistent_ontology_is_classified_by_the_general_engine() -> Result<()> {
     // consistency check proves it inconsistent, so the ex-falso hierarchy
     // comes from the general engine.
     let ontology = non_conforming();
-    let mut profile = reasoner(TableauAlgorithm::ProfileOptimised, OWLProfile::Auto);
+    let mut profile = reasoner_opt_out(TableauAlgorithm::ProfileOptimised, OWLProfile::Auto);
     profile.load_ontology(ontology)?;
     assert!(!profile.is_consistent()?, "the fixture is inconsistent");
     let _ = profile.classify()?;

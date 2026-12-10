@@ -293,6 +293,24 @@ pub struct ReasonerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningConfig {
+    /// Throw when a query is asked of an inconsistent ontology (HermiT's
+    /// `throwInconsistentOntologyException`, on by default).
+    ///
+    /// * **`true`** (default) — `is_consistent()` still answers `false`, but
+    ///   every other reasoning query (classification, realisation, instance /
+    ///   type / property / individual queries, entailment, OWLAPI reads)
+    ///   returns `Error::InconsistentOntology`. This is HermiT's behaviour at
+    ///   its default configuration; on an inconsistent ontology every axiom
+    ///   is entailed, so concrete answers would be vacuous.
+    /// * **`false`** — global opt-out (HermiT's `-kNE`): all of those queries
+    ///   answer as before (ex falso / asserted-only). This also un-gates the
+    ///   three queries gated before this option existed (`get_instances`,
+    ///   `get_types`, conjunctive queries): the flag governs all query gates,
+    ///   not only the newly added ones. Explanations and unchecked helpers are
+    ///   never gated in either mode.
+    #[serde(default = "default_throw_inconsistent_ontology_exception")]
+    pub throw_inconsistent_ontology_exception: bool,
+
     /// Engine-selection strategy: `Traditional` (default, historical
     /// behaviour), `Hypertableau` (one-time warning only; `OXIDOWL_HYPER`
     /// stays the hyper switch) or `ProfileOptimised` (specialised OWL 2 EL/RL
@@ -318,7 +336,24 @@ pub struct ReasoningConfig {
     pub incremental_reasoning: bool,
     /// Maximum tableau expansion depth
     pub max_expansion_depth: u32,
-    /// Ignore unsupported datatypes
+    /// Ignore unsupported datatypes (unknown datatype IRIs outside the OWL 2
+    /// datatype map, and constraining facets this implementation does not know).
+    ///
+    /// Two defaults, both mirroring HermiT:
+    ///
+    /// * **`false`** — `Reasoner::new(ReasonerConfig::default())` and the CLI
+    ///   behave like HermiT `new Configuration()`: a datatype the engine cannot
+    ///   interpret is an `Err` (OWL 2 conformance §2.2.1).
+    /// * **`true`** — [`crate::reasoner_api::TableauReasonerFactory`] and
+    ///   `TableauOWLReasoner` behave like HermiT's OWLAPI factory
+    ///   configuration: emit one warning per distinct unsupported IRI and treat
+    ///   membership as *arbitrary* (undecided) — never assert membership and
+    ///   never raise a clash from that range. The verdict therefore matches the
+    ///   same ontology with the unsupported datatype use removed.
+    ///
+    /// Wired into the tableau's and the classification service's
+    /// `DatatypeValidator`; the hypertableau engine deliberately stays strict
+    /// and keeps declining unknown ranges (F26).
     pub ignore_unsupported_datatypes: bool,
     /// Dump DL clauses for debugging
     pub dump_clauses: bool,
@@ -339,6 +374,13 @@ pub struct ReasoningConfig {
     /// absorption + saturation + told subsumers and the tableau is invoked only
     /// for genuinely non-deterministic concepts.
     pub enable_absorption_classification: bool,
+}
+
+/// Serde default for [`ReasoningConfig::throw_inconsistent_ontology_exception`]:
+/// HermiT's `throwInconsistentOntologyException` is on by default.
+#[must_use]
+fn default_throw_inconsistent_ontology_exception() -> bool {
+    true
 }
 
 impl ReasoningConfig {
@@ -709,6 +751,19 @@ pub struct PerformanceConfig {
     /// completeness of the unsatisfiable-class list matters more than
     /// bounding a run.
     pub max_real_tableau_time_ms: u64,
+    /// Optional bound on the **explicit `get_unsatisfiable_classes` API** sweep,
+    /// in satisfiability probes. `0` = unlimited (**default** — the API is
+    /// complete, HermiT parity).
+    ///
+    /// This knob is deliberately separate from the classification budgets
+    /// above: classification keeps its 512/250 ms caps, while the explicit API
+    /// must never silently under-report a named class entailed
+    /// `⊑ owl:Nothing`. A positive value is an explicit opt-out: when it is
+    /// hit the API warns naming this key, increments
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::unsat_api_truncations`]
+    /// and returns a subset. Only classes not already proved bottom by the
+    /// published hierarchy consume the bound.
+    pub max_unsat_api_checks: usize,
     /// Explicit bound of the **bounded type-candidate policy** used by
     /// `Reasoner::get_types` and realisation: at most this many *derived
     /// candidate classes* (the named operands of complex `EquivalentClasses`
@@ -725,6 +780,27 @@ pub struct PerformanceConfig {
     /// very large ontologies; see README *Known Limitations*,
     /// "bounded type-candidate policy".
     pub max_type_candidates: usize,
+    /// Explicit bound on the **fresh type-pair decisions** made by the
+    /// derived disjoint-type scan of `get_different_individuals`: at most this
+    /// many not-yet-memoised `(type, type)` disjointness checks per call.
+    /// `0` = unlimited (**default**, HermiT parity).
+    ///
+    /// The scan is already memoised, so repeated types are free: the bound
+    /// only bites on `ABoxes` with many *distinct* most-specific types. With
+    /// the default `0` the answer is complete; a positive bound is a safety
+    /// valve for pathological `ABoxes` and is **never silent** — when it is
+    /// hit the call emits a `warn!` naming this key and increments
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::different_individual_truncations`],
+    /// so a lower bound can always be detected. Memoised decisions (and the
+    /// explicit `DifferentIndividuals` answer) are unaffected by the bound.
+    ///
+    /// Cost of the default: the scan is `O(n·k + T²·c)` — `n` candidates with
+    /// `k` most-specific types each, `T` distinct type pairs (memoised) and
+    /// `c` the cost of one disjointness decision. `T` is at most the number
+    /// of distinct types, so a pathological `ABox` with thousands of unique
+    /// types can be expensive; raise this bound only if that latency matters
+    /// more than completeness of the derived differences.
+    pub max_disjoint_individual_pair_checks: usize,
 }
 
 /// Default per-probe deadline for the F-32 sweep (5 s).
@@ -735,8 +811,14 @@ pub const DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS: u64 = 60_000;
 pub const DEFAULT_MAX_REAL_TABLEAU_CHECKS: usize = 512;
 /// Default total budget for those probes (250 ms).
 pub const DEFAULT_MAX_REAL_TABLEAU_TIME_MS: u64 = 250;
+/// Default bound of the explicit unsatisfiable-class API sweep (`0` = unlimited,
+/// i.e. a complete answer).
+pub const DEFAULT_MAX_UNSAT_API_CHECKS: usize = 0;
 /// Default bound of the bounded type-candidate policy (`0` = unlimited).
 pub const DEFAULT_MAX_TYPE_CANDIDATES: usize = 1024;
+/// Default cap on fresh disjoint-type pair decisions of
+/// `get_different_individuals` (`0` = unlimited => HermiT-complete parity).
+pub const DEFAULT_MAX_DISJOINT_INDIVIDUAL_PAIR_CHECKS: usize = 0;
 
 impl PerformanceConfig {
     /// Check if a specific feature is enabled
@@ -880,7 +962,9 @@ impl Default for PerformanceConfig {
             unsat_sweep_total_deadline_ms: DEFAULT_UNSAT_SWEEP_TOTAL_DEADLINE_MS,
             max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
             max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
+            max_unsat_api_checks: DEFAULT_MAX_UNSAT_API_CHECKS,
             max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
+            max_disjoint_individual_pair_checks: DEFAULT_MAX_DISJOINT_INDIVIDUAL_PAIR_CHECKS,
         }
     }
 }
@@ -908,6 +992,9 @@ impl PerformanceConfig {
             // truncation signal, so every profile gets the same default.
             max_real_tableau_checks: DEFAULT_MAX_REAL_TABLEAU_CHECKS,
             max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
+            // API completeness is not a speed preset: every profile is complete.
+            max_unsat_api_checks: DEFAULT_MAX_UNSAT_API_CHECKS,
+            max_disjoint_individual_pair_checks: DEFAULT_MAX_DISJOINT_INDIVIDUAL_PAIR_CHECKS,
         }
     }
 
@@ -938,6 +1025,19 @@ impl PerformanceConfig {
         }
     }
 
+    /// Effective cap on fresh disjoint-type pair decisions of
+    /// `get_different_individuals` (`performance.max_disjoint_individual_pair_checks`;
+    /// `0` = unlimited). Returning `usize::MAX` for `0` keeps the hot loop free
+    /// of a branch on the sentinel: the budget simply never binds.
+    #[must_use]
+    pub fn disjoint_individual_pair_check_limit(&self) -> usize {
+        if self.max_disjoint_individual_pair_checks == 0 {
+            usize::MAX
+        } else {
+            self.max_disjoint_individual_pair_checks
+        }
+    }
+
     /// Effective total budget for those probes
     /// (`performance.max_real_tableau_time_ms`; `0` = unlimited).
     #[must_use]
@@ -946,6 +1046,18 @@ impl PerformanceConfig {
             std::time::Duration::MAX
         } else {
             std::time::Duration::from_millis(self.max_real_tableau_time_ms)
+        }
+    }
+
+    /// Effective cap on the explicit `get_unsatisfiable_classes` API sweep
+    /// (`performance.max_unsat_api_checks`; `0` = unlimited => complete).
+    /// Classification budgets are deliberately *not* reused here.
+    #[must_use]
+    pub fn unsat_api_check_limit(&self) -> usize {
+        if self.max_unsat_api_checks == 0 {
+            usize::MAX
+        } else {
+            self.max_unsat_api_checks
         }
     }
 
@@ -1020,6 +1132,7 @@ impl Default for ReasoningConfig {
         features.insert(ReasoningFeature::ClashDetection);
 
         Self {
+            throw_inconsistent_ontology_exception: default_throw_inconsistent_ontology_exception(),
             tableau_algorithm: TableauAlgorithm::Traditional,
             blocking_strategy: BlockingStrategy::Anywhere,
             expansion_strategy: ExpansionStrategy::CreationOrder,
@@ -1053,6 +1166,8 @@ impl Default for ReasonerConfig {
 
         Self {
             reasoning: ReasoningConfig {
+                throw_inconsistent_ontology_exception:
+                    default_throw_inconsistent_ontology_exception(),
                 tableau_algorithm: TableauAlgorithm::Traditional,
                 blocking_strategy: BlockingStrategy::Anywhere,
                 expansion_strategy: ExpansionStrategy::CreationOrder,

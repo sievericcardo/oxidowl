@@ -2,9 +2,19 @@
 
 Oxidowl has been significantly enhanced with improvements that bring it up to competitive standards with major OWL reasoners while adding unique capabilities.
 
+## Datatype, syntax and query boundaries
+
+| Area | Behaviour |
+|---|---|
+| Unknown datatypes | The core reasoner and CLI are **strict** by default — an unrecognised datatype IRI or facet is a hard error (CLI exits non-zero without a verdict), matching HermiT's default `Configuration`. The OWLAPI `OWLReasonerFactory` path instead **ignores** unknown datatypes: membership is treated as arbitrary (no verdict is invented) and one warning is emitted per IRI, matching HermiT's factory. `reasoning.ignore_unsupported_datatypes` selects the ignore mode; the opt-in hypertableau engine declines and falls back to the strict engine. |
+| Functional Syntax inverses | `ObjectInverseOf` parses in every object-property-expression position (for example `FunctionalObjectProperty(ObjectInverseOf(:p))`); an inverse expression inside `Declaration(ObjectProperty(...))` stays invalid, as OWL 2 requires. |
+| `getDifferentIndividuals` | Complete by default: `performance.max_disjoint_individual_pair_checks` defaults to `0` (unlimited). A positive bound is a safety valve that warns and increments a truncation counter instead of silently truncating the answer. |
+| `getUnsatisfiableClasses` | Complete by default: `performance.max_unsat_api_checks` defaults to `0` (unlimited), independent of the classification sweep budgets. Classes already proved bottom by the published hierarchy are included for free, `owl:Nothing` is always included, and the rest are probed. A positive bound warns, increments a truncation counter and returns a signalled subset instead of silently truncating the answer. |
+| Inconsistent ontologies | Reasoning queries fail by default with `Inconsistent ontology: this query cannot be answered` (HermiT parity): the OWL API query methods, core `classify` / `realize` and conjunctive queries. `is_consistent` still answers `false` and explanations still work. `reasoning.throw_inconsistent_ontology_exception` (default **true**) set to `false` restores vacuous/ex-falso answers on all of them. CLI/core entailment checking (`-E`) is a deliberate exception that stays ex-falso to match the W3C `WebOnt-I5.8-010` case on both engines; OWL API `isEntailed` throws. |
+
 ## EL Profile Optimization
 
-For ontologies that conform to the OWL 2 EL profile, Oxidowl provides specialized polynomial-time reasoning. The `Reasoner.classify()` method **auto-detects** EL-conforming ontologies and invokes the EL reasoner automatically, offering a ~100x speedup over full tableau classification:
+For ontologies that conform to the OWL 2 EL profile, Oxidowl provides specialized polynomial-time reasoning. `Reasoner.classify()` **auto-detects** EL-conforming ontologies and can invoke the EL reasoner automatically; the observed speedup over full tableau classification is workload-dependent (up to ~100× on suitable inputs, not a general guarantee):
 
 ```rust
 use oxidowl::{
@@ -24,39 +34,29 @@ let classification = el_reasoner.classify()?;
 println!("EL classification completed in polynomial time!");
 ```
 
-## Comprehensive Explanation Generation
+## Explanation support (library, heuristic)
 
-Generate detailed explanations for reasoning results with multiple output formats:
+Explanation generation is a **library-only** extra. The reasoner can return a
+heuristic set of supporting axioms for an entailment (`explain_entailment`) and
+a hitting-set / black-box style justification (`JustificationComputer`). These
+are heuristics, not proof certificates: no minimality, completeness or
+proof-certificate guarantee is made for the returned sets. There is no
+explanation CLI command, and the REST `/explain` endpoint is a **stub** that
+returns an empty justification list. Formats are plain text, HTML, JSON and
+Manchester syntax; there is no natural-language or proof-tree export.
 
-```rust
-use oxidowl::explanation::{
-    ExplanationService, ExplanationType, ExplanationFormat
-};
-
-let explanation_service = ExplanationService::new();
-
-// Explain why a subsumption holds
-let explanation = explanation_service
-    .explain_inference(&ontology, &inference_axiom, ExplanationType::Subsumption)
-    .await?;
-
-// Generate human-readable explanation
-let natural_language = explanation_service
-    .format_explanation(&explanation, ExplanationFormat::NaturalLanguage)
-    .await?;
-
-// Generate proof tree
-let proof_tree = explanation_service
-    .format_explanation(&explanation, ExplanationFormat::ProofTree)
-    .await?;
-
-println!("Explanation: {}", natural_language);
-println!("Proof Tree:\n{}", proof_tree);
-```
+See [Theory and verification of non-HermiT extras](EXTRAS.md) for the full
+scope and verification status of this and other extras.
 
 ## Multi-Protocol Server Support
 
 Run Oxidowl as a server with multiple protocol interfaces. **Note:** By default, the reasoner runs without servers. Use the `--enable-server` flags to start web services.
+
+**OWLlink status:** OWLlink is **not a conforming implementation**. The CLI
+OWLlink server command is currently commented out, the `server`-feature HTTP
+route is experimental, and the OWLlink file parser is substring-based and does
+**not** load an ontology or deserialize requests. The flags and example below
+are retained for API compatibility; do not rely on them as a working protocol.
 
 ### Starting the Server
 
@@ -67,13 +67,13 @@ oxidowl --enable-server ontology.owl
 # Start on a custom port
 oxidowl --enable-server --server-port 9090 ontology.owl
 
-# Start OWLlink server
-oxidowl --enable-owllink --owllink-port 8081 ontology.owl
+# OWLlink flag exists; the CLI OWLlink server command is currently disabled
+# (experimental HTTP route only — see the status note above)
 
 # Start SPARQL endpoint
 oxidowl --enable-sparql --sparql-port 8082 ontology.owl
 
-# Start all server types with custom ports
+# Combined flags (the OWLlink part is disabled; REST/SPARQL are experimental)
 oxidowl --enable-server --server-port 8080 \
         --enable-owllink --owllink-port 8081 \
         --enable-sparql --sparql-port 8082 \
@@ -106,7 +106,9 @@ curl -X POST http://localhost:8081/sparql \
   -d "SELECT ?class WHERE { ?class a owl:Class }"
 ```
 
-### OWLlink Protocol
+### OWLlink Protocol (demo only — not conforming)
+
+The example shows the intended request shape, not a supported protocol exchange:
 
 ```xml
 <!-- OWLlink request -->
@@ -128,11 +130,16 @@ curl -X GET http://localhost:8082/api/v1/consistency
 # Perform classification
 curl -X POST http://localhost:8082/api/v1/classify
 
-# Get explanations
+# Get explanations (stub — returns an empty justification list)
 curl -X POST http://localhost:8082/api/v1/explain \
   -H "Content-Type: application/json" \
   -d '{"inference_type": "subsumption", "axiom": "Human \u2286 Animal"}'
 ```
+
+**Stub endpoints:** `/explain` returns an empty justification list,
+`/entailment` returns `entailed: false` with a not-implemented note, and
+`/sameIndividuals` / `/differentIndividuals` return fixed empty lists. The
+library API and the CLI consistency/query commands are the real reasoning paths.
 
 ### Library Usage with Server
 
@@ -226,7 +233,7 @@ local_root = "/srv/ontologies" # optional local-path confinement
   query or socket; when opted in, every hop is guarded (scheme allowlist, hostname/IP
   blocklist, DNS pinning against rebinding, manual redirect revalidation, timeout,
   streaming byte cap).
-- **`local_root` (default unset) — the F-08 decision.**  *Unset* = **local-CLI trust**:
+- **`local_root` (default unset) — the local-path decision.**  *Unset* = **local-CLI trust**:
   a `file://`, absolute or relative path declared by a document is read as-is, which is
   the historical behaviour and is right for an operator-driven CLI.  *Set* = **service
   posture**: every local path is canonicalized (resolving `..` and symlinks) and must live
@@ -238,7 +245,11 @@ local_root = "/srv/ontologies" # optional local-path confinement
 
 ## SHACL Validation
 
-Oxidowl implements the full [W3C SHACL specification](https://www.w3.org/TR/shacl/) — both **SHACL Core** and **SHACL-SPARQL** — backed by the embedded Oxigraph SPARQL store.
+Oxidowl implements a **subset** of [W3C SHACL](https://www.w3.org/TR/shacl/):
+SHACL Core constraints plus a SELECT-based SHACL-SPARQL subset, backed by the
+embedded Oxigraph SPARQL store. `sh:entailment` is not supported, and no W3C
+SHACL conformance-suite score is claimed. See [SHACL.md](SHACL.md) for the
+implemented constraint list.
 
 ```rust
 use oxidowl::validation::shacl::ShaclValidator;
@@ -299,7 +310,16 @@ Oxidowl ships specialised reasoners and validators for all four OWL 2 sub-profil
 | OWL 2 EL | Polynomial time | `ELReasoner` — completion-rule saturation |
 | OWL 2 QL | Polynomial query answering | `QLValidator` — conjunctive query rewriting |
 | OWL 2 RL | Polynomial materialisation | `RLReasoner` — forward-chaining materialisation |
-| OWL 2 DL | ExpTime-complete | Default traditional tableau (`OXIDOWL_HYPER=1` opts into the hypertableau; `ProfileOptimised` selects EL/RL with guards + fallback) |
+| OWL 2 DL | ExpTime-complete | Default traditional tableau (`OXIDOWL_HYPER=1` opts into the hypertableau; `ProfileOptimised` selects EL/RL/QL with guards + fallback) |
+
+The specialised engines are **opt-in** via `ProfileOptimised`. Selection
+requires both profile conformance and a default-deny axiom-coverage guard;
+uncovered axioms fall back to the general tableau, and consistency may be
+proved by a canonical one-element model. These engines are based on the W3C
+OWL 2 Profiles specifications, but are **not** HermiT-complete and are **not**
+certified by a W3C profile conformance suite. On some ontologies the RL engine
+may publish a larger class hierarchy than the general engine; this difference
+is documented rather than treated as a conformance claim.
 
 ### OWL 2 RL Reasoner
 
@@ -328,38 +348,13 @@ if !report.is_valid() {
 }
 ```
 
-## Distributed Reasoning
+## Distributed reasoning (experimental stubs)
 
-Oxidowl supports horizontal scaling through a built-in cluster engine. Large ontology reasoning tasks are automatically partitioned, distributed, and their results aggregated:
-
-```rust
-use oxidowl::distributed::{DistributedConfig, ClusterManager};
-
-let config = DistributedConfig {
-    node_config: NodeConfig::local(8100),
-    cluster_config: ClusterConfig {
-        discovery: DiscoveryMode::Static(vec![
-            "127.0.0.1:8101".parse()?,
-            "127.0.0.1:8102".parse()?,
-        ]),
-        heartbeat_interval: Duration::from_secs(5),
-        ..Default::default()
-    },
-    ..Default::default()
-};
-
-let cluster = ClusterManager::start(config).await?;
-let result = cluster.execute_distributed_query(query).await?;
-println!("Distributed result from {} nodes", result.node_count());
-```
-
-**Cluster capabilities:**
-
-- Automatic node discovery and health monitoring
-- Intelligent query decomposition and partitioning
-- Parallel result collection and merging
-- Automatic re-execution on node failure
-- Dynamic load balancing based on node capacity
+The distributed modules expose an API skeleton for splitting work and
+aggregating results. **Discovery and fault tolerance are stubs**, there is no
+CLI or server surface, and no correctness or failure-recovery guarantee is
+made for this path. Use the supported single-process reasoner for actual
+reasoning tasks; see [Theory and verification of non-HermiT extras](EXTRAS.md).
 
 ## SPARQL UPDATE
 
@@ -454,7 +449,10 @@ will correctly classify individual `server1` as `:Overloaded` if it has:
 
 ## ML-Enhanced Query Engine
 
-The advanced conjunctive query engine integrates a Candle-backed neural optimizer to predict join orderings, pruning strategies, and execution priorities at runtime:
+The advanced conjunctive query engine can use a Candle-backed optimizer to
+predict join orderings, pruning strategies and execution priorities at runtime.
+This is a **performance heuristic**, library-only and smoke-tested; it is not a
+validated reasoning capability and does not change verdicts:
 
 ```rust
 use oxidowl::query::advanced::{AdvancedExecutionEngine, AdvancedExecutionConfig};
@@ -480,21 +478,21 @@ Enable with the `ml` feature flag:
 oxidowl = { version = "1.0", features = ["ml"] }
 ```
 
-## Incremental Classification
+## Updates and classification
 
-When ontologies are updated during a session, Oxidowl's incremental classifier re-reasons only over the concepts whose dependencies have changed, avoiding a full re-classification:
+Ontology updates are handled by a **full recompute**. Classification is
+correct but not incremental: no changed-concept delta is published and no
+incremental-classification API is exposed. Internal dependency-tracking helpers
+exist, but they do not provide an incremental reasoning path.
 
-```rust
-use oxidowl::core::incremental::DependencyTracker;
+## Formats and mapping limits
 
-// The reasoner automatically tracks inter-concept dependencies
-// When an axiom is added or removed, only affected concepts are re-classified
-reasoner.add_axiom(new_axiom)?;
-let delta = reasoner.classify_incrementally()?;
-
-println!("Incremental update: {} concepts reclassified (of {} total)",
-         delta.reclassified, delta.total);
-```
+"Stable" for the supported syntaxes means ontology **loading and
+serialization** (Turtle, RDF/XML, N-Triples, JSON-LD, Functional Syntax,
+Manchester syntax and others — see [Supported Formats](../README.md#supported-formats)).
+The RDF-to-OWL mapping is **lossy for some constructs**: not every RDF graph
+shape round-trips into an equivalent OWL 2 DL ontology. The exact supported and
+lossy cases are documented in [RDF_COMPATIBILITY.md](RDF_COMPATIBILITY.md).
 
 ## Formal Verification with Kani
 

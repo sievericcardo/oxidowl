@@ -1,0 +1,5 @@
+Prefix(:=<http://ex.org/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://ex.org/rl_all_prop>
+Declaration(Class(:A)) Declaration(Class(:C)) Declaration(ObjectProperty(:R)) Declaration(ObjectProperty(:S)) SubClassOf(:A ObjectAllValuesFrom(:S :C)) SubObjectPropertyOf(:R :S)
+)

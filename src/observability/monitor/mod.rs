@@ -228,6 +228,61 @@ pub fn emit_consistency_result(consistent: bool) {
     emit_event(MonitorEvent::ConsistencyResult { consistent });
 }
 
+// ── Post-start failure reason ─────────────────────────────────────────────────
+
+/// The single failure observed *after* `start` returned `Running`, in the same
+/// one-line operator-facing form the start-time reasons use. The interpreter is
+/// built and driven on the monitor thread, so setup and evaluation failures are
+/// necessarily later than the caller's `start` result; the fail-open `warn!`
+/// alone is invisible in implicit quiet (log level ERROR).
+///
+/// Library and server callers keep the `warn!` emitted at failure time and
+/// never consult this slot. The batch CLI drains it once, after its command and
+/// monitor shutdown, to print one stderr line when quiet would hide the warning.
+static RUNTIME_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+/// Flattening bound, matched by the CLI's `monitor_failure_line`.
+const MAX_FAILURE_REASON_CHARS: usize = 200;
+
+fn record_runtime_failure(reason: &str) {
+    let flat = reason.replace(['\r', '\n'], " ");
+    let reason = if flat.chars().count() <= MAX_FAILURE_REASON_CHARS {
+        flat
+    } else {
+        let mut shortened: String = flat.chars().take(MAX_FAILURE_REASON_CHARS).collect();
+        shortened.push_str("...");
+        shortened
+    };
+    let mut guard = RUNTIME_FAILURE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // First failure wins; never emit more than one diagnostic per run.
+    if guard.is_none() {
+        *guard = Some(reason);
+    }
+}
+
+/// Remove and return the recorded post-start failure, if any.
+///
+/// `#[doc(hidden)]` because this is plumbing for the batch CLI in
+/// `src/bin/main.rs`, not part of the library's supported API.
+#[doc(hidden)]
+#[must_use]
+pub fn take_runtime_failure() -> Option<String> {
+    RUNTIME_FAILURE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+/// Clear the recorded failure so tests in one process stay independent.
+/// A CLI process starts empty and drains the slot exactly once.
+#[doc(hidden)]
+pub fn reset_runtime_failure_for_tests() {
+    *RUNTIME_FAILURE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -475,13 +530,13 @@ fn run_monitor(
     let mut monitor = match built {
         Ok(Ok(monitor)) => monitor,
         Ok(Err(error)) => {
-            warn!(
-                target: "oxidowl::monitor",
-                "runtime monitoring disabled: monitor setup failed: {error}"
-            );
+            let reason = format!("monitor setup failed: {error}");
+            record_runtime_failure(&reason);
+            warn!(target: "oxidowl::monitor", "runtime monitoring disabled: {reason}");
             return;
         }
         Err(_) => {
+            record_runtime_failure("monitor setup panicked");
             warn!(
                 target: "oxidowl::monitor",
                 "runtime monitoring disabled: monitor setup panicked"
@@ -576,6 +631,10 @@ fn note_runtime_error(stats: &Arc<Mutex<MonitorStats>>, reason: &str) {
     if let Ok(mut guard) = stats.lock() {
         guard.runtime_errors += 1;
     }
+    // This is the evaluation failure that ends the loop: the tracing warning
+    // is enough for library/server callers, but quiet CLI runs also need the
+    // one-line record to print after the reasoning command finishes.
+    record_runtime_failure(reason);
     warn!(
         target: "oxidowl::monitor",
         "runtime monitoring disabled after {reason}; reasoning continues"
@@ -661,5 +720,25 @@ mod tests {
         assert_eq!(memory[4], Value::Unsigned(42));
         let consistency = event_to_values(MonitorEvent::ConsistencyResult { consistent: false });
         assert_eq!(consistency[5], Value::Unsigned(2));
+    }
+
+    #[test]
+    fn runtime_failure_slot_is_single_shot_flat_and_capped() {
+        reset_runtime_failure_for_tests();
+        assert_eq!(take_runtime_failure(), None);
+
+        record_runtime_failure("first\nreason");
+        record_runtime_failure("second failure");
+        assert_eq!(take_runtime_failure().as_deref(), Some("first reason"));
+        assert_eq!(take_runtime_failure(), None, "take must drain the slot");
+
+        record_runtime_failure(&format!("x\n{}", "y".repeat(MAX_FAILURE_REASON_CHARS)));
+        let capped = take_runtime_failure().expect("second record");
+        assert!(!capped.contains('\n') && !capped.contains('\r'));
+        assert!(capped.ends_with("..."));
+        assert_eq!(capped.chars().count(), MAX_FAILURE_REASON_CHARS + 3);
+
+        reset_runtime_failure_for_tests();
+        assert_eq!(take_runtime_failure(), None, "reset must clear the slot");
     }
 }

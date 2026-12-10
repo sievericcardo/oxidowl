@@ -97,6 +97,23 @@ pub struct ReasoningStatistics {
     /// bounding a query on very large ontologies.
     pub type_candidate_truncations: u64,
 
+    /// Number of `get_different_individuals` calls whose derived disjoint-type
+    /// scan hit `performance.max_disjoint_individual_pair_checks` and therefore
+    /// returned a **lower bound** for the derived differences (`0` by default
+    /// = unlimited, so this stays zero in HermiT-parity mode). Every increment
+    /// is paired with a `warn!` naming the knob; explicit `DifferentIndividuals`
+    /// answers are never truncated.
+    pub different_individual_truncations: u64,
+
+    /// Number of explicit `get_unsatisfiable_classes` API calls that hit the
+    /// optional `performance.max_unsat_api_checks` bound and therefore returned
+    /// a **subset** of the bottom-equivalent classes. The default bound is `0`
+    /// (unlimited), so this stays zero for HermiT-parity runs; every increment
+    /// is paired with a `warn!` naming that key, so a truncated answer is never
+    /// silent. The classification sweep's own `bottom_sweep_truncated` counter
+    /// lives in `ClassificationCounters` and is unaffected.
+    pub unsat_api_truncations: u64,
+
     /// Name of the engine that served the **most recent** reasoning run:
     /// `"traditional"`, `"hypertableau"` (only under `OXIDOWL_HYPER=1`),
     /// `"el-profile"`, `"rl-profile"` or `"ql-profile"` (the profile
@@ -194,6 +211,8 @@ impl ReasoningStatistics {
         self.consistency_cache_hits += other.consistency_cache_hits;
         self.hyper_declines += other.hyper_declines;
         self.type_candidate_truncations += other.type_candidate_truncations;
+        self.different_individual_truncations += other.different_individual_truncations;
+        self.unsat_api_truncations += other.unsat_api_truncations;
         // Ratios are not additive: take the most recent observation.
         if other.cache_hit_ratio != 0.0 {
             self.cache_hit_ratio = other.cache_hit_ratio;

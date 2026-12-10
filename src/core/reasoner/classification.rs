@@ -206,6 +206,129 @@ fn named_intersection_conjuncts(expr: &ClassExpression, out: &mut Vec<IRI>) {
     }
 }
 
+/// Worklist propagation shared by the elementary (#37) projection and the
+/// complex-expression (E40) projection. A newly derived edge `(sub, sup)` is
+/// closed *upward* (it inherits every superclass of `sup`) and *downward* (it
+/// is inherited by everything already below `sub`). The pass only ever adds
+/// edges, so both callers stay monotone and can never invent a subsumption
+/// that is not already justified by an axiom plus an earlier derived edge.
+fn propagate_projected_seeds(
+    hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
+    subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
+    seeds: Vec<(ClassExpression, ClassExpression)>,
+) -> usize {
+    let mut queue: VecDeque<(ClassExpression, ClassExpression)> = seeds.into_iter().collect();
+    let mut derived = 0usize;
+    while let Some((sub, sup)) = queue.pop_front() {
+        {
+            let Some(sups) = hierarchy.get_mut(&sub) else {
+                continue; // a seed whose head is not a published node is inert
+            };
+            if !sups.insert(sup.clone()) {
+                continue; // already there (before or from an earlier seed)
+            }
+        }
+        derived += 1;
+        subclasses.entry(sup.clone()).or_default().push(sub.clone());
+
+        // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
+        if let Some(sup_sups) = hierarchy.get(&sup) {
+            let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
+            for t in inherited {
+                queue.push_back((sub.clone(), t));
+            }
+        }
+        // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
+        if let Some(below) = subclasses.get(&sub).cloned() {
+            for d in below {
+                queue.push_back((d, sup.clone()));
+            }
+        }
+    }
+    derived
+}
+
+/// Structural satisfaction of a class expression by a node of the published
+/// hierarchy — the hierarchy-set twin of `Tableau::node_satisfies_expression`
+/// (E30/E32). `owl:Thing` is satisfied by every node; an intersection needs all
+/// its operands, a union any operand; restrictions match an already-published
+/// restriction edge with a monotone filler (covariant for `∃`, contravariant
+/// for `∀`); everything else is an exact edge. This is used by the E40 GCI
+/// projection: it can only assert `X ⊑ D` when the hierarchy already justifies
+/// `X ⊑ E` for the GCI's `E ⊑ D`, so it needs no tableau and is sound by
+/// construction.
+fn hierarchy_expr_satisfied(
+    sub: &ClassExpression,
+    expr: &ClassExpression,
+    hierarchy: &HashMap<ClassExpression, HashSet<ClassExpression>>,
+) -> bool {
+    if sub == expr {
+        return true; // reflexive
+    }
+    match expr {
+        ClassExpression::Class(cls) if cls.is_thing() => true,
+        ClassExpression::ObjectIntersectionOf(operands) => operands
+            .iter()
+            .all(|op| hierarchy_expr_satisfied(sub, op, hierarchy)),
+        ClassExpression::ObjectUnionOf(operands) => operands
+            .iter()
+            .any(|op| hierarchy_expr_satisfied(sub, op, hierarchy)),
+        ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+            hierarchy.get(sub).is_some_and(|sups| {
+                sups.iter().any(|s| {
+                    let ClassExpression::ObjectSomeValuesFrom {
+                        property: p,
+                        filler: f,
+                    } = s
+                    else {
+                        return false;
+                    };
+                    p == property
+                        && (**f == **filler
+                            || (matches!(&**f, ClassExpression::Class(_))
+                                && matches!(&**filler, ClassExpression::Class(_))
+                                && hierarchy.get(&**f).is_some_and(|fs| fs.contains(filler))))
+                })
+            })
+        }
+        ClassExpression::ObjectAllValuesFrom { property, filler } => {
+            hierarchy.get(sub).is_some_and(|sups| {
+                sups.iter().any(|s| {
+                    let ClassExpression::ObjectAllValuesFrom {
+                        property: p,
+                        filler: f,
+                    } = s
+                    else {
+                        return false;
+                    };
+                    p == property
+                        && (**f == **filler
+                            || (matches!(&**f, ClassExpression::Class(_))
+                                && matches!(&**filler, ClassExpression::Class(_))
+                                && hierarchy.get(filler).is_some_and(|fs| fs.contains(&**f))))
+                })
+            })
+        }
+        _ => hierarchy.get(sub).is_some_and(|sups| sups.contains(expr)),
+    }
+}
+
+/// A declared, named object property (not `owl:topObjectProperty` /
+/// `owl:bottomObjectProperty`). Both are members of the property hierarchy's
+/// closure but publishing `∃top.C` / `∀bottom.C` for every restriction would
+/// only add noise — the entailment holds trivially and HermiT does not list
+/// those rows in its taxonomy.
+fn is_declared_object_role(property: &ObjectPropertyExpression) -> bool {
+    matches!(property, ObjectPropertyExpression::ObjectProperty(_))
+        && *property != crate::core::reasoner::property_hierarchy::top_object_property()
+        && *property != crate::core::reasoner::property_hierarchy::bottom_object_property()
+}
+
+/// Maximum number of structural projection rounds for the E40 complex-expression
+/// closure. Each round only adds edges, so the loop normally stops after one or
+/// two; the cap keeps a pathological cycle of newly minted expressions finite.
+const E40_MAX_PROJECTION_ROUNDS: usize = 4;
+
 /// Object properties `P` for which `expr` *forces at least one* `P`-value onto
 /// its instances: `∃P.D`, `P.hasValue(v)`, `P.hasSelf` and `≥1 P.D` all entail
 /// `∃P.⊤`, which is what a role-domain axiom needs to fire.
@@ -884,6 +1007,27 @@ impl ClassificationService {
         }
     }
 
+    /// Apply `reasoning.ignore_unsupported_datatypes` to the classification
+    /// service's shared value-space validator. Called by [`crate::Reasoner::new`];
+    /// `false` (core/CLI default) keeps the strict conformance error, `true`
+    /// (OWLAPI factory default) treats an unsupported datatype/facet as
+    /// arbitrary so a datatype-only query does not fail the whole task.
+    pub fn set_ignore_unsupported_datatypes(&mut self, ignore: bool) {
+        self.datatype_validator
+            .set_ignore_unsupported_datatypes(ignore);
+    }
+
+    /// Whether this service's validator ignores unsupported datatypes.
+    #[must_use]
+    pub fn ignores_unsupported_datatypes(&self) -> bool {
+        self.datatype_validator.ignores_unsupported_datatypes()
+    }
+
+    /// Apply the shared datatype policy to every data range of `ontology`.
+    pub fn validate_data_ranges(&self, ontology: &crate::ontology::Ontology) -> Result<()> {
+        self.datatype_validator.check_data_ranges(ontology)
+    }
+
     /// Set the performance configuration
     ///
     /// Also re-derives the real-tableau probe caps
@@ -1332,7 +1476,11 @@ impl ClassificationService {
         // ontology lock is still held, and before the equivalence map and the
         // F-32 sweep read the hierarchy.
         let projection_start = Instant::now();
-        let projected = Self::project_entailed_subsumptions(&mut hierarchy, &ontology_guard);
+        let projected = Self::project_entailed_subsumptions(
+            &mut hierarchy,
+            &ontology_guard,
+            self.performance_config.max_type_candidates,
+        );
         debug!(
             "Axiomatic subsumption projection derived {projected} edges in {:?}",
             projection_start.elapsed()
@@ -1856,57 +2004,27 @@ impl ClassificationService {
     /// The pre-scan keeps the common ontology (no intersection/union equivalence,
     /// no `⊤`-GCI, no role hierarchy, no domain axiom) at zero cost.
     ///
+    /// `max_complex_candidates` (`performance.max_type_candidates`, `0` =
+    /// unlimited) bounds the candidate enumeration of rule (9), the structural
+    /// GCI evaluation. When it truncates a list the pass emits a `warn!` naming
+    /// the missing candidates instead of dropping them silently — incomplete,
+    /// never wrong.
+    ///
     /// Returns the number of newly derived edges.
     pub(crate) fn project_entailed_subsumptions(
         hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
         ontology: &Ontology,
+        max_complex_candidates: usize,
     ) -> usize {
         use crate::ontology::{Class, axioms::Axiom};
 
         // ── propagate: a new edge carries its own subsumers along, and every ──
         // class *below* the endpoint inherits it too.  The input closure was
         // already transitive, so this only ever spreads the seeds' consequences.
-        //
-        // A nested `fn` (not a closure) so the same propagation can run twice:
-        // rule (6) below has to read the hierarchy *after* rules (1)–(5) have
-        // landed, because the arms of a union only acquire their domain edges
-        // in the first pass.
-        fn close(
-            hierarchy: &mut HashMap<ClassExpression, HashSet<ClassExpression>>,
-            subclasses: &mut HashMap<ClassExpression, Vec<ClassExpression>>,
-            seeds: Vec<(ClassExpression, ClassExpression)>,
-        ) -> usize {
-            let mut queue: VecDeque<(ClassExpression, ClassExpression)> =
-                seeds.into_iter().collect();
-            let mut derived = 0usize;
-            while let Some((sub, sup)) = queue.pop_front() {
-                {
-                    let Some(sups) = hierarchy.get_mut(&sub) else {
-                        continue;
-                    };
-                    if !sups.insert(sup.clone()) {
-                        continue; // already there (before or from an earlier seed)
-                    }
-                }
-                derived += 1;
-                subclasses.entry(sup.clone()).or_default().push(sub.clone());
-
-                // (i) `sub ⊑ sup` and `sup ⊑ t` ⇒ `sub ⊑ t`
-                if let Some(sup_sups) = hierarchy.get(&sup) {
-                    let inherited: Vec<ClassExpression> = sup_sups.iter().cloned().collect();
-                    for t in inherited {
-                        queue.push_back((sub.clone(), t));
-                    }
-                }
-                // (ii) `d ⊑ sub` and `sub ⊑ sup` ⇒ `d ⊑ sup`
-                if let Some(below) = subclasses.get(&sub).cloned() {
-                    for d in below {
-                        queue.push_back((d, sup.clone()));
-                    }
-                }
-            }
-            derived
-        }
+        // `propagate_projected_seeds` is shared with the E40 closure below so
+        // both passes close the same way. Rule (6) has to read the hierarchy
+        // *after* rules (1)–(5) have landed, because the arms of a union only
+        // acquire their domain edges in the first pass.
 
         // ── pre-scan: does the ontology have axioms that could seed anything? ──
         let mut has_intersection_super = false;
@@ -1914,6 +2032,18 @@ impl ClassificationService {
         let mut has_top_super = false;
         let mut has_role_hierarchy = false;
         let mut has_domain_axiom = false;
+        // E40 triggers: a complex GCI (`E ⊑ D` with `E` non-named) and any
+        // published object restriction. Without these the new rules (7)–(9)
+        // have nothing to seed, so the common ontology still short-circuits.
+        let mut has_complex_gci = false;
+        let mut has_restriction = false;
+        let is_restriction = |c: &ClassExpression| {
+            matches!(
+                c,
+                ClassExpression::ObjectSomeValuesFrom { .. }
+                    | ClassExpression::ObjectAllValuesFrom { .. }
+            )
+        };
         for axiom in ontology.axioms() {
             match axiom {
                 Axiom::SubClassOf(sub) => {
@@ -1921,6 +2051,9 @@ impl ClassificationService {
                         matches!(sub.superclass, ClassExpression::ObjectIntersectionOf(_));
                     has_top_super |=
                         sub.subclass == ClassExpression::Class(Class::new(IRI::owl_thing()));
+                    has_complex_gci |= !sub.subclass.is_named_class();
+                    has_restriction |=
+                        is_restriction(&sub.superclass) || is_restriction(&sub.subclass);
                 }
                 Axiom::EquivalentClasses(equiv) => {
                     for operand in &equiv.classes {
@@ -1931,6 +2064,7 @@ impl ClassificationService {
                             ClassExpression::ObjectUnionOf(_) => has_union_equivalence = true,
                             _ => {}
                         }
+                        has_restriction |= is_restriction(operand);
                     }
                     has_top_super |= equiv
                         .classes
@@ -1953,6 +2087,8 @@ impl ClassificationService {
             && !has_top_super
             && !has_role_hierarchy
             && !has_domain_axiom
+            && !has_complex_gci
+            && !has_restriction
         {
             return 0;
         }
@@ -2310,7 +2446,7 @@ impl ClassificationService {
         let mut derived = if seeds.is_empty() {
             0
         } else {
-            close(hierarchy, &mut subclasses, seeds)
+            propagate_projected_seeds(hierarchy, &mut subclasses, seeds)
         };
 
         debug!(
@@ -2372,9 +2508,235 @@ impl ClassificationService {
                 }
             }
             if !coverage.is_empty() {
-                derived += close(hierarchy, &mut subclasses, coverage);
+                derived += propagate_projected_seeds(hierarchy, &mut subclasses, coverage);
             }
         }
+
+        // (7)–(9) E40 — structural closure over **complex expressions**. The
+        // rules above only propagate an existing edge or a role-monotone
+        // existential whose *target is already a hierarchy key*. Consequently a
+        // published `A ⊑ ∃R.B` never yielded `A ⊑ ∃S.B` for `R ⊑ S`, nor
+        // `A ⊑ ∃R.C` for `B ⊑ C`, and a complex GCI `E ⊑ D` describing an
+        // already-published `E` was never applied to the classes carrying it.
+        // All three are elementary consequences of axioms plus edges this very
+        // hierarchy already contains, so a bounded structural worklist (no
+        // tableau per pair) publishes them. HermiT's taxonomy and the EL/RL/QL
+        // profile reasoners are the oracle for the five fixtures.
+        let t_e40 = Instant::now();
+        let is_nothing_expr =
+            |c: &ClassExpression| matches!(c, ClassExpression::Class(cls) if cls.is_nothing());
+        let mut complex_gcis: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+        for axiom in ontology.axioms() {
+            if let Axiom::SubClassOf(sub) = axiom
+                && !sub.subclass.is_named_class()
+                && !is_nothing_expr(&sub.superclass)
+                && !matches!(&sub.superclass, ClassExpression::Class(c) if c.is_thing())
+            {
+                complex_gcis.push((sub.subclass.clone(), sub.superclass.clone()));
+            }
+        }
+        let has_restriction_sup = hierarchy.values().any(|sups| {
+            sups.iter().any(|s| {
+                matches!(
+                    s,
+                    ClassExpression::ObjectSomeValuesFrom { .. }
+                        | ClassExpression::ObjectAllValuesFrom { .. }
+                )
+            })
+        });
+
+        if has_restriction_sup || !complex_gcis.is_empty() {
+            let mut e40_truncated = false;
+            for round in 0..E40_MAX_PROJECTION_ROUNDS {
+                let mut round_subclasses: HashMap<ClassExpression, Vec<ClassExpression>> =
+                    HashMap::new();
+                for (sub, sups) in hierarchy.iter() {
+                    for sup in sups {
+                        round_subclasses
+                            .entry(sup.clone())
+                            .or_default()
+                            .push(sub.clone());
+                    }
+                }
+                let mut seeds: Vec<(ClassExpression, ClassExpression)> = Vec::new();
+                let mut new_keys: Vec<ClassExpression> = Vec::new();
+
+                // (7) role-inclusion propagation on complex expressions and
+                // (8) filler monotonicity, over every published restriction
+                // edge. The structural `(source ⊑ target)` edge is seeded too:
+                // it is what lets the OWL API `direct = true` filter recognise
+                // the new pairs as indirect instead of direct.
+                for (sub, sups) in hierarchy.iter() {
+                    let published: Vec<ClassExpression> = sups.iter().cloned().collect();
+                    for sup in &published {
+                        match sup {
+                            ClassExpression::ObjectSomeValuesFrom { property, filler } => {
+                                let roles = object_roles.get_or_insert_with(|| {
+                                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(ontology)
+                                });
+                                for super_role in roles.supers(property) {
+                                    if !is_declared_object_role(&super_role) {
+                                        continue;
+                                    }
+                                    let target = ClassExpression::ObjectSomeValuesFrom {
+                                        property: super_role,
+                                        filler: filler.clone(),
+                                    };
+                                    if !sups.contains(&target) {
+                                        seeds.push((sup.clone(), target.clone()));
+                                        seeds.push((sub.clone(), target.clone()));
+                                        new_keys.push(sup.clone());
+                                        new_keys.push(target);
+                                    }
+                                }
+                                // `B ⊑ C` ⇒ `∃R.B ⊑ ∃R.C`.
+                                if let ClassExpression::Class(bc) = &**filler {
+                                    let b_expr = ClassExpression::Class(bc.clone());
+                                    if let Some(b_sups) = hierarchy.get(&b_expr) {
+                                        let cs: Vec<ClassExpression> = b_sups
+                                            .iter()
+                                            .filter(|c| {
+                                                c.is_named_class()
+                                                    && **c != b_expr
+                                                    && !is_nothing_expr(c)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        for c in cs {
+                                            let target = ClassExpression::ObjectSomeValuesFrom {
+                                                property: property.clone(),
+                                                filler: Box::new(c),
+                                            };
+                                            if !sups.contains(&target) {
+                                                seeds.push((sup.clone(), target.clone()));
+                                                seeds.push((sub.clone(), target.clone()));
+                                                new_keys.push(sup.clone());
+                                                new_keys.push(target);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ClassExpression::ObjectAllValuesFrom { property, filler } => {
+                                let roles = object_roles.get_or_insert_with(|| {
+                                    crate::core::reasoner::property_hierarchy::ObjectPropertyHierarchy::compute(ontology)
+                                });
+                                for sub_role in roles.subs(property) {
+                                    if !is_declared_object_role(&sub_role) {
+                                        continue;
+                                    }
+                                    let target = ClassExpression::ObjectAllValuesFrom {
+                                        property: sub_role,
+                                        filler: filler.clone(),
+                                    };
+                                    if !sups.contains(&target) {
+                                        seeds.push((sup.clone(), target.clone()));
+                                        seeds.push((sub.clone(), target.clone()));
+                                        new_keys.push(sup.clone());
+                                        new_keys.push(target);
+                                    }
+                                }
+                                // `B ⊑ C` ⇒ `∀R.C ⊑ ∀R.B` (contravariant).
+                                if let ClassExpression::Class(cc) = &**filler {
+                                    let c_expr = ClassExpression::Class(cc.clone());
+                                    if let Some(bs) = round_subclasses.get(&c_expr) {
+                                        let bs: Vec<ClassExpression> = bs
+                                            .iter()
+                                            .filter(|b| {
+                                                b.is_named_class()
+                                                    && **b != c_expr
+                                                    && !is_nothing_expr(b)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        for b in bs {
+                                            let target = ClassExpression::ObjectAllValuesFrom {
+                                                property: property.clone(),
+                                                filler: Box::new(b),
+                                            };
+                                            if !sups.contains(&target) {
+                                                seeds.push((sup.clone(), target.clone()));
+                                                seeds.push((sub.clone(), target.clone()));
+                                                new_keys.push(sup.clone());
+                                                new_keys.push(target);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // (9) Structural GCI evaluation: for each complex `E ⊑ D`,
+                // apply `D` to every class whose published superclass set
+                // already satisfies `E` (`hierarchy_expr_satisfied` mirrors
+                // `Tableau::node_satisfies_expression` over hierarchy edges).
+                // Candidate enumeration is bounded by the configurable
+                // `performance.max_type_candidates`; truncation is loud.
+                for (lhs, rhs) in &complex_gcis {
+                    let mut atoms = HashSet::new();
+                    collect_named_classes(lhs, &mut atoms);
+                    let mut candidates: HashSet<ClassExpression> = HashSet::new();
+                    candidates.insert(lhs.clone());
+                    if let Some(subs) = round_subclasses.get(lhs) {
+                        candidates.extend(subs.iter().cloned());
+                    }
+                    for atom in &atoms {
+                        candidates.insert(atom.clone());
+                        if let Some(subs) = round_subclasses.get(atom) {
+                            candidates.extend(subs.iter().cloned());
+                        }
+                    }
+                    let mut candidates: Vec<ClassExpression> = candidates.into_iter().collect();
+                    candidates.sort_by_key(std::string::ToString::to_string);
+                    if max_complex_candidates > 0 && candidates.len() > max_complex_candidates {
+                        warn!(
+                            "E40 GCI candidate list for {} truncated to {} of {} candidates \
+                             (performance.max_type_candidates); the remaining classes keep \
+                             their pre-existing rows — incomplete, never wrong",
+                            lhs,
+                            max_complex_candidates,
+                            candidates.len()
+                        );
+                        e40_truncated = true;
+                        candidates.truncate(max_complex_candidates);
+                    }
+                    for x in candidates {
+                        if x != *rhs
+                            && hierarchy_expr_satisfied(&x, lhs, hierarchy)
+                            && !hierarchy.get(&x).is_some_and(|s| s.contains(rhs))
+                        {
+                            seeds.push((x, rhs.clone()));
+                        }
+                    }
+                }
+
+                for key in new_keys {
+                    hierarchy.entry(key).or_default();
+                }
+                let added = propagate_projected_seeds(hierarchy, &mut round_subclasses, seeds);
+                derived += added;
+                if added == 0 {
+                    break;
+                }
+                if round + 1 == E40_MAX_PROJECTION_ROUNDS {
+                    e40_truncated = true;
+                }
+            }
+            if e40_truncated {
+                warn!(
+                    "E40 complex-expression projection was truncated \
+                     (candidate cap or {E40_MAX_PROJECTION_ROUNDS}-round limit); \
+                     some indirect superclasses may be absent — incomplete, never wrong"
+                );
+            }
+        }
+        debug!(
+            "projection: E40 complex-expression closure took {:?}",
+            t_e40.elapsed()
+        );
 
         debug!("projection: total derived {derived}");
         derived
@@ -3524,10 +3886,17 @@ impl ClassificationService {
             {
                 // Check if this is the right property
                 if self.data_properties_match(property, &assertion.property) {
-                    // Check if the value satisfies the data range
-                    if self.literal_satisfies_data_range(&assertion.value, data_range)? {
-                        has_matching_value = true;
-                        break;
+                    // Check if the value satisfies the data range. An ignored
+                    // unsupported datatype/facet is *arbitrary*: never assert
+                    // membership from it, and never turn it into a task error.
+                    match self.literal_satisfies_data_range(&assertion.value, data_range) {
+                        Ok(true) => {
+                            has_matching_value = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(error) if DatatypeValidator::is_ignored_unsupported(&error) => {}
+                        Err(error) => return Err(error),
                     }
                 }
             }

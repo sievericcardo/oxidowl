@@ -14,6 +14,7 @@ pub mod structural;
 mod tests;
 
 use crate::Result;
+use crate::config::PerformanceConfig;
 use crate::ontology::axioms::Axiom;
 use crate::ontology::{
     ClassExpression, DataPropertyExpression, DataRange, Individual, ObjectPropertyExpression,
@@ -719,6 +720,11 @@ pub struct OWLReasonerConfiguration {
     pub individual_node_set_policy: IndividualNodeSetPolicy,
     pub timeout: Option<Duration>,
     pub progress_monitor: Option<Arc<dyn ReasonerProgressMonitor>>,
+    /// HermiT's `throwInconsistentOntologyException`. When true (the
+    /// default), every query except `is_consistent` and explanations fails on
+    /// an inconsistent ontology. Set to false for the global opt-out in which
+    /// all queries answer ex falso as before the gate was introduced.
+    pub throw_inconsistent_ontology_exception: bool,
 }
 
 impl std::fmt::Debug for OWLReasonerConfiguration {
@@ -735,6 +741,10 @@ impl std::fmt::Debug for OWLReasonerConfiguration {
                 "progress_monitor",
                 &self.progress_monitor.as_ref().map(|_| "Monitor"),
             )
+            .field(
+                "throw_inconsistent_ontology_exception",
+                &self.throw_inconsistent_ontology_exception,
+            )
             .finish()
     }
 }
@@ -747,6 +757,7 @@ impl Default for OWLReasonerConfiguration {
             individual_node_set_policy: IndividualNodeSetPolicy::ByName,
             timeout: None,
             progress_monitor: None,
+            throw_inconsistent_ontology_exception: true,
         }
     }
 }
@@ -862,10 +873,13 @@ pub trait OWLReasoner: Send + Sync {
 
     /// Get individuals that are different from the given individual.
     ///
-    /// Never reports a difference the ontology does not entail. Explicit
-    /// `DifferentIndividuals` answers are complete; the *derived* disjoint-type
-    /// scan may be budgeted on large `ABoxes`, in which case the result is a
-    /// **lower bound** (see `TableauOWLReasoner::different_individuals_truncated`).
+    /// Never reports a difference the ontology does not entail. **Complete by
+    /// default**: both the explicit `DifferentIndividuals` answer and the
+    /// derived disjoint-type scan are unbounded. A caller may set a positive
+    /// `performance.max_disjoint_individual_pair_checks` safety bound for
+    /// pathological `ABoxes`; hitting it is never silent — it emits a `warn!`
+    /// naming the knob and increments
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::different_individual_truncations`].
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>>;
 
     // ── Object Properties ────────────────────────────────────────────────
@@ -1301,13 +1315,22 @@ pub struct TableauOWLReasoner {
     /// lazy caches are additionally consulted so an inference computed lazily
     /// still reports as computed.
     precomputed: Mutex<HashSet<InferenceType>>,
-    /// Times [`OWLReasoner::get_different_individuals`] hit its disjoint-type
-    /// decision budget and therefore returned a **lower bound** (F-29).
+    /// Times [`OWLReasoner::get_different_individuals`] hit a **configured**
+    /// disjoint-type decision budget and therefore returned a **lower bound**.
     ///
-    /// The explicit `DifferentIndividuals` answer is never truncated; only the
-    /// *derived* disjoint-type scan is budgeted, so this counter is the
-    /// observable signal that derived differences may be missing.
+    /// Always zero with the default unlimited budget: the explicit
+    /// `DifferentIndividuals` answer is never truncated and only the derived
+    /// disjoint-type scan is budgeted. A non-zero count is the observable
+    /// signal that derived differences may be missing.
     different_individuals_truncated: std::sync::atomic::AtomicU64,
+    /// Whether the API-complete unsatisfiable-class sweep has run without
+    /// hitting `performance.max_unsat_api_checks`. `DisjointClasses`
+    /// precomputation and answers consult this flag so they never claim to be
+    /// computed from a truncated (subset) bottom class set.
+    unsat_api_complete: std::sync::atomic::AtomicBool,
+    /// Times the explicit unsat API hit the configured bound and returned a
+    /// subset. Always zero at the default (`0` = unlimited) bound.
+    unsat_api_truncated: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1518,9 +1541,44 @@ impl PropertyHierarchyCache {
 }
 
 impl TableauOWLReasoner {
+    /// Whether this OWLAPI reasoner ignores unsupported datatypes.
+    ///
+    /// Always `true` for factory-constructed reasoners, matching HermiT's
+    /// `OWLReasonerFactory` configuration. The core reasoner / CLI default is
+    /// `false` (HermiT `new Configuration()`).
+    #[must_use]
+    pub fn ignores_unsupported_datatypes(&self) -> bool {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_unsupported_datatypes()
+    }
+
+    /// Whether the ignore policy reached the wrapped concrete-domain validator
+    /// (so an unknown datatype cannot fail a query or raise a spurious clash).
+    #[must_use]
+    pub fn validator_ignores_unsupported_datatypes(&self) -> bool {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .validator_ignores_unsupported_datatypes()
+    }
+
     /// Create a new tableau-based reasoner for the given ontology.
     pub fn new(ontology: OntologyRef, config: OWLReasonerConfiguration) -> Result<Self> {
-        let reasoner_config = crate::config::ReasonerConfig::default();
+        // HermiT parity: the OWLAPI `OWLReasonerFactory` configuration sets
+        // `ignoreUnsupportedDatatypes = true` (warn + arbitrary datatype),
+        // while `new Configuration()` — and therefore the core reasoner and
+        // CLI — stays strict. Carry that difference into the wrapped reasoner
+        // instead of silently using the core default here.
+        let mut reasoner_config = crate::config::ReasonerConfig::default();
+        reasoner_config.reasoning.ignore_unsupported_datatypes = true;
+        // Carry the OWLAPI `throwInconsistentOntologyException` flag into the
+        // wrapped reasoner: the core gates read the same global toggle, so
+        // factory-constructed and directly constructed reasoners agree.
+        reasoner_config
+            .reasoning
+            .throw_inconsistent_ontology_exception = config.throw_inconsistent_ontology_exception;
         let mut reasoner = crate::core::reasoner::Reasoner::new(reasoner_config)?;
         let ont_clone = ontology
             .read()
@@ -1539,18 +1597,59 @@ impl TableauOWLReasoner {
             cached_individual_equality: Mutex::new(None),
             precomputed: Mutex::new(HashSet::new()),
             different_individuals_truncated: std::sync::atomic::AtomicU64::new(0),
+            unsat_api_complete: std::sync::atomic::AtomicBool::new(false),
+            unsat_api_truncated: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
-    /// Times [`OWLReasoner::get_different_individuals`] returned a **lower
-    /// bound** because its disjoint-type decision budget ran out (F-29).
+    /// Replace the performance configuration of the wrapped reasoner.
     ///
-    /// The explicit `DifferentIndividuals` answer is always complete; only the
-    /// derived disjoint-type scan is budgeted. A non-zero count means derived
-    /// differences may be missing for large `ABoxes`.
+    /// In particular `max_disjoint_individual_pair_checks` (`0` = unlimited,
+    /// the default) is read by [`OWLReasoner::get_different_individuals`] on
+    /// the next call. A positive bound keeps the old safety valve but now
+    /// signals truncation (warn + statistics counter) instead of returning a
+    /// silent lower bound.
+    pub fn set_performance_config(&mut self, config: PerformanceConfig) -> Result<()> {
+        let mut reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+            message: format!("Lock poisoned: {e}"),
+        })?;
+        reasoner.set_performance_config(config);
+        // A different bound invalidates any previously complete unsat answer.
+        self.unsat_api_complete
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Snapshot of the wrapped reasoner's cumulative statistics, including
+    /// `different_individual_truncations` (the disjoint-pair safety-valve
+    /// signal). Additive accessor; no existing signature changes.
+    #[must_use]
+    pub fn reasoning_statistics(&self) -> crate::core::reasoner::statistics::ReasoningStatistics {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_statistics()
+    }
+
+    /// Times [`OWLReasoner::get_different_individuals`] returned a **lower
+    /// bound** because a configured disjoint-type decision budget ran out.
+    ///
+    /// Always zero with the default unlimited budget. The explicit
+    /// `DifferentIndividuals` answer is always complete; only the derived
+    /// disjoint-type scan can be budgeted, so a non-zero count means derived
+    /// differences may be missing.
     #[must_use]
     pub fn different_individuals_truncated(&self) -> u64 {
         self.different_individuals_truncated
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Times [`OWLReasoner::get_unsatisfiable_classes`] returned a **subset**
+    /// because `performance.max_unsat_api_checks` was hit. Always zero with
+    /// the default (`0` = unlimited) bound.
+    #[must_use]
+    pub fn unsat_api_truncated(&self) -> u64 {
+        self.unsat_api_truncated
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1665,7 +1764,10 @@ impl TableauOWLReasoner {
             message: format!("Lock poisoned: {e}"),
         })?;
 
-        let classification = reasoner.classify()?;
+        // Unchecked internal path: the public OWLAPI query entry points are
+        // gated before they reach here; warming the cache must not re-run the
+        // consistency gate (or publish a snapshot just to build the hierarchy).
+        let classification = reasoner.classify_unchecked()?;
         let mut scm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
         let mut supcm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
         let mut eqm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
@@ -1704,7 +1806,7 @@ impl TableauOWLReasoner {
         }
 
         // Instance and type maps require realisation
-        let realisation = reasoner.realize()?;
+        let realisation = reasoner.realize_unchecked()?;
         let mut im: HashMap<ClassExpression, HashSet<Individual>> = HashMap::new();
         let mut tm: HashMap<Individual, HashSet<ClassExpression>> = HashMap::new();
         for (ind, types) in &realisation.types {
@@ -1724,6 +1826,51 @@ impl TableauOWLReasoner {
         });
 
         Ok(())
+    }
+
+    /// Complete the unsatisfiable-class answer for the explicit API.
+    ///
+    /// `ensure_classified` publishes the (budgeted) classification result; the
+    /// explicit API must additionally probe every remaining signature class so
+    /// that a class skipped by that sweep is not silently missing. The wrapped
+    /// core reasoner does that work and reports whether the optional
+    /// `performance.max_unsat_api_checks` bound truncated it. The refreshed set
+    /// is written back into the classification cache, so all `DisjointClasses`
+    /// readers see the same complete answer.
+    ///
+    /// Returns `true` when the answer is complete, `false` when it is a
+    /// signalled subset.
+    fn ensure_unsat_api_complete(&self) -> Result<bool> {
+        self.ensure_classified()?;
+
+        let (classes, truncated) = {
+            let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+            reasoner.get_unsatisfiable_classes_with_truncation()?
+        };
+
+        if truncated {
+            self.unsat_api_truncated
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let complete = !truncated;
+        self.unsat_api_complete
+            .store(complete, std::sync::atomic::Ordering::Release);
+
+        {
+            let mut cache = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = cache
+                .as_mut()
+                .expect("ensure_classified populated the hierarchy cache");
+            cache.unsatisfiable = classes.into_iter().collect();
+        }
+        Ok(complete)
     }
 
     #[allow(dead_code)]
@@ -2032,6 +2179,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_satisfiable(&self, class: &ClassExpression) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2039,7 +2188,11 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_unsatisfiable_classes(&self) -> Result<Node<ClassExpression>> {
-        self.ensure_classified()?;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // The classification sweep is budgeted; this explicit API is complete
+        // by default (see `Reasoner::get_unsatisfiable_classes`).
+        self.ensure_unsat_api_complete()?;
         let cache = self
             .cached_hierarchy
             .lock()
@@ -2047,12 +2200,11 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if cache.unsatisfiable.is_empty() {
-            Ok(Node::bottom_node(ClassExpression::Class(
-                crate::ontology::Class {
-                    iri: crate::ontology::IRI::owl_nothing(),
-                },
-            )))
+        let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+            crate::ontology::IRI::owl_nothing(),
+        ));
+        if cache.unsatisfiable.len() == 1 && cache.unsatisfiable.contains(&owl_nothing) {
+            Ok(Node::bottom_node(owl_nothing))
         } else {
             Ok(Node::new(cache.unsatisfiable.clone()))
         }
@@ -2063,6 +2215,8 @@ impl OWLReasoner for TableauOWLReasoner {
         class: &ClassExpression,
         direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_classified()?;
         let cache = self
             .cached_hierarchy
@@ -2102,6 +2256,8 @@ impl OWLReasoner for TableauOWLReasoner {
         class: &ClassExpression,
         direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_classified()?;
         let cache = self
             .cached_hierarchy
@@ -2136,6 +2292,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_equivalent_classes(&self, class: &ClassExpression) -> Result<Node<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_classified()?;
         let cache = self
             .cached_hierarchy
@@ -2153,7 +2311,11 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_disjoint_classes(&self, class: &ClassExpression) -> Result<NodeSet<ClassExpression>> {
-        self.ensure_classified()?;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // Disjointness uses the bottom-class set; make sure it is the complete
+        // explicit-API answer, not the budgeted classification subset.
+        self.ensure_unsat_api_complete()?;
         let cache = self
             .cached_hierarchy
             .lock()
@@ -2351,6 +2513,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_same_individuals(&self, individual: &Individual) -> Result<Node<Individual>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         // Syntactic SameIndividual/functional equality first (always available).
         let equality = self.ensure_individual_equality()?;
         let mut members: HashSet<Individual> = equality.same_as(individual).get_entities().clone();
@@ -2406,21 +2570,34 @@ impl OWLReasoner for TableauOWLReasoner {
     /// 2. a **disjoint-type** scan over the realised types of *every* other
     ///    individual of the signature (`A ⊑ ¬B`, `A(a)`, `B(b)` ⇒ `a` ≠ `b`).
     ///
-    /// The disjoint-type scan is budgeted (F-29): at most
-    /// `MAX_DISJOINT_PAIR_CHECKS` **fresh** — not yet memoised — type-pair
-    /// decisions per call. Memoised decisions are free, so the budget only
-    /// bites on ontologies with many distinct type pairs. There is deliberately
-    /// **no candidate cap**: every individual is considered (the previous
-    /// 64-candidate truncation silently dropped differences on any `ABox` larger
-    /// than 64 individuals). When the budget runs out the answer is a
-    /// **lower bound** for source 2 — the truncation is counted by
-    /// [`TableauOWLReasoner::different_individuals_truncated`] and logged once
-    /// per call.
+    /// The disjoint-type scan is **unlimited by default** (HermiT parity).
+    /// Memoised type-pair decisions are free, and a caller that needs a hard
+    /// latency bound on a pathological `ABox` can set a positive
+    /// `performance.max_disjoint_individual_pair_checks` cap (`0` = unlimited).
+    /// A hit is **never silent**: it emits a `warn!` naming the knob and
+    /// increments both [`TableauOWLReasoner::different_individuals_truncated`]
+    /// and
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::different_individual_truncations`].
+    /// There is deliberately **no candidate cap**: every individual is
+    /// considered (an earlier 64-candidate truncation silently dropped
+    /// differences on any `ABox` larger than 64 individuals).
+    ///
+    /// Complexity: `O(n·k + T²·c)` — `n` candidates with `k` most-specific types,
+    /// `T` distinct type pairs (memoised, so the bound counts fresh decisions
+    /// only) and `c` the cost of one disjointness decision.
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>> {
-        /// Fresh (memo-miss) disjointness decisions allowed per call. Keeps an
-        /// unbounded type-pair scan off the latency-critical path; hitting it
-        /// only limits recall, never soundness.
-        const MAX_DISJOINT_PAIR_CHECKS: usize = 512;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // Derived once from `performance.max_disjoint_individual_pair_checks`
+        // (`0` → `usize::MAX`, so the check below never binds in parity mode).
+        let max_fresh_checks = {
+            let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+            reasoner
+                .performance_config()
+                .disjoint_individual_pair_check_limit()
+        };
 
         let equality = self.ensure_individual_equality()?;
         let mut nodes: HashSet<Node<Individual>> =
@@ -2510,7 +2687,7 @@ impl OWLReasoner for TableauOWLReasoner {
                         }
                         // Only *fresh* decisions cost anything (and count
                         // against the budget); memo hits are free.
-                        if fresh_checks >= MAX_DISJOINT_PAIR_CHECKS {
+                        if fresh_checks >= max_fresh_checks {
                             truncated = true;
                             break 'candidates;
                         }
@@ -2557,11 +2734,16 @@ impl OWLReasoner for TableauOWLReasoner {
         if truncated {
             self.different_individuals_truncated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            {
+                let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+                reasoner.record_different_individual_truncation();
+            }
             log::warn!(
-                "get_different_individuals: disjoint-type decision budget \
-                 ({MAX_DISJOINT_PAIR_CHECKS} fresh checks) exhausted — the derived \
-                 differences are a lower bound (explicit DifferentIndividuals answers \
-                 are unaffected)"
+                "get_different_individuals: performance.max_disjoint_individual_pair_checks \
+                 ({max_fresh_checks} fresh checks) exhausted — the derived differences are \
+                 a lower bound (explicit DifferentIndividuals answers are unaffected)"
             );
         }
 
@@ -2585,6 +2767,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &ObjectPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2612,6 +2796,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &ObjectPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2637,6 +2823,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<Node<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2658,6 +2846,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2679,6 +2869,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<Node<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2712,6 +2904,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &ObjectPropertyExpression,
         _direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2734,6 +2928,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &ObjectPropertyExpression,
         _direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2768,6 +2964,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &DataPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2794,6 +2992,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &DataPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2819,6 +3019,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &DataPropertyExpression,
     ) -> Result<Node<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2840,6 +3042,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &DataPropertyExpression,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2862,6 +3066,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &DataPropertyExpression,
         _direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2884,6 +3090,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &DataPropertyExpression,
         _direct: bool,
     ) -> Result<NodeSet<DataRange>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2906,6 +3114,8 @@ impl OWLReasoner for TableauOWLReasoner {
         individual: &crate::ontology::NamedIndividual,
         property: &ObjectPropertyExpression,
     ) -> Result<NodeSet<crate::ontology::NamedIndividual>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2929,6 +3139,8 @@ impl OWLReasoner for TableauOWLReasoner {
         individual: &crate::ontology::NamedIndividual,
         property: &DataPropertyExpression,
     ) -> Result<NodeSet<crate::ontology::Literal>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2942,6 +3154,8 @@ impl OWLReasoner for TableauOWLReasoner {
     // ── OWLAPI / HermiT parity helpers ───────────────────────────────────────
 
     fn has_type(&self, individual: &Individual, class: &ClassExpression) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         // `Reasoner::is_instance_of` is the semantically complete answer: it
         // falls back to the materialised tableau closure for memberships that
         // follow from a derived edge (`A ≡ ≥1 R.{b}` materialising `R(a,b)`),
@@ -2953,6 +3167,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_same_individual(&self, a: &Individual, b: &Individual) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         Ok(self.get_same_individuals(a)?.contains(b))
     }
 
@@ -2962,6 +3178,8 @@ impl OWLReasoner for TableauOWLReasoner {
         property: &ObjectPropertyExpression,
         object: &crate::ontology::NamedIndividual,
     ) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2976,6 +3194,8 @@ impl OWLReasoner for TableauOWLReasoner {
         property: &DataPropertyExpression,
         value: &crate::ontology::Literal,
     ) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2993,6 +3213,8 @@ impl OWLReasoner for TableauOWLReasoner {
             crate::ontology::NamedIndividual,
         )>,
     > {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -3009,6 +3231,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_entailed(&self, axiom: &Axiom) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let mut reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -3028,6 +3252,18 @@ impl OWLReasoner for TableauOWLReasoner {
                 reasoner.check_entailment(axiom, &self.ontology, &mut stats)
             }
         }
+    }
+
+    fn is_entailed_axioms(&self, axioms: &[Axiom]) -> Result<bool> {
+        // Gate even for an empty slice: HermiT throws on any entailment query
+        // against an inconsistent ontology, not just on non-vacuous inputs.
+        self.ensure_consistent_for_query()?;
+        for axiom in axioms {
+            if !self.is_entailed(axiom)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn is_entailment_checking_supported(
@@ -3092,9 +3328,16 @@ impl OWLReasoner for TableauOWLReasoner {
                 // Classification + realisation: the class hierarchy, the
                 // type/instance maps behind `ClassAssertions`, and the
                 // unsatisfiable set `DisjointClasses` answers from.
-                InferenceType::ClassHierarchy
-                | InferenceType::ClassAssertions
-                | InferenceType::DisjointClasses => self.ensure_classified()?,
+                InferenceType::ClassHierarchy | InferenceType::ClassAssertions => {
+                    self.ensure_classified()?;
+                }
+                // DisjointClasses answers read the bottom-class set, so warm
+                // the API-complete sweep rather than the budgeted classification
+                // subset. A configured bound may still truncate it — in that
+                // case the inference is deliberately *not* marked precomputed.
+                InferenceType::DisjointClasses => {
+                    self.ensure_unsat_api_complete()?;
+                }
                 // Sub/equivalent property closures — the object- and data-side
                 // maps are built together by one pass over the property axioms.
                 InferenceType::ObjectPropertyHierarchy | InferenceType::DataPropertyHierarchy => {
@@ -3119,7 +3362,15 @@ impl OWLReasoner for TableauOWLReasoner {
                 .map_err(|e| crate::Error::Internal {
                     message: format!("Lock poisoned: {e}"),
                 })?;
-            precomputed.insert(*inference_type);
+            // A truncated unsat sweep is not a precomputed answer: it is a
+            // signalled subset and must never be reported as complete.
+            if *inference_type != InferenceType::DisjointClasses
+                || self
+                    .unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                precomputed.insert(*inference_type);
+            }
         }
         Ok(())
     }
@@ -3130,6 +3381,10 @@ impl OWLReasoner for TableauOWLReasoner {
             .precomputed
             .lock()
             .is_ok_and(|set| set.contains(&inference_type))
+            && (inference_type != InferenceType::DisjointClasses
+                || self
+                    .unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire))
         {
             return true;
         }
@@ -3138,10 +3393,15 @@ impl OWLReasoner for TableauOWLReasoner {
         // answered from the classification/realisation cache, and
         // `PropertyAssertions` from the one-shot tableau snapshot.
         match inference_type {
-            InferenceType::ClassHierarchy
-            | InferenceType::ClassAssertions
-            | InferenceType::DisjointClasses => {
+            InferenceType::ClassHierarchy | InferenceType::ClassAssertions => {
                 self.cached_hierarchy.lock().is_ok_and(|c| c.is_some())
+            }
+            // Truthful: a subset returned by a configured unsat-API bound is
+            // not a precomputed (complete) DisjointClasses answer.
+            InferenceType::DisjointClasses => {
+                self.unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && self.cached_hierarchy.lock().is_ok_and(|c| c.is_some())
             }
             InferenceType::ObjectPropertyHierarchy | InferenceType::DataPropertyHierarchy => self
                 .cached_property_hierarchy
@@ -3162,8 +3422,26 @@ impl OWLReasoner for TableauOWLReasoner {
 // ── Tableau Reasoner Factory ─────────────────────────────────────────────────
 
 /// Factory for creating tableau-based OWL reasoners.
+///
+/// Reasoners created here default to
+/// `reasoning.ignore_unsupported_datatypes = true`, matching HermiT's
+/// `OWLReasonerFactory` configuration: unknown datatype IRIs / facets are
+/// warned once and treated as arbitrary instead of rejected. Direct
+/// [`crate::Reasoner::new`] / CLI construction stays strict (`false`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TableauReasonerFactory;
+
+impl TableauReasonerFactory {
+    /// Typed constructor (the [`ReasonerFactory`] method boxes the result).
+    /// Kept public so callers can inspect the concrete reasoner's policy.
+    pub fn create_tableau_reasoner(
+        &self,
+        ontology: &OntologyRef,
+        config: &OWLReasonerConfiguration,
+    ) -> Result<TableauOWLReasoner> {
+        TableauOWLReasoner::new(ontology.clone(), config.clone())
+    }
+}
 
 impl ReasonerFactory for TableauReasonerFactory {
     fn create_reasoner(
@@ -3171,10 +3449,7 @@ impl ReasonerFactory for TableauReasonerFactory {
         ontology: &OntologyRef,
         config: &OWLReasonerConfiguration,
     ) -> Result<Box<dyn OWLReasoner>> {
-        Ok(Box::new(TableauOWLReasoner::new(
-            ontology.clone(),
-            config.clone(),
-        )?))
+        Ok(Box::new(self.create_tableau_reasoner(ontology, config)?))
     }
 
     fn get_reasoner_name(&self) -> &'static str {

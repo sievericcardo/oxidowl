@@ -808,3 +808,96 @@ fn test_dl_anonymous_individual_in_class_assertion_is_accepted() {
     );
     assert_dl_accepts(&ont);
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// R3: inverse-form data-property typing edge (invalid OWL 2 shape)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Chosen semantics: **validation error**. `InverseFunctionalObjectProperty(
+/// inverse(p))` uses `p` in an *object*-property position (§5.8.1), so a `p`
+/// declared only as a data property is an undeclared object property. The
+/// validator rejects it with the exact `UndeclaredEntity` type — not
+/// `IllegalPunning` (that predicate only inspects Declaration axioms).
+#[test]
+fn test_dl_inverse_functional_inverse_form_with_data_property_rejected() {
+    use oxidowl::core::tableau::executor::RBoxCache;
+
+    let iri = IRI::new("http://ex.org/p");
+    let inv = ObjectPropertyExpression::InverseObjectProperty(ObjectProperty { iri: iri.clone() });
+    let mut ont = Ontology::new();
+    ont.add_axiom(Axiom::Declaration(DeclarationAxiom {
+        id: 1,
+        entity: Entity::DataProperty(iri),
+    }));
+    ont.add_axiom(Axiom::InverseFunctionalObjectProperty(
+        InverseFunctionalObjectPropertyAxiom {
+            id: 2,
+            annotations: vec![],
+            property: inv,
+        },
+    ));
+
+    assert_dl_rejects_with(&ont, ValidationErrorType::UndeclaredEntity);
+
+    // "No wrong enforcement": the E38 normalisation must not leave an
+    // `inv(<iri>)` string in either object-index (which would be silently
+    // unenforced), and must not register the plain IRI as object-functional.
+    // It lands in the data index — the same data-typing decision as a named
+    // `FunctionalObjectProperty(p)` — and neither the cache nor the reasoner
+    // panics on the invalid shape.
+    let cache = RBoxCache::build(&ont);
+    assert!(
+        cache.functional.is_empty(),
+        "unexpected object-functional entry"
+    );
+    assert!(
+        cache.inverse_functional.is_empty(),
+        "unexpected object-inverse-functional entry"
+    );
+    assert!(
+        cache.functional_data.iter().any(|p| p == "http://ex.org/p"),
+        "E38 data-typing decision must route the inverse form into functional_data"
+    );
+
+    let mut reasoner =
+        oxidowl::Reasoner::new(oxidowl::ReasonerConfig::default()).expect("reasoner");
+    for axiom in ont.axioms() {
+        reasoner.add_axiom(axiom.clone()).expect("add axiom");
+    }
+    let _ = reasoner.is_consistent().expect("no panic on invalid shape");
+}
+
+/// Valid control for the same IRI: a normal `InverseFunctionalObjectProperty(
+/// inverse(p))` with `p` declared as an *object* property is accepted by the
+/// validator and normalised by the RBox cache into `functional(p)` (its equivalent
+/// form). Guards the rejection test from being vacuous.
+#[test]
+fn test_dl_inverse_functional_inverse_form_with_object_property_is_accepted() {
+    use oxidowl::core::tableau::executor::RBoxCache;
+
+    let iri = IRI::new("http://ex.org/q");
+    let inv = ObjectPropertyExpression::InverseObjectProperty(ObjectProperty { iri: iri.clone() });
+    let mut ont = Ontology::new();
+    ont.add_axiom(Axiom::Declaration(DeclarationAxiom {
+        id: 1,
+        entity: Entity::ObjectProperty(iri),
+    }));
+    ont.add_axiom(Axiom::InverseFunctionalObjectProperty(
+        InverseFunctionalObjectPropertyAxiom {
+            id: 2,
+            annotations: vec![],
+            property: inv,
+        },
+    ));
+
+    assert_dl_accepts(&ont);
+    let cache = RBoxCache::build(&ont);
+    // `InverseFunctional(inverse(q))` ≡ `Functional(q)`, so E38 normalises it
+    // into the *functional* index, not `inverse_functional`.
+    assert!(
+        cache.functional.iter().any(|p| p == "http://ex.org/q"),
+        "valid inverse form must normalise to functional(q)"
+    );
+    assert!(cache.inverse_functional.is_empty());
+    assert!(cache.functional_data.is_empty());
+}

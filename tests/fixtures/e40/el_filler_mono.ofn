@@ -1,0 +1,5 @@
+Prefix(:=<http://ex.org/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://ex.org/el_filler_mono>
+Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C)) Declaration(Class(:D)) Declaration(ObjectProperty(:R)) SubClassOf(:A ObjectSomeValuesFrom(:R :B)) SubClassOf(:B :C) SubClassOf(ObjectSomeValuesFrom(:R :C) :D)
+)

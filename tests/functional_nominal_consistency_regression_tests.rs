@@ -150,7 +150,12 @@ fn witness_without_functional_object_property_is_consistent() {
 /// (`tests/data/functional_nominal_full_store.ofn`, generated once from
 /// `smol_owl::rdf_mapping::build_axioms_from_store`). Before the fix this store
 /// was reported inconsistent because the Root's `hasQoSKind` witnesses were
-/// merged; it must stay consistent.
+/// merged; under the factory/ignore datatype policy it must stay consistent.
+///
+/// The fixture declares four `xsd:String` ranges (capital S, outside the OWL 2
+/// datatype map). With the strict default the new policy raises a hard error,
+/// which is asserted here; the no-false-inconsistency regression itself runs
+/// with `ignore_unsupported_datatypes = true`, i.e. HermiT's factory semantics.
 #[test]
 fn full_mapped_store_is_consistent() {
     let path = concat!(
@@ -159,7 +164,30 @@ fn full_mapped_store_is_consistent() {
     );
     let content = std::fs::read_to_string(path).expect("full-store fixture");
     let o = oxidowl::parsers::functional::parse(&content).expect("parse fixture");
-    assert_consistent(&o, "full mapped store fixture");
+
+    let mut strict = Reasoner::new(ReasonerConfig::default()).unwrap();
+    for axiom in o.axioms() {
+        strict.add_axiom(axiom.clone()).unwrap();
+    }
+    let error = strict
+        .is_consistent()
+        .err()
+        .expect("strict default must reject the unknown xsd:String range");
+    assert!(
+        format!("{error}").contains("XMLSchema#String"),
+        "the error must name the unknown datatype IRI: {error}"
+    );
+
+    let mut config = ReasonerConfig::default();
+    config.reasoning.ignore_unsupported_datatypes = true;
+    let mut ignore = Reasoner::new(config).unwrap();
+    for axiom in o.axioms() {
+        ignore.add_axiom(axiom.clone()).unwrap();
+    }
+    assert!(
+        ignore.is_consistent().unwrap(),
+        "full mapped store fixture must be consistent under the ignore datatype policy"
+    );
 }
 
 // ── Reviewer probes (B1): Root in *member* position ─────────────────────────
@@ -576,4 +604,357 @@ fn e36_inverse_functional_root_two_disjoint_exists_is_inconsistent() {
         }));
     }
     assert_inconsistent(&o, "E36 inverse-functional Root GCI pair");
+}
+
+// ── R2: complex filler disjointness on the Root E36 path ─────────────────────
+
+/// `⊤ ⊑ ∃p.C` GCI with an arbitrary complex filler.
+// TEST RED — R2: complex-filler E36 cases below must fail against the old
+// `DisjointnessMap`-only predicate (it abstains on unmapped complex fillers).
+fn top_gci_some(filler: ClassExpression, id: u64) -> Axiom {
+    Axiom::SubClassOf(SubClassOfAxiom {
+        id,
+        annotations: vec![],
+        subclass: ClassExpression::Class(Class::thing()),
+        superclass: some(op(&format!("{R}p")), filler),
+    })
+}
+
+fn functional_p(id: u64) -> Axiom {
+    Axiom::FunctionalObjectProperty(FunctionalObjectPropertyAxiom {
+        id,
+        annotations: vec![],
+        property: op(&format!("{R}p")),
+    })
+}
+
+fn disjoint_ac(id: u64) -> Axiom {
+    Axiom::DisjointClasses(DisjointClassesAxiom {
+        id,
+        annotations: vec![],
+        classes: vec![cls(&format!("{R}A")), cls(&format!("{R}C"))],
+    })
+}
+
+/// Intersection decomposition: `∃p.(A ⊓ B)` and `∃p.C` with `A ⊥ C` have no
+/// common witness for a functional `p` (the `A` conjunct already clashes).
+#[test]
+fn e36_complex_intersection_decomposition_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(disjoint_ac(2));
+    o.add_axiom(top_gci_some(
+        ClassExpression::ObjectIntersectionOf(vec![cls(&format!("{R}A")), cls(&format!("{R}B"))]),
+        3,
+    ));
+    o.add_axiom(top_gci_some(cls(&format!("{R}C")), 4));
+    assert_inconsistent(&o, "E36 intersection filler A ⊓ B vs C");
+}
+
+/// Union: `∃p.(A ⊔ B)` vs `∃p.C` is disjoint only when **every** disjunct is
+/// disjoint from `C`; with both `A ⊥ C` and `B ⊥ C` there is no common witness.
+#[test]
+fn e36_complex_union_all_disjuncts_disjoint_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(disjoint_ac(2));
+    o.add_axiom(Axiom::DisjointClasses(DisjointClassesAxiom {
+        id: 3,
+        annotations: vec![],
+        classes: vec![cls(&format!("{R}B")), cls(&format!("{R}C"))],
+    }));
+    o.add_axiom(top_gci_some(
+        ClassExpression::ObjectUnionOf(vec![cls(&format!("{R}A")), cls(&format!("{R}B"))]),
+        4,
+    ));
+    o.add_axiom(top_gci_some(cls(&format!("{R}C")), 5));
+    assert_inconsistent(&o, "E36 union filler A ⊔ B vs C (both disjoint)");
+}
+
+/// Control: with only `A ⊥ C` declared, the `B` disjunct may overlap `C`;
+/// the union must NOT be claimed disjoint (`false` = unknown, never a clash).
+#[test]
+fn e36_complex_union_partial_disjoint_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(disjoint_ac(2));
+    o.add_axiom(top_gci_some(
+        ClassExpression::ObjectUnionOf(vec![cls(&format!("{R}A")), cls(&format!("{R}B"))]),
+        3,
+    ));
+    o.add_axiom(top_gci_some(cls(&format!("{R}C")), 4));
+    assert_consistent(&o, "E36 union filler A ⊔ B vs C (only A disjoint)");
+}
+
+/// Complement: `¬A` and `A` are syntactically complementary — no witness can
+/// satisfy both, so a functional `p` makes the pair clash.
+#[test]
+fn e36_complex_complement_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(
+        ClassExpression::ObjectComplementOf(Box::new(cls(&format!("{R}A")))),
+        2,
+    ));
+    o.add_axiom(top_gci_some(cls(&format!("{R}A")), 3));
+    assert_inconsistent(&o, "E36 complement filler ¬A vs A");
+}
+
+fn nominal_filler(who: &str) -> ClassExpression {
+    ClassExpression::ObjectOneOf(vec![ind(&format!("{R}{who}"))])
+}
+
+/// Nominals: `{x}` and `{y}` are disjoint only because `DifferentIndividuals`
+/// explicitly says `x ≠ y` (no unique-name assumption).
+#[test]
+fn e36_complex_nominals_with_declared_differentness_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(nominal_filler("x"), 2));
+    o.add_axiom(top_gci_some(nominal_filler("y"), 3));
+    o.add_axiom(Axiom::DifferentIndividuals(DifferentIndividualsAxiom {
+        id: 4,
+        annotations: vec![],
+        individuals: vec![ind(&format!("{R}x")), ind(&format!("{R}y"))],
+    }));
+    assert_inconsistent(&o, "E36 nominal fillers {x} vs {y} with x ≠ y");
+}
+
+/// Control: the same two nominal fillers without `DifferentIndividuals` may
+/// denote the same object, so the functional `p` witnesses can coincide.
+#[test]
+fn e36_complex_nominals_without_differentness_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(nominal_filler("x"), 2));
+    o.add_axiom(top_gci_some(nominal_filler("y"), 3));
+    assert_consistent(&o, "E36 nominal fillers {x} vs {y} without x ≠ y");
+}
+
+/// Same intersection case on the inverse-functional Root path: the predicate
+/// is shared by both call sites of `check_root_functional_disjoint_gcis`.
+// TEST RED — R2 (inverse path).
+#[test]
+fn e36_inverse_complex_intersection_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(inverse_functional_p());
+    o.add_axiom(disjoint_ac(2));
+    let inv_top_gci = |filler: ClassExpression, id: u64| {
+        Axiom::SubClassOf(SubClassOfAxiom {
+            id,
+            annotations: vec![],
+            subclass: ClassExpression::Class(Class::thing()),
+            superclass: some(inverse_op(&format!("{R}p")), filler),
+        })
+    };
+    o.add_axiom(inv_top_gci(
+        ClassExpression::ObjectIntersectionOf(vec![cls(&format!("{R}A")), cls(&format!("{R}B"))]),
+        3,
+    ));
+    o.add_axiom(inv_top_gci(cls(&format!("{R}C")), 4));
+    assert_inconsistent(&o, "E36 inverse-functional intersection filler");
+}
+
+/// Rule 2 on a *pair*: `owl:Nothing` is disjoint with every filler, so a
+/// functional `p` with both GCIs has no model. (This is a pairwise check; the
+/// single-filler case below is a separate gap.)
+// TEST RED — R2 (Nothing pair).
+#[test]
+fn e36_nothing_filler_vs_named_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(ClassExpression::Class(Class::nothing()), 2));
+    o.add_axiom(top_gci_some(cls(&format!("{R}A")), 3));
+    assert_inconsistent(&o, "E36 owl:Nothing filler vs A");
+}
+
+/// R3 verdict fix: `∃R.⊥ ≡ ⊥`, so `⊤ ⊑ ∃p.owl:Nothing` has no model even
+/// without a second GCI or a functional property. RED-before: FAILED
+/// (engine answered `consistent`). Now un-ignored and pinned.
+#[test]
+fn e36_nothing_filler_alone_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(ClassExpression::Class(Class::nothing()), 2));
+    assert_inconsistent(&o, "E36 owl:Nothing filler alone");
+}
+
+// ── R3: empty-successor clash on every node (not just Root) ──────────────────
+
+fn top_gci_min(n: u32, filler: ClassExpression, id: u64) -> Axiom {
+    Axiom::SubClassOf(SubClassOfAxiom {
+        id,
+        annotations: vec![],
+        subclass: ClassExpression::Class(Class::thing()),
+        superclass: ClassExpression::ObjectMinCardinality {
+            property: op(&format!("{R}p")),
+            cardinality: n,
+            filler: Box::new(filler),
+        },
+    })
+}
+
+fn abox_class_expr(who: &str, class: ClassExpression, id: u64) -> Axiom {
+    Axiom::ClassAssertion(ClassAssertionAxiom {
+        id,
+        annotations: vec![],
+        individual: ind(&format!("{R}{who}")),
+        class,
+    })
+}
+
+fn bottom() -> ClassExpression {
+    ClassExpression::Class(Class::nothing())
+}
+
+/// `≥1 R.⊥` demands a successor in the empty set: no model.
+// TEST RED — R3 (Root GCI min-cardinality form).
+#[test]
+fn empty_min_cardinality_gci_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(top_gci_min(1, bottom(), 1));
+    assert_inconsistent(&o, "⊤ ⊑ ≥1 p.⊥");
+}
+
+/// ABox analogue on a named individual: `∃p.⊥(a)` is a direct clash.
+// TEST RED — R3 (ABox existential).
+#[test]
+fn abox_empty_existential_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(abox_class_expr(
+        "a",
+        some(op(&format!("{R}p")), bottom()),
+        1,
+    ));
+    assert_inconsistent(&o, "∃p.⊥(a)");
+}
+
+/// ABox `≥1 p.⊥(a)` is the same impossible requirement.
+// TEST RED — R3 (ABox min-cardinality).
+#[test]
+fn abox_empty_min_cardinality_is_inconsistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(abox_class_expr(
+        "a",
+        ClassExpression::ObjectMinCardinality {
+            property: op(&format!("{R}p")),
+            cardinality: 1,
+            filler: Box::new(bottom()),
+        },
+        1,
+    ));
+    assert_inconsistent(&o, "≥1 p.⊥(a)");
+}
+
+/// Control: `∀R.⊥` is satisfiable when `R` has no successor (no GCI forces one).
+#[test]
+fn universal_bottom_gci_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+        id: 2,
+        annotations: vec![],
+        subclass: ClassExpression::Class(Class::thing()),
+        superclass: ClassExpression::ObjectAllValuesFrom {
+            property: op(&format!("{R}p")),
+            filler: Box::new(bottom()),
+        },
+    }));
+    assert_consistent(&o, "⊤ ⊑ ∀p.⊥ control");
+}
+
+/// ABox control: `∀p.⊥(a)` with no `p(a, ·)` fact is consistent.
+#[test]
+fn abox_universal_bottom_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(abox_class_expr(
+        "a",
+        ClassExpression::ObjectAllValuesFrom {
+            property: op(&format!("{R}p")),
+            filler: Box::new(bottom()),
+        },
+        1,
+    ));
+    assert_consistent(&o, "∀p.⊥(a) control");
+}
+
+/// Control: an existential with a satisfiable filler must not clash.
+#[test]
+fn existential_satisfiable_filler_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(functional_p(1));
+    o.add_axiom(top_gci_some(cls(&format!("{R}A")), 2));
+    assert_consistent(&o, "⊤ ⊑ ∃p.A control");
+}
+
+/// Control: `≥0 R.⊥` imposes no successor and must not clash.
+#[test]
+fn zero_min_cardinality_bottom_control_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(top_gci_min(0, bottom(), 1));
+    assert_consistent(&o, "⊤ ⊑ ≥0 p.⊥ control");
+}
+
+// ── R1: `merge_duplicate_nominal_successors` is reachable from Root ──────────
+//
+// Call graph (traditional engine):
+//   run loop (`executor.rs:773`) → `apply_rule` (`:858`, `CompletionRule::AtMost`)
+//   → `apply_at_most_rule` (`:1504`) → `apply_at_most_cardinality` (`:1548`)
+//   → `merge_duplicate_nominal_successors` (`:1581`, called at `:1562`, *before*
+//     `resolve_max_cardinality`'s Root exemption at `:1661`).
+// `Tableau::queue_rule_for_concept` (`mod.rs:2470`) queues `AtMost` for any
+// `ObjectMaxCardinality` label, including the Root's `⊤ ⊑ ≤n …` GCI encoding.
+//
+// The helper groups successors by their `Nominal` label string and merges only
+// *within* a group. `get_or_create_nominal_node` (`mod.rs:3092`) is canonical, so
+// a repeated `∃p.{a}` GCI reuses one node: the "duplicate" group has one member
+// and nothing is merged. Distinct nominals land in distinct groups and are
+// never merged by this path (the E34 hazard is handled by the functional-merge
+// Root exemption and the E36 GCI check, not here). Both cases below must stay
+// consistent, so a Root filter here would be dead code — no filter needed.
+
+fn top_gci_max(n: u32, filler: ClassExpression, id: u64) -> Axiom {
+    Axiom::SubClassOf(SubClassOfAxiom {
+        id,
+        annotations: vec![],
+        subclass: ClassExpression::Class(Class::thing()),
+        superclass: ClassExpression::ObjectMaxCardinality {
+            property: op(&format!("{R}p")),
+            cardinality: n,
+            filler: Box::new(filler),
+        },
+    })
+}
+
+/// A repeated `⊤ ⊑ ∃p.{a}` GCI plus `⊤ ⊑ {a}` (Root itself carries `Nominal(a)`)
+/// and `⊤ ⊑ ≤1 p.⊤` drives the merge helper with `node_id == Root`. The witness
+/// is the canonical nominal node, so the group has one member: merging is a
+/// no-op and the verdict must stay consistent.
+#[test]
+fn root_at_most_with_duplicate_same_nominal_gci_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(top_gci_some(nominal_filler("a"), 1));
+    o.add_axiom(top_gci_some(nominal_filler("a"), 2));
+    o.add_axiom(Axiom::SubClassOf(SubClassOfAxiom {
+        id: 3,
+        annotations: vec![],
+        subclass: ClassExpression::Class(Class::thing()),
+        superclass: nominal_filler("a"),
+    }));
+    o.add_axiom(top_gci_max(1, ClassExpression::Class(Class::thing()), 4));
+    assert_consistent(&o, "Root AtMost with duplicate same-nominal GCI");
+}
+
+/// Boundary: two *distinct* nominal witnesses on Root are in separate groups,
+/// so the helper never merges them. Without unique names `a` and `b` may
+/// denote the same object, so `⊤ ⊑ ≤1 p.⊤` is satisfiable and the verdict stays
+/// consistent. A filter that removed Root from this helper would not change
+/// either verdict — evidence that no filter is needed.
+#[test]
+fn root_at_most_with_two_distinct_nominals_without_una_is_consistent() {
+    let mut o = Ontology::new();
+    o.add_axiom(top_gci_some(nominal_filler("a"), 1));
+    o.add_axiom(top_gci_some(nominal_filler("b"), 2));
+    o.add_axiom(top_gci_max(1, ClassExpression::Class(Class::thing()), 3));
+    assert_consistent(&o, "Root AtMost with two distinct nominal witnesses");
 }

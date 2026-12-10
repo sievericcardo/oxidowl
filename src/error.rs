@@ -20,6 +20,16 @@ pub enum Error {
     #[error("Reasoning error: {message}")]
     Reasoning { message: String },
 
+    /// The ontology is inconsistent and a query was asked of it.
+    ///
+    /// HermiT's `throwInconsistentOntologyException` (on by default) answers
+    /// `isConsistent` with `false` but throws on every other query: on an
+    /// inconsistent ontology every axiom is entailed, so any concrete answer
+    /// would be vacuous. Returned only while the gate is enabled; with the
+    /// global toggle off the callers answer as they did before (ex falso).
+    #[error("Inconsistent ontology: this query cannot be answered")]
+    InconsistentOntology,
+
     /// Configuration error
     #[error("Configuration error: {message}")]
     Config { message: String },
@@ -55,6 +65,23 @@ pub enum Error {
     /// Unsupported operation
     #[error("Unsupported operation: {message}")]
     Unsupported { message: String },
+
+    /// Internal control-flow signal for an unsupported datatype or constraining
+    /// facet that was **ignored** (`reasoning.ignore_unsupported_datatypes =
+    /// true`). It is not a user-facing validation failure: it means "membership
+    /// is arbitrary / undecided", so consumers must abstain — never assert
+    /// membership and never raise a clash from the unknown range. Strict mode
+    /// (the default) keeps returning `InvalidInput` instead.
+    #[error("unsupported datatype ignored: {detail}")]
+    UnsupportedDatatypeIgnored { detail: String },
+
+    /// Unsupported datatype IRI or constraining facet encountered in a data
+    /// range under the strict policy. `detail` is the original, already
+    /// user-facing message (it names the IRI); the variant exists so engine
+    /// abstain sites can distinguish a hard policy error from the internal
+    /// ignore-mode signal instead of swallowing every `Err`.
+    #[error("{detail}")]
+    UnsupportedDatatype { detail: String },
 
     /// Invalid datatype error
     #[error("Invalid datatype: {0}")]
@@ -216,6 +243,7 @@ impl Clone for Error {
             Error::Reasoning { message } => Error::Reasoning {
                 message: message.clone(),
             },
+            Error::InconsistentOntology => Error::InconsistentOntology,
             Error::Config { message } => Error::Config {
                 message: message.clone(),
             },
@@ -242,6 +270,12 @@ impl Clone for Error {
             },
             Error::Unsupported { message } => Error::Unsupported {
                 message: message.clone(),
+            },
+            Error::UnsupportedDatatypeIgnored { detail } => Error::UnsupportedDatatypeIgnored {
+                detail: detail.clone(),
+            },
+            Error::UnsupportedDatatype { detail } => Error::UnsupportedDatatype {
+                detail: detail.clone(),
             },
             Error::InvalidDatatype(s) => Error::InvalidDatatype(s.clone()),
             Error::InvalidLiteral(s) => Error::InvalidLiteral(s.clone()),
@@ -733,7 +767,9 @@ impl Error {
             Error::OntologyParsing { .. } | Error::XmlParsing { .. } | Error::Io { .. } => {
                 ErrorCategory::Input
             }
-            Error::Reasoning { .. } | Error::Sparql { .. } => ErrorCategory::Reasoning,
+            Error::Reasoning { .. } | Error::InconsistentOntology | Error::Sparql { .. } => {
+                ErrorCategory::Reasoning
+            }
             Error::Config { .. } => ErrorCategory::Config,
             Error::Network { .. } => ErrorCategory::Network,
             Error::Cache { .. }
@@ -758,6 +794,10 @@ impl Error {
             | Error::CollectionError { .. }
             | Error::SystemError { .. } => ErrorCategory::Internal,
             Error::DLQuery { .. } => ErrorCategory::Input,
+            // An ignored unsupported datatype is an internal abstain signal,
+            // never surfaced as a failed reasoning task.
+            Error::UnsupportedDatatypeIgnored { .. } => ErrorCategory::Internal,
+            Error::UnsupportedDatatype { .. } => ErrorCategory::Input,
             Error::InvalidDatatype(_) => ErrorCategory::Input,
             Error::InvalidLiteral(_) => ErrorCategory::Input,
             Error::ParseError(_) => ErrorCategory::Input,
@@ -806,11 +846,17 @@ impl Error {
             | Error::CollectionError { .. }
             | Error::SystemError { .. } => false,
             Error::DLQuery { .. } => false,
+            // Recoverable: the caller abstains instead of failing the task.
+            Error::UnsupportedDatatypeIgnored { .. } => true,
+            Error::UnsupportedDatatype { .. } => false,
             Error::InvalidDatatype(_) => false,
             Error::InvalidLiteral(_) => false,
             Error::ParseError(_) => false,
             Error::ImportError { .. } => false,
             Error::ReasoningError(_) => true,
+            // The ontology is inconsistent until it is changed: retrying the
+            // same query cannot recover, only repairing the axioms can.
+            Error::InconsistentOntology => false,
             Error::ConfigurationError(_) => false,
             Error::RdfStarSyntax { .. }
             | Error::QuotedTripleInPredicatePosition
