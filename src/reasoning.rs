@@ -43,10 +43,34 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// Wrap one service boundary operation with the duration/error/success
+/// instrumentation. Without `metrics` this is a plain await.
+#[cfg(feature = "metrics")]
+macro_rules! observed_send {
+    ($service:expr, $label:ident, $build:expr) => {{
+        let started = std::time::Instant::now();
+        let result = $service.send($build).await;
+        crate::observability::finish_operation(
+            crate::observability::OperationLabel::$label,
+            started,
+            &result,
+        );
+        result
+    }};
+}
+
+#[cfg(not(feature = "metrics"))]
+macro_rules! observed_send {
+    ($service:expr, $label:ident, $build:expr) => {{ $service.send($build).await }};
+}
 
 // ── Shutdown guard ────────────────────────────────────────────────────────────
 
@@ -78,6 +102,9 @@ impl Drop for ShutdownGuard {
 pub struct ReasoningService {
     sender: mpsc::Sender<ReasoningRequest>,
     pub(crate) config: ReasonerConfig,
+    /// Number of successful ontology loads through this service handle.
+    /// Shared by every clone; read by `GET /api/v1/status` (F48-T3).
+    loaded_ontologies: Arc<AtomicUsize>,
     /// Shared guard: actor is stopped when every clone of this service is dropped.
     _shutdown: Arc<ShutdownGuard>,
 }
@@ -89,8 +116,49 @@ impl ReasoningService {
         Ok(Self {
             sender,
             config,
+            loaded_ontologies: Arc::new(AtomicUsize::new(0)),
             _shutdown: Arc::new(ShutdownGuard(Some(shutdown_tx))),
         })
+    }
+
+    /// Number of ontology loads that completed successfully on this service.
+    #[must_use]
+    pub fn loaded_ontologies(&self) -> usize {
+        self.loaded_ontologies.load(Ordering::Relaxed)
+    }
+
+    /// Replace the ontology held by the actor after a successful load.
+    ///
+    /// This is the server-side load boundary: the operation is timed, counted
+    /// as a success/error, and the last successfully loaded ontology supplies
+    /// the ontology gauges. Failures leave both the counter and the gauges
+    /// untouched.
+    pub async fn load_ontology(&self, ontology: Ontology) -> Result<()> {
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "metrics")]
+        let gauge_ontology = ontology.clone();
+        let result = self
+            .send(|r| ReasoningRequest::LoadOntology { ontology, reply: r })
+            .await;
+        #[cfg(feature = "metrics")]
+        {
+            crate::observability::finish_operation(
+                crate::observability::OperationLabel::Load,
+                started,
+                &result,
+            );
+            if result.is_ok() {
+                // Last successfully loaded ontology wins.
+                crate::observability::record_ontology_gauges(&gauge_ontology);
+                self.loaded_ontologies.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(feature = "metrics"))]
+        if result.is_ok() {
+            self.loaded_ontologies.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     // ─── private channel helpers ──────────────────────────────────────────────
@@ -119,8 +187,14 @@ impl ReasoningService {
 
     /// Check consistency of the ontology
     pub async fn is_consistent(&self) -> Result<bool> {
-        self.send(|r| ReasoningRequest::IsConsistent { reply: r })
-            .await
+        let result = observed_send!(self, Consistency, |r| ReasoningRequest::IsConsistent {
+            reply: r
+        });
+        #[cfg(feature = "runtime-monitoring")]
+        if let Ok(consistent) = &result {
+            crate::observability::monitor::emit_consistency_result(*consistent);
+        }
+        result
     }
 
     /// Check satisfiability of a class expression
@@ -310,13 +384,15 @@ impl ReasoningService {
 
     /// Classify the ontology (compute class hierarchy)
     pub async fn classify(&self) -> Result<ClassificationResult> {
-        self.send(|r| ReasoningRequest::Classify { reply: r }).await
+        observed_send!(self, Classify, |r| ReasoningRequest::Classify { reply: r })
     }
 
-    /// Execute SWRL rules and apply inferences to the ontology
+    /// Execute SWRL rules and apply inferences to the ontology (the service's
+    /// materialization boundary).
     pub async fn execute_swrl_rules(&self) -> Result<SWRLExecutionResult> {
-        self.send(|r| ReasoningRequest::ExecuteSwrlRules { reply: r })
-            .await
+        observed_send!(self, Materialize, |r| ReasoningRequest::ExecuteSwrlRules {
+            reply: r
+        })
     }
 
     /// Execute a DL query using Manchester Syntax
@@ -333,7 +409,7 @@ impl ReasoningService {
 
     /// Realize the ontology (compute individuals' types)
     pub async fn realize(&self) -> Result<RealisationResult> {
-        self.send(|r| ReasoningRequest::Realize { reply: r }).await
+        observed_send!(self, Realize, |r| ReasoningRequest::Realize { reply: r })
     }
 
     /// Get explanation for an entailment
@@ -367,6 +443,19 @@ impl ReasoningService {
     /// Get reasoning statistics
     pub async fn get_statistics(&self) -> Result<ReasoningStatistics> {
         self.send(|r| ReasoningRequest::GetStatistics { reply: r })
+            .await
+    }
+
+    /// Read-only snapshot of the cumulative statistics projected into the
+    /// Prometheus registry by the `/metrics` scrape (F48-T2).
+    ///
+    /// This is purely additive: `get_statistics()` and every other service
+    /// signature are unchanged. The actor answers with a copy of the core
+    /// reasoner's accumulated counters, wrapped in
+    /// [`crate::observability::ObservedStatistics`].
+    #[cfg(feature = "metrics")]
+    pub async fn statistics(&self) -> Result<crate::observability::ObservedStatistics> {
+        self.send(|r| ReasoningRequest::GetObservabilityStatistics { reply: r })
             .await
     }
 

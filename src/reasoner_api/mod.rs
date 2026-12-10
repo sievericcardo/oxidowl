@@ -14,7 +14,8 @@ pub mod structural;
 mod tests;
 
 use crate::Result;
-use crate::ontology::axioms::Axiom;
+use crate::config::PerformanceConfig;
+use crate::ontology::axioms::{Axiom, SubClassOfAxiom};
 use crate::ontology::{
     ClassExpression, DataPropertyExpression, DataRange, Individual, ObjectPropertyExpression,
     Ontology, OntologyRef,
@@ -35,23 +36,52 @@ use std::time::Duration;
 pub trait IsTopBottomEntity {
     /// Whether this entity is a built-in TOP or BOTTOM marker.
     fn is_top_bottom_entity(&self) -> bool;
+    /// Whether this entity is the built-in TOP marker specifically.
+    ///
+    /// Defaults to [`Self::is_top_bottom_entity`] for third-party entity types
+    /// that cannot distinguish the two markers.
+    fn is_top_entity(&self) -> bool {
+        self.is_top_bottom_entity()
+    }
+    /// Whether this entity is the built-in BOTTOM marker specifically.
+    fn is_bottom_entity(&self) -> bool {
+        self.is_top_bottom_entity()
+    }
 }
 
 impl IsTopBottomEntity for ClassExpression {
     fn is_top_bottom_entity(&self) -> bool {
-        matches!(self, ClassExpression::Class(c) if c.is_thing() || c.is_nothing())
+        self.is_top_entity() || self.is_bottom_entity()
+    }
+    fn is_top_entity(&self) -> bool {
+        matches!(self, ClassExpression::Class(c) if c.is_thing())
+    }
+    fn is_bottom_entity(&self) -> bool {
+        matches!(self, ClassExpression::Class(c) if c.is_nothing())
     }
 }
 
 impl IsTopBottomEntity for ObjectPropertyExpression {
     fn is_top_bottom_entity(&self) -> bool {
-        matches!(self, ObjectPropertyExpression::ObjectProperty(p) if is_top_bottom_object_property_iri(&p.iri))
+        self.is_top_entity() || self.is_bottom_entity()
+    }
+    fn is_top_entity(&self) -> bool {
+        matches!(self, ObjectPropertyExpression::ObjectProperty(p) if p.iri.as_str() == "http://www.w3.org/2002/07/owl#topObjectProperty")
+    }
+    fn is_bottom_entity(&self) -> bool {
+        matches!(self, ObjectPropertyExpression::ObjectProperty(p) if p.iri.as_str() == "http://www.w3.org/2002/07/owl#bottomObjectProperty")
     }
 }
 
 impl IsTopBottomEntity for DataPropertyExpression {
     fn is_top_bottom_entity(&self) -> bool {
-        matches!(self, DataPropertyExpression::DataProperty(p) if is_top_bottom_data_property_iri(&p.iri))
+        self.is_top_entity() || self.is_bottom_entity()
+    }
+    fn is_top_entity(&self) -> bool {
+        matches!(self, DataPropertyExpression::DataProperty(p) if p.iri.as_str() == "http://www.w3.org/2002/07/owl#topDataProperty")
+    }
+    fn is_bottom_entity(&self) -> bool {
+        matches!(self, DataPropertyExpression::DataProperty(p) if p.iri.as_str() == "http://www.w3.org/2002/07/owl#bottomDataProperty")
     }
 }
 
@@ -71,18 +101,6 @@ impl IsTopBottomEntity for crate::ontology::Literal {
     fn is_top_bottom_entity(&self) -> bool {
         false
     }
-}
-
-fn is_top_bottom_object_property_iri(iri: &crate::ontology::IRI) -> bool {
-    let s = iri.as_str();
-    s == "http://www.w3.org/2002/07/owl#topObjectProperty"
-        || s == "http://www.w3.org/2002/07/owl#bottomObjectProperty"
-}
-
-fn is_top_bottom_data_property_iri(iri: &crate::ontology::IRI) -> bool {
-    let s = iri.as_str();
-    s == "http://www.w3.org/2002/07/owl#topDataProperty"
-        || s == "http://www.w3.org/2002/07/owl#bottomDataProperty"
 }
 
 fn is_top_or_bottom_class(ce: &ClassExpression) -> bool {
@@ -141,8 +159,15 @@ impl<T: Clone + Eq + Hash> Node<T> {
     /// Create the TOP node (owl:Thing).
     #[must_use]
     pub fn top_node(entity: T) -> Self {
-        let mut entities = HashSet::new();
-        entities.insert(entity);
+        Self::top_node_with(HashSet::from([entity]))
+    }
+
+    /// Create the TOP node from the whole `owl:Thing` equivalence class.
+    ///
+    /// OWLAPI's top node is *not* a fixed singleton: every named class
+    /// equivalent to `owl:Thing` belongs to it.
+    #[must_use]
+    pub fn top_node_with(entities: HashSet<T>) -> Self {
         Self {
             entities,
             is_top_node: true,
@@ -153,8 +178,14 @@ impl<T: Clone + Eq + Hash> Node<T> {
     /// Create the BOTTOM node (owl:Nothing).
     #[must_use]
     pub fn bottom_node(entity: T) -> Self {
-        let mut entities = HashSet::new();
-        entities.insert(entity);
+        Self::bottom_node_with(HashSet::from([entity]))
+    }
+
+    /// Create the BOTTOM node from the whole `owl:Nothing` equivalence class.
+    ///
+    /// Every unsatisfiable named class belongs to this node.
+    #[must_use]
+    pub fn bottom_node_with(entities: HashSet<T>) -> Self {
         Self {
             entities,
             is_top_node: false,
@@ -222,7 +253,7 @@ impl<T: Clone + Eq + Hash> Node<T> {
     {
         self.entities
             .iter()
-            .filter(|e| !e.is_top_bottom_entity())
+            .filter(|e| !e.is_top_entity())
             .cloned()
             .collect()
     }
@@ -236,7 +267,7 @@ impl<T: Clone + Eq + Hash> Node<T> {
     {
         self.entities
             .iter()
-            .filter(|e| !e.is_top_bottom_entity())
+            .filter(|e| !e.is_bottom_entity())
             .cloned()
             .collect()
     }
@@ -310,9 +341,17 @@ impl<T: Clone + Eq + Hash> Eq for Node<T> {}
 
 impl<T: Clone + Eq + Hash> Hash for Node<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `HashSet` iteration order is insertion-order dependent, so hashing
+        // the members in iteration order would break the `Eq`/`Hash` contract
+        // (two equal nodes could hash differently) and could duplicate nodes
+        // in a `NodeSet`. XOR is order-independent.
+        let mut folded = 0u64;
         for entity in &self.entities {
-            entity.hash(state);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            entity.hash(&mut hasher);
+            folded ^= std::hash::Hasher::finish(&hasher);
         }
+        folded.hash(state);
     }
 }
 
@@ -381,44 +420,51 @@ impl<T: Clone + Eq + Hash> NodeSet<T> {
         result
     }
 
-    /// Get all entities flattened across all nodes, excluding the TOP node.
+    /// OWLAPI spelling of [`Self::get_flattened`]: every entity of every node,
+    /// flattened into one set.
     #[must_use]
-    pub fn get_entities_minus_top(&self) -> HashSet<T> {
-        let mut result = HashSet::new();
-        for node in &self.nodes {
-            if node.is_top_node() {
-                continue;
-            }
-            result.extend(node.entities.iter().cloned());
-        }
-        result
+    pub fn entities(&self) -> HashSet<T> {
+        self.get_flattened()
     }
 
-    /// Get all entities flattened across all nodes, excluding the BOTTOM node.
+    /// Get all entities flattened across all nodes, excluding the TOP marker
+    /// (`owl:Thing`). Entities equivalent to the marker stay in the answer —
+    /// OWLAPI removes the marker entity, not its equivalence node.
     #[must_use]
-    pub fn get_entities_minus_bottom(&self) -> HashSet<T> {
-        let mut result = HashSet::new();
-        for node in &self.nodes {
-            if node.is_bottom_node() {
-                continue;
-            }
-            result.extend(node.entities.iter().cloned());
-        }
-        result
+    pub fn get_entities_minus_top(&self) -> HashSet<T>
+    where
+        T: IsTopBottomEntity,
+    {
+        self.get_flattened()
+            .into_iter()
+            .filter(|e| !e.is_top_entity())
+            .collect()
+    }
+
+    /// Get all entities flattened across all nodes, excluding the BOTTOM marker
+    /// (`owl:Nothing`). Unsatisfiable classes equivalent to it stay in the answer.
+    #[must_use]
+    pub fn get_entities_minus_bottom(&self) -> HashSet<T>
+    where
+        T: IsTopBottomEntity,
+    {
+        self.get_flattened()
+            .into_iter()
+            .filter(|e| !e.is_bottom_entity())
+            .collect()
     }
 
     /// Get all entities flattened across all nodes, excluding both the TOP and
-    /// BOTTOM nodes. Mirrors OWLAPI's `getEntitiesMinusTopMinusBottom`.
+    /// BOTTOM markers. Mirrors OWLAPI's `getEntitiesMinusTopMinusBottom`.
     #[must_use]
-    pub fn get_entities_minus_top_bottom(&self) -> HashSet<T> {
-        let mut result = HashSet::new();
-        for node in &self.nodes {
-            if node.is_top_node() || node.is_bottom_node() {
-                continue;
-            }
-            result.extend(node.entities.iter().cloned());
-        }
-        result
+    pub fn get_entities_minus_top_bottom(&self) -> HashSet<T>
+    where
+        T: IsTopBottomEntity,
+    {
+        self.get_flattened()
+            .into_iter()
+            .filter(|e| !e.is_top_bottom_entity())
+            .collect()
     }
 
     /// Check if any node contains the given entity.
@@ -719,6 +765,11 @@ pub struct OWLReasonerConfiguration {
     pub individual_node_set_policy: IndividualNodeSetPolicy,
     pub timeout: Option<Duration>,
     pub progress_monitor: Option<Arc<dyn ReasonerProgressMonitor>>,
+    /// HermiT's `throwInconsistentOntologyException`. When true (the
+    /// default), every query except `is_consistent` and explanations fails on
+    /// an inconsistent ontology. Set to false for the global opt-out in which
+    /// all queries answer ex falso as before the gate was introduced.
+    pub throw_inconsistent_ontology_exception: bool,
 }
 
 impl std::fmt::Debug for OWLReasonerConfiguration {
@@ -735,6 +786,10 @@ impl std::fmt::Debug for OWLReasonerConfiguration {
                 "progress_monitor",
                 &self.progress_monitor.as_ref().map(|_| "Monitor"),
             )
+            .field(
+                "throw_inconsistent_ontology_exception",
+                &self.throw_inconsistent_ontology_exception,
+            )
             .finish()
     }
 }
@@ -747,6 +802,7 @@ impl Default for OWLReasonerConfiguration {
             individual_node_set_policy: IndividualNodeSetPolicy::ByName,
             timeout: None,
             progress_monitor: None,
+            throw_inconsistent_ontology_exception: true,
         }
     }
 }
@@ -862,10 +918,13 @@ pub trait OWLReasoner: Send + Sync {
 
     /// Get individuals that are different from the given individual.
     ///
-    /// Never reports a difference the ontology does not entail. Explicit
-    /// `DifferentIndividuals` answers are complete; the *derived* disjoint-type
-    /// scan may be budgeted on large `ABoxes`, in which case the result is a
-    /// **lower bound** (see `TableauOWLReasoner::different_individuals_truncated`).
+    /// Never reports a difference the ontology does not entail. **Complete by
+    /// default**: both the explicit `DifferentIndividuals` answer and the
+    /// derived disjoint-type scan are unbounded. A caller may set a positive
+    /// `performance.max_disjoint_individual_pair_checks` safety bound for
+    /// pathological `ABoxes`; hitting it is never silent — it emits a `warn!`
+    /// naming the knob and increments
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::different_individual_truncations`].
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>>;
 
     // ── Object Properties ────────────────────────────────────────────────
@@ -1228,9 +1287,12 @@ pub trait OWLReasoner: Send + Sync {
 
     /// Check whether entailment checking is supported for a given axiom type.
     ///
-    /// The default is conservative (class axioms only); the tableau-backed
-    /// [`TableauOWLReasoner`] overrides this to report the full workstream-A7
-    /// coverage.
+    /// Contract: `true` **iff** [`Self::is_entailed`] answers that axiom type
+    /// instead of throwing an `UnsupportedEntailmentTypeException` error. An
+    /// implementation that answers `Ok(false)` for a type it cannot prove must
+    /// advertise that type; one that rejects a type must advertise `false`.
+    /// The default is conservative (class axioms only); both shipped
+    /// implementors override it to match their `is_entailed` behaviour.
     fn is_entailment_checking_supported(
         &self,
         axiom_type: &crate::ontology::axioms::AxiomType,
@@ -1301,13 +1363,22 @@ pub struct TableauOWLReasoner {
     /// lazy caches are additionally consulted so an inference computed lazily
     /// still reports as computed.
     precomputed: Mutex<HashSet<InferenceType>>,
-    /// Times [`OWLReasoner::get_different_individuals`] hit its disjoint-type
-    /// decision budget and therefore returned a **lower bound** (F-29).
+    /// Times [`OWLReasoner::get_different_individuals`] hit a **configured**
+    /// disjoint-type decision budget and therefore returned a **lower bound**.
     ///
-    /// The explicit `DifferentIndividuals` answer is never truncated; only the
-    /// *derived* disjoint-type scan is budgeted, so this counter is the
-    /// observable signal that derived differences may be missing.
+    /// Always zero with the default unlimited budget: the explicit
+    /// `DifferentIndividuals` answer is never truncated and only the derived
+    /// disjoint-type scan is budgeted. A non-zero count is the observable
+    /// signal that derived differences may be missing.
     different_individuals_truncated: std::sync::atomic::AtomicU64,
+    /// Whether the API-complete unsatisfiable-class sweep has run without
+    /// hitting `performance.max_unsat_api_checks`. `DisjointClasses`
+    /// precomputation and answers consult this flag so they never claim to be
+    /// computed from a truncated (subset) bottom class set.
+    unsat_api_complete: std::sync::atomic::AtomicBool,
+    /// Times the explicit unsat API hit the configured bound and returned a
+    /// subset. Always zero at the default (`0` = unlimited) bound.
+    unsat_api_truncated: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1318,6 +1389,16 @@ struct ClassificationCache {
     instance_map: HashMap<ClassExpression, HashSet<Individual>>,
     type_map: HashMap<Individual, HashSet<ClassExpression>>,
     unsatisfiable: HashSet<ClassExpression>,
+    /// Every named class in the signature, plus `owl:Thing` / `owl:Nothing`.
+    /// This is the candidate set for complex-expression hierarchy probes.
+    named_classes: Vec<ClassExpression>,
+    /// Named classes equivalent to `owl:Thing` (including `owl:Thing`).
+    top_equivalent: HashSet<ClassExpression>,
+    /// OWLAPI equivalence **nodes**, one per named class: a node holds all
+    /// named classes equivalent to that class and carries the top/bottom flag
+    /// when it is the `owl:Thing` / `owl:Nothing` equivalence class.
+    /// Rebuilt whenever the unsatisfiable set is refreshed.
+    equivalence_nodes: HashMap<ClassExpression, Node<ClassExpression>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1335,20 +1416,32 @@ struct PropertyHierarchyCache {
         HashMap<ObjectPropertyExpression, HashSet<ObjectPropertyExpression>>,
     inverse_object_properties: HashMap<ObjectPropertyExpression, HashSet<ObjectPropertyExpression>>,
     /// Property → its domains, including the domains **inherited from its
-    /// super properties** (and equivalents).
+    /// super properties** (and equivalents) — the `direct = false` answer.
     object_property_domains: HashMap<ObjectPropertyExpression, HashSet<ClassExpression>>,
-    /// Property → its ranges, including ranges inherited from super properties.
+    /// Property → its ranges, including ranges inherited from super properties
+    /// — the `direct = false` answer.
     object_property_ranges: HashMap<ObjectPropertyExpression, HashSet<ClassExpression>>,
+    /// Domains asserted on the property itself (or on an equivalent property):
+    /// the OWL API `direct = true` answer, with no inherited edges.
+    declared_object_property_domains: HashMap<ObjectPropertyExpression, HashSet<ClassExpression>>,
+    /// Ranges asserted on the property itself (or on an equivalent property).
+    declared_object_property_ranges: HashMap<ObjectPropertyExpression, HashSet<ClassExpression>>,
     /// Data property → its full **strict** super set (plus `owl:topDataProperty`).
     data_supers: HashMap<DataPropertyExpression, HashSet<DataPropertyExpression>>,
     /// Data property → its full **strict** sub set (plus `owl:bottomDataProperty`).
     data_subs: HashMap<DataPropertyExpression, HashSet<DataPropertyExpression>>,
     equivalent_data_properties: HashMap<DataPropertyExpression, HashSet<DataPropertyExpression>>,
     disjoint_data_properties: HashMap<DataPropertyExpression, HashSet<DataPropertyExpression>>,
-    /// Data property → its domains, super-property inheritance included.
+    /// Data property → its domains, super-property inheritance included
+    /// (`direct = false`).
     data_property_domains: HashMap<DataPropertyExpression, HashSet<ClassExpression>>,
-    /// Data property → its ranges, super-property inheritance included.
+    /// Data property → its ranges, super-property inheritance included
+    /// (`direct = false`).
     data_property_ranges: HashMap<DataPropertyExpression, HashSet<DataRange>>,
+    /// Domains asserted on the data property itself or an equivalent.
+    declared_data_property_domains: HashMap<DataPropertyExpression, HashSet<ClassExpression>>,
+    /// Ranges asserted on the data property itself or an equivalent.
+    declared_data_property_ranges: HashMap<DataPropertyExpression, HashSet<DataRange>>,
 }
 
 impl PropertyHierarchyCache {
@@ -1451,6 +1544,82 @@ impl PropertyHierarchyCache {
             .collect()
     }
 
+    /// Domains declared directly on `property` or on one of its equivalents.
+    /// Equivalent properties are not separated by a named intermediate, so a
+    /// domain declared there is direct for `property` too.
+    fn direct_object_domains(
+        &self,
+        property: &ObjectPropertyExpression,
+    ) -> HashSet<ClassExpression> {
+        let mut result = self
+            .declared_object_property_domains
+            .get(property)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(equivalents) = self.equivalent_object_properties.get(property) {
+            for equivalent in equivalents {
+                if let Some(domains) = self.declared_object_property_domains.get(equivalent) {
+                    result.extend(domains.iter().cloned());
+                }
+            }
+        }
+        result
+    }
+
+    /// Direct ranges of an object property (mirror of [`Self::direct_object_domains`]).
+    fn direct_object_ranges(
+        &self,
+        property: &ObjectPropertyExpression,
+    ) -> HashSet<ClassExpression> {
+        let mut result = self
+            .declared_object_property_ranges
+            .get(property)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(equivalents) = self.equivalent_object_properties.get(property) {
+            for equivalent in equivalents {
+                if let Some(ranges) = self.declared_object_property_ranges.get(equivalent) {
+                    result.extend(ranges.iter().cloned());
+                }
+            }
+        }
+        result
+    }
+
+    /// Direct domains of a data property.
+    fn direct_data_domains(&self, property: &DataPropertyExpression) -> HashSet<ClassExpression> {
+        let mut result = self
+            .declared_data_property_domains
+            .get(property)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(equivalents) = self.equivalent_data_properties.get(property) {
+            for equivalent in equivalents {
+                if let Some(domains) = self.declared_data_property_domains.get(equivalent) {
+                    result.extend(domains.iter().cloned());
+                }
+            }
+        }
+        result
+    }
+
+    /// Direct ranges of a data property.
+    fn direct_data_ranges(&self, property: &DataPropertyExpression) -> HashSet<DataRange> {
+        let mut result = self
+            .declared_data_property_ranges
+            .get(property)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(equivalents) = self.equivalent_data_properties.get(property) {
+            for equivalent in equivalents {
+                if let Some(ranges) = self.declared_data_property_ranges.get(equivalent) {
+                    result.extend(ranges.iter().cloned());
+                }
+            }
+        }
+        result
+    }
+
     /// Group a flat member set into OWL API equivalence [`Node`]s (a `Node`
     /// contains exactly the pairwise-equivalent members of the set).
     fn group_object_nodes(
@@ -1518,9 +1687,44 @@ impl PropertyHierarchyCache {
 }
 
 impl TableauOWLReasoner {
+    /// Whether this OWLAPI reasoner ignores unsupported datatypes.
+    ///
+    /// Always `true` for factory-constructed reasoners, matching HermiT's
+    /// `OWLReasonerFactory` configuration. The core reasoner / CLI default is
+    /// `false` (HermiT `new Configuration()`).
+    #[must_use]
+    pub fn ignores_unsupported_datatypes(&self) -> bool {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_unsupported_datatypes()
+    }
+
+    /// Whether the ignore policy reached the wrapped concrete-domain validator
+    /// (so an unknown datatype cannot fail a query or raise a spurious clash).
+    #[must_use]
+    pub fn validator_ignores_unsupported_datatypes(&self) -> bool {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .validator_ignores_unsupported_datatypes()
+    }
+
     /// Create a new tableau-based reasoner for the given ontology.
     pub fn new(ontology: OntologyRef, config: OWLReasonerConfiguration) -> Result<Self> {
-        let reasoner_config = crate::config::ReasonerConfig::default();
+        // HermiT parity: the OWLAPI `OWLReasonerFactory` configuration sets
+        // `ignoreUnsupportedDatatypes = true` (warn + arbitrary datatype),
+        // while `new Configuration()` — and therefore the core reasoner and
+        // CLI — stays strict. Carry that difference into the wrapped reasoner
+        // instead of silently using the core default here.
+        let mut reasoner_config = crate::config::ReasonerConfig::default();
+        reasoner_config.reasoning.ignore_unsupported_datatypes = true;
+        // Carry the OWLAPI `throwInconsistentOntologyException` flag into the
+        // wrapped reasoner: the core gates read the same global toggle, so
+        // factory-constructed and directly constructed reasoners agree.
+        reasoner_config
+            .reasoning
+            .throw_inconsistent_ontology_exception = config.throw_inconsistent_ontology_exception;
         let mut reasoner = crate::core::reasoner::Reasoner::new(reasoner_config)?;
         let ont_clone = ontology
             .read()
@@ -1539,18 +1743,75 @@ impl TableauOWLReasoner {
             cached_individual_equality: Mutex::new(None),
             precomputed: Mutex::new(HashSet::new()),
             different_individuals_truncated: std::sync::atomic::AtomicU64::new(0),
+            unsat_api_complete: std::sync::atomic::AtomicBool::new(false),
+            unsat_api_truncated: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
-    /// Times [`OWLReasoner::get_different_individuals`] returned a **lower
-    /// bound** because its disjoint-type decision budget ran out (F-29).
+    /// Replace the performance configuration of the wrapped reasoner.
     ///
-    /// The explicit `DifferentIndividuals` answer is always complete; only the
-    /// derived disjoint-type scan is budgeted. A non-zero count means derived
-    /// differences may be missing for large `ABoxes`.
+    /// In particular `max_disjoint_individual_pair_checks` (`0` = unlimited,
+    /// the default) is read by [`OWLReasoner::get_different_individuals`] on
+    /// the next call. A positive bound keeps the old safety valve but now
+    /// signals truncation (warn + statistics counter) instead of returning a
+    /// silent lower bound.
+    pub fn set_performance_config(&mut self, config: PerformanceConfig) -> Result<()> {
+        let mut reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+            message: format!("Lock poisoned: {e}"),
+        })?;
+        reasoner.set_performance_config(config);
+        drop(reasoner);
+        // A different bound can change probe results, so every cached answer
+        // derived from the old bounds is dropped — including the equivalence
+        // nodes rebuilt from the bottom-class set.
+        *self
+            .cached_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })? = None;
+        *self
+            .cached_property_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })? = None;
+        // A different bound invalidates any previously complete unsat answer.
+        self.unsat_api_complete
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Snapshot of the wrapped reasoner's cumulative statistics, including
+    /// `different_individual_truncations` (the disjoint-pair safety-valve
+    /// signal). Additive accessor; no existing signature changes.
+    #[must_use]
+    pub fn reasoning_statistics(&self) -> crate::core::reasoner::statistics::ReasoningStatistics {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_statistics()
+    }
+
+    /// Times [`OWLReasoner::get_different_individuals`] returned a **lower
+    /// bound** because a configured disjoint-type decision budget ran out.
+    ///
+    /// Always zero with the default unlimited budget. The explicit
+    /// `DifferentIndividuals` answer is always complete; only the derived
+    /// disjoint-type scan can be budgeted, so a non-zero count means derived
+    /// differences may be missing.
     #[must_use]
     pub fn different_individuals_truncated(&self) -> u64 {
         self.different_individuals_truncated
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Times [`OWLReasoner::get_unsatisfiable_classes`] returned a **subset**
+    /// because `performance.max_unsat_api_checks` was hit. Always zero with
+    /// the default (`0` = unlimited) bound.
+    #[must_use]
+    pub fn unsat_api_truncated(&self) -> u64 {
+        self.unsat_api_truncated
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1649,6 +1910,249 @@ impl TableauOWLReasoner {
         result
     }
 
+    /// Mirror of [`Self::collect_strict_subclasses`]: the transitive strict
+    /// **super** set of a named class, excluding its equivalents.
+    fn collect_strict_supers(
+        cache: &ClassificationCache,
+        class: &ClassExpression,
+    ) -> Vec<ClassExpression> {
+        let equivalents = cache.equivalent_map.get(class).cloned().unwrap_or_default();
+        let mut result: Vec<ClassExpression> = Vec::new();
+        let mut seen: HashSet<ClassExpression> = HashSet::new();
+        let mut stack: Vec<ClassExpression> = cache
+            .sub_class_map
+            .get(class)
+            .into_iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect();
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c.clone()) || c == *class || equivalents.contains(&c) {
+                continue;
+            }
+            result.push(c.clone());
+            if let Some(supers) = cache.sub_class_map.get(&c) {
+                stack.extend(supers.iter().cloned());
+            }
+        }
+        result
+    }
+
+    /// All named classes of the signature plus the two built-in class markers.
+    /// Sorted, so bounded probes truncate deterministically.
+    fn named_class_candidates(&self) -> Result<Vec<ClassExpression>> {
+        let guard = self.ontology.read().map_err(|e| crate::Error::Internal {
+            message: format!("Lock poisoned: {e}"),
+        })?;
+        let mut classes: HashSet<ClassExpression> = guard
+            .signature()?
+            .classes
+            .into_iter()
+            .map(ClassExpression::Class)
+            .collect();
+        drop(guard);
+        classes.insert(ClassExpression::Class(crate::ontology::Class::thing()));
+        classes.insert(ClassExpression::Class(crate::ontology::Class::nothing()));
+        let mut classes: Vec<ClassExpression> = classes.into_iter().collect();
+        classes.sort_by_key(std::string::ToString::to_string);
+        Ok(classes)
+    }
+
+    /// Group named classes into OWLAPI equivalence nodes.
+    ///
+    /// The union-find inputs are the mutual-subsumption pairs from the
+    /// classification, the proved `Thing ≡ X` set, and the complete
+    /// unsatisfiable set (`X ≡ Nothing`). The resulting nodes are cached with
+    /// the classification snapshot — no query path ever fabricates a singleton
+    /// for a class whose equivalence class has more than one member.
+    fn rebuild_equivalence_nodes(cache: &mut ClassificationCache) {
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
+        let nothing = ClassExpression::Class(crate::ontology::Class::nothing());
+        let named: HashSet<ClassExpression> = cache.named_classes.iter().cloned().collect();
+        let mut parent: HashMap<ClassExpression, ClassExpression> =
+            named.iter().map(|c| (c.clone(), c.clone())).collect();
+
+        fn find(
+            parent: &mut HashMap<ClassExpression, ClassExpression>,
+            node: &ClassExpression,
+        ) -> ClassExpression {
+            let mut path = Vec::new();
+            let mut current = node.clone();
+            loop {
+                let next = parent
+                    .get(&current)
+                    .cloned()
+                    .unwrap_or_else(|| current.clone());
+                if next == current {
+                    for visited in path {
+                        parent.insert(visited, current.clone());
+                    }
+                    return current;
+                }
+                path.push(current);
+                current = next;
+            }
+        }
+        fn union(
+            parent: &mut HashMap<ClassExpression, ClassExpression>,
+            left: &ClassExpression,
+            right: &ClassExpression,
+        ) {
+            let a = find(parent, left);
+            let b = find(parent, right);
+            if a != b {
+                parent.insert(a, b);
+            }
+        }
+
+        let equivalents = cache.equivalent_map.clone();
+        for (member, eqs) in equivalents {
+            if !named.contains(&member) {
+                continue;
+            }
+            for other in eqs {
+                if named.contains(&other) {
+                    union(&mut parent, &member, &other);
+                }
+            }
+        }
+        for c in cache.top_equivalent.iter().chain(std::iter::once(&thing)) {
+            if named.contains(c) {
+                union(&mut parent, &thing, c);
+            }
+        }
+        let bottom: Vec<ClassExpression> = cache.unsatisfiable.iter().cloned().collect();
+        for c in bottom.into_iter().chain(std::iter::once(nothing.clone())) {
+            if named.contains(&c) {
+                union(&mut parent, &nothing, &c);
+            }
+        }
+
+        let mut groups: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
+        for c in &cache.named_classes {
+            let root = find(&mut parent, c);
+            groups.entry(root).or_default().insert(c.clone());
+        }
+        let mut nodes: HashMap<ClassExpression, Node<ClassExpression>> = HashMap::new();
+        for members in groups.into_values() {
+            let is_top = members.contains(&thing);
+            let is_bottom = members.contains(&nothing);
+            let node = if is_top {
+                Node::top_node_with(members.clone())
+            } else if is_bottom {
+                Node::bottom_node_with(members.clone())
+            } else {
+                Node::new(members.clone())
+            };
+            for member in members {
+                nodes.insert(member, node.clone());
+            }
+        }
+        cache.equivalence_nodes = nodes;
+    }
+
+    /// Configured safety bound for on-demand complex-expression probes
+    /// (`0` = unlimited).
+    fn hierarchy_probe_cap(&self) -> usize {
+        self.reasoner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .performance_config()
+            .max_hierarchy_probe_candidates
+    }
+
+    /// Semantic subsumption oracle for an on-demand hierarchy probe: first the
+    /// cached/indexed typed check, then the full entailment check so that
+    /// derived (GCI, cardinality, union) subsumptions are not missed.
+    fn provably_subsumes(
+        &self,
+        subclass: &ClassExpression,
+        superclass: &ClassExpression,
+    ) -> Result<bool> {
+        if subclass == superclass {
+            return Ok(true);
+        }
+        let mut reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+            message: format!("Lock poisoned: {e}"),
+        })?;
+        if reasoner.is_subclass_of(subclass, superclass)? {
+            return Ok(true);
+        }
+        let axiom = Axiom::SubClassOf(SubClassOfAxiom {
+            id: u64::MAX,
+            subclass: subclass.clone(),
+            superclass: superclass.clone(),
+            annotations: Vec::new(),
+        });
+        let mut statistics = crate::core::reasoner::ReasoningStatistics::default();
+        reasoner.check_entailment(&axiom, &self.ontology, &mut statistics)
+    }
+
+    /// Group a flat set of named class expressions into cached equivalence
+    /// nodes, falling back to a singleton for an expression the cache never
+    /// classified (e.g. an anonymous class returned by a structural probe).
+    fn class_nodes(&self, members: HashSet<ClassExpression>) -> Result<NodeSet<ClassExpression>> {
+        let cache = self
+            .cached_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = cache
+            .as_ref()
+            .expect("ensure_classified populated the cache");
+        Ok(NodeSet::new(
+            members
+                .into_iter()
+                .map(|member| {
+                    cache
+                        .equivalence_nodes
+                        .get(&member)
+                        .cloned()
+                        .unwrap_or_else(|| Node::singleton(member))
+                })
+                .collect(),
+        ))
+    }
+
+    /// OWL API `DirectSubClassOf` / `DirectSuperClassOf` filter over a set of
+    /// strict members: drop `c` when a `t` from the same set sits between the
+    /// queried expression and `c`. Named intermediates are what the javadoc
+    /// requires; the published structural closure also contributes complex
+    /// intermediates, which are honoured so no indirect edge leaks into the
+    /// direct answer.
+    fn direct_named_members(
+        cache: &ClassificationCache,
+        members: &HashSet<ClassExpression>,
+        subclasses_direction: bool,
+    ) -> HashSet<ClassExpression> {
+        let strict_of: HashMap<ClassExpression, HashSet<ClassExpression>> = members
+            .iter()
+            .map(|c| {
+                let closure = if subclasses_direction {
+                    Self::collect_strict_supers(cache, c)
+                } else {
+                    Self::collect_strict_subclasses(cache, c)
+                };
+                (c.clone(), closure.into_iter().collect())
+            })
+            .collect();
+        members
+            .iter()
+            .filter(|candidate| {
+                // A structural-closure edge through a complex expression is
+                // still an intermediate edge in the published hierarchy, so
+                // the direct filter honours it too (E40 fixture).
+                !members.iter().any(|other| {
+                    other != *candidate
+                        && strict_of
+                            .get(candidate)
+                            .is_some_and(|above| above.contains(other))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Ensure classification has been performed, populating the cache.
     fn ensure_classified(&self) -> Result<()> {
         let mut cache = self
@@ -1665,7 +2169,12 @@ impl TableauOWLReasoner {
             message: format!("Lock poisoned: {e}"),
         })?;
 
-        let classification = reasoner.classify()?;
+        // Unchecked internal path: the public OWLAPI query entry points are
+        // gated before they reach here; warming the cache must not re-run the
+        // consistency gate (or publish a snapshot just to build the hierarchy).
+        let classification = reasoner.classify_unchecked()?;
+        let named_classes = self.named_class_candidates()?;
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
         let mut scm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
         let mut supcm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
         let mut eqm: HashMap<ClassExpression, HashSet<ClassExpression>> = HashMap::new();
@@ -1690,6 +2199,10 @@ impl TableauOWLReasoner {
                 unsat.insert(sub.clone());
             }
         }
+        // The classification sweep is budgeted; every class it already proved
+        // bottom is free and must be part of the bottom equivalence node.
+        unsat.extend(classification.unsat.iter().cloned());
+        unsat.insert(ClassExpression::Class(crate::ontology::Class::nothing()));
 
         // Build equivalence map: classes that are mutual sub/super
         for (sub, supers) in &classification.hierarchy {
@@ -1703,8 +2216,19 @@ impl TableauOWLReasoner {
             }
         }
 
+        // `owl:Thing ≡ X` is detected semantically (`Thing ⊑ X`), not only by
+        // looking for a told equivalence axiom: a class made equivalent by a
+        // GCI belongs to the top node too. The check is a cached BFS over the
+        // subsumption index for named classes.
+        let mut top_equivalent: HashSet<ClassExpression> = HashSet::from([thing.clone()]);
+        for candidate in &named_classes {
+            if candidate != &thing && reasoner.is_subclass_of(&thing, candidate)? {
+                top_equivalent.insert(candidate.clone());
+            }
+        }
+
         // Instance and type maps require realisation
-        let realisation = reasoner.realize()?;
+        let realisation = reasoner.realize_unchecked()?;
         let mut im: HashMap<ClassExpression, HashSet<Individual>> = HashMap::new();
         let mut tm: HashMap<Individual, HashSet<ClassExpression>> = HashMap::new();
         for (ind, types) in &realisation.types {
@@ -1721,9 +2245,59 @@ impl TableauOWLReasoner {
             instance_map: im,
             type_map: tm,
             unsatisfiable: unsat,
+            named_classes,
+            top_equivalent,
+            equivalence_nodes: HashMap::new(),
         });
+        Self::rebuild_equivalence_nodes(cache.as_mut().expect("just populated"));
 
         Ok(())
+    }
+
+    /// Complete the unsatisfiable-class answer for the explicit API.
+    ///
+    /// `ensure_classified` publishes the (budgeted) classification result; the
+    /// explicit API must additionally probe every remaining signature class so
+    /// that a class skipped by that sweep is not silently missing. The wrapped
+    /// core reasoner does that work and reports whether the optional
+    /// `performance.max_unsat_api_checks` bound truncated it. The refreshed set
+    /// is written back into the classification cache, so all `DisjointClasses`
+    /// readers see the same complete answer.
+    ///
+    /// Returns `true` when the answer is complete, `false` when it is a
+    /// signalled subset.
+    fn ensure_unsat_api_complete(&self) -> Result<bool> {
+        self.ensure_classified()?;
+
+        let (classes, truncated) = {
+            let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+            reasoner.get_unsatisfiable_classes_with_truncation()?
+        };
+
+        if truncated {
+            self.unsat_api_truncated
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let complete = !truncated;
+        self.unsat_api_complete
+            .store(complete, std::sync::atomic::Ordering::Release);
+
+        {
+            let mut cache = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = cache
+                .as_mut()
+                .expect("ensure_classified populated the hierarchy cache");
+            cache.unsatisfiable = classes.into_iter().collect();
+            Self::rebuild_equivalence_nodes(cache);
+        }
+        Ok(complete)
     }
 
     #[allow(dead_code)]
@@ -1790,9 +2364,17 @@ impl TableauOWLReasoner {
                         .entry(a.property.clone())
                         .or_default()
                         .insert(a.domain.clone());
+                    phc.declared_object_property_domains
+                        .entry(a.property.clone())
+                        .or_default()
+                        .insert(a.domain.clone());
                 }
                 Axiom::ObjectPropertyRange(a) => {
                     phc.object_property_ranges
+                        .entry(a.property.clone())
+                        .or_default()
+                        .insert(a.range.clone());
+                    phc.declared_object_property_ranges
                         .entry(a.property.clone())
                         .or_default()
                         .insert(a.range.clone());
@@ -1814,9 +2396,17 @@ impl TableauOWLReasoner {
                         .entry(a.property.clone())
                         .or_default()
                         .insert(a.domain.clone());
+                    phc.declared_data_property_domains
+                        .entry(a.property.clone())
+                        .or_default()
+                        .insert(a.domain.clone());
                 }
                 Axiom::DataPropertyRange(a) => {
                     phc.data_property_ranges
+                        .entry(a.property.clone())
+                        .or_default()
+                        .insert(a.range.clone());
+                    phc.declared_data_property_ranges
                         .entry(a.property.clone())
                         .or_default()
                         .insert(a.range.clone());
@@ -2032,6 +2622,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_satisfiable(&self, class: &ClassExpression) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2039,7 +2631,11 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_unsatisfiable_classes(&self) -> Result<Node<ClassExpression>> {
-        self.ensure_classified()?;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // The classification sweep is budgeted; this explicit API is complete
+        // by default (see `Reasoner::get_unsatisfiable_classes`).
+        self.ensure_unsat_api_complete()?;
         let cache = self
             .cached_hierarchy
             .lock()
@@ -2047,14 +2643,13 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if cache.unsatisfiable.is_empty() {
-            Ok(Node::bottom_node(ClassExpression::Class(
-                crate::ontology::Class {
-                    iri: crate::ontology::IRI::owl_nothing(),
-                },
-            )))
+        let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+            crate::ontology::IRI::owl_nothing(),
+        ));
+        if cache.unsatisfiable.len() == 1 && cache.unsatisfiable.contains(&owl_nothing) {
+            Ok(Node::bottom_node(owl_nothing))
         } else {
-            Ok(Node::new(cache.unsatisfiable.clone()))
+            Ok(Node::bottom_node_with(cache.unsatisfiable.clone()))
         }
     }
 
@@ -2063,38 +2658,134 @@ impl OWLReasoner for TableauOWLReasoner {
         class: &ClassExpression,
         direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
-        self.ensure_classified()?;
-        let cache = self
-            .cached_hierarchy
-            .lock()
-            .map_err(|e| crate::Error::Internal {
-                message: format!("Lock poisoned: {e}"),
-            })?;
-        let cache = cache.as_ref().unwrap();
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // The bottom node must be complete before deciding whether the queried
+        // class is `owl:Nothing`-equivalent (in which case there are no strict
+        // subclasses at all).
+        self.ensure_unsat_api_complete()?;
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
+        let nothing = ClassExpression::Class(crate::ontology::Class::nothing());
 
-        let mut result: HashSet<Node<ClassExpression>> = HashSet::new();
-        if let Some(subs) = cache.super_class_map.get(class) {
-            for sub in subs {
-                if direct {
-                    // Direct subclass: no intermediate class
-                    let is_direct = !cache.super_class_map.get(class).is_some_and(|all_subs| {
-                        all_subs.iter().any(|other_sub| {
-                            other_sub != sub
-                                && cache
-                                    .super_class_map
-                                    .get(other_sub)
-                                    .is_some_and(|transitive| transitive.contains(sub))
-                        })
-                    });
-                    if is_direct {
-                        result.insert(Node::singleton(sub.clone()));
-                    }
+        let (cached_members, is_bottom, is_top, top_equivalent, named_classes, unsat) = {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            let node = cache.equivalence_nodes.get(class);
+            (
+                if class.is_named_class() || node.is_some() {
+                    cache
+                        .super_class_map
+                        .get(class)
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
-                    result.insert(Node::singleton(sub.clone()));
+                    HashSet::new()
+                },
+                cache.unsatisfiable.contains(class) || node.is_some_and(|n| n.is_bottom_node()),
+                cache.top_equivalent.contains(class) || node.is_some_and(|n| n.is_top_node()),
+                cache.top_equivalent.clone(),
+                cache.named_classes.clone(),
+                cache.unsatisfiable.clone(),
+            )
+        };
+
+        // `ce ≡ owl:Nothing` ⇒ `StrictSubClassOf(_, ce)` is empty: everything
+        // subsumes an unsatisfiable class, so nothing is strictly below it.
+        if is_bottom {
+            return Ok(NodeSet::empty());
+        }
+
+        let mut members: HashSet<ClassExpression> = if is_top {
+            // Every named class except the members of the top equivalence node.
+            named_classes
+                .into_iter()
+                .filter(|c| !top_equivalent.contains(c))
+                .collect()
+        } else if class.is_named_class() || !cached_members.is_empty() {
+            cached_members
+        } else {
+            // Anonymous expression: compute `StrictSubClassOf(c, ce)` on
+            // demand over the named signature (bounded by config).
+            if self.provably_subsumes(&thing, class)? {
+                return self.class_nodes(
+                    named_classes
+                        .into_iter()
+                        .filter(|c| !top_equivalent.contains(c))
+                        .collect(),
+                );
+            }
+            if self.provably_subsumes(class, &nothing)? {
+                return Ok(NodeSet::empty());
+            }
+            let cap = self.hierarchy_probe_cap();
+            let truncated = cap > 0 && named_classes.len() > cap;
+            let mut found = HashSet::new();
+            for candidate in named_classes
+                .into_iter()
+                .take(if cap > 0 { cap } else { usize::MAX })
+            {
+                // The bottom equivalence class is the trivial strict sub of
+                // every satisfiable expression; OWLAPI's hierarchy query for
+                // a complex expression reports the named, non-bottom nodes.
+                if unsat.contains(&candidate) {
+                    continue;
+                }
+                if self.provably_subsumes(&candidate, class)?
+                    && !self.provably_subsumes(class, &candidate)?
+                {
+                    found.insert(candidate);
                 }
             }
+            if truncated {
+                log::warn!(
+                    "get_sub_classes: performance.max_hierarchy_probe_candidates = {cap} \
+                     stopped the complex-expression probe early — returning a lower bound"
+                );
+            }
+            found
+        };
+
+        // Strict means "not equivalent": remove the queried class and all its
+        // named equivalents (a singleton node is only built for a singleton
+        // equivalence class).
+        let equivalents: HashSet<ClassExpression> = {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            cache
+                .equivalence_nodes
+                .get(class)
+                .map(|node| node.get_entities().clone())
+                .unwrap_or_default()
+        };
+        members.retain(|member| *member != *class && !equivalents.contains(member));
+
+        if direct {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            members = Self::direct_named_members(cache, &members, true);
         }
-        Ok(NodeSet::new(result))
+        self.class_nodes(members)
     }
 
     fn get_super_classes(
@@ -2102,58 +2793,198 @@ impl OWLReasoner for TableauOWLReasoner {
         class: &ClassExpression,
         direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_classified()?;
-        let cache = self
-            .cached_hierarchy
-            .lock()
-            .map_err(|e| crate::Error::Internal {
-                message: format!("Lock poisoned: {e}"),
-            })?;
-        let cache = cache.as_ref().unwrap();
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
 
-        let mut result: HashSet<Node<ClassExpression>> = HashSet::new();
-        if let Some(supers) = cache.sub_class_map.get(class) {
-            for sup in supers {
-                if direct {
-                    let is_direct = !cache.sub_class_map.get(class).is_some_and(|all_sups| {
-                        all_sups.iter().any(|other_sup| {
-                            other_sup != sup
-                                && cache
-                                    .sub_class_map
-                                    .get(other_sup)
-                                    .is_some_and(|transitive| transitive.contains(sup))
-                        })
-                    });
-                    if is_direct {
-                        result.insert(Node::singleton(sup.clone()));
-                    }
+        let (cached_members, is_top, named_classes) = {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            let node = cache.equivalence_nodes.get(class);
+            (
+                if class.is_named_class() || node.is_some() {
+                    cache.sub_class_map.get(class).cloned().unwrap_or_default()
                 } else {
-                    result.insert(Node::singleton(sup.clone()));
+                    HashSet::new()
+                },
+                cache.top_equivalent.contains(class) || node.is_some_and(|n| n.is_top_node()),
+                cache.named_classes.clone(),
+            )
+        };
+
+        // `ce ≡ owl:Thing` ⇒ `StrictSubClassOf(ce, _)` is empty.
+        if is_top {
+            return Ok(NodeSet::empty());
+        }
+
+        let mut members: HashSet<ClassExpression> = if class.is_named_class()
+            || !cached_members.is_empty()
+        {
+            cached_members
+        } else {
+            if self.provably_subsumes(&thing, class)? {
+                return Ok(NodeSet::empty());
+            }
+            let cap = self.hierarchy_probe_cap();
+            let truncated = cap > 0 && named_classes.len() > cap;
+            let mut found = HashSet::new();
+            for candidate in named_classes
+                .into_iter()
+                .take(if cap > 0 { cap } else { usize::MAX })
+            {
+                if self.provably_subsumes(class, &candidate)?
+                    && !self.provably_subsumes(&candidate, class)?
+                {
+                    found.insert(candidate);
                 }
             }
+            if truncated {
+                log::warn!(
+                    "get_super_classes: performance.max_hierarchy_probe_candidates = {cap} \
+                     stopped the complex-expression probe early — returning a lower bound"
+                );
+            }
+            found
+        };
+
+        let equivalents: HashSet<ClassExpression> = {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            cache
+                .equivalence_nodes
+                .get(class)
+                .map(|node| node.get_entities().clone())
+                .unwrap_or_default()
+        };
+        members.retain(|member| *member != *class && !equivalents.contains(member));
+
+        if direct {
+            let guard = self
+                .cached_hierarchy
+                .lock()
+                .map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+            let cache = guard
+                .as_ref()
+                .expect("ensure_classified populated the cache");
+            members = Self::direct_named_members(cache, &members, false);
         }
-        Ok(NodeSet::new(result))
+        self.class_nodes(members)
     }
 
     fn get_equivalent_classes(&self, class: &ClassExpression) -> Result<Node<ClassExpression>> {
-        self.ensure_classified()?;
-        let cache = self
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // An unsatisfiable class belongs to the bottom node; make sure that
+        // node was built from the complete explicit-API bottom-class set.
+        self.ensure_unsat_api_complete()?;
+        let guard = self
             .cached_hierarchy
             .lock()
             .map_err(|e| crate::Error::Internal {
                 message: format!("Lock poisoned: {e}"),
             })?;
-        let cache = cache.as_ref().unwrap();
+        let cache = guard
+            .as_ref()
+            .expect("ensure_classified populated the cache");
 
-        if let Some(eq_set) = cache.equivalent_map.get(class) {
-            Ok(Node::new(eq_set.clone()))
-        } else {
-            Ok(Node::singleton(class.clone()))
+        if class.is_named_class() {
+            return Ok(cache
+                .equivalence_nodes
+                .get(class)
+                .cloned()
+                .unwrap_or_else(|| Node::singleton(class.clone())));
         }
+        // Anonymous classes: only named equivalents are reported. With no
+        // named equivalents the OWL API returns an **empty** node.
+        let named_equivalents: HashSet<ClassExpression> = cache
+            .equivalent_map
+            .get(class)
+            .into_iter()
+            .flatten()
+            .filter(|c| c.is_named_class())
+            .cloned()
+            .collect();
+        if named_equivalents.is_empty() {
+            return Ok(Node::new(HashSet::new()));
+        }
+        let mut nodes: HashSet<Node<ClassExpression>> = named_equivalents
+            .iter()
+            .filter_map(|c| cache.equivalence_nodes.get(c).cloned())
+            .collect();
+        if nodes.len() == 1 {
+            return Ok(nodes.into_iter().next().expect("one node"));
+        }
+        Ok(Node::new(
+            nodes
+                .drain()
+                .flat_map(|node| node.get_entities().clone())
+                .collect(),
+        ))
+    }
+
+    fn get_top_class_node(&self) -> Result<Node<ClassExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_classified()?;
+        let guard = self
+            .cached_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_classified populated the cache");
+        let thing = ClassExpression::Class(crate::ontology::Class::thing());
+        Ok(cache
+            .equivalence_nodes
+            .get(&thing)
+            .cloned()
+            .unwrap_or_else(|| Node::top_node(thing)))
+    }
+
+    fn get_bottom_class_node(&self) -> Result<Node<ClassExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_unsat_api_complete()?;
+        let guard = self
+            .cached_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_classified populated the cache");
+        let nothing = ClassExpression::Class(crate::ontology::Class::nothing());
+        Ok(cache
+            .equivalence_nodes
+            .get(&nothing)
+            .cloned()
+            .unwrap_or_else(|| Node::bottom_node(nothing)))
     }
 
     fn get_disjoint_classes(&self, class: &ClassExpression) -> Result<NodeSet<ClassExpression>> {
-        self.ensure_classified()?;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // Disjointness uses the bottom-class set; make sure it is the complete
+        // explicit-API answer, not the budgeted classification subset.
+        self.ensure_unsat_api_complete()?;
         let cache = self
             .cached_hierarchy
             .lock()
@@ -2351,6 +3182,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn get_same_individuals(&self, individual: &Individual) -> Result<Node<Individual>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         // Syntactic SameIndividual/functional equality first (always available).
         let equality = self.ensure_individual_equality()?;
         let mut members: HashSet<Individual> = equality.same_as(individual).get_entities().clone();
@@ -2406,21 +3239,34 @@ impl OWLReasoner for TableauOWLReasoner {
     /// 2. a **disjoint-type** scan over the realised types of *every* other
     ///    individual of the signature (`A ⊑ ¬B`, `A(a)`, `B(b)` ⇒ `a` ≠ `b`).
     ///
-    /// The disjoint-type scan is budgeted (F-29): at most
-    /// `MAX_DISJOINT_PAIR_CHECKS` **fresh** — not yet memoised — type-pair
-    /// decisions per call. Memoised decisions are free, so the budget only
-    /// bites on ontologies with many distinct type pairs. There is deliberately
-    /// **no candidate cap**: every individual is considered (the previous
-    /// 64-candidate truncation silently dropped differences on any `ABox` larger
-    /// than 64 individuals). When the budget runs out the answer is a
-    /// **lower bound** for source 2 — the truncation is counted by
-    /// [`TableauOWLReasoner::different_individuals_truncated`] and logged once
-    /// per call.
+    /// The disjoint-type scan is **unlimited by default** (HermiT parity).
+    /// Memoised type-pair decisions are free, and a caller that needs a hard
+    /// latency bound on a pathological `ABox` can set a positive
+    /// `performance.max_disjoint_individual_pair_checks` cap (`0` = unlimited).
+    /// A hit is **never silent**: it emits a `warn!` naming the knob and
+    /// increments both [`TableauOWLReasoner::different_individuals_truncated`]
+    /// and
+    /// [`crate::core::reasoner::statistics::ReasoningStatistics::different_individual_truncations`].
+    /// There is deliberately **no candidate cap**: every individual is
+    /// considered (an earlier 64-candidate truncation silently dropped
+    /// differences on any `ABox` larger than 64 individuals).
+    ///
+    /// Complexity: `O(n·k + T²·c)` — `n` candidates with `k` most-specific types,
+    /// `T` distinct type pairs (memoised, so the bound counts fresh decisions
+    /// only) and `c` the cost of one disjointness decision.
     fn get_different_individuals(&self, individual: &Individual) -> Result<NodeSet<Individual>> {
-        /// Fresh (memo-miss) disjointness decisions allowed per call. Keeps an
-        /// unbounded type-pair scan off the latency-critical path; hitting it
-        /// only limits recall, never soundness.
-        const MAX_DISJOINT_PAIR_CHECKS: usize = 512;
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
+        // Derived once from `performance.max_disjoint_individual_pair_checks`
+        // (`0` → `usize::MAX`, so the check below never binds in parity mode).
+        let max_fresh_checks = {
+            let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+            reasoner
+                .performance_config()
+                .disjoint_individual_pair_check_limit()
+        };
 
         let equality = self.ensure_individual_equality()?;
         let mut nodes: HashSet<Node<Individual>> =
@@ -2510,7 +3356,7 @@ impl OWLReasoner for TableauOWLReasoner {
                         }
                         // Only *fresh* decisions cost anything (and count
                         // against the budget); memo hits are free.
-                        if fresh_checks >= MAX_DISJOINT_PAIR_CHECKS {
+                        if fresh_checks >= max_fresh_checks {
                             truncated = true;
                             break 'candidates;
                         }
@@ -2557,11 +3403,16 @@ impl OWLReasoner for TableauOWLReasoner {
         if truncated {
             self.different_individuals_truncated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            {
+                let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
+                    message: format!("Lock poisoned: {e}"),
+                })?;
+                reasoner.record_different_individual_truncation();
+            }
             log::warn!(
-                "get_different_individuals: disjoint-type decision budget \
-                 ({MAX_DISJOINT_PAIR_CHECKS} fresh checks) exhausted — the derived \
-                 differences are a lower bound (explicit DifferentIndividuals answers \
-                 are unaffected)"
+                "get_different_individuals: performance.max_disjoint_individual_pair_checks \
+                 ({max_fresh_checks} fresh checks) exhausted — the derived differences are \
+                 a lower bound (explicit DifferentIndividuals answers are unaffected)"
             );
         }
 
@@ -2580,11 +3431,53 @@ impl OWLReasoner for TableauOWLReasoner {
         })
     }
 
+    fn get_top_object_property_node(&self) -> Result<Node<ObjectPropertyExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_property_hierarchy()?;
+        let guard = self
+            .cached_property_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_property_hierarchy populated the cache");
+        let top = crate::core::reasoner::property_hierarchy::top_object_property();
+        let mut members = HashSet::from([top.clone()]);
+        if let Some(equivalents) = cache.equivalent_object_properties.get(&top) {
+            members.extend(equivalents.iter().cloned());
+        }
+        Ok(Node::top_node_with(members))
+    }
+
+    fn get_bottom_object_property_node(&self) -> Result<Node<ObjectPropertyExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_property_hierarchy()?;
+        let guard = self
+            .cached_property_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_property_hierarchy populated the cache");
+        let bottom = crate::core::reasoner::property_hierarchy::bottom_object_property();
+        let mut members = HashSet::from([bottom.clone()]);
+        if let Some(equivalents) = cache.equivalent_object_properties.get(&bottom) {
+            members.extend(equivalents.iter().cloned());
+        }
+        Ok(Node::bottom_node_with(members))
+    }
+
     fn get_sub_object_properties(
         &self,
         prop: &ObjectPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2612,6 +3505,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &ObjectPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2637,6 +3532,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<Node<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2658,6 +3555,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<NodeSet<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2679,6 +3578,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &ObjectPropertyExpression,
     ) -> Result<Node<ObjectPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2710,8 +3611,10 @@ impl OWLReasoner for TableauOWLReasoner {
     fn get_object_property_domains(
         &self,
         prop: &ObjectPropertyExpression,
-        _direct: bool,
+        direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2720,20 +3623,27 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if let Some(domains) = cache.object_property_domains.get(prop) {
-            Ok(NodeSet::new(
-                domains.iter().map(|d| Node::singleton(d.clone())).collect(),
-            ))
+        let domains = if direct {
+            cache.direct_object_domains(prop)
         } else {
-            Ok(NodeSet::empty())
-        }
+            cache
+                .object_property_domains
+                .get(prop)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(NodeSet::new(
+            domains.into_iter().map(Node::singleton).collect(),
+        ))
     }
 
     fn get_object_property_ranges(
         &self,
         prop: &ObjectPropertyExpression,
-        _direct: bool,
+        direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2742,13 +3652,18 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if let Some(ranges) = cache.object_property_ranges.get(prop) {
-            Ok(NodeSet::new(
-                ranges.iter().map(|r| Node::singleton(r.clone())).collect(),
-            ))
+        let ranges = if direct {
+            cache.direct_object_ranges(prop)
         } else {
-            Ok(NodeSet::empty())
-        }
+            cache
+                .object_property_ranges
+                .get(prop)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(NodeSet::new(
+            ranges.into_iter().map(Node::singleton).collect(),
+        ))
     }
 
     fn get_top_data_property(&self) -> DataPropertyExpression {
@@ -2763,11 +3678,53 @@ impl OWLReasoner for TableauOWLReasoner {
         })
     }
 
+    fn get_top_data_property_node(&self) -> Result<Node<DataPropertyExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_property_hierarchy()?;
+        let guard = self
+            .cached_property_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_property_hierarchy populated the cache");
+        let top = crate::core::reasoner::property_hierarchy::top_data_property();
+        let mut members = HashSet::from([top.clone()]);
+        if let Some(equivalents) = cache.equivalent_data_properties.get(&top) {
+            members.extend(equivalents.iter().cloned());
+        }
+        Ok(Node::top_node_with(members))
+    }
+
+    fn get_bottom_data_property_node(&self) -> Result<Node<DataPropertyExpression>> {
+        self.ensure_consistent_for_query()?;
+        self.ensure_property_hierarchy()?;
+        let guard = self
+            .cached_property_hierarchy
+            .lock()
+            .map_err(|e| crate::Error::Internal {
+                message: format!("Lock poisoned: {e}"),
+            })?;
+        let cache = guard
+            .as_ref()
+            .expect("ensure_property_hierarchy populated the cache");
+        let bottom = crate::core::reasoner::property_hierarchy::bottom_data_property();
+        let mut members = HashSet::from([bottom.clone()]);
+        if let Some(equivalents) = cache.equivalent_data_properties.get(&bottom) {
+            members.extend(equivalents.iter().cloned());
+        }
+        Ok(Node::bottom_node_with(members))
+    }
+
     fn get_sub_data_properties(
         &self,
         prop: &DataPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2794,6 +3751,8 @@ impl OWLReasoner for TableauOWLReasoner {
         prop: &DataPropertyExpression,
         direct: bool,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2819,6 +3778,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &DataPropertyExpression,
     ) -> Result<Node<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2840,6 +3801,8 @@ impl OWLReasoner for TableauOWLReasoner {
         &self,
         prop: &DataPropertyExpression,
     ) -> Result<NodeSet<DataPropertyExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2860,8 +3823,10 @@ impl OWLReasoner for TableauOWLReasoner {
     fn get_data_property_domains(
         &self,
         prop: &DataPropertyExpression,
-        _direct: bool,
+        direct: bool,
     ) -> Result<NodeSet<ClassExpression>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2870,20 +3835,27 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if let Some(domains) = cache.data_property_domains.get(prop) {
-            Ok(NodeSet::new(
-                domains.iter().map(|d| Node::singleton(d.clone())).collect(),
-            ))
+        let domains = if direct {
+            cache.direct_data_domains(prop)
         } else {
-            Ok(NodeSet::empty())
-        }
+            cache
+                .data_property_domains
+                .get(prop)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(NodeSet::new(
+            domains.into_iter().map(Node::singleton).collect(),
+        ))
     }
 
     fn get_data_property_ranges(
         &self,
         prop: &DataPropertyExpression,
-        _direct: bool,
+        direct: bool,
     ) -> Result<NodeSet<DataRange>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         self.ensure_property_hierarchy()?;
         let cache = self
             .cached_property_hierarchy
@@ -2892,13 +3864,18 @@ impl OWLReasoner for TableauOWLReasoner {
                 message: format!("Lock poisoned: {e}"),
             })?;
         let cache = cache.as_ref().unwrap();
-        if let Some(ranges) = cache.data_property_ranges.get(prop) {
-            Ok(NodeSet::new(
-                ranges.iter().map(|r| Node::singleton(r.clone())).collect(),
-            ))
+        let ranges = if direct {
+            cache.direct_data_ranges(prop)
         } else {
-            Ok(NodeSet::empty())
-        }
+            cache
+                .data_property_ranges
+                .get(prop)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(NodeSet::new(
+            ranges.into_iter().map(Node::singleton).collect(),
+        ))
     }
 
     fn get_object_property_values(
@@ -2906,6 +3883,8 @@ impl OWLReasoner for TableauOWLReasoner {
         individual: &crate::ontology::NamedIndividual,
         property: &ObjectPropertyExpression,
     ) -> Result<NodeSet<crate::ontology::NamedIndividual>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2929,6 +3908,8 @@ impl OWLReasoner for TableauOWLReasoner {
         individual: &crate::ontology::NamedIndividual,
         property: &DataPropertyExpression,
     ) -> Result<NodeSet<crate::ontology::Literal>> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2942,6 +3923,8 @@ impl OWLReasoner for TableauOWLReasoner {
     // ── OWLAPI / HermiT parity helpers ───────────────────────────────────────
 
     fn has_type(&self, individual: &Individual, class: &ClassExpression) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         // `Reasoner::is_instance_of` is the semantically complete answer: it
         // falls back to the materialised tableau closure for memberships that
         // follow from a derived edge (`A ≡ ≥1 R.{b}` materialising `R(a,b)`),
@@ -2953,6 +3936,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_same_individual(&self, a: &Individual, b: &Individual) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         Ok(self.get_same_individuals(a)?.contains(b))
     }
 
@@ -2962,6 +3947,8 @@ impl OWLReasoner for TableauOWLReasoner {
         property: &ObjectPropertyExpression,
         object: &crate::ontology::NamedIndividual,
     ) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2976,6 +3963,8 @@ impl OWLReasoner for TableauOWLReasoner {
         property: &DataPropertyExpression,
         value: &crate::ontology::Literal,
     ) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -2993,6 +3982,8 @@ impl OWLReasoner for TableauOWLReasoner {
             crate::ontology::NamedIndividual,
         )>,
     > {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -3009,6 +4000,8 @@ impl OWLReasoner for TableauOWLReasoner {
     }
 
     fn is_entailed(&self, axiom: &Axiom) -> Result<bool> {
+        // HermiT: every query except isConsistent/explanations fails on an inconsistent ontology.
+        self.ensure_consistent_for_query()?;
         let mut reasoner = self.reasoner.lock().map_err(|e| crate::Error::Internal {
             message: format!("Lock poisoned: {e}"),
         })?;
@@ -3030,6 +4023,18 @@ impl OWLReasoner for TableauOWLReasoner {
         }
     }
 
+    fn is_entailed_axioms(&self, axioms: &[Axiom]) -> Result<bool> {
+        // Gate even for an empty slice: HermiT throws on any entailment query
+        // against an inconsistent ontology, not just on non-vacuous inputs.
+        self.ensure_consistent_for_query()?;
+        for axiom in axioms {
+            if !self.is_entailed(axiom)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn is_entailment_checking_supported(
         &self,
         axiom_type: &crate::ontology::axioms::AxiomType,
@@ -3044,7 +4049,9 @@ impl OWLReasoner for TableauOWLReasoner {
         // always entailed; a `Declaration` of a user IRI and an SWRL `Rule`
         // are answered by `Axiom::content_key` presence (the parser mints
         // fresh ids, so identity would miss every re-parse). `HasKey` and
-        // `DatatypeDefinition` are answered too but remain unadvertised.
+        // `DatatypeDefinition` are answered by the same presence check, so
+        // they are advertised too: the flag is true **iff** `is_entailed`
+        // answers the axiom type instead of throwing (no self-contradiction).
         matches!(
             axiom_type,
             AxiomType::Declaration
@@ -3083,6 +4090,8 @@ impl OWLReasoner for TableauOWLReasoner {
                 | AxiomType::DataPropertyAssertion
                 | AxiomType::NegativeObjectPropertyAssertion
                 | AxiomType::NegativeDataPropertyAssertion
+                | AxiomType::HasKey
+                | AxiomType::DatatypeDefinition
         )
     }
 
@@ -3092,9 +4101,16 @@ impl OWLReasoner for TableauOWLReasoner {
                 // Classification + realisation: the class hierarchy, the
                 // type/instance maps behind `ClassAssertions`, and the
                 // unsatisfiable set `DisjointClasses` answers from.
-                InferenceType::ClassHierarchy
-                | InferenceType::ClassAssertions
-                | InferenceType::DisjointClasses => self.ensure_classified()?,
+                InferenceType::ClassHierarchy | InferenceType::ClassAssertions => {
+                    self.ensure_classified()?;
+                }
+                // DisjointClasses answers read the bottom-class set, so warm
+                // the API-complete sweep rather than the budgeted classification
+                // subset. A configured bound may still truncate it — in that
+                // case the inference is deliberately *not* marked precomputed.
+                InferenceType::DisjointClasses => {
+                    self.ensure_unsat_api_complete()?;
+                }
                 // Sub/equivalent property closures — the object- and data-side
                 // maps are built together by one pass over the property axioms.
                 InferenceType::ObjectPropertyHierarchy | InferenceType::DataPropertyHierarchy => {
@@ -3119,7 +4135,15 @@ impl OWLReasoner for TableauOWLReasoner {
                 .map_err(|e| crate::Error::Internal {
                     message: format!("Lock poisoned: {e}"),
                 })?;
-            precomputed.insert(*inference_type);
+            // A truncated unsat sweep is not a precomputed answer: it is a
+            // signalled subset and must never be reported as complete.
+            if *inference_type != InferenceType::DisjointClasses
+                || self
+                    .unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                precomputed.insert(*inference_type);
+            }
         }
         Ok(())
     }
@@ -3130,6 +4154,10 @@ impl OWLReasoner for TableauOWLReasoner {
             .precomputed
             .lock()
             .is_ok_and(|set| set.contains(&inference_type))
+            && (inference_type != InferenceType::DisjointClasses
+                || self
+                    .unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire))
         {
             return true;
         }
@@ -3138,10 +4166,15 @@ impl OWLReasoner for TableauOWLReasoner {
         // answered from the classification/realisation cache, and
         // `PropertyAssertions` from the one-shot tableau snapshot.
         match inference_type {
-            InferenceType::ClassHierarchy
-            | InferenceType::ClassAssertions
-            | InferenceType::DisjointClasses => {
+            InferenceType::ClassHierarchy | InferenceType::ClassAssertions => {
                 self.cached_hierarchy.lock().is_ok_and(|c| c.is_some())
+            }
+            // Truthful: a subset returned by a configured unsat-API bound is
+            // not a precomputed (complete) DisjointClasses answer.
+            InferenceType::DisjointClasses => {
+                self.unsat_api_complete
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && self.cached_hierarchy.lock().is_ok_and(|c| c.is_some())
             }
             InferenceType::ObjectPropertyHierarchy | InferenceType::DataPropertyHierarchy => self
                 .cached_property_hierarchy
@@ -3162,8 +4195,26 @@ impl OWLReasoner for TableauOWLReasoner {
 // ── Tableau Reasoner Factory ─────────────────────────────────────────────────
 
 /// Factory for creating tableau-based OWL reasoners.
+///
+/// Reasoners created here default to
+/// `reasoning.ignore_unsupported_datatypes = true`, matching HermiT's
+/// `OWLReasonerFactory` configuration: unknown datatype IRIs / facets are
+/// warned once and treated as arbitrary instead of rejected. Direct
+/// [`crate::Reasoner::new`] / CLI construction stays strict (`false`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TableauReasonerFactory;
+
+impl TableauReasonerFactory {
+    /// Typed constructor (the [`ReasonerFactory`] method boxes the result).
+    /// Kept public so callers can inspect the concrete reasoner's policy.
+    pub fn create_tableau_reasoner(
+        &self,
+        ontology: &OntologyRef,
+        config: &OWLReasonerConfiguration,
+    ) -> Result<TableauOWLReasoner> {
+        TableauOWLReasoner::new(ontology.clone(), config.clone())
+    }
+}
 
 impl ReasonerFactory for TableauReasonerFactory {
     fn create_reasoner(
@@ -3171,10 +4222,7 @@ impl ReasonerFactory for TableauReasonerFactory {
         ontology: &OntologyRef,
         config: &OWLReasonerConfiguration,
     ) -> Result<Box<dyn OWLReasoner>> {
-        Ok(Box::new(TableauOWLReasoner::new(
-            ontology.clone(),
-            config.clone(),
-        )?))
+        Ok(Box::new(self.create_tableau_reasoner(ontology, config)?))
     }
 
     fn get_reasoner_name(&self) -> &'static str {

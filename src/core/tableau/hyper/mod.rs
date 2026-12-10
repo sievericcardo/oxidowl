@@ -27,7 +27,7 @@
 //! merges.
 //!
 //! # Declared fragment (R1 — the machine-checkable half is
-//! `tests/hypertableau_fragment_table_tests.rs`, 71 rows)
+//! `tests/hypertableau_fragment_table_tests.rs`, 74 rows)
 //!
 //! Two layers, both part of the contract (a decline always falls back to the
 //! traditional engine, which answers):

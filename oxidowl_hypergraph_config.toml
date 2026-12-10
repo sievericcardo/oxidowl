@@ -59,6 +59,14 @@ max_expansion_depth = 1000
 # Ignore unsupported datatypes
 ignore_unsupported_datatypes = false
 
+# HermiT-parity inconsistency gate (default: true when omitted): reasoning
+# queries on an inconsistent ontology fail with
+# "Inconsistent ontology: this query cannot be answered" instead of returning
+# vacuous answers; is_consistent still answers false. Set to false to restore
+# the previous ex-falso answers on every gated query. Documentation example
+# only — uncommenting it changes behaviour.
+# throw_inconsistent_ontology_exception = false
+
 # Dump DL clauses for debugging
 dump_clauses = false
 
@@ -113,6 +121,17 @@ max_log_files = 10
 # Performance profile (Low/Medium/High/Ultra)
 # Options: Low, Medium, High, Ultra
 profile = "High"
+
+# Explicit unsatisfiable-class API bound: 0 = unlimited (complete answer,
+# the default). A positive value is an opt-out that warns and reports a
+# signalled subset; classification budgets are separate and unchanged.
+# max_unsat_api_checks = 0
+
+# Bound on named-signature probes for complex-expression OWLAPI sub/super-class
+# queries: 0 = unlimited (complete answer, the default). A positive value warns
+# and returns a lower bound rather than an unsound answer; named expressions
+# answered from the cached hierarchy do not consume this budget.
+# max_hierarchy_probe_candidates = 0
 
 # Number of threads for parallel reasoning (optional, overrides profile default)
 # worker_threads = 8

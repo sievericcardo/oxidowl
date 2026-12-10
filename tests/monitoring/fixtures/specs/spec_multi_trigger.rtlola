@@ -1,0 +1,13 @@
+// spec_multi_trigger: two independent triggers on separate streams. Fires
+// once for a slow operation (>250 ms) and once for an inconsistent verdict.
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output slow := op_duration_ms > 250
+trigger slow "multi slow operation"
+output inconsistent := consistency == 2
+trigger inconsistent "multi inconsistent result"

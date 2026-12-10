@@ -423,6 +423,64 @@ fn shipped_hypergraph_config_loads() {
         .unwrap_or_else(|e| panic!("example config {example:?} must load: {e}"));
 }
 
+// ── F48-T2 Part 2 — [observability] ──────────────────────────────────────────
+
+#[test]
+fn observability_defaults_when_section_is_absent() {
+    let cfg = load_toml_str("[reasoning]\nmax_memory_mb = 128\n");
+    assert!(cfg.observability.enabled, "collection is on by default");
+    assert!(
+        cfg.observability.endpoint_enabled,
+        "GET /metrics is on by default"
+    );
+    assert_eq!(cfg.observability.textfile_path, None);
+    cfg.validate().expect("defaults must validate");
+}
+
+#[test]
+fn observability_partial_table_keeps_other_defaults() {
+    let cfg = load_toml_str("[observability]\nendpoint_enabled = false\n");
+    assert!(cfg.observability.enabled);
+    assert!(!cfg.observability.endpoint_enabled);
+    assert_eq!(cfg.observability.textfile_path, None);
+    cfg.validate().expect("partial table must validate");
+
+    let cfg = load_toml_str(concat!(
+        "[observability]\n",
+        "enabled = false\n",
+        "textfile_path = \"/tmp/oxidowl-metrics.prom\"\n"
+    ));
+    assert!(!cfg.observability.enabled);
+    assert!(cfg.observability.endpoint_enabled);
+    assert_eq!(
+        cfg.observability.textfile_path,
+        Some(std::path::PathBuf::from("/tmp/oxidowl-metrics.prom"))
+    );
+    cfg.validate().expect("configured path must validate");
+
+    // A missing parent directory is a write-time warning, not a startup error.
+    let cfg = load_toml_str(concat!(
+        "[observability]\n",
+        "textfile_path = \"/definitely/not/present/metrics.prom\"\n"
+    ));
+    cfg.validate()
+        .expect("parent directory must not be required at parse time");
+}
+
+#[test]
+fn observability_empty_textfile_path_is_rejected() {
+    let file = tempfile::NamedTempFile::new().expect("create temp config file");
+    std::fs::write(file.path(), "[observability]\ntextfile_path = \"\"\n")
+        .expect("write temp config file");
+    let err = ReasonerConfig::load_from_file(file.path())
+        .expect_err("an empty textfile_path must be rejected");
+    let message = format!("{err}");
+    assert!(
+        message.contains("textfile_path"),
+        "error should name the offending key: {message}"
+    );
+}
+
 #[test]
 fn zero_max_memory_mb_is_unlimited_and_validates() {
     // `max_memory_mb = 0` is the documented "unlimited" escape hatch for the

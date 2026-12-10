@@ -39,6 +39,91 @@ fn resolve_iri(iri: &str, base_iri: Option<&url::Url>) -> Result<url::Url> {
     )))
 }
 
+/// Look up a prefix declaration in the document containing `element`.
+///
+/// OWL 2 XML (REC §3.1, "IRIs") requires every prefix used in an
+/// `abbreviatedIRI` attribute to be declared with a `<Prefix name="p"
+/// IRI="…"/>` element in that same document — prefix declarations are
+/// file-scoped and are not imported. XML namespace declarations
+/// (`xmlns:p="…"`) are accepted as a fallback since they carry the same
+/// mapping and are ubiquitous in OWL/XML files. A `<Prefix>` declaration
+/// wins when both spell the same prefix.
+fn lookup_prefix(element: &roxmltree::Node, prefix: &str) -> Option<String> {
+    let root = element.document().root_element();
+    for child in root.children().filter(roxmltree::Node::is_element) {
+        if child.tag_name().name() == "Prefix"
+            && child.attribute("name") == Some(prefix)
+            && let Some(iri) = child.attribute("IRI")
+        {
+            return Some(iri.to_string());
+        }
+    }
+    element
+        .lookup_namespace_uri(Some(prefix))
+        .map(str::to_string)
+}
+
+/// Expand an `abbreviatedIRI` attribute value (`prefix:local`) into a full
+/// IRI using the declarations of the document the element belongs to.
+fn expand_abbreviated_iri(element: &roxmltree::Node, value: &str) -> Result<String> {
+    let Some((prefix, local)) = value.split_once(':') else {
+        return Err(Error::io(format!(
+            "Malformed abbreviated IRI '{value}': expected 'prefix:local'"
+        )));
+    };
+    let Some(namespace) = lookup_prefix(element, prefix) else {
+        return Err(Error::io(format!(
+            "Unknown prefix '{prefix}' in abbreviated IRI '{value}' (no <Prefix> or xmlns declaration in this document)"
+        )));
+    };
+    Ok(format!("{namespace}{local}"))
+}
+
+/// Base IRI declared by the document containing `element` (`ontologyIRI`),
+/// used where a named entity must be an absolute URL (the `Individual` model
+/// stores a `Url`). This avoids threading the parse-time base through every
+/// expression helper, including the SWRL argument path.
+fn document_base_iri(element: &roxmltree::Node) -> Option<url::Url> {
+    element
+        .document()
+        .root_element()
+        .attribute("ontologyIRI")
+        .and_then(|iri| url::Url::parse(iri).ok())
+}
+
+/// Read the IRI of a named entity element (`Class`, `Datatype`,
+/// `ObjectProperty`, `DataProperty`, `AnnotationProperty`, `NamedIndividual`).
+///
+/// OWL 2 XML serialization (REC §3.1): "On any element, one, and exactly one,
+/// of an IRI attribute or an abbreviatedIRI attribute MUST appear." Both forms
+/// are accepted here and an abbreviated IRI is expanded via
+/// [`expand_abbreviated_iri`]. The returned IRI is absolute: §3.1 also
+/// requires all `xsd:anyURI` attribute values to be resolved against the
+/// document's base IRI (relative IRIs would be rejected downstream by the
+/// `Url`-backed datatype manager).
+fn entity_iri(element: &roxmltree::Node) -> Result<String> {
+    let tag = element.tag_name().name();
+    let raw = match (
+        element.attribute("IRI"),
+        element.attribute("abbreviatedIRI"),
+    ) {
+        (Some(iri), None) => iri.to_string(),
+        (None, Some(abbr)) => expand_abbreviated_iri(element, abbr)?,
+        (Some(_), Some(_)) => {
+            return Err(Error::io(format!(
+                "{tag} element has both IRI and abbreviatedIRI attributes; exactly one is allowed"
+            )));
+        }
+        (None, None) => {
+            return Err(Error::io(format!(
+                "{tag} element missing IRI attribute: expected exactly one of IRI or abbreviatedIRI"
+            )));
+        }
+    };
+    let document_base = document_base_iri(element);
+    Ok(resolve_iri(&raw, document_base.as_ref())?.to_string())
+}
+
 /// Generate a unique axiom ID
 fn generate_axiom_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -223,12 +308,10 @@ fn parse_annotation(
     for child in element.children().filter(roxmltree::Node::is_element) {
         match child.tag_name().name() {
             "AnnotationProperty" => {
-                let iri = child
-                    .attribute("IRI")
-                    .ok_or_else(|| Error::io("AnnotationProperty missing IRI attribute"))?;
+                let iri = entity_iri(&child)?;
                 property = Some(crate::ontology::AnnotationProperty {
-                    iri: resolve_iri(iri, base_iri.as_ref())
-                        .map_or_else(|_| IRI::new(iri), |u| IRI::new(u.as_str())),
+                    iri: resolve_iri(&iri, base_iri.as_ref())
+                        .map_or_else(|_| IRI::new(&iri), |u| IRI::new(u.as_str())),
                 });
             }
             "IRI" => {
@@ -395,61 +478,28 @@ fn parse_axiom_element(
 
 /// Parse a Declaration element
 fn parse_declaration(element: &roxmltree::Node) -> Result<Axiom> {
-    // Find the entity being declared
+    // Find the entity being declared. Each entity element carries either an
+    // `IRI` or an `abbreviatedIRI` attribute (exactly one, OWL 2 XML §3.1).
     for child in element.children().filter(is_content_child) {
-        match child.tag_name().name() {
-            "Class" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::Class(IRI::new(iri)),
-                    }));
-                }
-            }
-            "ObjectProperty" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::ObjectProperty(IRI::new(iri)),
-                    }));
-                }
-            }
-            "DataProperty" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::DataProperty(IRI::new(iri)),
-                    }));
-                }
-            }
-            "NamedIndividual" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::NamedIndividual(IRI::new(iri)),
-                    }));
-                }
-            }
+        let entity = match child.tag_name().name() {
+            "Class" => Some(Entity::Class(IRI::new(&entity_iri(&child)?))),
+            "ObjectProperty" => Some(Entity::ObjectProperty(IRI::new(&entity_iri(&child)?))),
+            "DataProperty" => Some(Entity::DataProperty(IRI::new(&entity_iri(&child)?))),
+            "NamedIndividual" => Some(Entity::NamedIndividual(IRI::new(&entity_iri(&child)?))),
             // F-12: the writer emits these two entity kinds; the reader used
             // to fail with "Invalid Declaration element" (swallowed by the
             // old `if let Ok` dispatch → silent loss).
             "AnnotationProperty" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::AnnotationProperty(IRI::new(iri)),
-                    }));
-                }
+                Some(Entity::AnnotationProperty(IRI::new(&entity_iri(&child)?)))
             }
-            "Datatype" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    return Ok(Axiom::Declaration(DeclarationAxiom {
-                        id: generate_axiom_id(),
-                        entity: Entity::Datatype(IRI::new(iri)),
-                    }));
-                }
-            }
-            _ => {}
+            "Datatype" => Some(Entity::Datatype(IRI::new(&entity_iri(&child)?))),
+            _ => None,
+        };
+        if let Some(entity) = entity {
+            return Ok(Axiom::Declaration(DeclarationAxiom {
+                id: generate_axiom_id(),
+                entity,
+            }));
         }
     }
 
@@ -815,20 +865,18 @@ fn parse_has_key(element: &roxmltree::Node, base_iri: Option<&url::Url>) -> Resu
     for child in &children[1..] {
         match child.tag_name().name() {
             "ObjectProperty" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    object_properties.push(
-                        crate::ontology::ObjectPropertyExpression::ObjectProperty(
-                            crate::ontology::ObjectProperty { iri: IRI::new(iri) },
-                        ),
-                    );
-                }
+                object_properties.push(crate::ontology::ObjectPropertyExpression::ObjectProperty(
+                    crate::ontology::ObjectProperty {
+                        iri: IRI::new(&entity_iri(child)?),
+                    },
+                ));
             }
             "DataProperty" => {
-                if let Some(iri) = child.attribute("IRI") {
-                    data_properties.push(crate::ontology::DataPropertyExpression::DataProperty(
-                        crate::ontology::DataProperty { iri: IRI::new(iri) },
-                    ));
-                }
+                data_properties.push(crate::ontology::DataPropertyExpression::DataProperty(
+                    crate::ontology::DataProperty {
+                        iri: IRI::new(&entity_iri(child)?),
+                    },
+                ));
             }
             _ => {
                 // Skip unknown elements
@@ -1248,10 +1296,10 @@ fn parse_annotation_property(
             element.tag_name().name()
         )));
     }
-    let iri = element
-        .attribute("IRI")
-        .ok_or_else(|| Error::io("AnnotationProperty missing IRI attribute".to_string()))?;
-    Ok(crate::ontology::AnnotationProperty { iri: IRI::new(iri) })
+    let iri = entity_iri(element)?;
+    Ok(crate::ontology::AnnotationProperty {
+        iri: IRI::new(&iri),
+    })
 }
 
 /// Parse an `AnnotationAssertion` element (F-12).
@@ -1355,13 +1403,11 @@ fn parse_datatype_definition(
             "DatatypeDefinition must start with a Datatype child".to_string(),
         ));
     }
-    let datatype_iri = children[0]
-        .attribute("IRI")
-        .ok_or_else(|| Error::io("Datatype element missing IRI attribute".to_string()))?;
+    let datatype_iri = entity_iri(&children[0])?;
     Ok(Axiom::DatatypeDefinition(
         crate::ontology::datatypes::DatatypeDefinitionAxiom {
             id: generate_axiom_id(),
-            datatype: IRI::new(datatype_iri),
+            datatype: IRI::new(&datatype_iri),
             data_range: parse_data_range(&children[1])?,
             annotations: Vec::new(),
         },
@@ -1531,14 +1577,15 @@ fn parse_class_expression(
 ) -> Result<ClassExpression> {
     match element.tag_name().name() {
         "Class" => {
-            if let Some(iri) = element.attribute("IRI") {
-                let resolved_iri = resolve_iri(iri, base_iri)?;
-                Ok(ClassExpression::Class(Class {
-                    iri: resolved_iri.into(),
-                }))
-            } else {
-                Err(Error::io("Class element missing IRI attribute".to_string()))
-            }
+            let iri = entity_iri(element)?;
+            // A few axiom helpers historically pass `None` here; fall back
+            // to the declaring document's base IRI so relative class IRIs
+            // still resolve (OWL 2 XML §3.1).
+            let document_base = document_base_iri(element);
+            let resolved_iri = resolve_iri(&iri, base_iri.or(document_base.as_ref()))?;
+            Ok(ClassExpression::Class(Class {
+                iri: resolved_iri.into(),
+            }))
         }
         "ObjectIntersectionOf" => {
             let mut operands = Vec::new();
@@ -1733,17 +1780,9 @@ fn parse_cardinality_attribute(element: &roxmltree::Node) -> Result<u32> {
 /// Parse an object property expression
 fn parse_object_property_expression(element: &roxmltree::Node) -> Result<ObjectPropertyExpression> {
     match element.tag_name().name() {
-        "ObjectProperty" => {
-            if let Some(iri) = element.attribute("IRI") {
-                Ok(ObjectPropertyExpression::ObjectProperty(ObjectProperty {
-                    iri: IRI::new(iri),
-                }))
-            } else {
-                Err(Error::io(
-                    "ObjectProperty element missing IRI attribute".to_string(),
-                ))
-            }
-        }
+        "ObjectProperty" => Ok(ObjectPropertyExpression::ObjectProperty(ObjectProperty {
+            iri: IRI::new(&entity_iri(element)?),
+        })),
         "ObjectInverseOf" => {
             let children: Vec<_> = element.children().filter(is_content_child).collect();
             if children.len() != 1 {
@@ -1752,14 +1791,10 @@ fn parse_object_property_expression(element: &roxmltree::Node) -> Result<ObjectP
                 ));
             }
             // Parse the child as ObjectProperty, not ObjectPropertyExpression
-            if let Some(iri) = children[0].attribute("IRI") {
-                let property = ObjectProperty { iri: IRI::new(iri) };
-                Ok(ObjectPropertyExpression::InverseObjectProperty(property))
-            } else {
-                Err(Error::io(
-                    "ObjectProperty element missing IRI attribute".to_string(),
-                ))
-            }
+            let property = ObjectProperty {
+                iri: IRI::new(&entity_iri(&children[0])?),
+            };
+            Ok(ObjectPropertyExpression::InverseObjectProperty(property))
         }
         _ => Err(Error::io(format!(
             "Unsupported object property expression: {}",
@@ -1772,15 +1807,13 @@ fn parse_object_property_expression(element: &roxmltree::Node) -> Result<ObjectP
 fn parse_individual(element: &roxmltree::Node) -> Result<Individual> {
     match element.tag_name().name() {
         "NamedIndividual" => {
-            if let Some(iri) = element.attribute("IRI") {
-                Ok(Individual::Named(NamedIndividual {
-                    iri: IRI::new(iri).to_url()?.into(),
-                }))
-            } else {
-                Err(Error::io(
-                    "NamedIndividual element missing IRI attribute".to_string(),
-                ))
-            }
+            let iri = entity_iri(element)?;
+            // `Individual` stores a `Url`, so a relative IRI must be
+            // resolved against the document's base (OWL 2 XML §3.1).
+            let resolved = resolve_iri(&iri, document_base_iri(element).as_ref())?;
+            Ok(Individual::Named(NamedIndividual {
+                iri: resolved.into(),
+            }))
         }
         // F-12: anonymous individuals round-trip (writer emits nodeID).
         "AnonymousIndividual" => {
@@ -2739,17 +2772,9 @@ fn parse_data_property_range(element: &roxmltree::Node) -> Result<Axiom> {
 /// Parse data property expression
 fn parse_data_property_expression(element: &roxmltree::Node) -> Result<DataPropertyExpression> {
     match element.tag_name().name() {
-        "DataProperty" => {
-            if let Some(iri) = element.attribute("IRI") {
-                Ok(DataPropertyExpression::DataProperty(DataProperty {
-                    iri: IRI::new(iri),
-                }))
-            } else {
-                Err(Error::io(
-                    "DataProperty element missing IRI attribute".to_string(),
-                ))
-            }
-        }
+        "DataProperty" => Ok(DataPropertyExpression::DataProperty(DataProperty {
+            iri: IRI::new(&entity_iri(element)?),
+        })),
         _ => Err(Error::io(format!(
             "Unsupported data property expression: {}",
             element.tag_name().name()
@@ -2763,15 +2788,7 @@ fn parse_data_property_expression(element: &roxmltree::Node) -> Result<DataPrope
 /// replaces that fallback for anything genuinely unsupported).
 fn parse_data_range(element: &roxmltree::Node) -> Result<DataRange> {
     match element.tag_name().name() {
-        "Datatype" => {
-            if let Some(iri) = element.attribute("IRI") {
-                Ok(DataRange::Datatype(IRI::new(iri)))
-            } else {
-                Err(Error::io(
-                    "Datatype element missing IRI attribute".to_string(),
-                ))
-            }
-        }
+        "Datatype" => Ok(DataRange::Datatype(IRI::new(&entity_iri(element)?))),
         "DatatypeRestriction" => {
             let children: Vec<_> = element.children().filter(is_content_child).collect();
             let first = children.first().ok_or_else(|| {
@@ -2782,9 +2799,7 @@ fn parse_data_range(element: &roxmltree::Node) -> Result<DataRange> {
                     "DatatypeRestriction must start with a Datatype child".to_string(),
                 ));
             }
-            let datatype_iri = first
-                .attribute("IRI")
-                .ok_or_else(|| Error::io("Datatype element missing IRI attribute"))?;
+            let datatype_iri = entity_iri(first)?;
             let mut restrictions = Vec::new();
             for facet in children.iter().skip(1) {
                 if facet.tag_name().name() != "FacetRestriction" {
@@ -2806,7 +2821,7 @@ fn parse_data_range(element: &roxmltree::Node) -> Result<DataRange> {
                 });
             }
             Ok(DataRange::DatatypeRestriction {
-                datatype: IRI::new(datatype_iri),
+                datatype: IRI::new(&datatype_iri),
                 restrictions,
             })
         }

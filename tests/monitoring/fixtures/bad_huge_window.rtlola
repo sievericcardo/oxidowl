@@ -1,0 +1,4 @@
+// Negative fixture: over_discrete window bound above the 10000 cap.
+input op_error: UInt64
+output burst := op_error.aggregate(over_discrete: 1000000000, using: sum) > 2
+trigger burst "error burst"

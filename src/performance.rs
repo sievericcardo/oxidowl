@@ -97,6 +97,61 @@ pub(crate) fn current_rss_bytes() -> Option<usize> {
     }
 }
 
+/// Sample the current process' user + system CPU time in seconds.
+///
+/// Best-effort, platform-native and return-code checked:
+/// - unix: `getrusage(RUSAGE_SELF)` (covers macOS and Linux);
+/// - Windows: `GetProcessTimes` on the current process;
+/// - other platforms: `None` (no supported sampler).
+///
+/// Returns `None` on API failure, so callers can skip the sample instead of
+/// publishing a guessed value. All FFI lives here, next to the RSS sampler.
+#[cfg(feature = "metrics")]
+pub(crate) fn current_cpu_seconds() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return None;
+        }
+        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
+        Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let seconds = |time: FILETIME| {
+            ((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)) as f64
+                / 10_000_000.0
+        };
+        Some(seconds(kernel) + seconds(user))
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Default minimum time between RSS samples ([`MemoryGuard::new`]).
 ///
 /// Cheap enough to keep at 300 ms now that every platform samples via a

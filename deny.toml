@@ -58,15 +58,15 @@ ignore = [
     { id = "RUSTSEC-2026-0195", reason = "quick-xml: unbounded NsReader namespace allocation (OOM). Same blocked constraint as RUSTSEC-2026-0194; affected NsReader call sites live in horned-owl 4.0.0 (5) and oxrdfxml 0.2.5, not in oxidowl src (0 hits). EXPIRY: 2027-03-31. REMOVAL: same as RUSTSEC-2026-0194." },
 
     # ------------------------------------------------------------------
-    # UNMAINTAINED/VULNERABLE — all 6 remaining entries are "no safe
-    # upgrade available" situations (2 blocked quick-xml + 4 unmaintained).
+    # UNMAINTAINED/VULNERABLE — all 7 remaining entries are "no safe
+    # upgrade available" situations (2 blocked quick-xml + 5 unmaintained).
     # (RUSTSEC-2023-0126 im unsoundness, RUSTSEC-2026-0247 bitmaps,
     #  RUSTSEC-2026-0248 im, RUSTSEC-2026-0251/RUSTSEC-2026-0255
     #  sized-chunks were removed 2026-12-06 by the im -> imbl migration,
     #  F13: the whole subtree left the dependency graph.)
     # ------------------------------------------------------------------
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (team ceased development; 1.3.3 declared final). Transitive via hdt 0.7.3 -> qwt 0.4.0; nothing we can update without an hdt/qwt release. EXPIRY: 2027-03-31. REMOVAL: when hdt/qwt drops bincode (or oxidowl drops the HDT format) delete this entry." },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (all versions affected; upstream suggests jiff/time). Direct dependency (Cargo.toml); swapping the date/time layer is a source change outside this task. EXPIRY: 2027-03-31. REMOVAL: migrate to jiff (already present in the tree via other crates) or time, then delete this entry." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime 2.4.0 is unmaintained with no patched release (advisory patched = []). The advisory text attributes this to chrono, but humantime has zero normal dependencies and references chrono only in dev-dependencies, so no unmaintained runtime code enters our graph through it; the ignore is time-boxed on the advisory itself, not on chrono being present. Transitive via the opt-in rtlola-interpreter/rtlola-io-plugins tree (feature runtime-monitoring, not in default). EXPIRY: 2027-03-31. REMOVAL: when rtlola drops humantime or a patched release exists, then delete this entry." },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (repo archived by dtolnay). Transitive proc-macro via hdt 0.7.3 -> qwt 0.4.0; no update available on our side. EXPIRY: 2027-03-31. REMOVAL: upstream hdt/qwt release dropping paste." },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (repo archived 2026-10-01). Transitive via hyper 1.7.0 (through reqwest); fix needs a hyper release moving to core::pin!/pin-project. EXPIRY: 2027-03-31. REMOVAL: `cargo update -p pin-utils` once hyper drops it, then delete this entry." },
 ]
@@ -115,6 +115,26 @@ exceptions = [
                                                     # transitive via horned-owl
     { crate = "ntriple",  allow = ["AFL-3.0"] },    # permissive + patent grant/termination;
                                                     # transitive via oxigraph/oxrdf stack
+    # F53: CDDL-1.0 is an OSI-approved, FSF free, file-level (weak) copyleft licence;
+    # FSF does not classify it as GPL-compatible, so no compatibility claim is made.
+    # inferno is reachable ONLY through the opt-in `profiling` feature
+    # (`pprof/flamegraph` -> inferno 0.11.21), used by the flamegraph profiling
+    # harness; it is not in `default`, `server`, `runtime-monitoring` or the
+    # `--features server,sparql` release binary, is not modified, and no inferno
+    # source is redistributed by this project. Scope: this crate and this licence.
+    { crate = "inferno", allow = ["CDDL-1.0"] },
+    # F53: bzip2-1.0.6 is the permissive BSD-style bzip2/libbzip2 licence
+    # (LGPL/GPL-compatible). libbz2-rs-sys comes from the opt-in `zip-imports`
+    # feature (`zip 9.4.1` default feature `bzip2`), not from `default`, `server`
+    # or the release binary; dropping it would remove bzip2 ZIP support.
+    { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
+    # priority-queue 1.4.0 (transitive via opt-in rtlola-interpreter) no longer has a
+    # per-crate MPL-2.0 exception: it declares the dual licence "LGPL-3.0 OR MPL-2.0"
+    # and the global allow list already permits LGPL-3.0, so the LGPL branch is covered.
+    # The project itself is LGPL-3.0-or-later, so that branch is compatible; the
+    # crate's deprecated SPDX identifier produces only a parse-error warning. The
+    # redundant exception was a widening beyond the minimum and was removed.
+    # Decision recorded by the PM on 2026-12-08 after the security review.
 ]
 
 [bans]

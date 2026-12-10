@@ -28,6 +28,22 @@ issue** for an exploitable vulnerability.
   comma-separated) — never `*` (the wildcard is rejected at parse time); a
   granted origin still needs the bearer token to act.
 
+### Metrics endpoint
+
+The optional top-level `GET /metrics` (enabled with the `metrics` feature; the
+`server` feature implies it) sits inside the **same authentication filter as
+every other route**. With `OXIDOWL_AUTH_TOKEN` set, unauthenticated probes get
+`401`, including when the endpoint is disabled — there is no endpoint-existence
+oracle; with no token, auth is a no-op and the default bind is loopback
+(`127.0.0.1`). A non-loopback bind **refuses to start** without a token. The
+metrics carry **no user data**: label keys and values come from a fixed,
+compiled-in vocabulary, so no IRI, file path, class/individual name or error
+message can appear on the wire. The optional Prometheus textfile is
+**operator-controlled**: `--metrics-file <PATH>` or `[observability]
+textfile_path` writes an atomically renamed `0644` file on POSIX (no atomicity
+claim on Windows) into a directory the operator chooses. As with the other
+routes, deploy behind a TLS-terminating reverse proxy for remote scraping.
+
 ### Ontology loading
 
 - **Remote `owl:imports` are denied by default** (`allow_remote_imports =
@@ -58,7 +74,18 @@ issue** for an exploitable vulnerability.
 
 - CI runs **`cargo deny check advisories bans licenses sources`**
   (pinned cargo-deny 0.20.2, fresh advisory database, fail-closed job — no
-  `continue-on-error`).
+  `continue-on-error`) on **four feature graphs**: default,
+  `runtime-monitoring`, `server` (the shipped release graph — `sparql-store`
+  is in `default`) and `all-features`, each linted through its own
+  `cargo metadata --locked --format-version 1` graph via `--metadata-path`;
+  the `all-features` step additionally denies
+  `license-exception-not-encountered`. Two **scoped, crate-and-licence**
+  exceptions exist, both for opt-in features absent from the release graph:
+  `inferno` under `CDDL-1.0` (opt-in `profiling`) and `libbz2-rs-sys` under
+  `bzip2-1.0.6` (opt-in `zip-imports`). Re-review these exceptions and all
+  time-boxed ignores on **2027-03-31**. Yanked crates are still rejected —
+  `yanked = "deny"` is unchanged — and advisories are fixed by upgrading
+  dependencies, never by widening allow-lists.
 - Acknowledged advisories are ignored only with an **ID-scoped reason and a
   time box**: quick-xml (fix blocked behind horned-owl/oxrdfxml),
   `chrono`, and other unmaintained transitive

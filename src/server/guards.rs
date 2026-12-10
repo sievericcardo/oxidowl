@@ -421,6 +421,10 @@ pub fn public_error(err: &Error) -> (&'static str, &'static str) {
         Error::Sparql { .. } | Error::ReasoningError(_) => {
             ("QUERY_ERROR", "The query could not be executed.")
         }
+        Error::InconsistentOntology => (
+            "INCONSISTENT_ONTOLOGY",
+            "The ontology is inconsistent and this request cannot be answered.",
+        ),
         Error::Reasoning { .. } => ("REASONING_ERROR", "The reasoning operation failed."),
         Error::Network { .. } | Error::ImportError { .. } => {
             ("NETWORK_ERROR", "A network operation failed.")
@@ -621,6 +625,11 @@ mod tests {
                 Error::reasoning("tableau blew up in src/core"),
                 "REASONING_ERROR",
                 "The reasoning operation failed.",
+            ),
+            (
+                Error::InconsistentOntology,
+                "INCONSISTENT_ONTOLOGY",
+                "The ontology is inconsistent and this request cannot be answered.",
             ),
             (
                 Error::sparql("bad query"),

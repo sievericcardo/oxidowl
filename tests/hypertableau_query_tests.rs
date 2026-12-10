@@ -331,9 +331,21 @@ fn query_answers_are_identical_under_both_engines() -> Result<()> {
 }
 
 /// Phase 4 gating: the E17 contract is engine-independent.
+///
+/// This test's purpose is engine equality plus the no-fabrication guarantee
+/// (vacuous membership, no invented property values), so it pins the opt-out
+/// explicitly: `throw_inconsistent_ontology_exception = false` makes both
+/// engines answer ex falso. The throwing default is covered by
+/// `inconsistent_ontology_gate_tests` instead.
 #[test]
 fn inconsistent_ontology_gating_is_identical_under_both_engines() -> Result<()> {
-    let mut reasoner = Reasoner::new(ReasonerConfig::default())?;
+    let mut reasoner = Reasoner::new(ReasonerConfig {
+        reasoning: oxidowl::config::ReasoningConfig {
+            throw_inconsistent_ontology_exception: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
     reasoner.load_ontology(parse(
         "Declaration(Class(:A)) Declaration(NamedIndividual(:a)) \
          SubClassOf(:A owl:Nothing) ClassAssertion(:A :a)",
@@ -350,16 +362,16 @@ fn inconsistent_ontology_gating_is_identical_under_both_engines() -> Result<()> 
         lines, child_lines,
         "the E17 query gate must behave identically on both engines"
     );
-    // The contract itself: hard errors for the gated readers, vacuous truth
-    // for `is_instance_of`, empty property values.
-    assert!(
-        lines[0].starts_with("gate get_instances=Err("),
-        "get_instances must fail on an inconsistent ontology: {}",
+    // Opt-out contract: the gated readers answer as before, `is_instance_of`
+    // stays vacuous and property values stay empty — identical on both engines.
+    assert_eq!(
+        lines[0], "gate get_instances=Ok",
+        "opt-out get_instances must answer: {}",
         lines[0]
     );
-    assert!(
-        lines[1].starts_with("gate get_types=Err("),
-        "get_types must fail on an inconsistent ontology: {}",
+    assert_eq!(
+        lines[1], "gate get_types=Ok",
+        "opt-out get_types must answer: {}",
         lines[1]
     );
     assert_eq!(

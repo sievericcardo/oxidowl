@@ -69,6 +69,14 @@ fn is_structural_token(token: &str) -> bool {
     token == "(" || token == ")" || is_owl_keyword(token)
 }
 
+/// Render the token at `position` for parser errors, so the offending token is
+/// always named instead of a generic "expected X" message.
+fn describe_token(tokens: &[String], position: usize) -> String {
+    tokens
+        .get(position)
+        .map_or_else(|| "<end of input>".to_string(), |t| format!("'{t}'"))
+}
+
 /// Generate a unique axiom ID
 fn generate_axiom_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1400,8 +1408,78 @@ impl FunctionalParser {
         Ok(position)
     }
 
-    /// Parse an object property expression from tokens
-    #[inline(always)]
+    /// Parse the `ObjectProperty` production inside an OPE: a bare IRI (full
+    /// `<...>` or abbreviated) or the explicit `ObjectProperty( IRI )` wrapper.
+    /// Errors always name the offending token.
+    fn parse_named_object_property(
+        &self,
+        tokens: &[String],
+        mut position: usize,
+        prefixes: &std::collections::HashMap<String, String>,
+    ) -> Result<(crate::ontology::ObjectProperty, usize)> {
+        if position >= tokens.len() {
+            return Err(Error::ontology_parsing(
+                "Unexpected end of tokens while parsing an object property".to_string(),
+            ));
+        }
+
+        if tokens[position] == "ObjectProperty" {
+            let wrapper = tokens[position].clone();
+            position += 1;
+            if position >= tokens.len() || tokens[position] != "(" {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected '(' after '{wrapper}', found {}",
+                    describe_token(tokens, position)
+                )));
+            }
+            position += 1;
+            if position >= tokens.len() {
+                return Err(Error::ontology_parsing(
+                    "Expected object property IRI inside ObjectProperty(...)".to_string(),
+                ));
+            }
+            let iri_token = tokens[position].clone();
+            let property_iri = self.expand_iri(&iri_token, prefixes)?;
+            position += 1;
+            // Keep this wrapper strict: unlike the historical bare-IRI path,
+            // no document relies on an unclosed `ObjectProperty(` being tolerated.
+            if position >= tokens.len() || tokens[position] != ")" {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected ')' after ObjectProperty({iri_token}), found {}",
+                    describe_token(tokens, position)
+                )));
+            }
+            position += 1;
+            let property = crate::ontology::ObjectProperty {
+                iri: url::Url::parse(&property_iri)
+                    .map_err(|e| {
+                        Error::ontology_parsing(format!("Invalid property IRI '{iri_token}': {e}"))
+                    })?
+                    .into(),
+            };
+            return Ok((property, position));
+        }
+
+        let token = &tokens[position];
+        let property_iri = self.expand_iri(token, prefixes)?;
+        position += 1;
+        let property = crate::ontology::ObjectProperty {
+            iri: url::Url::parse(&property_iri)
+                .map_err(|e| {
+                    Error::ontology_parsing(format!("Invalid property IRI '{token}': {e}"))
+                })?
+                .into(),
+        };
+        Ok((property, position))
+    }
+
+    /// Parse one OWL 2 `ObjectPropertyExpression` — a named property,
+    /// `ObjectInverseOf( ObjectProperty )`, or an `ObjectPropertyChain` where
+    /// the grammar allows one. This is the **single shared helper** used by
+    /// every OPE position: functionality axioms, domain/range, assertions,
+    /// keys, the characteristic axioms, the property hierarchy and all object
+    /// property class expressions. Positions that take only a named property
+    /// (e.g. `Declaration(ObjectProperty(...))`) deliberately do not call it.
     fn parse_object_property_expression(
         &self,
         tokens: &[String],
@@ -1416,7 +1494,8 @@ impl FunctionalParser {
 
         let token = &tokens[position];
 
-        // Handle ObjectPropertyChain
+        // Handle ObjectPropertyChain (the historical reader accepted it in
+        // every OPE position; strict chain placement is out of scope here).
         if token == "ObjectPropertyChain" {
             position += 1; // Skip "ObjectPropertyChain"
             if position < tokens.len() && tokens[position] == "(" {
@@ -1445,59 +1524,44 @@ impl FunctionalParser {
                     position,
                 ))
             } else {
-                Err(Error::ontology_parsing(
-                    "Expected '(' after ObjectPropertyChain".to_string(),
-                ))
+                Err(Error::ontology_parsing(format!(
+                    "Expected '(' after '{token}', found {}",
+                    describe_token(tokens, position)
+                )))
             }
-        // Handle ObjectInverseOf
+        // Handle ObjectInverseOf: accepts both `ObjectInverseOf( :p )` and the
+        // explicit `ObjectInverseOf( ObjectProperty( <iri> ) )` writer form.
         } else if token == "ObjectInverseOf" {
             position += 1; // Skip "ObjectInverseOf"
-            if position < tokens.len() && tokens[position] == "(" {
-                position += 1; // Skip "("
-
-                // Parse the property inside
-                if position >= tokens.len() {
-                    return Err(Error::ontology_parsing(
-                        "Expected object property inside ObjectInverseOf".to_string(),
-                    ));
-                }
-
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                if position < tokens.len() && tokens[position] == ")" {
-                    position += 1; // Skip ")"
-                }
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
-
-                Ok((
-                    crate::ontology::ObjectPropertyExpression::InverseObjectProperty(property),
-                    position,
-                ))
-            } else {
-                Err(Error::ontology_parsing(
-                    "Expected '(' after ObjectInverseOf".to_string(),
-                ))
+            if position >= tokens.len() || tokens[position] != "(" {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected '(' after '{token}', found {}",
+                    describe_token(tokens, position)
+                )));
             }
-        } else {
-            // Simple object property IRI
-            let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-            position += 1;
+            position += 1; // Skip "("
 
-            let property = crate::ontology::ObjectProperty {
-                iri: url::Url::parse(&property_iri)
-                    .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                    .into(),
-            };
+            let (property, new_pos) =
+                self.parse_named_object_property(tokens, position, prefixes)?;
+            position = new_pos;
+
+            // Lenient about a missing ')' exactly as the historical reader was;
+            // the enclosing axiom parser treats end-of-input as a close too.
+            if position < tokens.len() && tokens[position] == ")" {
+                position += 1; // Skip ")"
+            }
 
             Ok((
-                crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                crate::ontology::ObjectPropertyExpression::InverseObjectProperty(property),
                 position,
+            ))
+        } else {
+            // Named property expression (bare IRI or `ObjectProperty(<IRI>)`).
+            let (property, new_pos) =
+                self.parse_named_object_property(tokens, position, prefixes)?;
+            Ok((
+                crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                new_pos,
             ))
         }
     }
@@ -1564,17 +1628,10 @@ impl FunctionalParser {
                 self.parse_leading_annotations(tokens, position, prefixes)?;
             position = annotations_end;
             if position < tokens.len() {
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
-                let axiom = make_axiom(
-                    crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
-                    axiom_annotations,
-                );
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
+                let axiom = make_axiom(property, axiom_annotations);
                 ontology.add_axiom(axiom);
             }
             if position < tokens.len() && tokens[position] == ")" {
@@ -1883,19 +1940,34 @@ impl FunctionalParser {
             let (axiom_annotations, annotations_end) =
                 self.parse_leading_annotations(tokens, position, prefixes)?;
             position = annotations_end;
-            let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
-            position += 1;
+            if position >= tokens.len() {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected object property expression in NegativeObjectPropertyAssertion, found {}",
+                    describe_token(tokens, position)
+                )));
+            }
+            let (property, new_pos) =
+                self.parse_object_property_expression(tokens, position, prefixes)?;
+            position = new_pos;
+            if position >= tokens.len() {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected source individual in NegativeObjectPropertyAssertion, found {}",
+                    describe_token(tokens, position)
+                )));
+            }
             let source = self.parse_individual_from_token(&tokens[position], prefixes)?;
             position += 1;
+            if position >= tokens.len() {
+                return Err(Error::ontology_parsing(format!(
+                    "Expected target individual in NegativeObjectPropertyAssertion, found {}",
+                    describe_token(tokens, position)
+                )));
+            }
             let target = self.parse_individual_from_token(&tokens[position], prefixes)?;
             position += 1;
             let axiom = crate::ontology::NegativeObjectPropertyAssertionAxiom {
                 id: generate_axiom_id(),
-                property: crate::ontology::ObjectPropertyExpression::ObjectProperty(
-                    crate::ontology::ObjectProperty {
-                        iri: crate::ontology::IRI::new(&prop_iri),
-                    },
-                ),
+                property,
                 source,
                 target,
                 annotations: axiom_annotations,
@@ -3491,25 +3563,35 @@ impl FunctionalParser {
                 self.parse_leading_annotations(tokens, position, prefixes)?;
             position = annotations_end;
 
-            if position + 2 < tokens.len() {
-                let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
-                let subject = self.parse_individual_from_token(&tokens[position + 1], prefixes)?;
-                let object = self.parse_individual_from_token(&tokens[position + 2], prefixes)?;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: crate::ontology::IRI::new(&prop_iri),
-                };
+            if position < tokens.len() {
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
+                if position >= tokens.len() {
+                    return Err(Error::ontology_parsing(format!(
+                        "Expected source individual in ObjectPropertyAssertion, found {}",
+                        describe_token(tokens, position)
+                    )));
+                }
+                let subject = self.parse_individual_from_token(&tokens[position], prefixes)?;
+                position += 1;
+                if position >= tokens.len() {
+                    return Err(Error::ontology_parsing(format!(
+                        "Expected target individual in ObjectPropertyAssertion, found {}",
+                        describe_token(tokens, position)
+                    )));
+                }
+                let object = self.parse_individual_from_token(&tokens[position], prefixes)?;
+                position += 1;
 
                 let axiom = crate::ontology::ObjectPropertyAssertionAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     source: subject,
                     target: object,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ObjectPropertyAssertion(axiom));
-
-                position += 3;
             }
 
             if position < tokens.len() && tokens[position] == ")" {
@@ -3637,16 +3719,11 @@ impl FunctionalParser {
                 if position < tokens.len() && tokens[position] == "(" {
                     position += 1; // Skip "("
                     while position < tokens.len() && tokens[position] != ")" {
-                        let prop_iri = self.expand_iri(&tokens[position], prefixes)?;
-                        let object_prop = crate::ontology::ObjectProperty {
-                            iri: url::Url::parse(&prop_iri)
-                                .map_err(|e| Error::ontology_parsing(format!("Invalid IRI: {e}")))?
-                                .into(),
-                        };
-                        object_properties.push(
-                            crate::ontology::ObjectPropertyExpression::ObjectProperty(object_prop),
-                        );
-                        position += 1;
+                        // HasKey takes OPEs (incl. ObjectInverseOf).
+                        let (object_prop, new_pos) =
+                            self.parse_object_property_expression(tokens, position, prefixes)?;
+                        object_properties.push(object_prop);
+                        position = new_pos;
                     }
                     if position < tokens.len() && tokens[position] == ")" {
                         position += 1; // Skip ")"
@@ -3758,19 +3835,14 @@ impl FunctionalParser {
             position = annotations_end;
 
             if position < tokens.len() {
-                // Parse property IRI
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
+                // ObjectPropertyExpression: named property or ObjectInverseOf(...)
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
 
                 let axiom = crate::ontology::TransitiveObjectPropertyAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::TransitiveObjectProperty(axiom));
@@ -3803,19 +3875,14 @@ impl FunctionalParser {
             position = annotations_end;
 
             if position < tokens.len() {
-                // Parse property IRI
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
+                // ObjectPropertyExpression: named property or ObjectInverseOf(...)
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
 
                 let axiom = crate::ontology::SymmetricObjectPropertyAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::SymmetricObjectProperty(axiom));
@@ -3848,19 +3915,14 @@ impl FunctionalParser {
             position = annotations_end;
 
             if position < tokens.len() {
-                // Parse property IRI
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
+                // ObjectPropertyExpression: named property or ObjectInverseOf(...)
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
 
                 let axiom = crate::ontology::ReflexiveObjectPropertyAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::ReflexiveObjectProperty(axiom));
@@ -3893,19 +3955,14 @@ impl FunctionalParser {
             position = annotations_end;
 
             if position < tokens.len() {
-                // Parse property IRI
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
+                // ObjectPropertyExpression: named property or ObjectInverseOf(...)
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
 
                 let axiom = crate::ontology::FunctionalObjectPropertyAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::FunctionalObjectProperty(axiom));
@@ -3938,19 +3995,14 @@ impl FunctionalParser {
             position = annotations_end;
 
             if position < tokens.len() {
-                // Parse property IRI
-                let property_iri = self.expand_iri(&tokens[position], prefixes)?;
-                position += 1;
-
-                let property = crate::ontology::ObjectProperty {
-                    iri: url::Url::parse(&property_iri)
-                        .map_err(|e| Error::ontology_parsing(format!("Invalid property IRI: {e}")))?
-                        .into(),
-                };
+                // ObjectPropertyExpression: named property or ObjectInverseOf(...)
+                let (property, new_pos) =
+                    self.parse_object_property_expression(tokens, position, prefixes)?;
+                position = new_pos;
 
                 let axiom = crate::ontology::InverseFunctionalObjectPropertyAxiom {
                     id: generate_axiom_id(),
-                    property: crate::ontology::ObjectPropertyExpression::ObjectProperty(property),
+                    property,
                     annotations: axiom_annotations,
                 };
                 ontology.add_axiom(crate::ontology::Axiom::InverseFunctionalObjectProperty(

@@ -161,26 +161,61 @@ impl RBoxCache {
                 }
                 Axiom::ReflexiveObjectProperty(a) => cache.reflexive.push(a.property.to_string()),
                 Axiom::FunctionalObjectProperty(a) => {
-                    let name = a.property.to_string();
-                    if data_property_iris.contains(&name) {
-                        // Functionality declared before the property's data
-                        // typing was known: enforce it on the *data* side
-                        // only. Leaving it in the object list as well would
-                        // let `merge_forced_equal_successors` treat the data
-                        // value nodes as object successors and collapse them
-                        // (source cleared + clashed) before
-                        // `check_functional_data_property` can see the two
-                        // distinct literals (W3C WebOnt-miscellaneous-203/204).
-                        cache.functional_data.push(name);
+                    // E37: `FunctionalObjectProperty(ObjectInverseOf(p))` is
+                    // exactly `InverseFunctionalObjectProperty(p)`. Storing
+                    // `a.property.to_string()` verbatim produced `inv(<iri>)`,
+                    // while ABox edges carry the plain IRI, so the
+                    // inverse-functional sweep matched nothing and the axiom
+                    // was silently unenforced (false `consistent`). Normalise
+                    // to the plain IRI in `inverse_functional`, which is the
+                    // intended home for this constraint. Never add the plain
+                    // IRI to `functional` too: that would enforce the wrong
+                    // direction (a single subject with two p-values).
+                    if let ObjectPropertyExpression::InverseObjectProperty(inverse) = &a.property {
+                        let name = inverse.iri.to_string();
+                        if !cache.inverse_functional.contains(&name) {
+                            cache.inverse_functional.push(name);
+                        }
                     } else {
-                        cache.functional.push(name);
+                        let name = a.property.to_string();
+                        if data_property_iris.contains(&name) {
+                            // Functionality declared before the property's data
+                            // typing was known: enforce it on the *data* side
+                            // only. Leaving it in the object list as well would
+                            // let `merge_forced_equal_successors` treat the data
+                            // value nodes as object successors and collapse them
+                            // (source cleared + clashed) before
+                            // `check_functional_data_property` can see the two
+                            // distinct literals (W3C WebOnt-miscellaneous-203/204).
+                            cache.functional_data.push(name);
+                        } else {
+                            cache.functional.push(name);
+                        }
                     }
                 }
                 Axiom::FunctionalDataProperty(a) => {
                     cache.functional_data.push(a.property.to_string());
                 }
                 Axiom::InverseFunctionalObjectProperty(a) => {
-                    cache.inverse_functional.push(a.property.to_string());
+                    // Symmetric E37 case: `InverseFunctional(inv(p))` ≡
+                    // `Functional(p)` (∀y,x,z p(y,x) ∧ p(y,z) → x=z). Route
+                    // it through the same data-typing decision as a named
+                    // `FunctionalObjectProperty(p)`.
+                    if let ObjectPropertyExpression::InverseObjectProperty(inverse) = &a.property {
+                        let name = inverse.iri.to_string();
+                        if data_property_iris.contains(&name) {
+                            if !cache.functional_data.contains(&name) {
+                                cache.functional_data.push(name);
+                            }
+                        } else if !cache.functional.contains(&name) {
+                            cache.functional.push(name);
+                        }
+                    } else {
+                        let name = a.property.to_string();
+                        if !cache.inverse_functional.contains(&name) {
+                            cache.inverse_functional.push(name);
+                        }
+                    }
                 }
                 Axiom::InverseObjectProperties(a) => {
                     cache
@@ -516,6 +551,15 @@ impl TableauExecutor {
     pub fn run(tableau: &mut super::Tableau) -> Result<TableauState> {
         let start_time = Instant::now();
         debug!("Starting tableau expansion");
+
+        // Strict policy is about the *construct*, not the data: an unknown
+        // datatype IRI or facet in any data range is a hard reasoning error
+        // even when that range has no values. Ignore mode only warns (once per
+        // distinct IRI). The hypertableau engine has its own entry point and
+        // keeps declining these ontologies (F26).
+        tableau
+            .datatype_validator
+            .check_data_ranges(tableau.ontology.as_ref())?;
 
         // Initialize root node if needed
         if tableau.nodes.is_empty() {
@@ -1632,6 +1676,13 @@ impl TableauExecutor {
             return Ok(());
         }
 
+        // B1/E35: the Root is not an individual, so it must not be counted or
+        // merged as a `≤n` successor even when an inverse/symmetry/chain edge
+        // put it in the list.
+        let successors: Vec<NodeId> = successors
+            .into_iter()
+            .filter(|&s| !Self::is_tbox_encoding(tableau, s))
+            .collect();
         if successors.len() <= max_count {
             return Ok(());
         }
@@ -1697,6 +1748,22 @@ impl TableauExecutor {
             remaining.retain(|&s| s != away);
         }
         Ok(())
+    }
+
+    /// Whether `id` is the virtual TBox-encoding `Root` node.
+    ///
+    /// `Root` is not an individual. It may appear in an edge list through
+    /// inverse pairs, symmetry or property chains, but it must never be a
+    /// *member* of an individual's successor/predecessor merge or clash list:
+    /// doing so merges the TBox encoding into a real individual and produces a
+    /// permanent false `Inconsistent` (E35). The same predicate guards the
+    /// `≤n` member list below; checked-node positions have their own guards
+    /// where the Root genuinely must be exempt.
+    fn is_tbox_encoding(tableau: &super::Tableau, id: NodeId) -> bool {
+        tableau
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.node_type == NodeType::Root)
     }
 
     /// Compute the valid (survivor, merged-away) merge candidate pairs among `successors`.
@@ -3627,7 +3694,13 @@ impl TableauExecutor {
                                 ),
                             );
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            // Strict policy: an unsupported datatype/facet is a
+                            // hard error, not an indeterminate membership. Ignore
+                            // mode still abstains and keeps the syntactic marker.
+                            if crate::core::reasoner::datatype_validation::DatatypeValidator::is_strict_unsupported(&error) {
+                                return Err(error);
+                            }
                             // Membership indeterminate — keep the syntactic marker.
                             // The marker is internal bookkeeping, not a concept to expand,
                             // so it is added without rule re-queueing (workstream A6).
@@ -5468,9 +5541,14 @@ impl TableauExecutor {
                         );
                         changed = true;
                     }
-                    Err(_) => {
-                        // Membership indeterminate — leave the value in place; the
-                        // datatype rules (∀/∃ over the same range) still apply.
+                    Err(error) => {
+                        // Strict policy: an unsupported datatype/facet in a
+                        // declared range is a hard error. Ignore mode abstains
+                        // and leaves the value in place; the datatype rules
+                        // (∀/∃ over the same range) still apply.
+                        if crate::core::reasoner::datatype_validation::DatatypeValidator::is_strict_unsupported(&error) {
+                            return Err(error);
+                        }
                     }
                 }
             }
@@ -5484,6 +5562,22 @@ impl TableauExecutor {
         // alternative survivor. A pair that is already known distinct (DifferentIndividuals)
         // is a clash: the ontology asserts a ≠ b yet functionality forces a = b.
         //
+        // E36: TBox-only Root check, deliberately **outside** the Phase E
+        // `multi_successor_roles` gate below — a `⊤ ⊑ ∃R.C` GCI has no ABox
+        // edges at all, so the functional/inverse-functional sweeps would never
+        // be entered. This reads the Root's GCI encodings and raises a clash
+        // only for *provably* disjoint fillers; it never merges Root.
+        for p in functional {
+            if Self::check_root_functional_disjoint_gcis(tableau, p, false)? {
+                changed = true;
+            }
+        }
+        for p in inverse_functional {
+            if Self::check_root_functional_disjoint_gcis(tableau, p, true)? {
+                changed = true;
+            }
+        }
+
         // Phase E — merge gating: a role with at most one successor per node (resp. one
         // predecessor per target) has nothing to merge, and the scans below are
         // O(nodes)/O(edges) per role *per loop iteration*. `multi_successor_roles`
@@ -5549,6 +5643,10 @@ impl TableauExecutor {
             use crate::core::reasoner::datatype_validation::DatatypeValidator;
             for n in 0..node_count {
                 if tableau.nodes[n].status.clashed {
+                    continue;
+                }
+                // Root is the virtual TBox encoding, not an individual (E35).
+                if Self::is_tbox_encoding(tableau, n) {
                     continue;
                 }
                 // (role, successor, literal) of every *concrete* data value of `n`.
@@ -5785,6 +5883,8 @@ impl TableauExecutor {
                 .edges
                 .iter()
                 .filter(|e| e.role.is_role(a))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.from))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.to))
                 .filter(|e| Self::has_edge(tableau, e.to, e.from, a))
                 .map(|e| Clash {
                     clash_type: ClashType::ClauseViolation {
@@ -5815,6 +5915,7 @@ impl TableauExecutor {
                 .edges
                 .iter()
                 .filter(|e| e.from == e.to && e.role.is_role(irr))
+                .filter(|e| !Self::is_tbox_encoding(tableau, e.from))
                 .map(|e| Clash {
                     clash_type: ClashType::ClauseViolation {
                         clause_id: format!("irreflexive({irr})"),
@@ -5847,6 +5948,9 @@ impl TableauExecutor {
                 .map(|e| (e.from, e.to))
                 .collect();
             for (x, y) in p_edges {
+                if Self::is_tbox_encoding(tableau, x) || Self::is_tbox_encoding(tableau, y) {
+                    continue;
+                }
                 if Self::has_edge(tableau, x, y, q) {
                     let clash = Clash {
                         clash_type: ClashType::ClauseViolation {
@@ -6187,6 +6291,385 @@ impl TableauExecutor {
         buckets
     }
 
+    /// R2 — sound, recursive under-approximation of class-expression
+    /// disjointness, used only by the E36 Root-pair check. `false` means
+    /// "unknown", never a clash; the full tableau is deliberately NOT called
+    /// from here (no recursion into consistency). Depth is capped at 32 and a
+    /// visited `(pointer-pair)` guard prevents repeated work.
+    ///
+    /// Rules, in order (each is sound in OWL 2 DL):
+    /// 1. Syntactic equality ⇒ false. A concept need not be disjoint from
+    ///    itself; claiming otherwise would require proving it unsatisfiable,
+    ///    which this predicate does not do.
+    /// 2. `owl:Nothing` (or `¬owl:Thing`) on either side ⇒ true. The bottom
+    ///    concept has an empty extension in every interpretation.
+    /// 3. Named vs named ⇒ the declared [`DisjointnessMap`] only. It is built
+    ///    from `DisjointClasses`/`DisjointUnion`, so a `true` is entailed by the
+    ///    ontology; no IRI-string difference is used.
+    /// 4. Intersection on either side ⇒ true if ANY conjunct is provably
+    ///    disjoint from the other side. `A ⊓ B ⊆ A`, so a witness in `A ⊓ B`
+    ///    would also be in the disjoint conjunct.
+    /// 5. Union on either side ⇒ true only if EVERY disjunct is provably
+    ///    disjoint from the other side. `C ⊔ D` is the union of its extensions;
+    ///    a single overlapping disjunct admits a common witness.
+    /// 6. Complement `¬C` vs `D` ⇒ true iff `C` and `D` are syntactically equal
+    ///    (the OWL complement is set complement). The optional declared
+    ///    `SubClassOf(D, C)` shortcut is deliberately omitted: it would need a
+    ///    subsumption walk, so this predicate abstains instead.
+    /// 7. `{a}` vs `{b}` ⇒ true only for an explicit `DifferentIndividuals`
+    ///    axiom or a tableau inequality between their nodes. OWL has no unique
+    ///    name assumption: distinct IRIs may denote one object.
+    /// 8. `{a}` vs named `C` ⇒ true only if the ontology/tableau explicitly
+    ///    asserts `¬C(a)` (a complement label/assertion) or a class `D` declared
+    ///    disjoint with `C` holds for `a`. Both entail `a ∉ C`.
+    /// 9. Existential/universal/cardinality fillers ⇒ abstain. Two
+    ///    restrictions on the same role may share a witness; no simple
+    ///    syntactic rule is sound here.
+    /// 10. Any other constructor ⇒ abstain (incompleteness, never unsoundness).
+    fn provably_disjoint(
+        a: &ClassExpression,
+        b: &ClassExpression,
+        tableau: &super::Tableau,
+        disjointness: &super::disjointness::DisjointnessMap,
+    ) -> bool {
+        use std::collections::HashSet;
+        let mut visited = HashSet::new();
+        Self::provably_disjoint_rec(a, b, tableau, disjointness, 0, &mut visited)
+    }
+
+    fn provably_disjoint_rec(
+        a: &ClassExpression,
+        b: &ClassExpression,
+        tableau: &super::Tableau,
+        disjointness: &super::disjointness::DisjointnessMap,
+        depth: usize,
+        visited: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> bool {
+        const MAX_PROOF_DEPTH: usize = 32;
+        if depth > MAX_PROOF_DEPTH {
+            return false;
+        }
+        // Rule 1 — syntactic equality (see the rules above).
+        if a == b {
+            return false;
+        }
+        // Structural expressions are trees; the pointer pair is only a
+        // memoisation key for repeated sub-probes, never a semantic identity.
+        let pa = std::ptr::from_ref(a) as usize;
+        let pb = std::ptr::from_ref(b) as usize;
+        let key = if pa <= pb { (pa, pb) } else { (pb, pa) };
+        if !visited.insert(key) {
+            return false;
+        }
+        // Rule 2 — bottom concept.
+        if Self::is_bottom_expression(a) || Self::is_bottom_expression(b) {
+            return true;
+        }
+        // Rule 3 — declared named disjointness (unchanged E36 path).
+        if let (ClassExpression::Class(left), ClassExpression::Class(right)) = (a, b) {
+            use super::equivalence::ConceptId;
+            return disjointness.are_disjoint(
+                &ConceptId(left.iri.to_string()),
+                &ConceptId(right.iri.to_string()),
+            );
+        }
+        let mut recurse = |x: &ClassExpression, y: &ClassExpression| {
+            Self::provably_disjoint_rec(x, y, tableau, disjointness, depth + 1, visited)
+        };
+        // Rule 4 — intersection: any disjoint conjunct suffices.
+        if let ClassExpression::ObjectIntersectionOf(ops) = a
+            && ops.iter().any(|op| recurse(op, b))
+        {
+            return true;
+        }
+        if let ClassExpression::ObjectIntersectionOf(ops) = b
+            && ops.iter().any(|op| recurse(a, op))
+        {
+            return true;
+        }
+        // Rule 5 — union: every disjunct must be disjoint.
+        if let ClassExpression::ObjectUnionOf(ops) = a
+            && !ops.is_empty()
+            && ops.iter().all(|op| recurse(op, b))
+        {
+            return true;
+        }
+        if let ClassExpression::ObjectUnionOf(ops) = b
+            && !ops.is_empty()
+            && ops.iter().all(|op| recurse(a, op))
+        {
+            return true;
+        }
+        // Rule 6 — syntactic complement (no subsumption walk: abstain).
+        if let ClassExpression::ObjectComplementOf(inner) = a
+            && inner.as_ref() == b
+        {
+            return true;
+        }
+        if let ClassExpression::ObjectComplementOf(inner) = b
+            && inner.as_ref() == a
+        {
+            return true;
+        }
+        // Rule 7 — nominals with explicit differentness only.
+        if let (Some(x), Some(y)) = (Self::single_nominal(a), Self::single_nominal(b))
+            && Self::nominals_provably_distinct(x, y, tableau)
+        {
+            return true;
+        }
+        // Rule 8 — nominal vs named class with an explicit exclusion.
+        if let Some(x) = Self::single_nominal(a)
+            && matches!(b, ClassExpression::Class(_))
+            && Self::nominal_excludes_named(x, b, tableau, disjointness)
+        {
+            return true;
+        }
+        if let Some(y) = Self::single_nominal(b)
+            && matches!(a, ClassExpression::Class(_))
+            && Self::nominal_excludes_named(y, a, tableau, disjointness)
+        {
+            return true;
+        }
+        // Rules 9 and 10 — restrictions and unknown constructors: abstain.
+        false
+    }
+
+    /// `owl:Nothing` and its equivalent `¬owl:Thing` are the bottom concept.
+    fn is_bottom_expression(expr: &ClassExpression) -> bool {
+        match expr {
+            ClassExpression::Class(c) => c.is_nothing(),
+            ClassExpression::ObjectComplementOf(inner) => {
+                matches!(&**inner, ClassExpression::Class(c) if c.is_thing())
+            }
+            _ => false,
+        }
+    }
+
+    /// R3: `∃R.⊥ ≡ ⊥` and `≥n R.⊥ ≡ ⊥` for every `n ≥ 1` — the required
+    /// successor has no possible filler. `∀R.⊥` and `≥0 R.⊥` are deliberately
+    /// excluded (both are satisfiable with no `R`-successor).
+    fn is_empty_successor_expression(expr: &ClassExpression) -> bool {
+        match expr {
+            ClassExpression::ObjectSomeValuesFrom { filler, .. } => {
+                Self::is_bottom_expression(filler)
+            }
+            ClassExpression::ObjectMinCardinality {
+                cardinality,
+                filler,
+                ..
+            } => *cardinality >= 1 && Self::is_bottom_expression(filler),
+            _ => false,
+        }
+    }
+
+    /// The one-element `ObjectOneOf` shape is a nominal. Multi-element oneOf
+    /// is a union of nominals (handled by the union rule, not as a single name).
+    fn single_nominal(expr: &ClassExpression) -> Option<&crate::ontology::Individual> {
+        match expr {
+            ClassExpression::ObjectOneOf(members) if members.len() == 1 => members.first(),
+            _ => None,
+        }
+    }
+
+    /// Rule 7 source: tableau `inequalities` (seeded from `DifferentIndividuals`)
+    /// or an explicit `DifferentIndividuals` axiom. Never IRI difference.
+    fn nominals_provably_distinct(
+        x: &crate::ontology::Individual,
+        y: &crate::ontology::Individual,
+        tableau: &super::Tableau,
+    ) -> bool {
+        use crate::ontology::Axiom;
+        let xk = x.to_string();
+        let yk = y.to_string();
+        if xk == yk {
+            return false;
+        }
+        if let (Some(&xi), Some(&yi)) = (
+            tableau.individual_map.get(&xk),
+            tableau.individual_map.get(&yk),
+        ) && tableau.are_inequal(xi, yi)
+        {
+            return true;
+        }
+        tableau.ontology.axioms().iter().any(|ax| {
+            let Axiom::DifferentIndividuals(diff) = ax else {
+                return false;
+            };
+            diff.individuals.iter().any(|i| i.to_string() == xk)
+                && diff.individuals.iter().any(|i| i.to_string() == yk)
+        })
+    }
+
+    /// Rule 8 sources: an explicit `¬C(a)` class assertion / negated label, or
+    /// membership of `a` in a class declared disjoint with `C`. Both prove
+    /// `a ∉ C`; everything else abstains.
+    fn nominal_excludes_named(
+        x: &crate::ontology::Individual,
+        named: &ClassExpression,
+        tableau: &super::Tableau,
+        disjointness: &super::disjointness::DisjointnessMap,
+    ) -> bool {
+        use super::equivalence::ConceptId;
+        use crate::ontology::Axiom;
+        let ClassExpression::Class(c) = named else {
+            return false;
+        };
+        let c_id = ConceptId(c.iri.to_string());
+        let c_iri = c.iri.to_string();
+        let excludes = |expr: &ClassExpression| -> bool {
+            matches!(expr, ClassExpression::ObjectComplementOf(inner) if inner.as_ref() == named)
+                || matches!(expr, ClassExpression::Class(d)
+                    if disjointness.are_disjoint(&ConceptId(d.iri.to_string()), &c_id))
+        };
+        let xk = x.to_string();
+        if let Some(&id) = tableau.individual_map.get(&xk)
+            && let Some(node) = tableau.nodes.get(id)
+        {
+            for label in &node.concepts {
+                match label {
+                    ConceptLabel::NegatedAtomic(iri) if *iri == c_iri => return true,
+                    ConceptLabel::Atomic(iri)
+                        if disjointness.are_disjoint(&ConceptId(iri.clone()), &c_id) =>
+                    {
+                        return true;
+                    }
+                    ConceptLabel::Complex(expr) if excludes(expr.as_ref()) => return true,
+                    _ => {}
+                }
+            }
+        }
+        tableau.ontology.axioms().iter().any(|ax| {
+            let Axiom::ClassAssertion(ca) = ax else {
+                return false;
+            };
+            ca.individual.to_string() == xk && excludes(&ca.class)
+        })
+    }
+
+    /// E36 — TBox-only functional/disjointness check on the virtual `Root`.
+    ///
+    /// E34 made `Root` exempt from functional *merging*: its successors are
+    /// GCI-encoding artifacts, not an individual's property values, and merging
+    /// them produced a false `INCONSISTENT` (SMOL witness). That exemption is
+    /// kept. But a GCI `⊤ ⊑ ∃R.C` is a real constraint on every individual: when
+    /// `R` is functional, two such GCIs with *provably disjoint* fillers have no
+    /// model. The tableau materialises no `Root` successor nodes for these GCIs
+    /// (there is no ABox individual to carry `owl:Thing`), so the check reads the
+    /// Root's encoding labels `Thing ⊓ ¬∃R.C` directly — those fillers are the
+    /// Root's conceptual `R`-successors — and raises a concept clash without
+    /// merging or equalising anything.
+    ///
+    /// Disjointness is decided by [`Self::provably_disjoint`] (declared named
+    /// pairs plus the sound complex rules). Distinct nominal IRIs are **not**
+    /// disjoint without an explicit inequality: OWL has no unique-name
+    /// assumption, so the E34 `∃p.{a}` / `∃p.{b}` witnesses (and the E36 nominal
+    /// control) stay consistent. Non-`Thing` antecedents are deliberately
+    /// excluded: an empty named class imposes no existence requirement.
+    ///
+    /// `inverse = true` covers the Root analogue for inverse-functional roles:
+    /// `⊤ ⊑ ∃inv(p).A` / `∃inv(p).B` describe incoming `p`-predecessors. The same
+    /// predicate is used on both paths.
+    fn check_root_functional_disjoint_gcis(
+        tableau: &mut super::Tableau,
+        role: &str,
+        inverse: bool,
+    ) -> Result<bool> {
+        // Idempotent: the branch is already closed once a Root clash exists.
+        if !tableau.clash_detector.clashes_for_node(0).is_empty() {
+            return Ok(false);
+        }
+        let wanted = if inverse {
+            format!("inv({role})")
+        } else {
+            role.to_string()
+        };
+        let fillers: Vec<ClassExpression> = {
+            let Some(root) = tableau.nodes.first() else {
+                return Ok(false);
+            };
+            if root.node_type != NodeType::Root {
+                return Ok(false);
+            }
+            let thing = crate::ontology::vocabulary::owl::THING;
+            let mut found: Vec<ClassExpression> = Vec::new();
+            for label in &root.concepts {
+                let ConceptLabel::Complex(expr) = label else {
+                    continue;
+                };
+                let ClassExpression::ObjectIntersectionOf(operands) = &**expr else {
+                    continue;
+                };
+                if !operands
+                    .iter()
+                    .any(|op| matches!(op, ClassExpression::Class(c) if c.iri.as_str() == thing))
+                {
+                    continue;
+                }
+                for op in operands {
+                    let ClassExpression::ObjectComplementOf(inner) = op else {
+                        continue;
+                    };
+                    let ClassExpression::ObjectSomeValuesFrom { property, filler } = &**inner
+                    else {
+                        continue;
+                    };
+                    if property.to_string() == wanted && !found.contains(filler.as_ref()) {
+                        found.push((**filler).clone());
+                    }
+                }
+            }
+            found
+        };
+        if fillers.len() < 2 {
+            return Ok(false);
+        }
+        // Own the result so the immutable `clause_checker` borrow ends before
+        // the clash is registered.
+        let clash_pair = {
+            use super::equivalence::ConceptId;
+            // Rules 2/4/5/6/7 need no declared disjointness at all; an absent
+            // clause-checker map therefore means "empty map", not "no check".
+            // An empty map makes the named-pair rule abstain (never a clash).
+            let empty_map = super::disjointness::DisjointnessMap::new();
+            let disjointness = tableau
+                .clause_checker
+                .as_ref()
+                .and_then(|checker| checker.disjointness_map())
+                .unwrap_or(&empty_map);
+            let mut pair = None;
+            'pairs: for i in 0..fillers.len() {
+                for j in (i + 1)..fillers.len() {
+                    if Self::provably_disjoint(&fillers[i], &fillers[j], tableau, disjointness) {
+                        pair = Some((
+                            ConceptId::from_class_expression(&fillers[i]).0,
+                            ConceptId::from_class_expression(&fillers[j]).0,
+                        ));
+                        break 'pairs;
+                    }
+                }
+            }
+            pair
+        };
+        let Some((left, right)) = clash_pair else {
+            return Ok(false);
+        };
+        let clash = Clash {
+            clash_type: ClashType::Concept {
+                concept: format!("{left} ⊥ {right}"),
+                node: 0,
+            },
+            nodes: vec![0],
+            dependencies: Arc::new(DependencySet::new()),
+            explanation: format!(
+                "Root TBox GCI witnesses for functional {wanted} have disjoint fillers {left} and {right} (no model for ⊤ ⊑ ∃R.left ⊓ ∃R.right)"
+            ),
+        };
+        tableau.clash_detector.add_clash(clash);
+        tableau.statistics.increment_clashes();
+        log::warn!("E36 Root functional/disjointness clash: {left} ⊥ {right} for {wanted}");
+        Ok(true)
+    }
+
     /// Enforce a functional object property `role`: merge every pair of `role`-successors of
     /// a shared source node. Iterates until each source has ≤ 1 live successor.
     fn merge_forced_equal_successors(tableau: &mut super::Tableau, role: &str) -> Result<bool> {
@@ -6199,6 +6682,13 @@ impl TableauExecutor {
         let mut stale = false;
         for n in 0..node_count {
             if tableau.nodes[n].status.clashed {
+                continue;
+            }
+            // The Root node is the virtual TBox encoding, not an individual
+            // (see `resolve_max_cardinality`): the witnesses a GCI materialises
+            // there are not an individual's property values, so a functional
+            // property must not merge/clash them.
+            if tableau.nodes[n].node_type == NodeType::Root {
                 continue;
             }
             loop {
@@ -6224,6 +6714,7 @@ impl TableauExecutor {
                     .iter()
                     .map(|&idx| tableau.edges[idx].to)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
+                    .filter(|&g| !Self::is_tbox_encoding(tableau, g))
                     .collect();
                 // Duplicate *edges* behind a merge must not count as a
                 // second successor.
@@ -6303,6 +6794,12 @@ impl TableauExecutor {
             if tableau.nodes[t].status.clashed {
                 continue;
             }
+            // The Root node is the virtual TBox encoding, not an individual:
+            // inverse-functional enforcement on it would count GCI witnesses as
+            // real predecessors.
+            if tableau.nodes[t].node_type == NodeType::Root {
+                continue;
+            }
             loop {
                 if stale {
                     buckets = Self::edges_by_target(tableau, role);
@@ -6315,6 +6812,7 @@ impl TableauExecutor {
                     .iter()
                     .map(|&idx| tableau.edges[idx].from)
                     .filter(|&g| tableau.nodes.get(g).is_some_and(|x| !x.status.clashed))
+                    .filter(|&g| !Self::is_tbox_encoding(tableau, g))
                     .collect();
                 // Merge redirects may leave duplicate edges (two sources redirected onto the
                 // same survivor) — deduplicate so the same node is not counted twice.
@@ -6385,6 +6883,12 @@ impl TableauExecutor {
         let node_count = tableau.nodes.len();
         for n in 0..node_count {
             if tableau.nodes[n].status.clashed {
+                continue;
+            }
+            // The Root node is the virtual TBox encoding, not an individual:
+            // data values a GCI materialises there are not an individual's
+            // functional-property values.
+            if tableau.nodes[n].node_type == NodeType::Root {
                 continue;
             }
             // (successor, literal) pairs of *concrete* values, collected first so the
@@ -6577,6 +7081,85 @@ impl TableauExecutor {
         })
     }
 
+    /// R3 — Root-only counterpart of the empty-successor clash. A TBox axiom
+    /// `⊤ ⊑ ∃R.⊥` is encoded on the Root as `⊤ ⊓ ¬∃R.⊥`; the positive label
+    /// never appears there (Root is exempt from the expansion rules), so the
+    /// non-Root `node_concept_clash` cannot see it. `owl:Thing` is non-empty in
+    /// every OWL interpretation, hence the requirement has no model. A named
+    /// antecedent is deliberately excluded: it may denote the empty set.
+    fn root_empty_successor_gci_clash(node: &super::node::TableauNode) -> Option<(String, String)> {
+        let thing = crate::ontology::vocabulary::owl::THING;
+        for label in &node.concepts {
+            let ConceptLabel::Complex(expr) = label else {
+                continue;
+            };
+            let ClassExpression::ObjectIntersectionOf(operands) = expr.as_ref() else {
+                continue;
+            };
+            if !operands
+                .iter()
+                .any(|op| matches!(op, ClassExpression::Class(c) if c.iri.as_str() == thing))
+            {
+                continue;
+            }
+            for op in operands {
+                let ClassExpression::ObjectComplementOf(inner) = op else {
+                    continue;
+                };
+                if Self::is_empty_successor_expression(inner) {
+                    return Some((
+                        format!("⊤ ⊑ ¬{inner:?} impossible"),
+                        format!(
+                            "Node {} encodes a Thing antecedent requiring an owl:Nothing successor ({inner:?})",
+                            node.id
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// R3: a *positive* empty-successor label (`∃R.⊥` / `≥n R.⊥`, n ≥ 1) is a
+    /// clash on **every** node, Root included. Factored out of
+    /// `node_concept_clash` so the Root branch of `detect_clashes` (which is
+    /// otherwise exempt from that predicate) can share the exact same test.
+    fn empty_successor_label_clash(node: &super::node::TableauNode) -> Option<(String, String)> {
+        for label in &node.concepts {
+            let ConceptLabel::Complex(expr) = label else {
+                continue;
+            };
+            match expr.as_ref() {
+                ClassExpression::ObjectSomeValuesFrom { property, filler }
+                    if Self::is_bottom_expression(filler) =>
+                {
+                    return Some((
+                        format!("∃{property}.⊥"),
+                        format!(
+                            "Node {} requires an existential successor in owl:Nothing (∃R.⊥ ≡ ⊥)",
+                            node.id
+                        ),
+                    ));
+                }
+                ClassExpression::ObjectMinCardinality {
+                    property,
+                    cardinality,
+                    filler,
+                } if *cardinality >= 1 && Self::is_bottom_expression(filler) => {
+                    return Some((
+                        format!("≥{cardinality} {property}.⊥"),
+                        format!(
+                            "Node {} requires {cardinality} successors in owl:Nothing (≥n R.⊥ ≡ ⊥ when n ≥ 1)",
+                            node.id
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// The **single** definition of "this node's label set is contradictory"
     /// for the concept clash: a named class and its complement in any of the
     /// renderings the tableau mixes — `Atomic`/`NegatedAtomic`,
@@ -6592,6 +7175,11 @@ impl TableauExecutor {
     /// Cost: `O(|labels|)` for the named-class half (two string sets) plus
     /// `O(c²)` only over the non-named `Complex` labels `c`.
     fn node_concept_clash(node: &super::node::TableauNode) -> Option<(String, String)> {
+        // R3: every node (including a satisfiability-probe Root) with a
+        // positive empty-successor label is impossible.
+        if let Some(pair) = Self::empty_successor_label_clash(node) {
+            return Some(pair);
+        }
         // OWL 2 special vocabulary (§16.1): an existential over
         // `owl:bottom{Object,Data}Property` can never be witnessed (the
         // property relates no pair), and `¬∃owl:topObjectProperty.⊤` demands
@@ -6930,6 +7518,23 @@ impl TableauExecutor {
             // skipped below (TBox encoding artifacts).
             let check_disjointness = node.node_type != NodeType::Root;
             if node.node_type == NodeType::Root {
+                // R3: the one Root encoding that *is* a real clash —
+                // `⊤ ⊑ ∃R.⊥` / `⊤ ⊑ ≥n R.⊥` (n ≥ 1). All other Root labels
+                // remain exempt as TBox encoding artifacts.
+                let clash_pair = Self::empty_successor_label_clash(node)
+                    .or_else(|| Self::root_empty_successor_gci_clash(node));
+                if let Some((concept, explanation)) = clash_pair
+                    && tableau.clash_detector.clashes_for_node(i).is_empty()
+                {
+                    let clash = Clash {
+                        clash_type: ClashType::Concept { concept, node: i },
+                        nodes: vec![i],
+                        dependencies: Arc::new(DependencySet::new()),
+                        explanation,
+                    };
+                    tableau.clash_detector.add_clash(clash);
+                    tableau.statistics.increment_clashes();
+                }
                 continue; // Skip root – TBox encoding artifacts would produce false positives
             }
 

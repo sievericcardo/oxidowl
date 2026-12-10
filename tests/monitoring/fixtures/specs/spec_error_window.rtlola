@@ -1,0 +1,11 @@
+// spec_error_window: discrete-window error burst. Fires when more than two
+// failed operations occur among the last ten events (over_discrete: 10).
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output error_burst := op_error.aggregate(over_discrete: 10, using: sum) > 2
+trigger error_burst "error burst observed"

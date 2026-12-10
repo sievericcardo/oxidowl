@@ -8,11 +8,15 @@
 //! hypertableau answered `Satisfiable` itself. The traditional executor is
 //! strict (`unwrap_or(false)` / syntactic marker / leave-in-place).
 //!
-//! The aligned contract tested here: **hyper declines** (`HyperResult::Unknown`
-//! with an actionable reason → the factory falls back to the traditional
-//! runner), the traditional engine keeps deciding with its documented strict
-//! semantics, and the factory's final verdict equals the traditional verdict.
-//! A known-range control proves the decline fires only on `Err`.
+//! Contract (updated when strict-mode wiring landed): **hyper declines**
+//! (`HyperResult::Unknown` with an actionable reason → the factory falls back
+//! to the traditional runner), the **traditional engine raises a hard
+//! reasoning error** for an unsupported datatype/facet under the strict policy
+//! (`ignore_unsupported_datatypes = false`, the core/CLI default), and the
+//! OWLAPI factory path uses `ignore = true`, where the same input is an
+//! arbitrary range and stays consistent. The soundness intent is unchanged:
+//! an unknown range is never silently read as membership. A known-range
+//! control proves the guard fires only on unsupported constructs.
 
 use oxidowl::Reasoner;
 use oxidowl::config::ReasonerConfig;
@@ -55,9 +59,24 @@ fn hyper_decline_reason(onto: &Ontology) -> Option<String> {
     }
 }
 
-/// Traditional engine verdict (the shipping default, strict semantics).
+/// Traditional engine verdict (the shipping default, strict semantics): an
+/// unsupported datatype/facet is now a hard error, never a "consistent" answer.
 fn traditional_verdict(onto: &Ontology) -> String {
     let mut r = Reasoner::new(ReasonerConfig::default()).expect("reasoner");
+    r.load_ontology(onto.clone()).expect("load");
+    match r.is_consistent() {
+        Ok(true) => "consistent".into(),
+        Ok(false) => "inconsistent".into(),
+        Err(e) => format!("err: {e}"),
+    }
+}
+
+/// OWLAPI/factory semantics: the same unknown range is arbitrary and must not
+/// fail the task or change the verdict.
+fn ignore_verdict(onto: &Ontology) -> String {
+    let mut config = ReasonerConfig::default();
+    config.reasoning.ignore_unsupported_datatypes = true;
+    let mut r = Reasoner::new(config).expect("reasoner");
     r.load_ontology(onto.clone()).expect("load");
     match r.is_consistent() {
         Ok(true) => "consistent".into(),
@@ -82,9 +101,9 @@ fn factory_verdict(onto: &Ontology) -> String {
 }
 
 /// Unknown datatype IRI in a declared `DataPropertyRange`: hyper must decline
-/// (pre-fix: `unwrap_or(true)` → `satisfiable`), traditional stays
-/// `consistent` (its `Err` → leave-the-value rule), the factory lands on the
-/// traditional verdict through the fallback.
+/// (pre-fix: `unwrap_or(true)` → `satisfiable`), strict traditional now errors
+/// (pre-change it abstained and answered `consistent`), and ignore mode stays
+/// `consistent` with the arbitrary range.
 #[test]
 fn f26_unknown_datatype_range_hyper_declines_and_factory_falls_back() {
     let body = "\
@@ -107,12 +126,17 @@ DataPropertyAssertion(:P :a \"5\"^^xsd:int)";
         "the decline reason must name the unknown data range, got: {reason}"
     );
 
-    assert_eq!(traditional_verdict(&onto), "consistent");
-    assert_eq!(
-        factory_verdict(&onto),
-        "ran: Satisfiable",
-        "the factory must fall back to the traditional runner"
+    let strict = traditional_verdict(&onto);
+    assert!(
+        strict.starts_with("err: ") && strict.contains("UnknownDatatype"),
+        "strict traditional must raise a hard error naming the IRI: {strict}"
     );
+    let factory = factory_verdict(&onto);
+    assert!(
+        factory.starts_with("err: "),
+        "the factory's traditional fallback must surface the strict error: {factory}"
+    );
+    assert_eq!(ignore_verdict(&onto), "consistent");
 }
 
 /// Unknown datatype IRI behind a universal (`∀`) — the same decline applies to
@@ -134,7 +158,11 @@ DataPropertyAssertion(:P :a \"5\"^^xsd:int)";
         "hyper must decline, got: {}",
         hyper_verdict(&onto)
     );
-    assert_eq!(traditional_verdict(&onto), "consistent");
+    assert!(
+        traditional_verdict(&onto).starts_with("err: "),
+        "strict traditional must error on an unknown range behind a universal"
+    );
+    assert_eq!(ignore_verdict(&onto), "consistent");
 }
 
 /// Unknown constraining facet in a `DatatypeRestriction` range — the other
@@ -155,7 +183,11 @@ DataPropertyAssertion(:P :a \"5\"^^xsd:int)";
         "hyper must decline an unknown facet, got: {}",
         hyper_verdict(&onto)
     );
-    assert_eq!(traditional_verdict(&onto), "consistent");
+    assert!(
+        traditional_verdict(&onto).starts_with("err: "),
+        "strict traditional must error on an unknown facet"
+    );
+    assert_eq!(ignore_verdict(&onto), "consistent");
 }
 
 /// Control: a *known* range must not decline — the guard fires on `Err` only,

@@ -1,0 +1,5 @@
+Prefix(:=<http://ex.org/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://ex.org/el_role_prop>
+Declaration(Class(:A)) Declaration(Class(:B)) Declaration(ObjectProperty(:R)) Declaration(ObjectProperty(:S)) SubClassOf(:A ObjectSomeValuesFrom(:R :B)) SubObjectPropertyOf(:R :S)
+)

@@ -1,8 +1,8 @@
 //! Option B consolidation: one Turtle grammar front-end, mapper-owned OWL
 //! semantics, loud errors everywhere. No scanner, no whole-document fallback.
 
-use std::fs;
-use std::path::PathBuf;
+// The consumer-reported `microServices.ttl` regression is intentionally not vendored or tested here.
+
 use std::time::Instant;
 
 use oxidowl::ontology::OntologyFormat;
@@ -152,16 +152,4 @@ fn numeric_cardinality_controls_are_inconsistent_in_both_syntaxes() {
             .unwrap_or_else(|e| panic!("RDF/XML {value}: {e}"));
         assert!(!consistent(ontology), "RDF/XML {value}: expected false");
     }
-}
-
-// ── the originally reported document ───────────────────────────────────
-
-#[test]
-fn reported_microservices_document_still_parses() {
-    let path = PathBuf::from(
-        "/Users/riccasi/Documents/GitHub/semantic-objects/examples/tosemServices/microServices.ttl",
-    );
-    let doc = fs::read_to_string(&path).expect("read reported fixture");
-    let ontology = parse_turtle(&doc).unwrap_or_else(|e| panic!("reported file must parse: {e}"));
-    assert!(!ontology.axioms().is_empty());
 }

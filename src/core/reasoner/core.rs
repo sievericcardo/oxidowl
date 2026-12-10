@@ -202,6 +202,43 @@ pub struct Reasoner {
 }
 
 impl Reasoner {
+    /// Whether this reasoner ignores unsupported datatypes.
+    ///
+    /// `false` for `Reasoner::new(ReasonerConfig::default())` and the CLI
+    /// (HermiT `new Configuration()` parity); `true` when constructed through
+    /// [`crate::reasoner_api::TableauReasonerFactory`] (HermiT OWLAPI factory
+    /// parity). The flag is applied to both the tableau's and the
+    /// classification service's concrete-domain validators.
+    #[must_use]
+    pub fn ignore_unsupported_datatypes(&self) -> bool {
+        self.config.reasoning.ignore_unsupported_datatypes
+    }
+
+    /// Whether the classification validator actually received the policy
+    /// (wiring assertion for the factory path).
+    #[must_use]
+    pub fn validator_ignores_unsupported_datatypes(&self) -> bool {
+        self.classification_service.ignores_unsupported_datatypes()
+    }
+
+    /// Enforce the datatype policy for a public reasoning task before any
+    /// fast path can answer. Under strict mode an unknown datatype IRI or
+    /// facet anywhere in a data range is a hard error; under ignore mode the
+    /// same constructs only warn (bounded, once per IRI).
+    fn ensure_supported_datatypes(&self) -> Result<()> {
+        // Ignore mode needs no pre-flight check: the tableau validator warns
+        // once per distinct IRI and abstains. Running this here too would warn
+        // twice for the same IRI at the user surface.
+        if self.ignore_unsupported_datatypes() {
+            return Ok(());
+        }
+        if let Some(ontology_ref) = &self.ontology {
+            let guard = read_lock(ontology_ref, "core: reading ontology for datatype policy")?;
+            self.classification_service.validate_data_ranges(&guard)?;
+        }
+        Ok(())
+    }
+
     /// Create a new reasoner instance with the given configuration
     pub fn new(config: crate::config::ReasonerConfig) -> Result<Self> {
         let cache_manager = CacheManager::default();
@@ -220,6 +257,10 @@ impl Reasoner {
         // Enforce `reasoning.max_memory_mb` (RSS guard) in the classification,
         // saturation and tableau loops.  `None`/`0` = unlimited.
         classification_service.set_max_memory_mb(config.reasoning.max_memory_mb);
+        // Same policy as the tableau validator: strict for core/CLI, ignore for
+        // the OWLAPI factory path (HermiT factory parity).
+        classification_service
+            .set_ignore_unsupported_datatypes(config.reasoning.ignore_unsupported_datatypes);
 
         Ok(Self {
             ontology: None,
@@ -543,6 +584,7 @@ impl Reasoner {
     /// version stamp additionally protects against mutations that bypass the
     /// reasoner (they still bump `Ontology::version`).
     pub fn is_consistent(&self) -> Result<bool> {
+        self.ensure_supported_datatypes()?;
         let version = match &self.ontology {
             Some(ontology_ref) => read_lock(
                 ontology_ref,
@@ -599,8 +641,13 @@ impl Reasoner {
     /// an unsatisfiable one disproves it.
     ///
     /// Returns `Ok(())` when no ontology is loaded (the empty ontology is
-    /// consistent).
+    /// consistent), or when the global opt-out
+    /// `reasoning.throw_inconsistent_ontology_exception = false` is set: in
+    /// that mode every gated query answers ex falso as it did before the gate.
     pub fn ensure_consistent_for_query(&self) -> Result<()> {
+        if !self.config.reasoning.throw_inconsistent_ontology_exception {
+            return Ok(());
+        }
         // Fast path: the one-shot realisation snapshot, when present, already
         // decided satisfiability for exactly these axioms.
         if let Ok(slot) = self.snapshot_cache.lock()
@@ -622,7 +669,7 @@ impl Reasoner {
     /// The error a query method returns for an inconsistent ontology (`HermiT`
     /// raises `InconsistentOntologyException` for the same situation).
     fn inconsistent_ontology_error() -> Error {
-        Error::reasoning("Inconsistent ontology: this query cannot be answered")
+        Error::InconsistentOntology
     }
 
     /// Run the pre-check + tableau consistency computation (uncached).
@@ -1093,8 +1140,9 @@ impl Reasoner {
     /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the instance set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
-    /// [`Reasoner::ensure_consistent_for_query`]); internal callers that must
-    /// keep working on an inconsistent ontology — notably
+    /// [`Reasoner::ensure_consistent_for_query`]) unless the global
+    /// `reasoning.throw_inconsistent_ontology_exception = false` opt-out is set;
+    /// internal callers that must keep working on an inconsistent ontology — notably
     /// [`Reasoner::explain_inconsistency`] — use
     /// [`Reasoner::get_instances_unchecked`].
     ///
@@ -1903,9 +1951,10 @@ impl Reasoner {
     /// Query answering requires a consistent ontology (`HermiT` parity): an
     /// inconsistent ontology entails every axiom, so the type set would be
     /// vacuous. An inconsistent ontology therefore yields `Err` (see
-    /// [`Reasoner::ensure_consistent_for_query`]); [`Reasoner::is_instance_of`]
-    /// stays vacuous on purpose, because an inconsistent ontology *does* entail
-    /// every membership.
+    /// [`Reasoner::ensure_consistent_for_query`]) unless the global
+    /// `reasoning.throw_inconsistent_ontology_exception = false` opt-out is set;
+    /// [`Reasoner::is_instance_of`] stays vacuous on purpose, because an
+    /// inconsistent ontology *does* entail every membership.
     pub fn get_types(&self, individual: &Individual, direct: bool) -> Result<Vec<ClassExpression>> {
         self.ensure_consistent_for_query()?;
         self.get_types_unchecked(individual, direct)
@@ -2710,7 +2759,8 @@ impl Reasoner {
     ///
     /// Like every other query API, consistency is a precondition
     /// ([`Reasoner::ensure_consistent_for_query`]): an inconsistent ontology
-    /// is an error, not an answer set.
+    /// is an error, not an answer set — unless the global
+    /// `reasoning.throw_inconsistent_ontology_exception = false` opt-out is set.
     pub fn answer_conjunctive_query(
         &mut self,
         query: &ConjunctiveQuery,
@@ -3533,6 +3583,21 @@ impl Reasoner {
     /// of a real run are folded into the shared totals returned by
     /// [`Reasoner::get_statistics`].
     pub fn classify(&mut self) -> Result<ClassificationResult> {
+        self.ensure_supported_datatypes()?;
+        // HermiT `-c` throws on an inconsistent ontology: every class would be
+        // equivalent to every other. Internal callers (`classification_service`,
+        // `is_subclass_of`, realisation, explanation, cache warming) use the
+        // unchecked variant and are deliberately not gated.
+        self.ensure_consistent_for_query()?;
+        self.classify_unchecked()
+    }
+
+    /// [`Reasoner::classify`] without the consistency gate, for internal
+    /// callers that must keep classifying on an inconsistent ontology (cache
+    /// warming, explanation, profile selection and the OWLAPI query caches,
+    /// whose public entry points are gated separately).
+    pub fn classify_unchecked(&mut self) -> Result<ClassificationResult> {
+        self.ensure_supported_datatypes()?;
         // Memoised: the classification service stores the result of every run
         // and invalidates it on each ontology mutation.
         if let Some(cached) = self.classification_service.cached_classification() {
@@ -3677,7 +3742,11 @@ impl Reasoner {
                         // completeness check never fires; it is the safety net
                         // that keeps the fast path from ever returning a
                         // partial hierarchy.
-                        if finalise_el_result(&ontology, &mut result) {
+                        if finalise_el_result(
+                            &ontology,
+                            &mut result,
+                            self.performance_config().max_type_candidates,
+                        ) {
                             // Store for future use, cache the result, and make
                             // the query fast-paths reuse it.
                             self.el_reasoner = Some(Box::new(el_reasoner));
@@ -3822,7 +3891,11 @@ impl Reasoner {
         match attempt {
             Ok((el_reasoner, mut result)) => {
                 statistics.add_reasoning_time(elapsed);
-                if finalise_profile_result(ontology, &mut result) {
+                if finalise_profile_result(
+                    ontology,
+                    &mut result,
+                    self.performance_config().max_type_candidates,
+                ) {
                     if let Some(el_reasoner) = el_reasoner {
                         self.el_reasoner = Some(Box::new(el_reasoner));
                     }
@@ -3868,6 +3941,18 @@ impl Reasoner {
     /// The statistics produced by the realisation run are folded into the
     /// shared totals returned by [`Reasoner::get_statistics`].
     pub fn realize(&mut self) -> Result<RealisationResult> {
+        self.ensure_supported_datatypes()?;
+        // HermiT `-c` throws on an inconsistent ontology: realisation would
+        // assert every membership. Internal callers use unchecked helpers.
+        self.ensure_consistent_for_query()?;
+        self.realize_unchecked()
+    }
+
+    /// [`Reasoner::realize`] without the consistency gate, for internal
+    /// callers whose public entry point is gated separately (OWLAPI cache
+    /// warming) or that run precisely because the ontology is inconsistent.
+    pub fn realize_unchecked(&mut self) -> Result<RealisationResult> {
+        self.ensure_supported_datatypes()?;
         if let Some(ontology) = self.ontology.clone() {
             let mut statistics = ReasoningStatistics::new();
             let result = self.classification_service.realize(
@@ -3884,13 +3969,23 @@ impl Reasoner {
         }
     }
 
-    /// Check if an axiom is entailed by the ontology
+    /// Check if an axiom is entailed by the ontology.
+    ///
+    /// **Not gated.** HermiT `-E` throws on an inconsistent ontology, but
+    /// gating this core entry point moved W3C `WebOnt-I5.8-010` (both engines)
+    /// from `PASS` to `FAIL`: the premise is judged inconsistent by this
+    /// engine, and the ex-falso answer is what the conformance corpus expects.
+    /// The HermiT-style gate therefore stays at the OWLAPI boundary
+    /// (`OWLReasoner::is_entailed` / `is_entailed_axioms`); `-E` deliberately
+    /// keeps its historical ex-falso behaviour. No ontology-specific
+    /// exception is made here.
     pub fn check_entailment(
         &mut self,
         axiom: &crate::ontology::Axiom,
         ontology: &Arc<RwLock<crate::ontology::Ontology>>,
         stats: &mut ReasoningStatistics,
     ) -> Result<bool> {
+        self.ensure_supported_datatypes()?;
         // Syntactic entailment fast path: an axiom identical to one asserted
         // in the premise is entailed by definition. `Axiom: PartialEq` also
         // compares the parser-minted ids (a per-file serialisation detail),
@@ -4242,12 +4337,45 @@ impl Reasoner {
             .clone()
     }
 
+    /// Replace the performance configuration, re-deriving every cached budget.
+    ///
+    /// Mirrors [`ClassificationService::set_performance_config`]: a config
+    /// file, an environment default and a programmatic override all drive the
+    /// same knobs, including the disjoint-individual pair budget read by
+    /// `get_different_individuals`.
+    pub fn set_performance_config(&mut self, config: crate::config::PerformanceConfig) {
+        self.classification_service
+            .set_performance_config(config.clone());
+        self.config.performance = config;
+    }
+
+    /// Effective performance configuration used by this reasoner.
+    #[must_use]
+    pub fn performance_config(&self) -> &crate::config::PerformanceConfig {
+        &self.config.performance
+    }
+
+    /// Record that `get_different_individuals` hit its configured
+    /// disjoint-pair budget and returned a lower bound.  The caller pairs
+    /// every increment with a `warn!` naming `performance.max_disjoint_individual_pair_checks`.
+    pub fn record_different_individual_truncation(&self) {
+        self.statistics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .different_individual_truncations += 1;
+    }
+
     /// Fold a per-operation local statistics value into the shared totals.
     fn merge_statistics(&self, local: &ReasoningStatistics) {
         self.statistics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .merge(local);
+        // F48-T2: batch CLI commands have no service handle at the exporter
+        // call site, so expose their cumulative counters process-locally.
+        // Gated: a build without `metrics` has no global state and no overhead.
+        #[cfg(feature = "metrics")]
+        crate::observability::record_statistics(local);
     }
 
     /// Get the size of the current ontology
@@ -4624,43 +4752,103 @@ impl Reasoner {
         }
     }
 
-    /// Get unsatisfiable classes
+    /// Get unsatisfiable classes — the **complete** explicit API answer.
+    ///
+    /// The F-32 sweep inside classification keeps its 512-check / 250 ms
+    /// budgets so classification latency does not regress, but this API must
+    /// not silently inherit them: it returns every named class entailed
+    /// `⊑ owl:Nothing`, including classes the sweep skipped.
     pub fn get_unsatisfiable_classes(&self) -> Result<Vec<ClassExpression>> {
-        if let Some(ontology_ref) = &self.ontology {
-            let _ontology = read_lock(
-                ontology_ref,
-                "core: reading ontology for get_unsatisfiable_classes",
-            )?;
-            let mut unsatisfiable = Vec::new();
+        Ok(self.get_unsatisfiable_classes_with_truncation()?.0)
+    }
 
-            // Get all classes in the ontology
-            let all_classes = self.get_all_classes_in_ontology_internal()?;
+    /// Same answer plus whether an explicitly configured
+    /// `performance.max_unsat_api_checks` bound truncated it (`0` = unlimited,
+    /// the default). The OWLAPI cache uses the flag to keep
+    /// `is_precomputed(DisjointClasses)` truthful.
+    pub fn get_unsatisfiable_classes_with_truncation(
+        &self,
+    ) -> Result<(Vec<ClassExpression>, bool)> {
+        use std::time::Instant;
 
-            // Check each class for satisfiability
-            for class in all_classes {
-                if !self.is_class_satisfiable(&class)? {
-                    unsatisfiable.push(class);
+        let start = Instant::now();
+        let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
+            crate::ontology::IRI::owl_nothing(),
+        ));
+        let Some(ontology_ref) = &self.ontology else {
+            // In an empty ontology, only owl:Nothing is unsatisfiable.
+            return Ok((vec![owl_nothing], false));
+        };
+
+        let classes: Vec<ClassExpression> = {
+            let guard = read_lock(ontology_ref, "core: reading ontology for unsat API")?;
+            guard
+                .signature()?
+                .classes
+                .into_iter()
+                .map(ClassExpression::Class)
+                .collect()
+        };
+
+        // Classes already proved bottom by the published hierarchy (or by the
+        // classification sweep) are included for free — no extra tableau per
+        // pair. Everything else gets one full, unbounded-by-default probe.
+        let mut proven_bottom: HashSet<ClassExpression> = HashSet::new();
+        if let Some(classif) = self.classification_service.cached_classification() {
+            proven_bottom.extend(classif.unsat.iter().cloned());
+            for (sub, supers) in &classif.hierarchy {
+                if supers.contains(&owl_nothing) {
+                    proven_bottom.insert(sub.clone());
                 }
             }
-
-            // Always include owl:Nothing if not already included
-            let owl_nothing = ClassExpression::Class(crate::ontology::Class::new(
-                crate::ontology::IRI::owl_nothing(),
-            ));
-            if !unsatisfiable
-                .iter()
-                .any(|c| self.classes_equivalent(c, &owl_nothing).unwrap_or(false))
-            {
-                unsatisfiable.push(owl_nothing);
-            }
-
-            Ok(unsatisfiable)
-        } else {
-            // In empty ontology, only owl:Nothing is unsatisfiable
-            Ok(vec![ClassExpression::Class(crate::ontology::Class::new(
-                crate::ontology::IRI::owl_nothing(),
-            ))])
         }
+
+        let mut unsatisfiable: HashSet<ClassExpression> = HashSet::new();
+        unsatisfiable.insert(owl_nothing.clone());
+        let owl_thing = ClassExpression::Class(crate::ontology::Class::new(
+            crate::ontology::IRI::owl_thing(),
+        ));
+
+        let bound = self.config.performance.max_unsat_api_checks;
+        let limit = if bound == 0 { usize::MAX } else { bound };
+        let mut probes = 0usize;
+        let mut truncated = false;
+        let mut statistics = ReasoningStatistics::new();
+
+        for class in &classes {
+            if proven_bottom.contains(class) {
+                // Already proved by the published hierarchy / sweep: no probe.
+                unsatisfiable.insert(class.clone());
+                continue;
+            }
+            if *class == owl_nothing || *class == owl_thing || unsatisfiable.contains(class) {
+                continue;
+            }
+            if probes >= limit {
+                truncated = true;
+                statistics.unsat_api_truncations += 1;
+                log::warn!(
+                    "get_unsatisfiable_classes: stopped after {probes} satisfiability probe(s) \
+                     (performance.max_unsat_api_checks = {bound}); returning a subset — set \
+                     performance.max_unsat_api_checks = 0 for a complete answer"
+                );
+                break;
+            }
+            // `is_class_satisfiable` is the existing probe machinery: it uses
+            // the same tableau as before and honours the classification's
+            // already-proven bottom edges, so no sound verdict is lost.
+            statistics.increment_satisfiability_checks();
+            probes += 1;
+            if !self.is_class_satisfiable(class)? {
+                unsatisfiable.insert(class.clone());
+            }
+        }
+
+        let mut result: Vec<ClassExpression> = unsatisfiable.into_iter().collect();
+        result.sort_by_key(std::string::ToString::to_string);
+        statistics.add_reasoning_time(start.elapsed());
+        self.merge_statistics(&statistics);
+        Ok((result, truncated))
     }
 
     /// Get ontology prefixes
@@ -6170,7 +6358,11 @@ impl Reasoner {
 /// ontology IRI (HermiT-style header) and the sorted object/data property
 /// lists consumed by `ClassificationResult::write_object_properties` /
 /// `write_data_properties`.
-fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult) -> bool {
+fn finalise_el_result(
+    ontology: &OntologyRef,
+    result: &mut ClassificationResult,
+    max_complex_candidates: usize,
+) -> bool {
     let Ok(guard) = read_lock(ontology, "classify: EL result finalisation") else {
         return false;
     };
@@ -6219,6 +6411,7 @@ fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult)
     if crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
         &mut result.hierarchy,
         &guard,
+        max_complex_candidates,
     ) > 0
     {
         result.refresh_derived_indexes();
@@ -6251,7 +6444,11 @@ fn finalise_el_result(ontology: &OntologyRef, result: &mut ClassificationResult)
 ///
 /// Returns `false` when the ontology cannot be read or guard 1 fires; the
 /// caller then falls back to the general engine.
-fn finalise_profile_result(ontology: &OntologyRef, result: &mut ClassificationResult) -> bool {
+fn finalise_profile_result(
+    ontology: &OntologyRef,
+    result: &mut ClassificationResult,
+    max_complex_candidates: usize,
+) -> bool {
     use crate::ontology::axioms::Axiom;
 
     let Ok(guard) = read_lock(ontology, "classify: profile result finalisation") else {
@@ -6359,6 +6556,7 @@ fn finalise_profile_result(ontology: &OntologyRef, result: &mut ClassificationRe
     crate::core::reasoner::classification::ClassificationService::project_entailed_subsumptions(
         &mut result.hierarchy,
         &guard,
+        max_complex_candidates,
     );
 
     // ── Derived indexes (same rules as the general service) ────────────────

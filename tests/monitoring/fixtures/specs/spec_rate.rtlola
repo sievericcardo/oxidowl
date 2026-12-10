@@ -1,0 +1,13 @@
+// spec_rate: aggregate/rate-style stream. Computes the number of errors in a
+// ten-event window and fires when that count is at least one (a non-zero
+// error rate). No wall-clock dependence; deterministic in offline mode.
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output error_count := op_error.aggregate(over_discrete: 10, using: sum)
+output rate_high := error_count > 0
+trigger rate_high "nonzero error rate"

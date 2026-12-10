@@ -5,7 +5,10 @@
 use crate::{
     Result,
     config::{ReasonerConfig, TableauAlgorithm},
-    core::tableau::{ConceptLabel, Tableau, TableauBuilder, TableauState},
+    core::{
+        reasoner::statistics::TableauCounters,
+        tableau::{ConceptLabel, Tableau, TableauBuilder, TableauState},
+    },
     ontology::{ClassExpression, Individual, Literal, Ontology},
 };
 use std::collections::{HashMap, HashSet};
@@ -192,6 +195,16 @@ impl TableauAlgorithmInstance {
         self.tableau.get_max_depth()
     }
 
+    /// Per-run tableau work from the completed run (F48-T3).
+    ///
+    /// The caller folds this exactly once into `ReasoningStatistics` at the
+    /// same site as nodes/backtracks; the per-run `TableauStatistics` itself is
+    /// never exposed as a cumulative metric.
+    #[must_use]
+    pub fn tableau_counters(&self) -> TableauCounters {
+        TableauCounters::from(self.tableau.statistics())
+    }
+
     /// Whether the completed tableau run ended in a satisfiable state.
     #[must_use]
     pub fn is_satisfiable(&self) -> bool {
@@ -242,6 +255,16 @@ pub trait TableauRunner: Send + Sync {
 
     /// Get maximum depth for statistics
     fn get_max_depth(&self) -> usize;
+
+    /// Per-run tableau work to fold once into the cumulative counters.
+    ///
+    /// Default: none, for runners (the hyper engine) that do not own a
+    /// traditional `TableauStatistics` value. Adding a variant to
+    /// [`TableauCounters`] does not silently drop a per-run value here; only
+    /// the traditional runner implements the non-zero shape.
+    fn tableau_counters(&self) -> TableauCounters {
+        TableauCounters::default()
+    }
 
     /// Check if the tableau is consistent
     fn is_consistent(&self) -> bool;
@@ -634,6 +657,10 @@ impl TableauRunner for TraditionalTableauRunner {
 
     fn get_max_depth(&self) -> usize {
         self.tableau.get_max_depth()
+    }
+
+    fn tableau_counters(&self) -> TableauCounters {
+        TableauCounters::from(self.tableau.statistics())
     }
 
     fn is_consistent(&self) -> bool {

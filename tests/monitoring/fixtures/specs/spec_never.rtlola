@@ -1,0 +1,11 @@
+// spec_never: valid control that never fires for the test event sequence.
+// The duration bound is unreachable in the synthetic feed (max 1500 ms).
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output never_fires := op_duration_ms > 1000000000
+trigger never_fires "unreachable duration"

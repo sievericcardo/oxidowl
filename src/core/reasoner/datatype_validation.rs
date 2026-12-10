@@ -6,14 +6,17 @@
 //! are shared by both the classification service (`classification.rs`) and the
 //! tableau executor (`executor.rs`).
 
+use crate::ontology::axioms::Axiom;
 use crate::ontology::datatypes::{DatatypeManager, Numeric, NumericFamily, Temporal, TemporalKind};
 use crate::ontology::{
     DataRange, DatatypeCategory, FacetRestriction, IRI, Literal, OWL2Datatype, Ontology,
 };
+use crate::walk::{OWLObjectVisitor, OntologyWalker};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::Mutex;
 
 /// XSD namespace
 const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -48,11 +51,52 @@ pub enum RangeValue {
     Witness,
 }
 
-/// Validator for XSD datatypes
+/// Outcome of a data-range membership check in "ignore unsupported datatypes"
+/// mode.
+///
+/// This is deliberately a three-way outcome: a two-way `bool` would force the
+/// caller to treat an unsupported range as either a member (a false
+/// entailment) or a non-member (a false clash). HermiT's factory treats the
+/// datatype as **arbitrary**: membership is undecided, so the caller must
+/// abstain — neither assert membership nor raise a clash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataRangeMembership {
+    /// The value is definitely in the range.
+    Member,
+    /// The value is definitely outside the range.
+    NonMember,
+    /// The range uses a datatype IRI or a constraining facet this
+    /// implementation does not know, and `ignore_unsupported_datatypes` is on.
+    /// Membership is arbitrary; callers MUST NOT assert it and MUST NOT raise
+    /// a clash from it.
+    Arbitrary,
+}
+
+/// Maximum number of distinct unsupported datatype/facet IRIs that get a
+/// warning. Bounded so a hostile ontology with thousands of unknown IRIs
+/// cannot turn the ignore path into a log-flooding DoS.
+const MAX_WARNED_UNSUPPORTED: usize = 64;
+
+/// Validator for XSD datatypes.
+///
+/// `strict` controls *lexical* leniency for datatypes that are known to the
+/// implementation. `ignore_unsupported` controls unknown datatype IRIs and
+/// unsupported constraining facets:
+///
+/// * `false` (the `Reasoner`/CLI default, matching HermiT `new Configuration()`):
+///   an unknown IRI or facet is an `Err` (OWL 2 conformance §2.2.1).
+/// * `true` (the `TableauReasonerFactory` default, matching HermiT's OWLAPI
+///   factory configuration): warn once per distinct IRI and treat membership
+///   as arbitrary — [`DataRangeMembership::Arbitrary`] — so no positive
+///   membership is asserted and no clash is raised from the unknown range.
 #[derive(Debug, Default)]
 pub struct DatatypeValidator {
     /// Enable strict validation
     strict: bool,
+    /// Ignore unknown datatype IRIs / unsupported facets (see struct docs).
+    ignore_unsupported: bool,
+    /// Bounded set of IRIs already warned about (one `warn!` per distinct IRI).
+    warned_unsupported: Mutex<HashSet<String>>,
     /// Datatype manager holding `DatatypeDefinition` axioms for user-defined datatypes.
     manager: DatatypeManager,
 }
@@ -71,22 +115,313 @@ enum CmpSide {
     Incomparable,
 }
 
+/// Walker visitor that collects the first unsupported data-range construct.
+struct DataRangePolicy<'a> {
+    validator: &'a DatatypeValidator,
+    first_error: Option<Error>,
+}
+
+impl DataRangePolicy<'_> {
+    fn inspect(&mut self, range: &DataRange) {
+        if self.first_error.is_some() {
+            return;
+        }
+        self.first_error = self.validator.check_range_supported(range).err();
+    }
+}
+
+impl OWLObjectVisitor for DataRangePolicy<'_> {
+    fn visit_data_range(&mut self, range: &DataRange) {
+        self.inspect(range);
+    }
+
+    fn visit_literal(&mut self, literal: &Literal) {
+        // An ABox literal whose datatype is unknown is an unsupported datatype
+        // use even when its property's range is a known datatype: strict
+        // rejects it instead of silently answering "out of range".
+        let Some(url) = &literal.datatype else {
+            return;
+        };
+        let iri_str = url.as_str();
+        let iri = IRI::new(iri_str);
+        if self.first_error.is_none()
+            && OWL2Datatype::from_iri(&iri).is_none()
+            && self
+                .validator
+                .manager
+                .get_datatype_definition(&iri)
+                .is_none()
+            && let Err(error) = self.validator.note_unsupported_iri(
+                format!("Unknown datatype IRI in data range: {iri_str}"),
+                iri_str,
+            )
+        {
+            self.first_error = Some(error);
+        }
+    }
+}
+
 impl DatatypeValidator {
     /// Create a new datatype validator
     #[must_use]
     pub fn new() -> Self {
         Self {
             strict: true,
+            ignore_unsupported: false,
+            warned_unsupported: Mutex::new(HashSet::new()),
             manager: DatatypeManager::new(),
         }
     }
 
-    /// Create a validator with custom strictness
+    /// Create a validator with custom strictness.
+    ///
+    /// Unknown datatype IRIs / facets are still errors here: use
+    /// [`Self::with_datatype_policy`] to opt into HermiT-factory parity.
     #[must_use]
     pub fn with_strict(strict: bool) -> Self {
         Self {
             strict,
+            ignore_unsupported: false,
+            warned_unsupported: Mutex::new(HashSet::new()),
             manager: DatatypeManager::new(),
+        }
+    }
+
+    /// Create a validator with explicit lexical-strictness and
+    /// unsupported-datatype policies.
+    ///
+    /// `ignore_unsupported = true` mirrors HermiT's OWLAPI factory
+    /// configuration; `false` (the core/CLI default) mirrors HermiT
+    /// `new Configuration()`.
+    #[must_use]
+    pub fn with_datatype_policy(strict: bool, ignore_unsupported: bool) -> Self {
+        Self {
+            strict,
+            ignore_unsupported,
+            warned_unsupported: Mutex::new(HashSet::new()),
+            manager: DatatypeManager::new(),
+        }
+    }
+
+    /// Set the unsupported-datatype policy on a built validator.
+    #[must_use]
+    pub fn with_ignore_unsupported_datatypes(mut self, ignore: bool) -> Self {
+        self.ignore_unsupported = ignore;
+        self
+    }
+
+    /// Whether this validator ignores unsupported datatypes.
+    #[must_use]
+    pub fn ignores_unsupported_datatypes(&self) -> bool {
+        self.ignore_unsupported
+    }
+
+    /// Set the unsupported-datatype policy in place (for services that build
+    /// their validator before the reasoner configuration is applied).
+    pub fn set_ignore_unsupported_datatypes(&mut self, ignore: bool) {
+        self.ignore_unsupported = ignore;
+    }
+
+    /// Number of distinct unsupported IRIs this validator has warned about
+    /// (bounded by [`MAX_WARNED_UNSUPPORTED`]). Observable for tests and for
+    /// the bounded-set guarantee.
+    #[must_use]
+    pub fn warned_unsupported_count(&self) -> usize {
+        self.warned_unsupported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Emit one `warn!` per distinct unsupported datatype/facet IRI.
+    fn warn_unsupported_once(&self, iri: &str) {
+        let mut warned = self
+            .warned_unsupported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.len() >= MAX_WARNED_UNSUPPORTED || !warned.insert(iri.to_owned()) {
+            return;
+        }
+        drop(warned);
+        tracing::warn!(
+            "unsupported datatype or facet '{iri}' ignored; treating membership as arbitrary \
+             (reasoning.ignore_unsupported_datatypes = true)"
+        );
+    }
+
+    /// Build the outcome for an unknown datatype IRI / facet.
+    ///
+    /// Strict: a conformance error (unchanged messages, so existing tests and
+    /// callers see exactly the old behaviour). Ignore: warn once and return the
+    /// distinguished abstain signal; callers that already treat `Err` as
+    /// "no decision" (the tableau executor, the snapshot queries, hypertableau)
+    /// keep working unchanged and cannot raise a clash or assert membership.
+    fn unsupported_error(&self, strict_message: String, iri: &str) -> Error {
+        if self.ignore_unsupported {
+            self.warn_unsupported_once(iri);
+            Error::UnsupportedDatatypeIgnored {
+                detail: strict_message,
+            }
+        } else {
+            Error::UnsupportedDatatype {
+                detail: strict_message,
+            }
+        }
+    }
+
+    /// Whether an error is the internal "ignored, arbitrary" abstain signal.
+    #[must_use]
+    pub fn is_ignored_unsupported(error: &Error) -> bool {
+        matches!(error, Error::UnsupportedDatatypeIgnored { .. })
+    }
+
+    /// Whether an error is a **strict-policy** unsupported datatype/facet.
+    ///
+    /// Engine sites that otherwise abstain on `Err` use this to propagate the
+    /// hard error while still swallowing unrelated validator errors.
+    #[must_use]
+    pub fn is_strict_unsupported(error: &Error) -> bool {
+        matches!(error, Error::UnsupportedDatatype { .. })
+    }
+
+    /// Well-typedness for clash-raising callers.
+    ///
+    /// An ignored unsupported datatype contributes *no* evidence of
+    /// ill-typedness, so it maps to `true` (no clash); strict still returns
+    /// `Err` and the caller's old handling applies.
+    pub fn literal_is_well_typed_for_clash_check(&self, literal: &Literal) -> bool {
+        match self.validate_literal(literal) {
+            Ok(ok) => ok,
+            Err(error) if Self::is_ignored_unsupported(&error) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Ignore-aware membership check. Unlike [`Self::literal_satisfies_data_range`],
+    /// an unsupported datatype/facet in ignore mode is reported as
+    /// [`DataRangeMembership::Arbitrary`] rather than as an error.
+    ///
+    /// Strict errors still propagate; the engine paths keep calling
+    /// `literal_satisfies_data_range`, whose `Err` is their existing abstain
+    /// signal (see the module docs and F26).
+    pub fn literal_range_membership(
+        &self,
+        literal: &Literal,
+        range: &DataRange,
+    ) -> Result<DataRangeMembership> {
+        match self.literal_satisfies_data_range(literal, range) {
+            Ok(true) => Ok(DataRangeMembership::Member),
+            Ok(false) => Ok(DataRangeMembership::NonMember),
+            Err(error) if Self::is_ignored_unsupported(&error) => {
+                Ok(DataRangeMembership::Arbitrary)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Check every data range used by an ontology against the datatype policy.
+    ///
+    /// Under the default strict policy an unknown datatype IRI or facet is a
+    /// hard reasoning error *about the construct*, not about the data: a range
+    /// with no values still fails. In ignore mode the same constructs only
+    /// emit the bounded once-per-IRI warning. This is the shared choke point
+    /// for the traditional executor and for public `Reasoner` tasks; the
+    /// hypertableau engine deliberately does not call it (it declines instead).
+    pub fn check_data_ranges(&self, ontology: &Ontology) -> Result<()> {
+        let mut walker = OntologyWalker::new(DataRangePolicy {
+            validator: self,
+            first_error: None,
+        });
+        walker.walk_ontology(ontology);
+        let mut visitor = walker.into_visitor();
+        // The walker does not visit DatatypeDefinition ranges or SWRL data-range
+        // atoms; check those explicitly so no unsupported construct is missed.
+        for axiom in ontology.axioms() {
+            match axiom {
+                Axiom::DatatypeDefinition(definition) => {
+                    visitor.inspect(&definition.data_range);
+                }
+                Axiom::Rule(rule) => {
+                    for atom in rule.rule.head.iter().chain(rule.rule.body.iter()) {
+                        if let crate::ontology::axioms::SWRLAtom::DataRangeAtom {
+                            predicate, ..
+                        } = atom
+                        {
+                            visitor.inspect(predicate);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        visitor.first_error.map_or(Ok(()), Err)
+    }
+
+    fn check_range_supported(&self, range: &DataRange) -> Result<()> {
+        match range {
+            DataRange::Datatype(iri) => {
+                if iri.as_str() == RDFS_LITERAL
+                    || OWL2Datatype::from_iri(iri).is_some()
+                    || self.manager.get_datatype_definition(iri).is_some()
+                {
+                    return Ok(());
+                }
+                self.note_unsupported_iri(
+                    format!("Unknown datatype IRI in data range: {}", iri.as_str()),
+                    iri.as_str(),
+                )
+            }
+            DataRange::DatatypeRestriction {
+                datatype,
+                restrictions,
+            } => {
+                self.check_range_supported(&DataRange::Datatype(datatype.clone()))?;
+                for restriction in restrictions {
+                    if !Self::is_known_facet(restriction.facet.as_str()) {
+                        self.note_unsupported_iri(
+                            format!(
+                                "Unsupported constraining facet in data range: {}",
+                                restriction.facet.as_str()
+                            ),
+                            restriction.facet.as_str(),
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            DataRange::DataIntersectionOf(ranges) | DataRange::DataUnionOf(ranges) => {
+                for range in ranges {
+                    self.check_range_supported(range)?;
+                }
+                Ok(())
+            }
+            DataRange::DataComplementOf(range) => self.check_range_supported(range),
+            DataRange::DataOneOf(literals) => {
+                for literal in literals {
+                    if let Some(url) = &literal.datatype {
+                        let iri_str = url.as_str();
+                        let iri = IRI::new(iri_str);
+                        if OWL2Datatype::from_iri(&iri).is_none()
+                            && self.manager.get_datatype_definition(&iri).is_none()
+                        {
+                            self.note_unsupported_iri(
+                                format!("Unknown datatype IRI in data range: {iri_str}"),
+                                iri_str,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn note_unsupported_iri(&self, detail: String, iri: &str) -> Result<()> {
+        if self.ignore_unsupported {
+            self.warn_unsupported_once(iri);
+            Ok(())
+        } else {
+            Err(Error::UnsupportedDatatype { detail })
         }
     }
 
@@ -154,6 +489,13 @@ impl DatatypeValidator {
         // rdfs:Literal, rdf:HTML, rdf:XMLLiteral, rdf:PlainLiteral, …
         if !datatype_iri_str.starts_with(XSD_NS) {
             let Some(datatype) = OWL2Datatype::from_iri(&datatype_iri) else {
+                if self.ignore_unsupported {
+                    // HermiT factory semantics: an arbitrary datatype imposes
+                    // no lexical constraint, so the literal is well-formed and
+                    // no datatype clash may be raised from it.
+                    self.warn_unsupported_once(datatype_iri_str);
+                    return Ok(true);
+                }
                 return Err(Error::invalid_input(format!(
                     "Unknown datatype IRI: {datatype_iri_str}"
                 )));
@@ -232,10 +574,19 @@ impl DatatypeValidator {
             // URI type
             "anyURI" => Self::validate_any_uri(value),
 
-            // Unknown XSD datatype (e.g. `xsd:foo`): an error, never universal.
-            _ => Err(Error::invalid_input(format!(
-                "Unknown XSD datatype: {datatype_local}"
-            ))),
+            // Unknown XSD datatype (e.g. `xsd:String` with a capital S):
+            // strict → error; ignore → arbitrary datatype, no lexical
+            // constraint (HermiT factory), so the literal stays well-formed.
+            _ => {
+                if self.ignore_unsupported {
+                    self.warn_unsupported_once(datatype_iri_str);
+                    Ok(true)
+                } else {
+                    Err(Error::invalid_input(format!(
+                        "Unknown XSD datatype: {datatype_local}"
+                    )))
+                }
+            }
         }
     }
 
@@ -342,12 +693,13 @@ impl DatatypeValidator {
         }
         match OWL2Datatype::from_iri(iri) {
             Some(dt) => Ok(Self::lexical_valid_for_builtin(&dt, lexical)),
-            // Unknown (non-built-in, non-defined) datatype: an error under
-            // OWL 2 conformance §2.2.1, never silent acceptance.
-            None => Err(Error::invalid_input(format!(
-                "Unknown datatype IRI in data range: {}",
-                iri.as_str()
-            ))),
+            // Unknown (non-built-in, non-defined) datatype: strict → error
+            // under OWL 2 conformance §2.2.1; ignore → abstain (the caller's
+            // existing `Err` "no decision" signal), never silent membership.
+            None => Err(self.unsupported_error(
+                format!("Unknown datatype IRI in data range: {}", iri.as_str()),
+                iri.as_str(),
+            )),
         }
     }
 
@@ -801,7 +1153,7 @@ impl DatatypeValidator {
         static DATETIME_PATTERN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
                 regex::Regex::new(
-                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$",
+                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})?$",
                 )
                 .expect("Valid hardcoded regex pattern for datetime")
             });
@@ -813,7 +1165,7 @@ impl DatatypeValidator {
         static DATETIME_STAMP_PATTERN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
                 regex::Regex::new(
-                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$",
+                    r"^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})$",
                 )
                 .expect("Valid hardcoded regex pattern for datetime stamp")
             });
@@ -832,7 +1184,7 @@ impl DatatypeValidator {
     fn validate_time(value: &str) -> Result<bool> {
         // Format: HH:MM:SS(.sss)?(Z|[+-]HH:MM)?
         static TIME_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
+            regex::Regex::new(r"^\d{2}:\d{2}:[0-5]\d(\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
                 .expect("Valid hardcoded regex pattern for time")
         });
         Ok(TIME_PATTERN.is_match(value))
@@ -968,9 +1320,10 @@ impl DatatypeValidator {
                 // requires an error — a range the implementation cannot interpret
                 // must never be treated as "everyone is a member".
                 if OWL2Datatype::from_iri(datatype_iri).is_none() {
-                    return Err(Error::invalid_input(format!(
-                        "Unknown datatype IRI in data range: {iri_str}"
-                    )));
+                    return Err(self.unsupported_error(
+                        format!("Unknown datatype IRI in data range: {iri_str}"),
+                        iri_str,
+                    ));
                 }
 
                 // rdf:langString: exactly the language-tagged literals.
@@ -995,6 +1348,19 @@ impl DatatypeValidator {
                         None => IRI::new(&format!("{XSD_NS}string")),
                     }
                 };
+                // An ABox literal tagged with an unsupported datatype has an
+                // unknown value space. It must never be read as a *definite*
+                // non-member of a known range (that would raise a false
+                // inconsistency): strict errors, ignore abstains.
+                let effective_str = effective.as_str();
+                if OWL2Datatype::from_iri(&effective).is_none()
+                    && self.manager.get_datatype_definition(&effective).is_none()
+                {
+                    return Err(self.unsupported_error(
+                        format!("Unknown datatype IRI in data range: {effective_str}"),
+                        effective_str,
+                    ));
+                }
                 if !self.datatypes_compatible_with(&effective, datatype_iri) {
                     return Ok(false);
                 }
@@ -1011,7 +1377,7 @@ impl DatatypeValidator {
                     return Ok(false);
                 }
                 for restriction in restrictions {
-                    if !Self::evaluate_facet_restriction(literal, restriction)? {
+                    if !self.evaluate_facet_restriction_with_policy(literal, restriction)? {
                         return Ok(false);
                     }
                 }
@@ -1175,8 +1541,16 @@ impl DatatypeValidator {
                 }
                 match OWL2Datatype::from_iri(iri) {
                     Some(dt) => RangeValue::Value(Self::canonical_literal(&dt, seed)),
-                    // Unknown datatype → no concrete value; keep a syntactic witness.
-                    None => RangeValue::Witness,
+                    // Unknown datatype → no concrete value; keep a syntactic
+                    // witness (the existing "arbitrary" representation). Warn
+                    // once here too: consistency checks reach this path without
+                    // ever calling the membership predicate.
+                    None => {
+                        if self.ignore_unsupported {
+                            self.warn_unsupported_once(iri.as_str());
+                        }
+                        RangeValue::Witness
+                    }
                 }
             }
             DataRange::DataOneOf(literals) => match literals.get(seed % literals.len().max(1)) {
@@ -2014,7 +2388,46 @@ impl DatatypeValidator {
         }
     }
 
-    /// Evaluate a single facet restriction against a literal.
+    /// Whether `iri` names one of the 11 OWL 2 constraining facets understood
+    /// by [`Self::evaluate_facet_restriction`].
+    fn is_known_facet(iri: &str) -> bool {
+        matches!(
+            iri,
+            "http://www.w3.org/2001/XMLSchema#minInclusive"
+                | "http://www.w3.org/2001/XMLSchema#maxInclusive"
+                | "http://www.w3.org/2001/XMLSchema#minExclusive"
+                | "http://www.w3.org/2001/XMLSchema#maxExclusive"
+                | "http://www.w3.org/2001/XMLSchema#length"
+                | "http://www.w3.org/2001/XMLSchema#minLength"
+                | "http://www.w3.org/2001/XMLSchema#maxLength"
+                | "http://www.w3.org/2001/XMLSchema#pattern"
+                | "http://www.w3.org/2001/XMLSchema#totalDigits"
+                | "http://www.w3.org/2001/XMLSchema#fractionDigits"
+        ) || iri == RDF_LANG_RANGE
+    }
+
+    /// Policy-aware facet evaluation used by
+    /// [`Self::literal_satisfies_data_range`].
+    ///
+    /// Unknown facets keep the strict error by default; in ignore mode they
+    /// warn once and return the internal abstain signal so no caller can read
+    /// an unknown facet as either "satisfied" or "violated".
+    pub fn evaluate_facet_restriction_with_policy(
+        &self,
+        literal: &Literal,
+        restriction: &FacetRestriction,
+    ) -> Result<bool> {
+        let facet = restriction.facet.as_str();
+        if !Self::is_known_facet(facet) {
+            return Err(self.unsupported_error(
+                format!("Unsupported constraining facet in data range: {facet}"),
+                facet,
+            ));
+        }
+        Self::evaluate_facet_restriction(literal, restriction)
+    }
+
+    /// Evaluate a single facet restriction against a literal (strict).
     ///
     /// Covers every OWL 2 constraining facet: `length`, `minLength`, `maxLength`,
     /// `pattern`, `minInclusive`, `maxInclusive`, `minExclusive`, `maxExclusive`,

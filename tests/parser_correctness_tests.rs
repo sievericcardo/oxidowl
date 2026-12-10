@@ -852,3 +852,58 @@ fn test_ntriples_parsing() {
     let reparsed = parse_ntriples(&serialized.unwrap());
     assert!(reparsed.is_ok(), "Should re-parse serialized N-Triples");
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// R3: inverse form on a data property is not OWL 2 — rejected, never minted
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// `FunctionalDataProperty(inverse(p))` is invalid OWL 2: `inverse()` is only a
+/// constructor for *object* property expressions, and
+/// `DataPropertyExpression` has a single named variant — the model cannot
+/// represent an inverse data property. The functional-syntax parser therefore
+/// resolves `inverse` as a (relative, unprefixed) IRI and rejects the axiom;
+/// no `FunctionalDataProperty` with inverse semantics can enter an `Ontology`,
+/// so `RBoxCache::build` can only ever see a plain data-property IRI.
+#[test]
+fn test_functional_data_property_inverse_form_is_rejected() {
+    let src = r#"
+Prefix(:=<http://ex.org/>)
+Ontology(
+  Declaration(DataProperty(:p))
+  FunctionalDataProperty(inverse(:p))
+)
+"#;
+    let result = parse_functional(src);
+    let err = match result {
+        Ok(ont) => panic!(
+            "FunctionalDataProperty(inverse(:p)) must be rejected, got {} axioms",
+            ont.axioms().len()
+        ),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Relative IRI 'inverse'") || msg.contains("inverse"),
+        "expected an error naming the illegal `inverse` token, got: {msg}"
+    );
+}
+
+/// Valid control: a plain `FunctionalDataProperty(:p)` still parses into the
+/// axiom the RBox cache enforces (guards the rejection test from being vacuous).
+#[test]
+fn test_functional_data_property_named_form_still_parses() {
+    let src = r#"
+Prefix(:=<http://ex.org/>)
+Ontology(
+  Declaration(DataProperty(:p))
+  FunctionalDataProperty(:p)
+)
+"#;
+    let ont = parse_functional(src).expect("named FunctionalDataProperty must parse");
+    assert!(
+        ont.axioms()
+            .iter()
+            .any(|a| matches!(a, Axiom::FunctionalDataProperty(_))),
+        "named FunctionalDataProperty axiom missing"
+    );
+}

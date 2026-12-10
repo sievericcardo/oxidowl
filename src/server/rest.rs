@@ -5,10 +5,81 @@
 use crate::{
     Error, Result, explanation::ExplanationService, ontology::ClassExpression,
     reasoning::ReasoningService, server::security::within, server_guards::SecurityConfig,
+    time::now_rfc3339,
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 use warp::{Filter, Reply};
+
+#[cfg(feature = "metrics")]
+use crate::observability::{
+    ContractMetrics, Registry, encode, project_statistics, sample_process_metrics,
+};
+#[cfg(feature = "metrics")]
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(feature = "metrics")]
+use warp::http::StatusCode;
+
+/// Registry + cached contract handles, captured by the optional `/metrics` filter.
+#[cfg(feature = "metrics")]
+type MetricsState = (Arc<Registry>, Arc<Mutex<ContractMetrics>>);
+
+/// Only warn once when a scrape cannot read statistics (avoids log spam).
+#[cfg(feature = "metrics")]
+static STATS_FAILURE_WARNED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "metrics")]
+fn warn_stats_failure_once(error: &crate::Error) {
+    if !STATS_FAILURE_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            error = %error,
+            "metrics projection unavailable; serving the registry without fresh projected families"
+        );
+    }
+}
+
+/// Project live statistics and encode the registry as plain Prometheus text.
+///
+/// Fail-open by design: if the statistics read or a projected write fails the
+/// response is still a valid exposition of the registry, never a 500. The
+/// caller wraps this handler in `within(request_timeout, …)` like every other
+/// route, so a busy actor can only produce a bounded 504, not a hung scrape.
+#[cfg(feature = "metrics")]
+async fn metrics_reply(
+    registry: &Arc<Registry>,
+    contract: &Arc<Mutex<ContractMetrics>>,
+    service: &Arc<ReasoningService>,
+) -> warp::reply::WithStatus<warp::reply::WithHeader<warp::reply::WithHeader<String>>> {
+    match service.statistics().await {
+        Ok(statistics) => {
+            let mut handles = contract.lock().unwrap_or_else(PoisonError::into_inner);
+            project_statistics(&statistics.reasoning, &mut handles);
+        }
+        Err(error) => warn_stats_failure_once(&error),
+    }
+    // Sample at scrape time, fail-open. Process values are never cached from
+    // an earlier scrape and never read from ReasoningStatistics.
+    {
+        let handles = contract.lock().unwrap_or_else(PoisonError::into_inner);
+        sample_process_metrics(&handles);
+    }
+    let body = encode(&registry.snapshot());
+    warp::reply::with_status(
+        warp::reply::with_header(
+            warp::reply::with_header(
+                body,
+                "content-type",
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            "x-content-type-options",
+            "nosniff",
+        ),
+        StatusCode::OK,
+    )
+}
 
 /// REST API server implementation
 #[derive(Debug)]
@@ -23,6 +94,15 @@ pub struct RestApiServer {
     explanation_service: Arc<ExplanationService>,
     /// Security posture (auth token, CORS origins, limits, timeouts)
     security: SecurityConfig,
+    /// Optional metrics registry (installed by `ServerManager` at startup).
+    #[cfg(feature = "metrics")]
+    metrics_registry: Option<Arc<Registry>>,
+    /// Contract handles cached once for the whole server, not per scrape.
+    #[cfg(feature = "metrics")]
+    metrics_contract: Option<Arc<Mutex<ContractMetrics>>>,
+    /// `endpoint_enabled` from `[observability]`; `false` leaves the route unregistered.
+    #[cfg(feature = "metrics")]
+    metrics_endpoint_enabled: bool,
 }
 
 impl RestApiServer {
@@ -40,6 +120,12 @@ impl RestApiServer {
             reasoning_service,
             explanation_service,
             security: SecurityConfig::default(),
+            #[cfg(feature = "metrics")]
+            metrics_registry: None,
+            #[cfg(feature = "metrics")]
+            metrics_contract: None,
+            #[cfg(feature = "metrics")]
+            metrics_endpoint_enabled: true,
         }
     }
 
@@ -48,6 +134,36 @@ impl RestApiServer {
     #[must_use]
     pub fn with_security(mut self, security: SecurityConfig) -> Self {
         self.security = security;
+        self
+    }
+
+    /// Additive wiring for the top-level `GET /metrics` route.
+    ///
+    /// Installs (or reuses) the frozen contract once and caches the handles;
+    /// no route is registered when this is not called. A registry with a
+    /// colliding family is a fail-open no-op with a single warning: the REST
+    /// surface must never fail to start because of metrics.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics(mut self, registry: Arc<Registry>) -> Self {
+        match registry.install_contract() {
+            Ok(contract) => {
+                self.metrics_contract = Some(Arc::new(Mutex::new(contract)));
+                self.metrics_registry = Some(registry);
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "metrics registry collision; /metrics stays disabled");
+            }
+        }
+        self
+    }
+
+    /// Additive switch for `observability.endpoint_enabled`. With `false` the
+    /// metrics route is not registered (404 via the rejection handler).
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn with_metrics_endpoint(mut self, enabled: bool) -> Self {
+        self.metrics_endpoint_enabled = enabled;
         self
     }
 
@@ -107,7 +223,7 @@ impl RestApiServer {
                         serde_json::json!({
                             "status": "healthy",
                             "version": env!("CARGO_PKG_VERSION"),
-                            "timestamp": chrono::Utc::now().to_rfc3339()
+                            "timestamp": now_rfc3339()
                         }),
                     )))
                 })
@@ -288,6 +404,42 @@ impl RestApiServer {
             .and(warp::any().map(move || export_service.clone()))
             .and_then(move |svc| within(request_timeout, export_ontology_endpoint(svc)));
 
+        // Top-level /metrics — deliberately OUTSIDE api/v1. The filter is
+        // added to the same `routes` or-chain, so `auth.and(routes)` below
+        // applies the identical authentication posture to it.
+        #[cfg(feature = "metrics")]
+        let metrics_state: Option<MetricsState> = self
+            .metrics_registry
+            .clone()
+            .zip(self.metrics_contract.clone())
+            .filter(|_| self.metrics_endpoint_enabled);
+        #[cfg(feature = "metrics")]
+        let metrics_service = self.reasoning_service.clone();
+        #[cfg(feature = "metrics")]
+        let metrics_route = warp::path("metrics")
+            .and(warp::path::end())
+            .and(warp::get())
+            .and(warp::any().map(move || metrics_state.clone()))
+            .and(warp::any().map(move || metrics_service.clone()))
+            .and_then(
+                move |state: Option<MetricsState>, service: Arc<ReasoningService>| {
+                    // Same bound as every other route: the statistics read is
+                    // an actor round-trip and must not pin a request forever.
+                    let timeout = request_timeout;
+                    async move {
+                        within(timeout, async move {
+                            match state {
+                                Some((registry, contract)) => {
+                                    Ok(metrics_reply(&registry, &contract, &service).await)
+                                }
+                                None => Err(warp::reject::not_found()),
+                            }
+                        })
+                        .await
+                    }
+                },
+            );
+
         let routes = health
             .or(status)
             .or(consistency)
@@ -306,6 +458,9 @@ impl RestApiServer {
             .or(entailment)
             .or(shacl_validate)
             .or(ontology_export);
+
+        #[cfg(feature = "metrics")]
+        let routes = routes.or(metrics_route);
 
         auth.and(routes).with(cors).recover(handle_rejection)
     }
@@ -344,7 +499,7 @@ impl<T> ApiResponse<T> {
             data: Some(data),
             error: None,
             code: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
@@ -354,7 +509,7 @@ impl<T> ApiResponse<T> {
             data: None,
             error: Some(error),
             code: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
@@ -365,7 +520,7 @@ impl<T> ApiResponse<T> {
             data: None,
             error: Some(message.to_string()),
             code: Some(code.to_string()),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: now_rfc3339(),
         }
     }
 
@@ -479,12 +634,12 @@ pub struct ClassificationResponse {
 // REST API endpoint handlers
 
 async fn get_reasoner_status(
-    _reasoning_service: Arc<ReasoningService>,
+    reasoning_service: Arc<ReasoningService>,
 ) -> std::result::Result<impl Reply, warp::Rejection> {
     let status = ReasonerStatus {
         name: "Oxidowl".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        loaded_ontologies: 0, // Would get from reasoning service
+        loaded_ontologies: reasoning_service.loaded_ontologies(),
         supports_profiles: vec!["OWL2-DL".to_string(), "OWL2-EL".to_string()],
         features: vec![
             "Consistency Checking".to_string(),

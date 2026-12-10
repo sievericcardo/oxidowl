@@ -1,0 +1,17 @@
+Prefix(:=<http://example.org/monitoring/>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(<http://example.org/monitoring/smoke>
+
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(NamedIndividual(:i))
+Declaration(ObjectProperty(:p))
+
+SubClassOf(:A :B)
+SubClassOf(:B :C)
+ClassAssertion(:A :i)
+ObjectPropertyAssertion(:p :i :i)
+
+)

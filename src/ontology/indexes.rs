@@ -22,7 +22,27 @@ use crate::ontology::{
     },
     datatypes::DatatypeDefinitionAxiom,
 };
+// Kani cannot model the OS randomness behind `RandomState::new()` (surfacing as
+// `getrandom` / `CCRandomGenerateBytes` unsupported constructs). Under `cfg(kani)`
+// every index map/set therefore uses a deterministic hasher. `HashMap::new()` /
+// `HashSet::new()` only exist for `RandomState`, but `Default` is implemented for
+// any `S: Default`, so `#[derive(Default)]` and every `entry`/`insert` call site
+// below are unchanged. With `cfg(kani)` off these aliases are the standard types,
+// so normal builds are byte-for-byte identical.
+#[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
+
+#[cfg(kani)]
+type HashMap<K, V> = std::collections::HashMap<
+    K,
+    V,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
+#[cfg(kani)]
+type HashSet<T> = std::collections::HashSet<
+    T,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
 
 /// Pre-computed index over all axioms in an ontology snapshot.
 ///

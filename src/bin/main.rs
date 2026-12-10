@@ -41,6 +41,141 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "metrics")]
+use oxidowl::observability::{
+    Label, LabelKey, Registry, accumulated_statistics, finish_operation, init_process_clock,
+    install_global_registry, project_statistics, record_ontology_gauges, sample_process_metrics,
+    textfile::write_atomic,
+};
+#[cfg(feature = "metrics")]
+use std::sync::{Mutex, PoisonError};
+
+/// Wrap one batch-CLI boundary call. Without `metrics` it is exactly the
+/// original call — no clock, no handle, no code on the default path.
+macro_rules! observed_call {
+    ($label:ident, $call:expr) => {{
+        #[cfg(feature = "metrics")]
+        {
+            let started = std::time::Instant::now();
+            let result = $call;
+            finish_operation(
+                oxidowl::observability::OperationLabel::$label,
+                started,
+                &result,
+            );
+            result
+        }
+        #[cfg(not(feature = "metrics"))]
+        {
+            let _ = stringify!($label);
+            $call
+        }
+    }};
+}
+
+/// Batch load boundary: time the load, then set the ontology gauges from the
+/// last successfully loaded ontology. Failures never move the gauges.
+#[cfg(feature = "metrics")]
+fn observed_load(reasoner: &mut Reasoner, path: &Path, format: OntologyFormat) -> Result<()> {
+    let started = std::time::Instant::now();
+    let result = reasoner.load_ontology_from_file(path, format);
+    finish_operation(
+        oxidowl::observability::OperationLabel::Load,
+        started,
+        &result,
+    );
+    if result.is_ok()
+        && let Some(ontology) = reasoner.get_ontology()
+        && let Ok(guard) = ontology.read()
+    {
+        record_ontology_gauges(&guard);
+    }
+    result
+}
+
+#[cfg(not(feature = "metrics"))]
+fn observed_load(reasoner: &mut Reasoner, path: &Path, format: OntologyFormat) -> Result<()> {
+    reasoner.load_ontology_from_file(path, format)
+}
+
+/// Batch consistency boundary: report the verdict to the runtime monitor
+/// without changing it. Without the feature this is the plain call.
+#[cfg(feature = "runtime-monitoring")]
+fn observed_consistency(reasoner: &Reasoner) -> Result<bool> {
+    let result = reasoner.is_consistent();
+    if let Ok(consistent) = &result {
+        oxidowl::observability::monitor::emit_consistency_result(*consistent);
+    }
+    result
+}
+
+#[cfg(not(feature = "runtime-monitoring"))]
+fn observed_consistency(reasoner: &Reasoner) -> Result<bool> {
+    reasoner.is_consistent()
+}
+
+/// Batch-mode metrics exporter, installed only when collection is active.
+///
+/// `enabled = false` is a true no-op: no registry is created and no file is
+/// written. An explicit `--metrics-file` overrides `enabled = false` (the CLI
+/// flag is an intentional, documented opt-in).
+#[cfg(feature = "metrics")]
+struct BatchMetrics {
+    path: PathBuf,
+    registry: Arc<Registry>,
+    contract: Option<Mutex<oxidowl::observability::ContractMetrics>>,
+}
+
+#[cfg(feature = "metrics")]
+impl BatchMetrics {
+    fn install(config: &oxidowl::config::ReasonerConfig) -> Option<Self> {
+        if !config.observability.enabled {
+            return None;
+        }
+        let path = config.observability.textfile_path.clone()?;
+        // The process-wide recorder must write into this same registry.
+        let registry = install_global_registry();
+        let contract = match registry.install_contract() {
+            Ok(handles) => Some(Mutex::new(handles)),
+            Err(error) => {
+                eprintln!(
+                    "warn: metrics contract unavailable, exporting without projections: {error}"
+                );
+                None
+            }
+        };
+        // Set once at exporter startup; the value is a &'static str. Never
+        // panic: a scraped process must stay alive even if the table changes.
+        if let Some(build_info) = registry.gauge("oxidowl_build_info") {
+            build_info.set(
+                &[Label::new(LabelKey::Version, env!("CARGO_PKG_VERSION"))],
+                1.0,
+            );
+        }
+        Some(Self {
+            path,
+            registry,
+            contract,
+        })
+    }
+
+    /// Called once after a batch command finishes, on both success and failure.
+    /// A write error emits one stderr line and never changes the exit code.
+    fn finish(&self) {
+        let statistics = accumulated_statistics();
+        if let Some(contract) = &self.contract {
+            let mut handles = contract.lock().unwrap_or_else(PoisonError::into_inner);
+            // Sampled before the write, like a scrape: the file reflects this
+            // process's RSS/CPU/start time at export time.
+            sample_process_metrics(&handles);
+            project_statistics(&statistics, &mut handles);
+        }
+        if let Err(error) = write_atomic(&self.path, &self.registry) {
+            eprintln!("warn: metrics textfile not written: {error}");
+        }
+    }
+}
+
 /// Options controlling what steps are performed in full reasoning.
 struct FullReasoningOptions {
     skip_classification: bool,
@@ -166,6 +301,24 @@ struct Cli {
     /// Server bind address (default: 127.0.0.1)
     #[arg(long, value_name = "ADDRESS")]
     server_bind: Option<String>,
+
+    /// Write a Prometheus textfile for node_exporter after a batch command
+    /// (and at server startup/shutdown). Implies metrics collection even when
+    /// `[observability] enabled = false`. Available only with `--features metrics`.
+    #[cfg(feature = "metrics")]
+    #[arg(long, value_name = "PATH")]
+    metrics_file: Option<PathBuf>,
+
+    /// Override the built-in RTLOla spec with an operator file. Available only
+    /// with `--features runtime-monitoring`; implies monitoring is enabled.
+    #[cfg(feature = "runtime-monitoring")]
+    #[arg(long, value_name = "PATH")]
+    monitor_spec: Option<PathBuf>,
+
+    /// Keep the runtime monitor off even when the feature and config enable it.
+    #[cfg(feature = "runtime-monitoring")]
+    #[arg(long)]
+    no_runtime_monitoring: bool,
 
     /// Enable `OWLlink` server
     #[arg(long)]
@@ -641,6 +794,10 @@ enum RdfVersion {
 
 // Main entry point - spawns execution on a thread with large stack for deeply nested ontologies
 fn main() -> Result<()> {
+    // Earliest observability init: the process-start approximation is taken
+    // once here, before any reasoning or server work. No-op without metrics.
+    #[cfg(feature = "metrics")]
+    init_process_clock();
     // Stack size of 32 MB to handle deeply nested class expressions in functional syntax
     // Default stack size is typically 2MB on macOS/Linux and 1MB on Windows
     const STACK_SIZE: usize = 32 * 1024 * 1024; // 32 MB
@@ -713,6 +870,24 @@ async fn run_with_tokio() -> Result<()> {
         config.server.sparql_port = port;
     }
 
+    // An explicit --metrics-file is an intentional opt-in: it wins over
+    // `[observability] enabled = false` and sets the textfile target.
+    #[cfg(feature = "metrics")]
+    if let Some(path) = &cli.metrics_file {
+        config.observability.textfile_path = Some(path.clone());
+        config.observability.enabled = true;
+    }
+
+    // Runtime-monitoring overrides have fixed precedence: an explicit spec
+    // opts in, but `--no-runtime-monitoring` is authoritative and applied last
+    // regardless of flag order. An empty path is rejected before any
+    // filesystem call, the same rule as config validation.
+    #[cfg(feature = "runtime-monitoring")]
+    config
+        .observability
+        .runtime_monitoring
+        .apply_cli_overrides(cli.monitor_spec.clone(), cli.no_runtime_monitoring)?;
+
     // Apply CLI timeout override
     if let Some(timeout_secs) = cli.timeout {
         config.reasoning.timeout = Some(Duration::from_secs(timeout_secs));
@@ -733,6 +908,47 @@ async fn run_with_tokio() -> Result<()> {
         return run_server_mode(config, effective_quiet).await;
     }
 
+    // Batch-mode exporter: no registry at all when collection is disabled.
+    #[cfg(feature = "metrics")]
+    let batch_metrics = BatchMetrics::install(&config);
+
+    // The monitor thread starts only after config load and registry install.
+    // Fail-open statuses simply leave `batch_monitor` as `None`; reasoning is
+    // unaffected either way.
+    //
+    // Quiet CLI runs (including implicit quiet in HermiT-style flag mode) set
+    // the log level to ERROR, so the monitor's fail-open warning would be
+    // invisible. In that case start silently and print one short operator-facing
+    // stderr line here; non-quiet runs keep the existing tracing warning and do
+    // not print a second diagnostic (`--no-runtime-monitoring` and a disabled
+    // feature return `Disabled`, so neither path says anything).
+    #[cfg(feature = "runtime-monitoring")]
+    let monitor_start = if effective_quiet {
+        oxidowl::observability::monitor::start_silent(&config.observability)
+    } else {
+        oxidowl::observability::monitor::start(&config.observability)
+    };
+    #[cfg(feature = "runtime-monitoring")]
+    if effective_quiet
+        && let oxidowl::observability::monitor::MonitorStart::Failed(reason) = &monitor_start
+    {
+        eprintln!(
+            "warning: runtime monitoring disabled: {}",
+            monitor_failure_line(reason)
+        );
+    }
+    // Keep this before `into_sink()` consumes the status: only a monitor that
+    // actually started can fail later on its own thread. A start-time `Failed`
+    // was already reported above, and `--no-runtime-monitoring` returns
+    // `Disabled`, so neither path may produce a second line below.
+    #[cfg(feature = "runtime-monitoring")]
+    let monitor_running = matches!(
+        &monitor_start,
+        oxidowl::observability::monitor::MonitorStart::Running(_)
+    );
+    #[cfg(feature = "runtime-monitoring")]
+    let batch_monitor = monitor_start.into_sink();
+
     // Execute command
     let start_time = Instant::now();
     let result = if let Some(command) = &cli.command {
@@ -743,6 +959,41 @@ async fn run_with_tokio() -> Result<()> {
         execute_hermit_style_flags(cli, config)
     };
     let elapsed = start_time.elapsed();
+
+    // Flush the monitor before the textfile write so late violations are
+    // included. Shutdown is bounded; it never changes the reasoning result.
+    #[cfg(feature = "runtime-monitoring")]
+    if let Some(monitor) = batch_monitor {
+        monitor.shutdown();
+    }
+
+    // Failures inside the monitor thread happen after `start` returned
+    // `Running` (thread setup, or an evaluation error that disables it).
+    // Quiet runs filter the tracing warning at ERROR level, so drain the
+    // single recorded reason now that the thread has joined and print one
+    // flattened stderr line. Non-quiet runs keep the warning emitted at
+    // failure time; draining also prevents a duplicate there. The reason is
+    // used verbatim (re-flattened by `monitor_failure_line`) and the exit
+    // status below is untouched.
+    #[cfg(feature = "runtime-monitoring")]
+    let runtime_failure = oxidowl::observability::monitor::take_runtime_failure();
+    #[cfg(feature = "runtime-monitoring")]
+    if effective_quiet
+        && monitor_running
+        && let Some(reason) = runtime_failure
+    {
+        eprintln!(
+            "warning: runtime monitoring disabled: {}",
+            monitor_failure_line(&reason)
+        );
+    }
+
+    // Refresh the textfile after the command, whether reasoning succeeded or
+    // failed. Metrics failures are warnings only and cannot change the exit code.
+    #[cfg(feature = "metrics")]
+    if let Some(exporter) = &batch_metrics {
+        exporter.finish();
+    }
 
     match result {
         Ok(()) => {
@@ -768,6 +1019,38 @@ async fn run_server_mode(config: ReasonerConfig, quiet: bool) -> Result<()> {
         println!("Starting Oxidowl in server mode...");
     }
 
+    // Observability is a true no-op when disabled: no registry, no route, no
+    // textfile. `server` implies `metrics`, so this code is always compiled in
+    // a server build but guarded at runtime by the config switch.
+    #[cfg(feature = "metrics")]
+    let registry = if config.observability.enabled {
+        let installed = install_global_registry();
+        match installed.install_contract() {
+            Ok(_) => {
+                // `build_info` is set once at startup, from a &'static str.
+                // No panic on a missing family: fail open instead.
+                if let Some(build_info) = installed.gauge("oxidowl_build_info") {
+                    build_info.set(
+                        &[Label::new(LabelKey::Version, env!("CARGO_PKG_VERSION"))],
+                        1.0,
+                    );
+                }
+                Some(installed)
+            }
+            Err(error) => {
+                eprintln!("warn: metrics registry unavailable, /metrics stays disabled: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Monitor starts after config load and registry install. Any rejection is
+    // already logged by `start`; a failed start leaves reasoning untouched.
+    #[cfg(feature = "runtime-monitoring")]
+    let server_monitor = oxidowl::observability::monitor::start(&config.observability).into_sink();
+
     // Create a basic ontology and reasoning service
     let ontology = oxidowl::Ontology::new();
     let reasoning_service = Arc::new(oxidowl::reasoning::ReasoningService::new(
@@ -776,8 +1059,19 @@ async fn run_server_mode(config: ReasonerConfig, quiet: bool) -> Result<()> {
     )?);
 
     // Create and start server manager
-    let mut server_manager =
+    #[cfg(feature = "metrics")]
+    let server_manager =
+        oxidowl::server::ServerManager::new(config.server.clone(), reasoning_service)
+            .with_observability(config.observability.clone());
+    #[cfg(feature = "metrics")]
+    let server_manager = match registry {
+        Some(registry) => server_manager.with_metrics(registry),
+        None => server_manager,
+    };
+    #[cfg(not(feature = "metrics"))]
+    let server_manager =
         oxidowl::server::ServerManager::new(config.server.clone(), reasoning_service);
+    let mut server_manager = server_manager;
 
     server_manager.start_all().await?;
 
@@ -816,6 +1110,12 @@ async fn run_server_mode(config: ReasonerConfig, quiet: bool) -> Result<()> {
     }
 
     server_manager.stop_all().await?;
+
+    // Stop the monitor thread with a bounded join before returning.
+    #[cfg(feature = "runtime-monitoring")]
+    if let Some(monitor) = server_monitor {
+        monitor.shutdown();
+    }
 
     if !quiet {
         println!("Servers stopped successfully.");
@@ -881,7 +1181,7 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
             info!("Loading ontology: {}", file.display());
             info!("Loading ontology from: {}", file.display());
             let start = Instant::now();
-            reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+            observed_load(&mut reasoner, file.as_path(), ontology_format)?;
             let elapsed = start.elapsed();
             info!("Ontology loaded in {:?}", elapsed);
         }
@@ -912,7 +1212,7 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
         if !cli.quiet {
             println!("Checking consistency...");
         }
-        let is_consistent = reasoner.is_consistent()?;
+        let is_consistent = observed_call!(Consistency, observed_consistency(&reasoner))?;
 
         if is_consistent {
             if !cli.quiet {
@@ -946,7 +1246,7 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
         if !cli.quiet {
             println!("Performing class classification...");
         }
-        let hierarchy = reasoner.classify()?;
+        let hierarchy = observed_call!(Classify, reasoner.classify())?;
 
         if !cli.quiet {
             println!("✓ Class classification completed");
@@ -1197,7 +1497,7 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
         // HermiT semantics: the `--checkEntailment` value is the *premise*,
         // the positional input file is the *conclusion*. Load the premise
         // into the reasoner (resolving its owl:imports closure) …
-        reasoner.load_ontology_from_file(&premise_file, ontology_format)?;
+        observed_load(&mut reasoner, &premise_file, ontology_format)?;
 
         // … and check every axiom of the conclusion against it.
         let conclusion = match oxidowl::ontology::Ontology::from_file(conclusion_file, None) {
@@ -1241,8 +1541,12 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
                 conclusion_file.display()
             );
             // HermiT parity: exit code 1 when not every conclusion axiom is
-            // entailed (0 iff all are entailed).
-            std::process::exit(1);
+            // entailed (0 iff all are entailed). Returning Err (rather than a
+            // direct process::exit) also lets the batch metrics exporter run
+            // on this failure path; the caller still exits 1.
+            return Err(oxidowl::Error::reasoning(
+                "Entailment does not hold".to_string(),
+            ));
         }
     }
 
@@ -1280,6 +1584,23 @@ fn execute_hermit_style_flags(cli: Cli, config: ReasonerConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Collapse a fail-open reason into one bounded, operator-facing stderr line.
+/// The monitor's reasons are already written for operators; flattening any
+/// embedded newline and bounding the length keeps a parser snippet from
+/// turning one diagnostic into several lines or dumping the spec text.
+#[cfg(feature = "runtime-monitoring")]
+fn monitor_failure_line(reason: &str) -> String {
+    const MAX_REASON_CHARS: usize = 200;
+    let flat = reason.replace(['\r', '\n'], " ");
+    if flat.chars().count() <= MAX_REASON_CHARS {
+        flat
+    } else {
+        let mut shortened: String = flat.chars().take(MAX_REASON_CHARS).collect();
+        shortened.push_str("...");
+        shortened
+    }
 }
 
 fn setup_logging(verbosity: u8, quiet: bool) {
@@ -1595,14 +1916,14 @@ fn execute_full_reasoning(
     info!("Step 1: Loading ontologies...");
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
     println!("Ontology loading completed");
 
     // Step 2: Consistency check (-k equivalent)
     if !skip_consistency {
         info!("Step 2: Checking consistency...");
-        let consistency_result = reasoner.is_consistent()?;
+        let consistency_result = observed_call!(Consistency, observed_consistency(&reasoner))?;
         println!(
             "Consistency check: {}",
             if consistency_result {
@@ -1632,7 +1953,7 @@ fn execute_full_reasoning(
         None
     } else {
         info!("Step 3: Performing class classification...");
-        let hierarchy = reasoner.classify()?;
+        let hierarchy = observed_call!(Classify, reasoner.classify())?;
         println!("Class classification completed");
         Some(hierarchy)
     };
@@ -1701,7 +2022,7 @@ fn execute_load(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     info!("Ontology loading completed successfully");
@@ -1742,7 +2063,7 @@ fn execute_consistency_check(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let result = if let Some(class_iri) = class_iri {
@@ -1753,7 +2074,7 @@ fn execute_consistency_check(
         reasoner.is_class_satisfiable(&class_expr)?
     } else {
         info!("Checking overall ontology consistency");
-        reasoner.is_consistent()?
+        observed_call!(Consistency, observed_consistency(&reasoner))?
     };
 
     info!("Consistency check result: {}", result);
@@ -1795,10 +2116,10 @@ fn execute_classification(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
-    let hierarchy = reasoner.classify()?;
+    let hierarchy = observed_call!(Classify, reasoner.classify())?;
 
     info!("Classification completed");
 
@@ -1838,7 +2159,7 @@ fn execute_satisfiability_check(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let iri = oxidowl::ontology::IRI::new(class_iri);
@@ -1879,7 +2200,11 @@ async fn execute_dl_query(
 ) -> Result<()> {
     // Create reasoner and load ontology
     let mut reasoner = Reasoner::new(config.clone())?;
-    reasoner.load_ontology_from_file(std::path::Path::new(ontology_file), OntologyFormat::Auto)?;
+    observed_load(
+        &mut reasoner,
+        std::path::Path::new(ontology_file),
+        OntologyFormat::Auto,
+    )?;
 
     // Get the ontology from the reasoner
     let ontology = reasoner
@@ -1958,9 +2283,9 @@ fn execute_realisation(
     let mut reasoner = Reasoner::new(config)?;
     let ontology_format = format.map_or(OntologyFormat::Auto, Into::into);
 
-    reasoner.load_ontology_from_file(input, ontology_format)?;
+    observed_load(&mut reasoner, input, ontology_format)?;
 
-    let realisation = reasoner.realize()?;
+    let realisation = observed_call!(Realize, reasoner.realize())?;
 
     info!("Realisation completed");
 
@@ -2035,7 +2360,7 @@ fn execute_sparql_file(
 
     // Load ontology if provided
     if let Some(ontology_file) = input {
-        reasoner.load_ontology_from_file(&ontology_file, OntologyFormat::Auto)?;
+        observed_load(&mut reasoner, &ontology_file, OntologyFormat::Auto)?;
     }
 
     // Execute SPARQL query
@@ -2072,7 +2397,7 @@ fn execute_object_property_classification(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let property_hierarchy = reasoner.classify_object_properties()?;
@@ -2118,7 +2443,7 @@ fn execute_data_property_classification(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let property_hierarchy = reasoner.classify_data_properties()?;
@@ -2166,7 +2491,7 @@ fn execute_subclasses_query(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let class_expr = oxidowl::ontology::ClassExpression::Class(oxidowl::ontology::Class {
@@ -2215,7 +2540,7 @@ fn execute_superclasses_query(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let class_expr = oxidowl::ontology::ClassExpression::Class(oxidowl::ontology::Class {
@@ -2259,7 +2584,7 @@ fn execute_equivalent_classes_query(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let class_expr = oxidowl::ontology::ClassExpression::Class(oxidowl::ontology::Class {
@@ -2302,7 +2627,7 @@ fn execute_unsatisfiable_classes_query(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let unsatisfiable_classes = reasoner.get_unsatisfiable_classes()?;
@@ -2345,7 +2670,7 @@ fn execute_entailment_check(
     // Load the premise ontology into the reasoner (resolving its
     // owl:imports closure) and the conclusion ontology to check against it.
     info!("Loading premise ontology from: {}", premise.display());
-    reasoner.load_ontology_from_file(premise, ontology_format)?;
+    observed_load(&mut reasoner, premise, ontology_format)?;
 
     info!("Loading conclusion ontology from: {}", conclusion.display());
     let conclusion_ontology = oxidowl::ontology::Ontology::from_file(
@@ -2397,7 +2722,11 @@ fn execute_entailment_check(
 
     if !all_entailed {
         // HermiT parity: exit code 1 when the conclusion is not entailed.
-        std::process::exit(1);
+        // Err keeps the exit code while allowing the batch metrics exporter
+        // to finish on this failure path.
+        return Err(oxidowl::Error::reasoning(
+            "Entailment does not hold".to_string(),
+        ));
     }
 
     Ok(())
@@ -2420,7 +2749,7 @@ fn execute_print_prefixes(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     let prefixes = reasoner.get_prefixes()?;
@@ -2452,7 +2781,7 @@ fn execute_dump_clauses(
     // Load multiple ontologies if provided
     for file in input {
         info!("Loading ontology: {}", file.display());
-        reasoner.load_ontology_from_file(file.as_path(), ontology_format)?;
+        observed_load(&mut reasoner, file.as_path(), ontology_format)?;
     }
 
     // Generate DL clauses
