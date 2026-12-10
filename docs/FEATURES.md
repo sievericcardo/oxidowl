@@ -49,9 +49,6 @@ explanation CLI command, and the REST `/explain` endpoint is a **stub** that
 returns an empty justification list. Formats are plain text, HTML, JSON and
 Manchester syntax; there is no natural-language or proof-tree export.
 
-See [Theory and verification of non-HermiT extras](EXTRAS.md) for the full
-scope and verification status of this and other extras.
-
 ## Multi-Protocol Server Support
 
 Run Oxidowl as a server with multiple protocol interfaces. **Note:** By default, the reasoner runs without servers. Use the `--enable-server` flags to start web services.
@@ -358,7 +355,7 @@ The distributed modules expose an API skeleton for splitting work and
 aggregating results. **Discovery and fault tolerance are stubs**, there is no
 CLI or server surface, and no correctness or failure-recovery guarantee is
 made for this path. Use the supported single-process reasoner for actual
-reasoning tasks; see [Theory and verification of non-HermiT extras](EXTRAS.md).
+reasoning tasks.
 
 ## SPARQL UPDATE
 
