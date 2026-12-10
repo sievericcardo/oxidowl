@@ -780,6 +780,16 @@ pub struct PerformanceConfig {
     /// very large ontologies; see README *Known Limitations*,
     /// "bounded type-candidate policy".
     pub max_type_candidates: usize,
+    /// Optional bound on the named-signature probes made on demand by the
+    /// OWLAPI `getSubClasses` / `getSuperClasses` queries for a **complex**
+    /// class expression (one or two entailment checks per named candidate).
+    /// `0` = unlimited (**default** — a complete answer, HermiT parity).
+    ///
+    /// Simple named expressions are answered from the cached hierarchy and do
+    /// not consume this budget. A positive value is a latency safety valve for
+    /// very large ontologies: when it is hit the query warns naming this key
+    /// and returns a **lower bound**, never an unsound answer.
+    pub max_hierarchy_probe_candidates: usize,
     /// Explicit bound on the **fresh type-pair decisions** made by the
     /// derived disjoint-type scan of `get_different_individuals`: at most this
     /// many not-yet-memoised `(type, type)` disjointness checks per call.
@@ -816,6 +826,8 @@ pub const DEFAULT_MAX_REAL_TABLEAU_TIME_MS: u64 = 250;
 pub const DEFAULT_MAX_UNSAT_API_CHECKS: usize = 0;
 /// Default bound of the bounded type-candidate policy (`0` = unlimited).
 pub const DEFAULT_MAX_TYPE_CANDIDATES: usize = 1024;
+/// Default bound of complex-expression hierarchy probes (`0` = unlimited).
+pub const DEFAULT_MAX_HIERARCHY_PROBE_CANDIDATES: usize = 0;
 /// Default cap on fresh disjoint-type pair decisions of
 /// `get_different_individuals` (`0` = unlimited => HermiT-complete parity).
 pub const DEFAULT_MAX_DISJOINT_INDIVIDUAL_PAIR_CHECKS: usize = 0;
@@ -964,6 +976,7 @@ impl Default for PerformanceConfig {
             max_real_tableau_time_ms: DEFAULT_MAX_REAL_TABLEAU_TIME_MS,
             max_unsat_api_checks: DEFAULT_MAX_UNSAT_API_CHECKS,
             max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
+            max_hierarchy_probe_candidates: DEFAULT_MAX_HIERARCHY_PROBE_CANDIDATES,
             max_disjoint_individual_pair_checks: DEFAULT_MAX_DISJOINT_INDIVIDUAL_PAIR_CHECKS,
         }
     }
@@ -987,6 +1000,8 @@ impl PerformanceConfig {
             // Same reasoning: the type-candidate bound is a completeness
             // trade with a loud truncation signal, not a speed preset.
             max_type_candidates: DEFAULT_MAX_TYPE_CANDIDATES,
+            // Same completeness-first policy for the OWLAPI hierarchy probes.
+            max_hierarchy_probe_candidates: DEFAULT_MAX_HIERARCHY_PROBE_CANDIDATES,
             // The real-tableau caps bound one classification run on a large
             // ontology; they are a completeness trade with a loud
             // truncation signal, so every profile gets the same default.

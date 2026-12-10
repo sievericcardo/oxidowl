@@ -10,7 +10,7 @@ use super::{
 use crate::Result;
 use crate::ontology::axioms::Axiom;
 use crate::ontology::axioms::{
-    ClassAssertionAxiom, DataPropertyAssertionAxiom, DataPropertyDomainAxiom,
+    AxiomType, ClassAssertionAxiom, DataPropertyAssertionAxiom, DataPropertyDomainAxiom,
     DataPropertyRangeAxiom, DifferentIndividualsAxiom, DisjointClassesAxiom,
     DisjointDataPropertiesAxiom, DisjointObjectPropertiesAxiom, EquivalentClassesAxiom,
     EquivalentDataPropertiesAxiom, EquivalentObjectPropertiesAxiom, InverseObjectPropertiesAxiom,
@@ -940,6 +940,14 @@ impl OWLReasoner for StructuralReasoner {
             }
             _ => Ok(false), // Structural reasoner cannot verify most axiom types
         }
+    }
+
+    fn is_entailment_checking_supported(&self, _axiom_type: &AxiomType) -> bool {
+        // The flag answers "does `isEntailed` answer this axiom type instead
+        // of throwing?" — this implementation never throws (it returns
+        // `Ok(false)` when it cannot prove the axiom), so every type is
+        // advertised. See `OWLReasoner::is_entailment_checking_supported`.
+        true
     }
 }
 

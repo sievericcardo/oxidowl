@@ -127,6 +127,12 @@ profile = "High"
 # signalled subset; classification budgets are separate and unchanged.
 # max_unsat_api_checks = 0
 
+# Bound on named-signature probes for complex-expression OWLAPI sub/super-class
+# queries: 0 = unlimited (complete answer, the default). A positive value warns
+# and returns a lower bound rather than an unsound answer; named expressions
+# answered from the cached hierarchy do not consume this budget.
+# max_hierarchy_probe_candidates = 0
+
 # Number of threads for parallel reasoning (optional, overrides profile default)
 # worker_threads = 8
 

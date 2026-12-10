@@ -7,9 +7,11 @@ using — without reading logs or instrumenting the caller.
 
 Metrics are **opt-in**: they are compiled only with the `metrics` Cargo feature.
 The `server` feature enables them automatically; the default build does not.
-Collecting metrics does not change reasoning verdicts or hierarchy output.
-Measured overhead stays within the **≤2 % budget** — do not describe it as zero
-overhead.
+Collecting metrics does not change reasoning verdicts or hierarchy output. It is
+not free, though: a fixed per-process cost dominates short runs, so the relative
+cost falls as a run gets longer. See
+[Overhead and overload behaviour](#overhead-and-overload-behaviour) for the
+measurements and the reproduction harness.
 
 This guide covers the server endpoint, the batch textfile exporter, every
 published metric, and the limits you should know before building alerts.
@@ -181,6 +183,50 @@ diagnostic is the exception and is still emitted. Failures after monitoring has
 started (thread setup or evaluation) are logged through `tracing` and, like all
 non-error diagnostics, are suppressed by the implicit quiet of `-c`/`-k`; they
 never affect the reasoning result.
+
+## Overhead and overload behaviour
+
+### Measured overhead
+
+Instrumentation adds a **fixed per-process cost** — installing the registry, and
+with runtime monitoring enabled, starting the monitor thread and parsing the
+spec. That fixed cost is amortised over reasoning work, so the *relative*
+overhead falls as a run gets longer. Deltas below are against observability
+**off**, on the same feature-on binary in every mode (one uncounted warm-up,
+three counted runs, release profile):
+
+| Fixture (baseline) | Metrics only (registry) | Metrics + runtime monitor |
+|---|---|---|
+| `simple_test.owl` (~25 ms) | −13.4 ms (noise) | +116 ms (startup-dominated, +447 %) |
+| `greenhouse.ofn` (~0.32 s) | −36 ms (noise) | +66.4 ms (+20.7 %) |
+| `ore_ont_10009.owl` (~0.61 s) | +9.1 ms (+1.5 %) | +42.4 ms (+6.9 %) |
+
+**Conclusion — on the measured fixtures only.** The two columns make the split
+explicit: the metrics registry is the small steady-state component, while
+starting the monitor thread and parsing the spec add a further **~33 ms fixed
+(~5.4 percentage points)** — a per-process charge that dominates short runs.
+The negative metrics-only deltas on the two short fixtures are **measurement
+noise, not speedups**. The blanket "≤2 %" claim was unconditional and is
+superseded: because the cost is fixed, relative overhead falls as runs get
+longer, so do not extrapolate a universal percentage from any single row.
+
+Reproduce the numbers with the harness in [`tests/monitoring/`](../tests/monitoring/):
+the smoke gate (checks A–L), the contract verifier, the six experiments and
+their plots. [`experiments/README.md`](../tests/monitoring/experiments/README.md)
+gives the exact commands; artifacts land in `target/monitoring-experiments/`.
+
+### Overload behaviour
+
+Runtime monitoring pushes events into a **bounded channel**. When a burst
+saturates it, events are **dropped** rather than blocking a reasoning verdict;
+the counter `oxidowl_monitor_events_dropped_total` is the signal to watch (it
+has no numeric series until the first drop). In the synthetic flood experiment a
+live monitor consumer drains 1,000 events with **0 drops**; beyond that the
+producer outruns the consumer and the live-consumer mode records **92–94 % drops**
+at 100,000 events and above. The separate **detached-sink** mode measures an
+undrained channel (producer backpressure only); its higher drop figures are an
+**upper bound**, not an operational drop rate. Hostile specs in the same harness
+were **12/12** exit 0 with no abort.
 
 ## Metric families
 
