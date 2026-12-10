@@ -5,6 +5,22 @@
 use crate::{Error, Result};
 use url::Url;
 
+// Hash map used by `Ontology`'s own fields. Under `cfg(kani)` it uses a
+// deterministic hasher because Kani cannot model the OS randomness behind
+// `RandomState::new()` (surfaced by the `Ontology::new()` harnesses as an
+// unsupported `getrandom` / `CCRandomGenerateBytes` construct). Axiom count and
+// ontology IRIs live in `Vec`/`Option` fields, so changing the hasher cannot
+// affect any proof invariant. With `cfg(kani)` off this is exactly
+// `std::collections::HashMap` — field types and behaviour are unchanged.
+#[cfg(not(kani))]
+type OntologyMap<K, V> = std::collections::HashMap<K, V>;
+#[cfg(kani)]
+type OntologyMap<K, V> = std::collections::HashMap<
+    K,
+    V,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
+
 // ─── Global IRI intern pool (Phase 2.1) ─────────────────────────────────────
 
 /// Global IRI intern pool — deduplicates `Arc<str>` allocations across all ontologies.
@@ -555,7 +571,7 @@ pub struct Ontology {
     /// Imports
     pub imports: Vec<ImportsDeclaration>,
     /// Prefix mappings (prefix name -> namespace IRI)
-    pub prefixes: std::collections::HashMap<String, IRI>,
+    pub prefixes: OntologyMap<String, IRI>,
     /// Next axiom ID
     next_id: u64,
     /// Monotonically increasing version counter.
@@ -583,7 +599,7 @@ impl Ontology {
             imports: Vec::new(),
             next_id: 1,
             version: 1,
-            prefixes: std::collections::HashMap::new(),
+            prefixes: OntologyMap::default(),
             index: indexes::AxiomIndex::default(),
             rdf_graph: None,
         }
@@ -638,13 +654,13 @@ impl Ontology {
     }
 
     /// Set all prefix mappings at once
-    pub fn set_prefixes(&mut self, prefixes: std::collections::HashMap<String, IRI>) {
+    pub fn set_prefixes(&mut self, prefixes: OntologyMap<String, IRI>) {
         self.prefixes = prefixes;
     }
 
     /// Get all prefix mappings
     #[must_use]
-    pub fn get_prefixes(&self) -> &std::collections::HashMap<String, IRI> {
+    pub fn get_prefixes(&self) -> &OntologyMap<String, IRI> {
         &self.prefixes
     }
 

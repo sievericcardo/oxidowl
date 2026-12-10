@@ -158,10 +158,18 @@ fn numeric_cardinality_controls_are_inconsistent_in_both_syntaxes() {
 
 #[test]
 fn reported_microservices_document_still_parses() {
-    let path = PathBuf::from(
-        "/Users/riccasi/Documents/GitHub/semantic-objects/examples/tosemServices/microServices.ttl",
+    // Vendored regression input: resolve it from the manifest directory so the
+    // test is independent of the current working directory and of any
+    // developer-local `semantic-objects` checkout (provenance and licence in
+    // `tests/fixtures/reported/README.md`).
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reported/microServices.ttl");
+    let doc = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read vendored reported fixture {}: {e}", path.display()));
+    assert!(
+        doc.contains("<http://www.smolang.org/ramses/>"),
+        "vendored fixture is not the reported RAMSES document"
     );
-    let doc = fs::read_to_string(&path).expect("read reported fixture");
     let ontology = parse_turtle(&doc).unwrap_or_else(|e| panic!("reported file must parse: {e}"));
     assert!(!ontology.axioms().is_empty());
 }

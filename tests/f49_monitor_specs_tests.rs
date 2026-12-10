@@ -9,15 +9,18 @@
 //! maps by exact trigger message to its five static labels.
 
 use oxidowl::config::ObservabilityConfig;
-use oxidowl::observability::monitor::{
-    start, MonitorEvent, MonitorOutcome, MonitorStart, MonitorStats,
-};
 use oxidowl::observability::ErrorKind;
+use oxidowl::observability::monitor::{
+    MonitorEvent, MonitorOutcome, MonitorStart, MonitorStats, start,
+};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SPECS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/monitoring/fixtures/specs");
+const SPECS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/monitoring/fixtures/specs"
+);
 
 fn spec(name: &str) -> PathBuf {
     Path::new(SPECS).join(name)
