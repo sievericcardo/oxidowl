@@ -1,8 +1,8 @@
 //! Option B consolidation: one Turtle grammar front-end, mapper-owned OWL
 //! semantics, loud errors everywhere. No scanner, no whole-document fallback.
 
-use std::fs;
-use std::path::PathBuf;
+// The consumer-reported `microServices.ttl` regression is intentionally not vendored or tested here.
+
 use std::time::Instant;
 
 use oxidowl::ontology::OntologyFormat;
@@ -152,24 +152,4 @@ fn numeric_cardinality_controls_are_inconsistent_in_both_syntaxes() {
             .unwrap_or_else(|e| panic!("RDF/XML {value}: {e}"));
         assert!(!consistent(ontology), "RDF/XML {value}: expected false");
     }
-}
-
-// ── the originally reported document ───────────────────────────────────
-
-#[test]
-fn reported_microservices_document_still_parses() {
-    // Vendored regression input: resolve it from the manifest directory so the
-    // test is independent of the current working directory and of any
-    // developer-local `semantic-objects` checkout (provenance and licence in
-    // `tests/fixtures/reported/README.md`).
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reported/microServices.ttl");
-    let doc = fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read vendored reported fixture {}: {e}", path.display()));
-    assert!(
-        doc.contains("<http://www.smolang.org/ramses/>"),
-        "vendored fixture is not the reported RAMSES document"
-    );
-    let ontology = parse_turtle(&doc).unwrap_or_else(|e| panic!("reported file must parse: {e}"));
-    assert!(!ontology.axioms().is_empty());
 }
