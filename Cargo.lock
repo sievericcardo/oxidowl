@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "oxidowl"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "bytes",
  "candle-core",
