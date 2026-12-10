@@ -1,0 +1,14 @@
+// spec_time_window: sliding-window analogue. rtlola-interpreter 0.12 rejects
+// `over_time` in offline mode ("function aggregate(_:over_time:using:) does
+// not exist in current scope"), so this fixture uses a discrete window with
+// the same bound as spec_error_window. Fires when errors in the last ten
+// events exceed zero.
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output recent_errors := op_error.aggregate(over_discrete: 10, using: sum) > 0
+trigger recent_errors "recent error window"

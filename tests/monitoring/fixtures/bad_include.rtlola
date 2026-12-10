@@ -1,0 +1,13 @@
+// Negative fixture: `include` is forbidden before any RTLola parser call.
+// The lexical pre-pass rejects this spec, the CLI must fail open (exit 0).
+include "http://example.invalid/forbidden.rtlola"
+
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output probe := op_duration_ms > 1000
+trigger probe "probe"

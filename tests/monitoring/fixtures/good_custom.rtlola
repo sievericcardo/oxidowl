@@ -1,0 +1,16 @@
+// Positive fixture: a valid custom spec with a trigger on an observable event.
+// The six input streams are the fixed producer contract. A CLI `-c` batch run
+// emits Load and Classify op-end events, so `op_kind > 0` fires and the metric
+// oxidowl_monitor_violations_total{rule="custom"} should be incremented.
+input op_duration_ms: UInt64
+input op_kind: UInt64
+input op_ok: UInt64
+input op_error: UInt64
+input memory_bytes: UInt64
+input consistency: UInt64
+
+output any_operation := op_kind > 0
+trigger any_operation "custom operation observed"
+
+output bad_operation := op_error > 0
+trigger bad_operation "custom failure observed"
