@@ -6,7 +6,7 @@ A high-performance Description Logic reasoner for OWL 2 DL ontologies, implement
 [![Release](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml/badge.svg)](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml)
 [![License: LGPL-3.0-or-later](https://img.shields.io/badge/License-LGPL%20v3%2B-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version 3.0.0](https://img.shields.io/badge/version-3.0.0-green.svg)](Cargo.toml)
+[![Version 4.0.0](https://img.shields.io/badge/version-4.0.0-green.svg)](Cargo.toml)
 
 ## Overview
 
@@ -14,16 +14,17 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 
 **Current status — v4.0.0** (Rust edition 2024, MSRV 1.88):
 
-- **Tests (v3.0.0 final, CI audit): 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7** (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave; the earlier `all-binaries-summary.txt` 126/2923 and `workspace-finite-final.log` snapshots are historical). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Gates clean: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
+- **Tests (v4.0.0 QA, 2026-12-09): full workspace 3 370 passed / 0 failed / 14 ignored; `--no-default-features` lib 856/0/0; W3C OWL 2 DL 532/532 on both engines.** The 3.0.0 audit remains the last target-by-target count: 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7 (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Lint/format gates from that audit: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
 - **Official W3C OWL 2 DL corpus: 266/266 (100 %) PASS on both engines** (traditional and hyper, zero engine divergence) via the sound finite-model pre-check (`src/core/finite/`; `tests/finite_precheck_tests` 12/0, `lib` 891/0) — HermiT/Konclude may time out or be wrong on the three former residuals; we match the W3C expected verdicts.
-- Feature builds verified: default, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
+- Feature builds verified: default, `metrics`, `runtime-monitoring`, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
 ## Table of Contents
 
 - [ OxidOWL](#-oxidowl)
   - [Overview](#overview)
   - [Table of Contents](#table-of-contents)
-  - [What's New in 3.0.0](#whats-new-in-300)
+  - [What's New in 4.0.0](#whats-new-in-400)
+    - [What's New in 3.0.0](#whats-new-in-300)
     - [What's New in 2.1.1](#whats-new-in-211)
   - [Feature Matrix](#feature-matrix)
   - [Installation](#installation)
@@ -52,7 +53,67 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
   - [Acknowledgments](#acknowledgments)
   - [Support](#support)
 
-## What's New in 3.0.0
+## What's New in 4.0.0
+
+The v4.0.0 programme (2026-12-08 → 2026-12-10) — the compatibility-breaking
+dependency and query-semantics release:
+
+- **Query semantics aligned with HermiT**: a reasoning query on an inconsistent
+  ontology throws `Inconsistent ontology: this query cannot be answered` by
+  default (`reasoning.throw_inconsistent_ontology_exception = true`); only
+  `is_consistent` answers `false` and explanations keep working.
+  `getDifferentIndividuals` and `getUnsatisfiableClasses` are **complete by
+  default** — their optional safety bounds warn and increment a truncation
+  counter instead of silently returning a subset. Unknown datatypes are
+  **strict** in the core reasoner and CLI; setting
+  `reasoning.ignore_unsupported_datatypes = true` restores HermiT-factory
+  behaviour.
+- **OWL API hierarchy semantics**: hierarchy queries return
+  **equivalence-class nodes** (top/bottom include equivalents, a named class is
+  always in its own node, grouping is order-independent); `getSubClasses` /
+  `getSuperClasses` accept complex class expressions through on-demand
+  named-signature probes, and `direct` is honoured for domains/ranges.
+  Entailment-capability reporting matches `isEntailed` on all 38 axiom types;
+  `performance.max_hierarchy_probe_candidates` bounds the probes (never an
+  unsound answer).
+- **Parsing completeness**: Functional Syntax `ObjectInverseOf` parses in every
+  object-property-expression position (an inverse inside
+  `Declaration(ObjectProperty(...))` stays invalid); OWL/XML `abbreviatedIRI`
+  is supported on entity elements, with relative IRIs resolved against the
+  ontology IRI.
+- **Observability (opt-in `metrics`)**: zero-dependency Prometheus registry,
+  authenticated `GET /metrics`, and an atomic `--metrics-file` textfile exporter
+  for batch runs. `metrics` is not a default feature and `server` implies it;
+  measured steady-state overhead is ≈1.5 % (registry only) and ≈6.9 % with the
+  monitor on the ~0.61 s `ore_ont_10009.owl` run — no universal percentage, a
+  fixed per-process cost dominates short runs.
+- **Runtime monitoring (opt-in `runtime-monitoring`)**: RTLOla-based monitor
+  over five built-in rules (slow operations, error bursts, high memory,
+  inconsistent results, missed successes), with `--monitor-spec` override,
+  bounded event delivery and fail-open behaviour; violations surface as
+  rate-limited warnings and `oxidowl_monitor_*` counters, and never change a
+  verdict.
+- **`chrono` → `jiff`**: removes the unmaintained `chrono` stack
+  (RUSTSEC-2026-0543). **Source-breaking:** `TemporalValue` payloads and the
+  datetime builtin helpers now expose jiff types; semantics were pinned by
+  red-before tests for `HH:MM`, fractional offsets, month clamping, `xsd:time`
+  and leap seconds (now rejected fail-closed).
+- **Correctness / robustness**: the virtual Tableau `Root` is excluded from
+  individual successor/predecessor and role-constraint checks (no more false
+  clashes with nominal witnesses and functional properties); disjoint fillers
+  in functional `Root` GCIs are detected; inverse-property functionality
+  constraints are normalized.
+- **Supply chain / CI**: `cargo deny` now checks the default,
+  `runtime-monitoring`, `server` and `all-features` graphs. Yanked `chacha20`
+  and `spin` and the non-default-graph advisories are fixed (`zip 9.4.1`,
+  `candle 0.11.1`, `ctutils`, `memmap2`), with only scoped CDDL/bzip2
+  exceptions for opt-in features — no allow-list widening and `yanked = "deny"`
+  intact.
+- **Evidence**: full workspace **3 370 passed / 0 failed / 14 ignored**,
+  `--no-default-features` **856/0/0**, W3C OWL 2 DL **532/532** on both engines,
+  MSRV 1.88, and `cargo deny` green on all four feature graphs.
+
+### What's New in 3.0.0
 
 The v3.0.0 programme (2026-11-30 → 2026-12-05):
 
@@ -175,6 +236,8 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
 | SHACL Core + SHACL-SPARQL subset | **Stable (subset, library)** | Backed by the embedded Oxigraph store; `sh:entailment` unsupported, no W3C SHACL suite score claimed |
 | RDF-star / RDF 1.2 support | **Stable** | Quoted triples, SPARQL-star, directional literals, reification interop |
 | Caching & statistics | **Stable** | Snapshot, consistency and classification caches; real reasoning statistics incl. the hot-path counters `expansion_iterations` / `blocking_passes` / `blocking_skips` / `signature_recomputations` and `ReasoningStatistics::type_candidate_truncations`; resource caps (`--timeout`, `--max-memory-mb`) fail gracefully instead of OOM-killing |
+| Prometheus metrics (`metrics`) | **Stable (opt-in, not default)** | Zero-dependency registry; `server` implies it and exposes an authenticated `GET /metrics`; batch runs write an atomic `--metrics-file` textfile. Overhead is a fixed per-process cost (≈1.5 % registry-only on the measured ~0.61 s run) |
+| Runtime monitoring (`runtime-monitoring`) | **Experimental (opt-in)** | RTLOla-based monitor over five built-in rules or `--monitor-spec`; bounded event queue, Prometheus `oxidowl_monitor_*` counters and rate-limited warnings; fail-open (never changes a verdict) |
 | Formal verification (Kani) | **Stable (harnesses) + dispatch/nightly CI** | 126 `#[kani::proof]` harnesses — **103 structural + 23 symbolic `kani::any`** across `proofs::{core,ontology,owl_axioms,owl_expressions,owl_properties,rdf,swrl,abstract_el,abstract_alc,blocking}`; **no Kani on PRs** (cold build cannot fit the 30-min tier): the **5-harness smoke** (`.github/kani/smoke.txt`) is **dispatch-only** (`timeout 180` each, job cap 30 min), curated **53** (`.github/kani/fast.txt`, existence-validated via `cargo kani list`) on demand, and `kani-full` runs nightly/on dispatch over all **126** (`timeout 600` each, ≤ 300 min), pinned `kani-verifier 0.65.0`, fail-closed; claims are **bounded only** (the finite pre-check is a target, not yet Kani-verified) |
 | Distributed reasoning | **Library-only / experimental stubs** | Discovery and fault tolerance are stubs; no CLI/server surface, no correctness guarantee |
 | ML-enhanced queries (Candle) | **Library-only / experimental** | Heuristic optimizer; no CLI/server surface |
@@ -218,10 +281,10 @@ cargo build --release
 
 ```toml
 [dependencies]
-oxidowl = "3.0"
+oxidowl = "4.0"
 
 # Or with specific (opt-in) features:
-oxidowl = { version = "3.0", features = ["server", "sparql", "ml"] }
+oxidowl = { version = "4.0", features = ["server", "sparql", "ml"] }
 ```
 
 ### Cargo Feature Flags
@@ -238,6 +301,7 @@ oxidowl = { version = "3.0", features = ["server", "sparql", "ml"] }
 | `ml` | ❌ | Candle-backed ML query heuristics (library-only; needs a newer stable toolchain than MSRV 1.88 — candle-core uses a post-1.88 NEON intrinsic) |
 | `zip-imports` | ❌ | Zip-archive ontology import support |
 | `debug` | ❌ | Compiles parser diagnostics into the crate: every format-detection/routing decision logs at `tracing` `DEBUG` (visible with the CLI's `-v` or `RUST_LOG=oxidowl::parsers=debug`); without the feature the probes compile out entirely |
+| `metrics` | ❌ | Prometheus metrics core (zero-dependency in-house registry); implied by `server`, which exposes the authenticated `GET /metrics` endpoint. Enables `--metrics-file` for batch runs |
 | `profiling` | ❌ | pprof flamegraph + dhat heap profiling |
 | `runtime-monitoring` | ❌ | Opt-in runtime verification of reasoning events; implies `metrics`; built-in spec plus `--monitor-spec` override. See [Runtime monitoring](#runtime-monitoring-opt-in). |
 
@@ -289,7 +353,7 @@ The confinement applies to every local read performed by the import stack: `Impo
 
 ## Observability
 
-OxidOWL can export reasoning and process metrics in Prometheus text format — request throughput, operation timings, errors by kind, tableau work, ontology size and memory/CPU. Metrics are opt-in: the `server` feature enables them (including an authenticated top-level `GET /metrics`); the default build does not. Batch runs write an atomic textfile with `--metrics-file`, suitable for the `node_exporter` textfile collector.
+OxidOWL can export reasoning and process metrics in Prometheus text format — request throughput, operation timings, errors by kind, tableau work, ontology size and memory/CPU. Metrics are opt-in: the `metrics` feature enables the registry (the `server` feature implies it, including an authenticated top-level `GET /metrics`); the default build does not. Batch runs with the feature enabled write an atomic textfile with `--metrics-file`, suitable for the `node_exporter` textfile collector.
 
 Instrumentation is not free: a fixed per-process cost (registry install, and with runtime monitoring the monitor thread and spec parse) dominates short runs. On the measured fixtures, steady state on the ~0.61 s `ore_ont_10009.owl` run adds **≈1.5 %** for the metrics registry alone and **≈6.9 %** with the monitor as well; a ~25 ms run is startup-dominated (**+447 %** with the monitor, with the metrics-only delta at noise level — not a speedup). Relative overhead falls as runs get longer: there is no universal percentage. Figures and the reproduction harness: [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md#overhead-and-overload-behaviour) and [`tests/monitoring/experiments/`](tests/monitoring/experiments/).
 
@@ -395,7 +459,7 @@ Runnable examples: [examples/library_usage.rs](examples/library_usage.rs), [exam
 ## Algorithm Selection: Traditional vs Hypertableau
 
 `config.reasoning.tableau_algorithm` accepts `Traditional`, `Hypertableau` and
-`ProfileOptimised`. **As of v3.0.0 it is no longer fully inert**: the
+`ProfileOptimised`. **It is no longer fully inert**: the
 `OXIDOWL_HYPER` environment variable still selects the hyper/traditional
 engine (owner ruling 2026-12-01, correctness-first; `ISSUE.md` F30), while
 `ProfileOptimised` now genuinely selects the EL/RL/QL profile reasoners with
@@ -547,9 +611,9 @@ and correctness — the enforced ceilings live in `tests/platform_perf_smoke_tes
 
 ## Testing
 
-- **Tests (v3.0.0 final, CI audit): 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977** across **187 `test result:` lines** (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; the earlier `all-binaries-summary.txt` 126/2923 snapshot is historical). **Latest full workspace re-run (2026-12-07, after the R3/R6, trail, top/bottom, F25/F33/F4 and security waves): `cargo test --no-fail-fast` EXIT 0 — 3 224 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **836/0/0** (the earlier 3 202 / 0 / 14 run is `target/qa/full-test-topbottom-v2.log`).
+- **Tests (v4.0.0 QA, 2026-12-09): full workspace `cargo test --no-fail-fast` EXIT 0 — 3 370 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **856/0/0**. The **3.0.0 audit baseline** remains the last target-by-target count: 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977 across 187 `test result:` lines (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; earlier snapshots are historical) and the 2026-12-09 F51 QA record.
 - **Harnesses are local-only**: `scripts/oracle/` + `scripts/w3c/` (differential + W3C conformance loops) are git-ignored and not shipped (owner decision); `tests/fixtures/` remains tracked.
-- **Lint/format (v3.0.0 final):** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
+- **Lint/format:** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
 - **MSRV after the sweep:** `clippy.toml` now carries **`msrv = "1.88"`** (clippy's standard MSRV mechanism — not an `#[allow]`); **MSRV 1.88 `cargo check --workspace`** and **`cargo check --workspace --features server,sparql`** pass after the clippy sweep, whose only 1.88-incompatible suggestion (`Duration::from_secs(1800)` → `Duration::from_mins(30)`) was reverted to `from_secs`. All **four clippy gates are 0 warnings**: debug/release × CI-exact `-D warnings` and pedantic+correctness.
 
 Key suites: W3C OWL 2 conformance (`owl2_conformance_suite`, `owl2_conformance_extended_tests`), SWRL (`swrl_reasoning_tests`, `swrl_extended_tests`), imports (`imports_closure_tests`, `import_resolution_tests`), entailment (`check_entailment_tests`), instance queries (`instance_query_phase_a_tests`), plus RDF-star, SHACL, profile and format suites (JSON-LD, N3, RDFa, HDT, Binary RDF); and the finite pre-check (`finite_precheck_tests` 12/0, `core::finite` lib 22/0) behind the official W3C corpus **266/266 (100 %) PASS on both engines**.
@@ -560,7 +624,7 @@ cargo fmt --all -- --check              # formatting gate
 cargo clippy --lib --bins -- -D warnings  # lint gate (debug)
 cargo clippy --release --lib -- -D warnings  # release-profile lint gate (added 2026-11-28)
 cargo doc --no-deps                     # docs build
-cargo check --all-features              # feature-matrix builds (CI also checks server,sparql / ml / profiling)
+cargo check --all-features              # feature-matrix builds (CI also checks server,sparql / metrics / runtime-monitoring / ml / profiling)
 cargo bench                             # criterion benchmarks
 ```
 
@@ -604,6 +668,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty  # one harness
 ## Known Limitations / Experimental Features
 
 Known limitations and experimental features. Fixed items live in
+[What's New in 4.0.0](#whats-new-in-400),
 [What's New in 3.0.0](#whats-new-in-300) and [Performance](#performance);
 by-design behaviour lives in [Design notes](#design-notes).
 
@@ -653,15 +718,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 ## Roadmap
 
-**Implemented in 4.0.0**
-
-- [x] Queries on an inconsistent ontology throw by default. A reasoning query on an inconsistent ontology fails with `Inconsistent ontology: this query cannot be answered`; `reasoning.throw_inconsistent_ontology_exception` (default `true`) set to `false` restores the previous vacuous answers. `is_consistent` still answers `false` and explanations keep working; CLI/core entailment checking (`-E`) stays ex-falso to match the W3C corpus.
-- [x] Unknown datatypes are strict in the core reasoner and CLI. An unrecognised datatype IRI such as `xsd:String` is a hard error with no verdict; setting `reasoning.ignore_unsupported_datatypes = true` restores HermiT-factory behaviour (arbitrary membership with a warning per IRI).
-- [x] `getDifferentIndividuals` and `getUnsatisfiableClasses` are complete by default. Both return the full answer; their optional safety bounds (`performance.max_disjoint_individual_pair_checks` and `performance.max_unsat_api_checks`, both default `0` = unlimited) warn and increment a truncation counter instead of silently returning a subset.
-- [x] Functional Syntax `ObjectInverseOf` now parses in every object-property-expression position (an inverse expression in `Declaration(ObjectProperty(...))` remains invalid).
-- [x] OWL/XML `abbreviatedIRI` is supported on entity elements, with relative IRIs resolved against the ontology IRI.
-- [x] OWLAPI hierarchy queries return equivalence-class nodes and accept complex class expressions. Sub/super-class queries now work on complex expressions (on-demand named-signature probes, with `direct` filtering intermediates); top and bottom class nodes include every equivalent class, and a named class is always present in its own equivalence node. Object/data property domain and range queries honour `direct` (declared edges for `true`, the inherited closure for `false`). Entailment-capability reporting now matches `isEntailed` on all 38 axiom types (`HasKey` and `DatatypeDefinition` are advertised because they are answered). `performance.max_hierarchy_probe_candidates` (default `0` = unlimited) is a latency safety valve for the on-demand probes; a positive bound warns instead of silently truncating.
-- [x] Monitoring and observability as opt-in `metrics` feature.
+**Implemented in 4.0.0** — see [What's New in 4.0.0](#whats-new-in-400).
 
 **Implemented in 3.0.0**
 
