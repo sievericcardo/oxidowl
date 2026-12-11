@@ -2,12 +2,12 @@ cff-version: "1.2.0"
 message: "If you use OxidOWL, please cite it as below."
 title: "OxidOWL"
 type: software
-version: "3.0.0"
+version: "4.0.0"
 date-released: 2026-12-06
 abstract: >-
   OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D)
   (most of OWL 2 DL), built on horned-owl and inspired by HermiT and
-  Konclude. Version 3.0.0 passes 100% of the official W3C OWL 2 DL
+  Konclude. Version 4.0.0 passes 100% of the official W3C OWL 2 DL
   conformance corpus (266/266 applicable cases) on both of its engines.
 authors:
   - family-names: Sieve
