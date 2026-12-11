@@ -1,4 +1,4 @@
-# OxidOWL v3.0.0 — Features
+# OxidOWL v4.0.0 — Features
 
 Oxidowl has been significantly enhanced with improvements that bring it up to competitive standards with major OWL reasoners while adding unique capabilities.
 
@@ -476,7 +476,7 @@ println!("Executed {} atoms with {} joins", result.atom_count, result.join_count
 Enable with the `ml` feature flag:
 
 ```toml
-oxidowl = { version = "1.0", features = ["ml"] }
+oxidowl = { version = "4.0", features = ["ml"] }
 ```
 
 ## Updates and classification
