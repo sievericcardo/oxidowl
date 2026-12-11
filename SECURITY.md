@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The current release line only — **3.0.x** (current release **3.0.0**, see
+The current release line only — **4.0.0** (current release **4.0.0**, see
 `Cargo.toml`). Older lines receive no security backports.
 
 ## Reporting a vulnerability
