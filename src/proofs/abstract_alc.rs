@@ -31,8 +31,9 @@
 //!   ∀-propagation to every successor, and local axiom closure. Run for
 //!   `MAX_ROUNDS = 40` rounds (≤ 39 monotone state additions ⇒ the 40th round
 //!   is necessarily a no-op).
-//! * **Status (2026-12-05)**: 5 rule-soundness harnesses, the both-branches
-//!   harness, tableau construction soundness and the fixpoint bound **PASS**;
+//! * **Status (2026-12-12)**: 5 rule-soundness harnesses, the 3 split
+//!   both-branches harnesses (A clashes / B survives / both clash), tableau
+//!   construction soundness and the fixpoint bound **PASS**;
 //!   the tableau-vs-enumerated-semantics iff is **disabled — no CBMC verdict
 //!   ≤ 1200 s** (not claimed; see `alc_tableau_iff_bounded_semantics`).
 //!
@@ -54,7 +55,7 @@
 //! tableau-vs-semantics equality (2026-12-05):** only the soundness direction
 //! `tableau says consistent ⇒ a real bounded model exists` is **verified**
 //! (`alc_tableau_sound_construction`, checking the *constructed* model against
-//! the direct semantics, PASS 485 s); the completeness direction (`∃ model ⇒
+//! the direct semantics, PASS 427 s measured 2026-12-12); the completeness direction (`∃ model ⇒
 //! tableau finds it`) **could not be decided by CBMC within 1200 s** and the
 //! iff harness is **disabled, not claimed** (status table in the harness
 //! docs). The ALC semantics here is a
@@ -68,7 +69,7 @@
 //! All loops have concrete trip counts; loop bodies are branch-free (bitwise
 //! `&`/`|`, masked/compared indices, arithmetic selects) so CBMC follows one
 //! symbolic path; the only forks are the final `Option` discriminant and the
-//! concrete both-branches harness.
+//! three concrete both-branches harnesses.
 
 #![cfg(kani)]
 
@@ -578,38 +579,68 @@ fn alc_rule_forall_sound() {
 }
 
 // ── Both ⊔ branches are explored ────────────────────────────────────────────
+//
+// These three concrete harnesses replace the former single
+// `alc_tableau_or_explores_both_branches` harness. That harness made FOUR
+// sequential `tableau_search` calls (40 saturation rounds each) inside one
+// `#[kani::proof]`, which CBMC priced at ~510 s of wall time locally — over
+// the 600 s CI cap once any runner slowdown is applied. Splitting by the three
+// asserted facts keeps every claim, drops no assertion, adds no `kani::assume`,
+// and bounds each proof to 1–2 concrete searches. `unwind(45)` is the minimal
+// sufficient value: the outer saturation loop runs `MAX_ROUNDS = 40` times and
+// needs one extra unwind to observe loop exit (41); every inner loop is ≤ `NB`
+// (3) or `MAX_AXIOMS` (2). No claim depends on unwind > 45.
 
-/// The exhaustive search really explores both disjuncts (concrete inputs and
-/// concrete picks, one call per branch — no symbolic choice involved):
-/// * root `{A ⊔ B}` with axiom `A ⊑ ¬A` — the `A` branch clashes (`None`),
-///   the `B` branch survives (`Some`);
-/// * root `{A ⊔ B, ¬A, ¬B}` with the same axiom — both branches clash (`None`).
-#[kani::proof]
-#[kani::unwind(70)]
-fn alc_tableau_or_explores_both_branches() {
-    let ont = Ontology {
+/// Shared concrete ontology for the both-branches harnesses: axiom `A ⊑ ¬A`.
+fn or_conflict_ontology() -> Ontology {
+    Ontology {
         axioms: [Axiom { lhs: 0, rhs: 2 }, Axiom { lhs: 0, rhs: 0 }],
         len: 1,
-    };
-    let mut root_survives = [false; N_CONCEPTS];
-    root_survives[5] = true;
-    let branch_a = tableau_search(root_survives, &ont, [1, 0, 0]);
+    }
+}
+
+/// The `A` disjunct of root `{A ⊔ B}` really is explored: picking `A` clashes
+/// against the axiom `A ⊑ ¬A`, so the search must return `None`.
+#[kani::proof]
+#[kani::unwind(45)]
+fn alc_tableau_or_branch_a_clashes() {
+    let ont = or_conflict_ontology();
+    let mut root = [false; N_CONCEPTS];
+    root[5] = true;
+    let branch_a = tableau_search(root, &ont, [1, 0, 0]);
     assert!(
         branch_a.result.is_none(),
         "first branch is explored: the A-branch of A⊔B clashes against A ⊑ ¬A"
     );
-    let branch_b = tableau_search(root_survives, &ont, [2, 0, 0]);
+}
+
+/// The `B` disjunct of root `{A ⊔ B}` really is explored: picking `B` survives
+/// the axiom `A ⊑ ¬A`, so the search must return `Some`.
+#[kani::proof]
+#[kani::unwind(45)]
+fn alc_tableau_or_branch_b_survives() {
+    let ont = or_conflict_ontology();
+    let mut root = [false; N_CONCEPTS];
+    root[5] = true;
+    let branch_b = tableau_search(root, &ont, [2, 0, 0]);
     assert!(
         branch_b.result.is_some(),
         "second branch is explored: the B-branch of A⊔B is consistent"
     );
+}
 
-    let mut root_dies = [false; N_CONCEPTS];
-    root_dies[5] = true;
-    root_dies[2] = true;
-    root_dies[3] = true;
-    let dies_a = tableau_search(root_dies, &ont, [1, 0, 0]);
-    let dies_b = tableau_search(root_dies, &ont, [2, 0, 0]);
+/// With root `{A ⊔ B, ¬A, ¬B}` both disjuncts clash against `A ⊑ ¬A`: neither
+/// branch can yield a model, whichever of the two picks is taken.
+#[kani::proof]
+#[kani::unwind(45)]
+fn alc_tableau_or_both_branches_clash() {
+    let ont = or_conflict_ontology();
+    let mut root = [false; N_CONCEPTS];
+    root[5] = true;
+    root[2] = true;
+    root[3] = true;
+    let dies_a = tableau_search(root, &ont, [1, 0, 0]);
+    let dies_b = tableau_search(root, &ont, [2, 0, 0]);
     assert!(
         dies_a.result.is_none() & dies_b.result.is_none(),
         "both disjuncts clash ⇒ the search must return None, whichever branch runs"
@@ -651,7 +682,7 @@ fn alc_tableau_sound_construction() {
 /// the documented bounds. The forward direction `Some ⇒ model-exists` is
 /// nevertheless machine-checked independently — and in the stronger form
 /// "the *constructed* model realises the root and satisfies the axioms" — by
-/// [`alc_tableau_sound_construction`] (PASS, 485 s). The backward direction
+/// [`alc_tableau_sound_construction`] (PASS, 427 s measured 2026-12-12). The backward direction
 /// (bounded completeness: every bounded model is found by the tableau) is
 /// **not claimed**; the same mux-heavy equivalence-hardness class that left
 /// `abstract_el`'s completeness direction undecided (see its status table)

@@ -5,7 +5,7 @@ Two generations of harnesses live here:
 | Generation | Modules | Character |
 |---|---|---|
 | Structural (103 harnesses) | `core`, `ontology`, `owl_axioms`, `owl_expressions`, `owl_properties`, `rdf`, `swrl` | concrete inputs — compiled unit tests with CBMC's memory-safety/panic/overflow checks attached |
-| **Symbolic, bounded abstract methods (23 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces |
+| **Symbolic, bounded abstract methods (25 harnesses)** | `abstract_el`, `abstract_alc`, `blocking` | `kani::any()` + `kani::assume()` bounds + explicit `#[kani::unwind(n)]` — real bounded model checks over input spaces (the both-branches proof was split into 3 concrete harnesses, 23 → 25) |
 
 > **Bounded, not all-n.** The three symbolic modules state theorems of the form
 > `∀ inputs within the stated bounds` — a PASS at bound `B` says nothing about
@@ -22,7 +22,7 @@ Pinned toolchain (same as CI — `kani-verifier 0.65.0`):
 ```bash
 cargo install --locked kani-verifier --version 0.65.0
 cargo kani setup
-cargo kani list                      # compile-checks every harness (126 total: 103 structural + 23 symbolic)
+cargo kani list                      # compile-checks every harness (128 total: 103 structural + 25 symbolic)
 ```
 
 > **IRI intern pool under Kani.** With the `cache` feature enabled, `IRI::new`
@@ -64,15 +64,28 @@ CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
   set** only — the 12 cheap `el_rule_*`/`alc_rule_*` harnesses (batch timings
   well inside the tier's 180 s/harness budget). Every other symbolic harness
   stays out of the fast tier.
-- **`.github/kani/full.txt` (nightly `kani-full`)** carries **all** of them
+- **`.github/kani/full.txt` (nightly `kani-full`)** carries **all 128** of them
   (the snapshot is regenerated with `cargo kani list`); the
-  nightly re-discovers at runtime anyway. The nightly job is a **4-way matrix**
-  (`shard` 0..3): each shard re-discovers the sorted list and runs the entries
-  with `NR % 4 == shard`, so no harness is skipped and a failure names its
-  shard in the job name. Per-shard limits: 600 s/harness, 4050 s in-step
-  budget, 90 min job cap; the `full.txt` drift warning is emitted once
-  (shard 0). `fail-fast: false` lets every shard report, and any shard
-  failure fails the workflow.
+  nightly re-discovers at runtime anyway. The nightly job is a **5-way matrix**
+  (`shard` 0..4): every shard re-discovers the sorted list and recomputes the
+  SAME **cost-aware deterministic partition** — sort by descending documented
+  upper-bound weight (then name), place into the least-loaded shard (ties →
+  lowest index). Weights: 485 s `sound_construction` (CI-observed), 215/286/93 s
+  for `reaches_fixpoint` / `blocking_cyclic_chain_bounded` / `blocking_fallback_
+  visited_budget_bounded`, 175/121/95 s for the three both-branches proofs; any
+  other symbolic harness 180 s (the fast-tier ceiling), structural 37 s (the
+  documented ceiling). Total 8521 s over 128 harnesses → loads
+  1717/1687/1707/1696/1714 s, counts 25/25/26/25/27; worst shard **0** at
+  1717 s = 42.4 % of 4050 s at 1× and 84.8 % at 2× (4 shards gave 2143 s =
+  52.9 %, so they failed the 50 % gate). No harness is skipped, every shard
+  fails closed, and a failure names its shard in the job name. Per-shard
+  limits: 600 s deadline/harness (justified by the CI-observed 485 s proof),
+  4050 s in-step budget, 90 min job cap; the `full.txt` drift warning is emitted
+  once (shard 0). Each harness runs in its own process group with a whole-tree
+  TERM→KILL on expiry plus an exact-name `cbmc`/`kani-compiler`/`cargo-kani`
+  sweep, and a 12 GiB `ulimit -v` (measured peak RSS ≤ 8.67 GiB); exceeding it
+  fails that named harness. `fail-fast: false` lets every shard report, and any
+  shard failure fails the workflow.
 - The two **disabled** harnesses (`el_completion_complete_wrt_enum`,
   `alc_tableau_iff_bounded_semantics`) carry no `#[kani::proof]` and therefore
   appear in neither list — they make no claim.
@@ -135,17 +148,33 @@ fresh nodes), and a bounded-semantics decider by full enumeration.
 |---|---|---|
 | `alc_rule_and_sound` / `alc_rule_or_sound` / `alc_rule_clash_sound` | ⊓, ⊔, ¬(clash) rule soundness over all models `D ≤ 3` | **PASS** |
 | `alc_rule_exists_sound` / `alc_rule_forall_sound` | ∃ witness exists / ∀ propagation | **PASS** |
-| `alc_tableau_or_explores_both_branches` | branch `A` clashes (`None`) + branch `B` survives (`Some`) on one config; both clash on another | **PASS** (after fixing the harness — see below) |
-| `alc_tableau_sound_construction` | soundness direction: `Some(m)` ⇒ `m` realises the root and satisfies the axioms (485 s) | **PASS** |
-| `alc_tableau_reaches_fixpoint` | saturation is a no-op after round 40 (215 s) | **PASS** |
+| `alc_tableau_or_branch_a_clashes` | root `{A ⊔ B}`, pick `A` ⇒ clash (`None`) against `A ⊑ ¬A` | **PASS** (89 / 95 s in two runs 2026-12-12; 2.59 GB peak RSS) |
+| `alc_tableau_or_branch_b_survives` | root `{A ⊔ B}`, pick `B` ⇒ consistent (`Some`) | **PASS** (108 / 121 s in two runs; 4.44 GB peak RSS) |
+| `alc_tableau_or_both_branches_clash` | root `{A ⊔ B, ¬A, ¬B}`, both picks ⇒ `None` | **PASS** (158 / 175 s in two runs; 2.76 GB peak RSS) |
+| `alc_tableau_sound_construction` | soundness direction: `Some(m)` ⇒ `m` realises the root and satisfies the axioms | **PASS** (427 s measured; 7.37 GB peak RSS — older docs said 485 s, not re-measured then) |
+| `alc_tableau_reaches_fixpoint` | saturation is a no-op after round 40 | **PASS** (211 s measured; 3.80 GB peak RSS — older docs said 215 s) |
 | `alc_tableau_iff_bounded_semantics` | completeness direction: `∃` bounded model ⇒ tableau finds it | **DISABLED — no verdict ≤ 1200 s (attempt recorded in module docs); not claimed** |
 
-**Harness-design note (found by a real counterexample):** the first version of
-`alc_tableau_or_explores_both_branches` used an internal `kani::any()` for the
-⊔ choice, so `is_some()` was required to hold for *both* choices and Kani
-rightly returned a FAILURE (the `A` branch legitimately clashes). The ⊔ choice
-is now a `tableau_search(..., picks)` parameter, letting each branch be
-enumerated concretely; the current harness passes.
+All timings above are wall clock from `/usr/bin/time -l cargo kani --harness
+…` on 2026-12-12 with Kani 0.65.0 on this macOS **aarch64** host. The CI budget
+is based on the **CI-observed 485 s** for `alc_tableau_sound_construction`
+(documented in this file) and on documented upper bounds, NOT on an unmeasured
+x86_64 slowdown factor: 600 s per-harness is 1.24× that observed proof. Any
+local→CI speed factor is an assumption and is not used as a budget basis; the
+5-shard partition is verified at 1× (42.4 % of budget) and at 2× (84.8 %).
+
+**Harness-design note (counterexample → concrete picks → split for budget):**
+the first version of the both-branches harness used an internal `kani::any()`
+for the ⊔ choice, so `is_some()` was required to hold for *both* choices and
+Kani rightly returned a FAILURE (the `A` branch legitimately clashes). The ⊔
+choice became a `tableau_search(..., picks)` parameter so each branch could be
+enumerated concretely. That single harness then made **four sequential
+`tableau_search` calls** (40 rounds each) and measured **510 s** locally — over
+the CI cap once any runner slowdown is applied — so on 2026-12-12 it was split
+into the three harnesses above, one per asserted fact. Every claim from the old
+doc comment survives on one of them, no assertion was dropped, no
+`kani::assume` was added, and `#[kani::unwind(45)]` is the minimal sufficient
+value (40 saturation rounds + 1 to observe loop exit; all inner loops ≤ 3).
 
 **Not proved:** anything beyond 3 nodes/domain, 2 axioms, 1 role, the stated
 concept universe; the *completeness* direction of the tableau-vs-semantics
@@ -168,15 +197,18 @@ Transliteration of the blocking decision in `src/core/tableau/executor.rs`
 
 | Harness | Statement (bounded) | Status |
 |---|---|---|
-| `blocking_cyclic_chain_bounded` | cyclic `A ⊑ ∃R.A` creates no witness beyond 4 (cap is 6 — the bound is earned by blocking) | **PASS** (286 s; see the restructure note in the harness docs) |
+| `blocking_cyclic_chain_bounded` | cyclic `A ⊑ ∃R.A` creates no witness beyond 4 (cap is 6 — the bound is earned by blocking) | **PASS** (47 s measured 2026-12-12; 2.58 GB peak RSS — the older 286 s figure predates the restructure recorded in the harness docs) |
 | `blocking_unblocked_chain_hits_cap` | non-vacuity: without blocking the chain hits the cap | **PASS** |
 | `blocking_blocked_node_not_expanded` | blocked ⇒ expansion adds nothing (no un-block-and-drain path) | **PASS** |
 | `blocking_nominal_distinct_not_blocked` | `dl-035` side: owes `∃p.{spy}` + known-distinct ⇒ not blocked | **PASS** |
 | `blocking_cyclic_covered_stays_blocked` | cyclic side: class-filler + covered ⇒ stays blocked | **PASS** |
 | `blocking_fallback_visited_budget_bounded` | probes ≤ budget ≤ `N`, budget conservation, returned blocker is textbook-valid | **PASS** (93 s) |
 
-All five predicate/chain companions PASS in a 126 s batch; the chain harness is
-the expensive one (286 s solo) because it drives the full correspondence walk —
+The five predicate/chain companions were previously reported PASS in a 126 s
+batch (figure carried from an earlier pass, not re-measured on 2026-12-12);
+the chain harness was the expensive one because it drives the full
+correspondence walk — re-measured at **47 s** on 2026-12-12 after the
+bounded-down restructure —
 three bounded-down iterations are recorded in its harness docs
 (index-symbolic slot writes → concrete slots; 64-bit multiply select in the
 walk → mask select; multi-round re-scan → single sequential pass; `NODE_CAP`

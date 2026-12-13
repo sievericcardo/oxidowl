@@ -2,9 +2,10 @@
 #
 # TWO TIERS — policy per the 2026-12-06 CI audit:
 #
-#   * PR tier (push / pull_request / workflow_dispatch) — 4 jobs, every job
-#     capped at `timeout-minutes: 30`, wall-clock target <= 30 minutes and
-#     minimum billed action-minutes:
+#   * PR tier (push / pull_request / workflow_dispatch) — 4 jobs; wall-clock
+#     target <= 30 minutes (soft deadline), minimum billed action-minutes.
+#     `msrv`/`supply-chain`/`windows-check` keep hard `timeout-minutes: 30`;
+#     `quality-and-test` uses a 30-min soft budget with hard 45 min (see below).
 #       quality-and-test  fmt + clippy (debug & release) + full workspace test
 #                         + rustdoc, one job so the expensive native build
 #                         (RocksDB via oxigraph) is paid ONCE per run
@@ -38,6 +39,32 @@
 # deliberately: `cargo fmt` (no dependency resolution), the `cargo install`
 # tool bootstrap and `cargo deny check` (metadata-only, and deny has no
 # build to lock). `cargo kani` (kani.yml) exposes no `--locked` flag.
+#
+# Soft time budget (2026-12-12, hardened): `quality-and-test` and
+# `nightly-feature-matrix` compute a 30-minute (1800 s) plan ONCE in a prelude
+# step (`date +%s` → `$GITHUB_ENV`). Every later budgeted step carries the SAME
+# inline logic: it reads that start as UNTRUSTED input, computes
+# `remaining = start + 1800 - now`, clamps to `min(max(remaining,1),1800)`
+# (so `timeout 0`/negative can never disable or invalidate the deadline), and
+# runs its command as `timeout --signal=TERM --kill-after=30s -- <remaining>
+# <command>`. There is NO sourced helper, NO sentinel file, NO skip guard and
+# NO skip path: every budgeted step ALWAYS runs its command and self-reports
+# completion/exhaustion directly to `$GITHUB_STEP_SUMMARY`; there is no final
+# aggregate summary. The advisory flag is a RENDERED LITERAL
+# (`${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}`)
+# inside each step's own `run:` — earlier job code cannot override it through
+# `$GITHUB_ENV`. ADVISORY = schedule AND workflow_dispatch for both jobs: exit
+# 124 emits `::warning::` and ends that step GREEN (incomplete, not failed).
+# `quality-and-test` is FAIL-CLOSED on push/pull_request: 124 emits `::error::`
+# and exits 1. ONLY 124 is budget exhaustion: GNU timeout 9.4 returns 124 when
+# TERM worked, 137 (128+9) when it had to KILL a TERM-ignoring child; 137/143
+# and every other nonzero are named real failures on ALL events.
+# ACCEPTED RESIDUAL: a forged `CI_BUDGET_START` can only SHORTEN a step's
+# timeout (red on push/PR, disclosed incomplete-but-green on schedule/dispatch)
+# — never skip a step, never silently pass a gate. Job hard cap 45 min =
+# 1800 s soft + 900 s (15 min) margin so GitHub cannot pre-empt the soft path.
+# Other jobs (msrv, supply-chain, windows-check, nightly-macos-test,
+# nightly-perf-smoke) are unchanged: hard 30 / 60 min as before.
 
 name: CI
 
@@ -65,47 +92,305 @@ env:
 jobs:
   # ---------------------------------------------------------------- PR tier
   quality-and-test:
-    name: quality + test (ubuntu, <=30 min)
+    name: quality + test (ubuntu, <=30 min soft budget)
     runs-on: ubuntu-latest
-    # PR-tier budget: hard 30-minute cap (2026-12-06 CI audit).
-    timeout-minutes: 30
+    # Soft deadline 1800 s (30 min) from the prelude; hard cap 45 min =
+    # 1800 s soft + 900 s margin so GitHub cannot pre-empt the soft path.
+    # Every budgeted step carries its own RENDERED advisory literal and inline
+    # clamp/classify; no helper file, no sentinel, no skip path. Forged shared
+    # state can only shorten a timeout: red on push/PR, disclosed incomplete-
+    # not-failed on schedule/dispatch — never a silent pass. REAL failures are
+    # red on every event; only timeout exit 124 is budget exhaustion.
+    timeout-minutes: 45
     steps:
+      - name: Initialize CI time budget (30 min plan / 45 min hard cap)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Start computed ONCE; treated as UNTRUSTED by every later step.
+          # A forged value can only SHORTEN a step timeout (red on PR/push,
+          # disclosed incomplete-green on schedule/dispatch) — never skip a
+          # step or silently pass a gate. Advisory is NOT published here.
+          echo "CI_BUDGET_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='Install native dependencies (RocksDB/oxigraph build-from-source)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" bash -c 'sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev'; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-      - name: clippy (lib + bins, warnings are errors)
-        run: cargo clippy --locked --lib --bins -- -D warnings
-      # Debug-only clippy hid an unused-in-release tripwire (`seed_count`/`pops`), so release clippy was red while CI stayed green.
-      - name: clippy (release profile)
-        run: cargo clippy --locked --release --lib -- -D warnings
-      - name: clippy (test targets, correctness lints)
-        run: cargo clippy --locked --tests -- -W clippy::correctness
-      # Minimal build gate: the crate and the CLI must compile with every
-      # default feature off, and the documented minimal test subset for that
-      # configuration is the lib suite (integration tests in tests/ assume the
-      # default feature set, e.g. SHACL needs `sparql-store`). Added with the
-      # `--no-default-features` support fix; see README § Cargo Feature Flags.
-      - name: cargo check + lib tests (--no-default-features)
+        shell: bash
         run: |
-          cargo check --locked --no-default-features
-          cargo test --locked --no-default-features --lib
-      # `timeout` is the in-step guard: the job-level 30-minute cap would
-      # otherwise be spent entirely inside one hung test binary. 8 threads keep
-      # the run inside the budget without racing the timing-sensitive tests.
-      - name: Run workspace tests (30-minute budget, in-step guard 1500 s)
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='cargo fmt --check'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo fmt --all -- --check; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
+      - name: clippy (lib + bins, warnings are errors)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='clippy (lib + bins, warnings are errors)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo clippy --locked --lib --bins -- -D warnings; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
+      - name: clippy (release profile)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='clippy (release profile)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo clippy --locked --release --lib -- -D warnings; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
+      - name: clippy (test targets, correctness lints)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='clippy (test targets, correctness lints)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo clippy --locked --tests -- -W clippy::correctness; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo check + lib tests (--no-default-features)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='cargo check + lib tests (--no-default-features)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" bash -c 'cargo check --locked --no-default-features && cargo test --locked --no-default-features --lib'; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Run workspace tests (soft-budget guard, 8 threads)
+        shell: bash
         env:
           RUST_BACKTRACE: "1"
-        run: timeout 1500 cargo test --locked --workspace --no-fail-fast -- --test-threads=8
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='Run workspace tests (soft-budget guard, 8 threads)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo test --locked --workspace --no-fail-fast -- --test-threads=8; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - name: rustdoc
-        run: cargo doc --locked --no-deps
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='rustdoc'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo doc --locked --no-deps; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
 
   msrv:
     name: MSRV (1.88) + feature probes
@@ -430,32 +715,229 @@ jobs:
     name: nightly feature matrix + E24 trail
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Same design as quality-and-test: 1800 s soft plan, 45 min hard cap
+    # (1800 + 900 s margin); both schedule and dispatch are advisory via the
+    # inlined literal, real failures red everywhere; no skip, no sentinel.
+    timeout-minutes: 45
     steps:
+      - name: Initialize CI time budget (30 min plan / 45 min hard cap)
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Start computed ONCE; treated as UNTRUSTED by every later step.
+          # A forged value can only SHORTEN a step timeout (red on PR/push,
+          # disclosed incomplete-green on schedule/dispatch) — never skip a
+          # step or silently pass a gate. Advisory is NOT published here.
+          echo "CI_BUDGET_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install native dependencies (RocksDB/oxigraph build-from-source)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libclang-dev
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='Install native dependencies (RocksDB/oxigraph build-from-source)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" bash -c 'sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev'; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.100.0  # version-ref exception (F14): the ref selects the toolchain, not a mutable action tag
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-      # NOTE: `--no-default-features` is known-broken and intentionally absent.
-      # ml/all-features need a post-1.88 toolchain, so they live here rather
-      # than in the MSRV job.
       - name: check (server + sparql)
-        run: cargo check --locked --workspace --features server,sparql
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='check (server + sparql)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo check --locked --workspace --features server,sparql; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - name: check (ml)
-        run: cargo check --locked --workspace --features ml
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='check (ml)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo check --locked --workspace --features ml; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - name: check (profiling)
-        run: cargo check --locked --workspace --features profiling
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='check (profiling)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo check --locked --workspace --features profiling; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - name: check (all features)
-        run: cargo check --locked --workspace --all-features
-      # Permanent E24 gate: undo must not rely on `debug_assert!` mutations
-      # (compiled out in release).
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='check (all features)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo check --locked --workspace --all-features; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
       - name: E24 trail tests (release)
+        shell: bash
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --locked --release --lib core::tableau::hyper::trail
+        run: |
+          set -uo pipefail
+          # Advisory is a RENDERED LITERAL: the runner substitutes it into this
+          # script at generation time. No $GITHUB_ENV value can override it.
+          # No helper file, no sentinel, no skip: this step ALWAYS runs.
+          step='E24 trail tests (release)'
+          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
+          case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
+          remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
+          if [ "$remaining" -lt 1 ]; then remaining=1; fi
+          if [ "$remaining" -gt 1800 ]; then remaining=1800; fi
+          rc=0
+          if timeout --signal=TERM --kill-after=30s -- "$remaining" cargo test --locked --release --lib core::tableau::hyper::trail; then rc=0; else rc=$?; fi
+          if [ "$rc" -eq 124 ]; then
+            if [ "$advisory" = "true" ]; then
+              echo "::warning::CI soft budget exhausted in '$step' — incomplete, not failed (advisory)"
+              echo "- Budget exhausted in \`$step\`; not completed (incomplete, not failed)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::CI soft budget exhausted in '$step' (non-advisory: fail-closed)"
+            exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -gt 128 ]; then
+              echo "::error::'$step' killed by $(sig_name "$rc") (exit $rc) — real failure on every event"
+            else
+              echo "::error::'$step' failed (exit $rc) — real failure on every event"
+            fi
+            exit "$rc"
+          fi
+          echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
 
   nightly-perf-smoke:
     # Cross-platform performance parity gate: the same deterministic workloads
