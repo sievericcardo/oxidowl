@@ -8,15 +8,36 @@
 #   `cargo kani list` (compile check of every harness module) and fail-closes
 #   if any smoke.txt OR fast.txt (53) entry disappeared — so the curated set
 #   stays validated whenever the tier runs; only 5 proofs are *executed*.
-# Tier 2 — `kani-full` (nightly schedule + workflow_dispatch): a 4-way matrix
-#   (`shard` 0..3). Each shard re-discovers every harness with `cargo kani
-#   list`, selects its deterministic share with `awk 'NR % 4 == shard'`, warns
-#   once (shard 0) on drift against the `.github/kani/full.txt` snapshot
-#   (126 = 103 structural + 23 symbolic), and runs each with `timeout 600`.
-#   Each shard is capped at 90 minutes (4050 s in-step budget). Any
-#   counterexample, timeout or budget exhaustion fails its shard and therefore
-#   the workflow — both tiers are strictly fail-closed (no error tolerance of
-#   any kind; a counterexample, a timeout or an incomplete run all fail).
+# Tier 2 — `kani-full` (nightly schedule + workflow_dispatch): a 5-way matrix
+#   (`shard` 0..4). Each shard re-discovers every harness with `cargo kani
+#   list` and applies the SAME deterministic cost-aware awk assignment: sort
+#   names by descending documented weight (then name), place each into the
+#   least-loaded shard (ties → lowest index), print only its own assignments.
+#   No generator job/artifact; every shard recomputes the identical partition.
+#   Weights are documented upper bounds (not averages): 485 s for
+#   sound_construction (CI-observed), 215/286/93 s for reaches_fixpoint /
+#   blocking_cyclic_chain_bounded / blocking_fallback_visited_budget_bounded,
+#   175/121/95 s for the three split both-branches harnesses; unlisted symbolic
+#   = 180 s (fast-tier ceiling), structural = 37 s (README ceiling). With 5
+#   shards the worst shard is 1717 s (shard 0) = 42.4 % of the 4050 s in-step
+#   budget at 1× and 84.8 % at 2× — provably under both limits. 4 shards gave
+#   2143 s (52.9 %) and failed the 50 % gate, hence 5. Per-shard counts
+#   25/25/26/25/27 = 128. Drift warning once (shard 0) vs the tracked
+#   `.github/kani/full.txt` snapshot; 600 s per-harness deadline (justified by
+#   the CI-observed 485 s proof, not by an unmeasured slowdown factor). Each
+#   shard is capped at 90 min (4050 s in-step). Any counterexample, timeout or
+#   budget exhaustion fails its shard — both tiers are strictly fail-closed.
+#
+# Process / memory containment (both tiers): every harness runs in its OWN
+#   session (setsid) so the watchdog can `kill -TERM -- -PGID` the whole tree
+#   — `timeout` alone signals only `cargo` and orphans cargo-kani /
+#   kani-compiler / cbmc, which then starve the runner (the 2026-12-12 shard-0
+#   heartbeat loss) and slow the next harness into a false timeout (shard 2).
+#   A grace period then `kill -KILL`s the group, followed by an exact-name
+#   straggler sweep. `ulimit -v 12582912` (12 GiB) caps each harness's virtual
+#   memory: measured peak RSS was <= 8.67 GiB, leaving ~4 GiB of the 16 GiB
+#   hosted runner for the agent; exceeding it is a normal FAIL of that named
+#   harness, never a silent pass and never an OOM kill of the runner.
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
 # default GITHUB_TOKEN is used. No existing workflow (ci.yml, release.yml)
@@ -29,9 +50,10 @@
 # Pinned toolchain: `cargo install --locked kani-verifier --version 0.65.0`
 # then `cargo kani setup` (installs the matching Kani/CBMC bundle in ~/.kani
 # plus its pinned Rust nightly). The exact version is the one verified
-# locally on 2026-12-05 (`cargo kani list` = 126 harnesses: 103 structural +
-# 23 symbolic; `proofs::core::dep_set_new_is_empty` SUCCESS in 0.21 s). Bump deliberately
-# and re-run the suite locally before changing KANI_VERSION.
+# locally on 2026-12-12 (`cargo kani list` = 128 harnesses: 103 structural +
+# 25 symbolic after the both-branches split; `proofs::core::dep_set_new_is_empty`
+# SUCCESS). Bump deliberately and re-run the suite locally before changing
+# KANI_VERSION.
 
 name: Kani
 
@@ -113,15 +135,59 @@ jobs:
           cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
-      - name: PR smoke (.github/kani/smoke.txt, 5 harnesses, timeout 180s each)
+      - name: PR smoke (.github/kani/smoke.txt, 5 harnesses, 180s deadline each)
         shell: bash
         run: |
           set -uo pipefail
           list=".github/kani/smoke.txt"   # EXECUTED on every PR (<=5 proofs)
           curated=".github/kani/fast.txt" # VALIDATED only, executed nightly
-          budget=180          # per-harness timeout, seconds
+          budget=180          # per-harness wall-clock deadline, seconds
+          mem_kb=12582912     # 12 GiB virtual-memory cap (see header comment)
           step_budget=900     # 15 min for the run step (job cap: 30 min)
           start=$SECONDS
+
+          # run_proof <harness> <deadline> <mem_kb> <tag>
+          # Own session => own process group; on expiry TERM then KILL the whole
+          # group, then an exact-name sweep. 0=pass, 2=timeout, 1=other fail.
+          run_proof() {
+            local harness="$1" budget="$2" mem_kb="$3" tag="$4"
+            local t0=$SECONDS
+            local flag="$RUNNER_TEMP/kani-timeout-$tag"
+            rm -f "$flag"
+            (
+              ulimit -v "$mem_kb"
+              exec setsid timeout --signal=TERM --kill-after=10s "$budget" \
+                cargo kani --harness "$harness"
+            ) &
+            local pid=$!   # exec => $pid is the setsid/timeout group leader
+            setsid bash -c '
+              sleep "$1"
+              : > "$2"
+              kill -TERM -- -"$3" 2>/dev/null || true
+              sleep 10
+              kill -KILL -- -"$3" 2>/dev/null || true
+            ' _ "$budget" "$flag" "$pid" &
+            local wpid=$!
+            local rc=0
+            if wait "$pid"; then rc=0; else rc=$?; fi   # -e safe
+            kill -TERM -- -"$wpid" 2>/dev/null || true   # cancel watchdog+sleep
+            wait "$wpid" 2>/dev/null || true
+            # Straggler sweep (allowed `|| true`): catch double-forked children.
+            pkill -9 -x cbmc 2>/dev/null || true
+            pkill -9 -x kani-compiler 2>/dev/null || true
+            pkill -9 -x cargo-kani 2>/dev/null || true
+            local took=$((SECONDS - t0))
+            if [ "$rc" -eq 0 ]; then
+              echo "PASS  $harness (${took}s)"
+              return 0
+            fi
+            if [ -f "$flag" ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
+              echo "::error::TIMEOUT after ${budget}s: $harness"
+              return 2
+            fi
+            echo "::error::FAIL (exit $rc, ${took}s): $harness"
+            return 1
+          }
 
           # Discovery also serves as the compile check for ALL harness modules:
           # every #[kani::proof] in the tree must at least list cleanly.
@@ -155,19 +221,15 @@ jobs:
 
           pass=0
           failed=()
+          i=0
           while IFS= read -r harness || [ -n "$harness" ]; do
             case "$harness" in ''|\#*) continue ;; esac
-            t0=$SECONDS
-            if timeout "$budget" cargo kani --harness "$harness"; then
-              echo "PASS  $harness ($((SECONDS - t0))s)"
+            i=$((i + 1))
+            rc=0
+            if run_proof "$harness" "$budget" "$mem_kb" "fast-$i"; then rc=0; else rc=$?; fi
+            if [ "$rc" -eq 0 ]; then
               pass=$((pass + 1))
             else
-              rc=$?
-              if [ "$rc" -eq 124 ]; then
-                echo "::error::TIMEOUT after ${budget}s: $harness"
-              else
-                echo "::error::FAIL (exit $rc, $((SECONDS - t0))s): $harness"
-              fi
               fail=1
               failed+=("$harness")
             fi
@@ -184,18 +246,20 @@ jobs:
           fi
 
   kani-full:
-    name: kani-full (shard ${{ matrix.shard }}/4)
+    name: kani-full (shard ${{ matrix.shard }}/5)
     # Tier 2: nightly schedule and manual dispatch only.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Deterministic sharding with no generator job: every shard re-runs the
-    # same sorted `cargo kani list` discovery and takes `NR % 4 == shard`.
+    # Cost-aware sharding, no generator job: every shard re-discovers the same
+    # sorted list, sorts by descending documented weight then name, places each
+    # harness into the least-loaded shard (ties -> lowest index), and prints its
+    # own share. All 5 shards recompute the identical partition at runtime.
     # Discovery doubles as the compile check of all harness modules, so a
     # newly added harness is picked up without editing CI or any snapshot.
     strategy:
       fail-fast: false  # every shard reports; any failed shard fails the workflow
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4]
     # Hard cap per shard: 90 min. The run step itself is budgeted at 4050 s
     # (67.5 min), leaving ~22.5 min for install + verification build, which
     # are repeated per shard. Arithmetic for 4050 s is in the run step below.
@@ -235,31 +299,91 @@ jobs:
           cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
-      - name: Verify shard ${{ matrix.shard }}/4 (timeout 600s each)
+      - name: Verify shard ${{ matrix.shard }}/5 (600s deadline each)
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
-          SHARDS: 4
+          SHARDS: 5
         run: |
           set -uo pipefail
           snapshot=".github/kani/full.txt"
-          budget=600         # per-harness timeout, seconds
+          budget=600         # per-harness wall-clock deadline, seconds
+          mem_kb=12582912    # 12 GiB virtual-memory cap (see header comment)
           step_budget=4050   # 67.5 min for this shard's run step (job cap: 90 min)
           start=$SECONDS
 
-          # Budget arithmetic (2026-12-08, post-fix measurement):
-          #   126 harnesses / 4 shards ⇒ at most 32 per shard (NR % 4 == 1,2
-          #   gives 32; == 3,0 gives 31 — measured with a stubbed `cargo kani
-          #   list`: 31/32/32/31, sum 126). The six IRI harnesses that used to
-          #   take 28-600 s (four FAILED on `ptr_mask`, two hit the 600 s cap)
-          #   now PASS in 20-37 s (max 37 s) through the `cfg(kani)` no-intern
-          #   fallback. The four slowest symbolic harnesses are 485 + 286 +
-          #   215 + 93 = 1079 s (src/proofs/README.md). Even in the worst
-          #   plausible shard = 1079 + 28 × 37 = 2115 s, that leaves 4050 -
-          #   2115 = 1935 s headroom (48 % of the budget); 4050 = 16200 / 4,
-          #   the old whole-tier step budget divided evenly across shards.
-          #   The hard 600 s per-harness timeout and this in-step check are
-          #   fail-closed.
+          # run_proof <harness> <deadline> <mem_kb> <tag>
+          # Own session => own process group; on expiry TERM then KILL the whole
+          # group, then an exact-name sweep. 0=pass, 2=timeout, 1=other fail.
+          # Without the group kill, `timeout` signals only `cargo` and the
+          # surviving cargo-kani/kani-compiler/cbmc grandchildren saturate the
+          # 4-vCPU runner: shard 0 loses the GitHub heartbeat and shard 2's next
+          # harness starves into a false "TIMEOUT after 600s". No mem cap => a
+          # runaway CBMC can OOM-kill the runner agent. Both are fixed here.
+          run_proof() {
+            local harness="$1" budget="$2" mem_kb="$3" tag="$4"
+            local t0=$SECONDS
+            local flag="$RUNNER_TEMP/kani-timeout-$tag"
+            rm -f "$flag"
+            (
+              ulimit -v "$mem_kb"
+              exec setsid timeout --signal=TERM --kill-after=10s "$budget" \
+                cargo kani --harness "$harness"
+            ) &
+            local pid=$!   # exec => $pid is the setsid/timeout group leader
+            setsid bash -c '
+              sleep "$1"
+              : > "$2"
+              kill -TERM -- -"$3" 2>/dev/null || true
+              sleep 10
+              kill -KILL -- -"$3" 2>/dev/null || true
+            ' _ "$budget" "$flag" "$pid" &
+            local wpid=$!
+            local rc=0
+            if wait "$pid"; then rc=0; else rc=$?; fi   # -e safe
+            kill -TERM -- -"$wpid" 2>/dev/null || true   # cancel watchdog+sleep
+            wait "$wpid" 2>/dev/null || true
+            # Straggler sweep (allowed `|| true`): catch double-forked children.
+            pkill -9 -x cbmc 2>/dev/null || true
+            pkill -9 -x kani-compiler 2>/dev/null || true
+            pkill -9 -x cargo-kani 2>/dev/null || true
+            local took=$((SECONDS - t0))
+            if [ "$rc" -eq 0 ]; then
+              echo "PASS  $harness (${took}s)"
+              return 0
+            fi
+            if [ -f "$flag" ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
+              echo "::error::TIMEOUT after ${budget}s: $harness"
+              return 2
+            fi
+            echo "::error::FAIL (exit $rc, ${took}s): $harness"
+            return 1
+          }
+
+          # Shard arithmetic — PROVABLE, from documented UPPER BOUNDS (not
+          # averages) and a cost-aware greedy partition. Weights (seconds):
+          #   485 sound_construction (CI-OBSERVED figure, src/proofs/README.md)
+          #   215 reaches_fixpoint + 286 cyclic_chain_bounded + 93 fallback
+          #   (documented), 175/121/95 the three both-branches harnesses
+          #   (measured maxima of two runs); every other symbolic harness 180 s
+          #   (fast-tier per-harness ceiling), every structural harness 37 s
+          #   (README structural ceiling). Total documented weight = 8521 s,
+          #   128 harnesses = 103 structural + 25 symbolic.
+          #   Deterministic assignment: sort by descending weight then name,
+          #   place into the least-loaded shard (ties → lowest index). Every
+          #   shard recomputes the SAME partition from runtime `cargo kani
+          #   list` — no generator/artifact; a new harness is picked up with no
+          #   edit to this file or full.txt.
+          #   4 shards: loads 2108/2143/2133/2137 → worst shard 1 = 2143 s =
+          #   52.9 % of 4050 s → FAILS the <=50 % gate. Hence FIVE shards:
+          #   loads 1717/1687/1707/1696/1714, counts 25/25/26/25/27 = 128
+          #   (symbolic 4/5/5/6/5, structural 21/20/21/19/22). The worst shard
+          #   is shard 0 at **1717 s** = 42.4 % of 4050 s at 1x and 84.8 % at
+          #   2x — both provably within the limits (1336 s and 616 s headroom).
+          #   4050 s stays the in-step budget (legacy 16200/4) and 90 min the
+          #   job cap. Per-harness 600 s deadline is justified by the CI-OBSERVED
+          #   485 s sound_construction proof (1.24x headroom); NO unmeasured
+          #   slowdown factor is used as a budget basis. Fail-closed throughout.
 
           # Runtime discovery in every shard: verify what the tree actually
           # contains, so a newly added harness is never silently skipped and
@@ -277,17 +401,59 @@ jobs:
           fi
           echo "discovered $discovered harnesses; shard $SHARD/$SHARDS"
 
-          awk -v n="$SHARDS" -v s="$SHARD" 'NR % n == s' \
-            "$RUNNER_TEMP/kani-names.txt" > "$RUNNER_TEMP/kani-shard.txt"
+          # Guard the symbolic group explicitly (QA-D5): an empty group must be
+          # a NAMED error, not a bare abort under GitHub's inherited `bash -e`.
+          sym_re='^proofs::(abstract_el|abstract_alc|blocking)::'
+          sym_count=0
+          if grep -Eq "$sym_re" "$RUNNER_TEMP/kani-names.txt"; then
+            sym_count=$(grep -Ec "$sym_re" "$RUNNER_TEMP/kani-names.txt")
+          fi
+          if [ "$sym_count" -eq 0 ]; then
+            echo "::error::no symbolic harnesses discovered (expected 25) — refusing to shard an incomplete symbolic group"
+            exit 1
+          fi
+          echo "symbolic group: $sym_count harnesses; structural group: $((discovered - sym_count))"
+
+          # Cost-aware deterministic assignment: identical for every shard.
+          # Weight table is the documented budget model in the comment above;
+          # anything unlisted defaults to the documented ceilings.
+          awk -v n="$SHARDS" -v s="$SHARD" '
+            BEGIN {
+              expr = "^proofs::(abstract_el|abstract_alc|blocking)::"
+              w["proofs::abstract_alc::alc_tableau_sound_construction"] = 485
+              w["proofs::abstract_alc::alc_tableau_reaches_fixpoint"] = 215
+              w["proofs::blocking::blocking_cyclic_chain_bounded"] = 286
+              w["proofs::blocking::blocking_fallback_visited_budget_bounded"] = 93
+              w["proofs::abstract_alc::alc_tableau_or_both_branches_clash"] = 175
+              w["proofs::abstract_alc::alc_tableau_or_branch_b_survives"] = 121
+              w["proofs::abstract_alc::alc_tableau_or_branch_a_clashes"] = 95
+            }
+            { name[NR] = $0; wt[NR] = ($0 in w) ? w[$0] : ($0 ~ expr ? 180 : 37) }
+            END {
+              cnt = NR
+              for (i = 1; i <= cnt; i++)
+                for (j = i + 1; j <= cnt; j++)
+                  if (wt[j] > wt[i] || (wt[j] == wt[i] && name[j] < name[i])) {
+                    tw = wt[i]; wt[i] = wt[j]; wt[j] = tw
+                    tn = name[i]; name[i] = name[j]; name[j] = tn
+                  }
+              for (k = 1; k <= cnt; k++) {
+                best = 0
+                for (sh = 1; sh < n; sh++) if (load[sh] < load[best]) best = sh
+                if (best == s) print name[k]
+                load[best] += wt[k]
+              }
+            }
+          ' "$RUNNER_TEMP/kani-names.txt" > "$RUNNER_TEMP/kani-shard.txt"
           mine=$(wc -l < "$RUNNER_TEMP/kani-shard.txt")
-          echo "shard $SHARD owns $mine harnesses"
+          echo "shard $SHARD owns $mine harnesses (cost-aware deterministic assignment over $SHARDS shards)"
 
           # Drift vs the tracked snapshot is a warning and is emitted once
           # (shard 0): the check is identical on every shard, so repeating it
-          # would only produce four identical warnings. The discovered list —
+          # would only produce five identical warnings. The discovered list —
           # not the snapshot — is what gets verified. Regenerate locally with
           # `cargo kani list` (see src/proofs/README.md). Expected shape today:
-          # 126 entries = 103 structural + 23 symbolic (abstract_el,
+          # 128 entries = 103 structural + 25 symbolic (abstract_el,
           # abstract_alc, blocking); fast.txt is the 53-entry curated subset
           # (41 structural + 12 bounded-symbolic rule-soundness).
           if [ "$SHARD" -eq 0 ]; then
@@ -303,19 +469,15 @@ jobs:
           fail=0
           pass=0
           failed=()
+          i=0
           while IFS= read -r harness; do
             [ -n "$harness" ] || continue
-            t0=$SECONDS
-            if timeout "$budget" cargo kani --harness "$harness"; then
-              echo "PASS  $harness ($((SECONDS - t0))s)"
+            i=$((i + 1))
+            rc=0
+            if run_proof "$harness" "$budget" "$mem_kb" "full-$SHARD-$i"; then rc=0; else rc=$?; fi
+            if [ "$rc" -eq 0 ]; then
               pass=$((pass + 1))
             else
-              rc=$?
-              if [ "$rc" -eq 124 ]; then
-                echo "::error::TIMEOUT after ${budget}s: $harness"
-              else
-                echo "::error::FAIL (exit $rc, $((SECONDS - t0))s): $harness"
-              fi
               fail=1
               failed+=("$harness")
             fi

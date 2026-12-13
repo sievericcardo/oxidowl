@@ -1,13 +1,18 @@
 # Kani full tier — complete harness snapshot for the kani-full job (.github/workflows/kani.yml).
 # One harness per line; '#' comments and blank lines are skipped by the runner.
-# Generated with 'cargo kani list' on 2026-12-06 (Kani 0.65.0), 126 harnesses.
+# Generated with 'cargo kani list' on 2026-12-12 (Kani 0.65.0), 128 harnesses.
+# 126 baseline + 2: the former alc_tableau_or_explores_both_branches was split into
+# alc_tableau_or_branch_a_clashes, alc_tableau_or_branch_b_survives and
+# alc_tableau_or_both_branches_clash (the old name was removed, not kept).
 # kani-full re-discovers via 'cargo kani list' at runtime and warns on drift vs this file.
 proofs::abstract_alc::alc_rule_and_sound
 proofs::abstract_alc::alc_rule_clash_sound
 proofs::abstract_alc::alc_rule_exists_sound
 proofs::abstract_alc::alc_rule_forall_sound
 proofs::abstract_alc::alc_rule_or_sound
-proofs::abstract_alc::alc_tableau_or_explores_both_branches
+proofs::abstract_alc::alc_tableau_or_both_branches_clash
+proofs::abstract_alc::alc_tableau_or_branch_a_clashes
+proofs::abstract_alc::alc_tableau_or_branch_b_survives
 proofs::abstract_alc::alc_tableau_reaches_fixpoint
 proofs::abstract_alc::alc_tableau_sound_construction
 proofs::abstract_el::el_completion_reaches_fixpoint
