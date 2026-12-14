@@ -55,7 +55,8 @@
 //! tableau-vs-semantics equality (2026-12-05):** only the soundness direction
 //! `tableau says consistent ⇒ a real bounded model exists` is **verified**
 //! (`alc_tableau_sound_construction`, checking the *constructed* model against
-//! the direct semantics, PASS 427 s measured 2026-12-12); the completeness direction (`∃ model ⇒
+//! the direct semantics, PASS 385.55 s measured 2026-12-14 after the unwind bound was tightened from
+//! 70 to 45); the completeness direction (`∃ model ⇒
 //! tableau finds it`) **could not be decided by CBMC within 1200 s** and the
 //! iff harness is **disabled, not claimed** (status table in the harness
 //! docs). The ALC semantics here is a
@@ -653,8 +654,15 @@ fn alc_tableau_or_both_branches_clash() {
 /// model `m`, `m` really realises the root query and satisfies the ontology
 /// under the direct semantics — for *all* symbolic roots and ontologies
 /// within the bounds (domain of `m` ≤ `NB = 3`).
+///
+/// `unwind(45)` is the repo's documented minimal-sufficient bound for this
+/// same `tableau_search` (40 saturation rounds + 1 to observe loop exit;
+/// every inner loop ≤ `N_CONCEPTS = 8`). The previous `unwind(70)` added ~25
+/// redundant unwinds per loop to CBMC's formula and pushed the proof past the
+/// 600 s CI deadline on 2026-12-14; no assertion, assumption or input scope
+/// changed here — see `src/proofs/README.md`.
 #[kani::proof]
-#[kani::unwind(70)]
+#[kani::unwind(45)]
 fn alc_tableau_sound_construction() {
     let root = any_root();
     let ont = any_ontology();
@@ -682,7 +690,8 @@ fn alc_tableau_sound_construction() {
 /// the documented bounds. The forward direction `Some ⇒ model-exists` is
 /// nevertheless machine-checked independently — and in the stronger form
 /// "the *constructed* model realises the root and satisfies the axioms" — by
-/// [`alc_tableau_sound_construction`] (PASS, 427 s measured 2026-12-12). The backward direction
+/// [`alc_tableau_sound_construction`] (PASS, 385.55 s measured 2026-12-14 at
+/// `unwind(45)`). The backward direction
 /// (bounded completeness: every bounded model is found by the tableau) is
 /// **not claimed**; the same mux-heavy equivalence-hardness class that left
 /// `abstract_el`'s completeness direction undecided (see its status table)

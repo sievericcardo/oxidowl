@@ -70,16 +70,19 @@ CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
   (`shard` 0..4): every shard re-discovers the sorted list and recomputes the
   SAME **cost-aware deterministic partition** — sort by descending documented
   upper-bound weight (then name), place into the least-loaded shard (ties →
-  lowest index). Weights: 485 s `sound_construction` (CI-observed), 215/286/93 s
+  lowest index). Weights: 440 s `sound_construction` (re-derived 2026-12-14:
+  385.55 s local × the repo's documented 485/427 = 1.136 CI/local factor =
+  438 s, rounded up to a 440 s upper bound), 215/286/93 s
   for `reaches_fixpoint` / `blocking_cyclic_chain_bounded` / `blocking_fallback_
   visited_budget_bounded`, 175/121/95 s for the three both-branches proofs; any
   other symbolic harness 180 s (the fast-tier ceiling), structural 37 s (the
-  documented ceiling). Total 8521 s over 128 harnesses → loads
-  1717/1687/1707/1696/1714 s, counts 25/25/26/25/27; worst shard **0** at
-  1717 s = 42.4 % of 4050 s at 1× and 84.8 % at 2× (4 shards gave 2143 s =
+  documented ceiling). Total 8476 s over 128 harnesses → loads
+  1698/1698/1707/1696/1677 s, counts 25/26/26/25/26; worst shard **2** at
+  1707 s = 42.1 % of 4050 s at 1× and 84.3 % at 2× (4 shards gave 2143 s =
   52.9 %, so they failed the 50 % gate). No harness is skipped, every shard
   fails closed, and a failure names its shard in the job name. Per-shard
-  limits: 600 s deadline/harness (justified by the CI-observed 485 s proof),
+  limits: 600 s deadline/harness (justified by the 440 s re-derived upper
+  bound, 1.36× headroom),
   4050 s in-step budget, 90 min job cap; the `full.txt` drift warning is emitted
   once (shard 0). Each harness runs in its own process group with a whole-tree
   TERM→KILL on expiry plus an exact-name `cbmc`/`kani-compiler`/`cargo-kani`
@@ -151,17 +154,30 @@ fresh nodes), and a bounded-semantics decider by full enumeration.
 | `alc_tableau_or_branch_a_clashes` | root `{A ⊔ B}`, pick `A` ⇒ clash (`None`) against `A ⊑ ¬A` | **PASS** (89 / 95 s in two runs 2026-12-12; 2.59 GB peak RSS) |
 | `alc_tableau_or_branch_b_survives` | root `{A ⊔ B}`, pick `B` ⇒ consistent (`Some`) | **PASS** (108 / 121 s in two runs; 4.44 GB peak RSS) |
 | `alc_tableau_or_both_branches_clash` | root `{A ⊔ B, ¬A, ¬B}`, both picks ⇒ `None` | **PASS** (158 / 175 s in two runs; 2.76 GB peak RSS) |
-| `alc_tableau_sound_construction` | soundness direction: `Some(m)` ⇒ `m` realises the root and satisfies the axioms | **PASS** (427 s measured; 7.37 GB peak RSS — older docs said 485 s, not re-measured then) |
+| `alc_tableau_sound_construction` | soundness direction: `Some(m)` ⇒ `m` realises the root and satisfies the axioms | **PASS** (385.55 s measured 2026-12-14 at `unwind(45)`; 8.04 GB peak RSS; was 520.96 s / 6.21 GB at `unwind(70)` and exceeded the 600 s CI cap) |
 | `alc_tableau_reaches_fixpoint` | saturation is a no-op after round 40 | **PASS** (211 s measured; 3.80 GB peak RSS — older docs said 215 s) |
 | `alc_tableau_iff_bounded_semantics` | completeness direction: `∃` bounded model ⇒ tableau finds it | **DISABLED — no verdict ≤ 1200 s (attempt recorded in module docs); not claimed** |
 
 All timings above are wall clock from `/usr/bin/time -l cargo kani --harness
-…` on 2026-12-12 with Kani 0.65.0 on this macOS **aarch64** host. The CI budget
-is based on the **CI-observed 485 s** for `alc_tableau_sound_construction`
-(documented in this file) and on documented upper bounds, NOT on an unmeasured
-x86_64 slowdown factor: 600 s per-harness is 1.24× that observed proof. Any
-local→CI speed factor is an assumption and is not used as a budget basis; the
-5-shard partition is verified at 1× (42.4 % of budget) and at 2× (84.8 %).
+…` with Kani 0.65.0 on this macOS **aarch64** host (2026-12-12, with
+`alc_tableau_sound_construction` re-measured 2026-12-14). The CI budget is based
+on the **re-derived 440 s upper bound** for `alc_tableau_sound_construction`
+(385.55 s local after tightening `unwind(70) → unwind(45)`, × the repo's
+previously documented 485/427 = 1.136 CI/local factor = 438 s, rounded up) and
+on documented upper bounds, NOT on an unmeasured x86_64 slowdown factor:
+600 s per-harness is 1.36× that upper bound. The 5-shard partition is verified
+at 1× (42.1 % of budget) and at 2× (84.3 %).
+
+**Unwind bound (`alc_tableau_sound_construction`, 2026-12-14):** `unwind(70)`
+was ~25 redundant unwinds beyond what the property reaches — the saturation
+loop needs 41 (40 rounds + exit), `ext_of_state`/∃/∀ loops ≤ `NB = 3`, the axiom
+loop ≤ `MAX_AXIOMS = 2`, `ext_table` ≤ `D_ANY = 3`, and the root-realisation
+assertion loop = `N_CONCEPTS = 8`. The three `alc_tableau_or_*` harnesses
+already machine-check the same `tableau_search` at `unwind(45)`. Tightening the
+bound changes no assertion, assumption or input scope; measured **520.96 s →
+385.55 s** locally (peak RSS 6.21 → 8.04 GB, comfortably under the 12 GiB CI
+cap). No harness was split, dropped or ignored, and `.github/kani/full.txt`
+keeps its 128 entries unchanged.
 
 **Harness-design note (counterexample → concrete picks → split for budget):**
 the first version of the both-branches harness used an internal `kani::any()`

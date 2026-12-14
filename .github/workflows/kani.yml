@@ -14,17 +14,21 @@
 #   names by descending documented weight (then name), place each into the
 #   least-loaded shard (ties → lowest index), print only its own assignments.
 #   No generator job/artifact; every shard recomputes the identical partition.
-#   Weights are documented upper bounds (not averages): 485 s for
-#   sound_construction (CI-observed), 215/286/93 s for reaches_fixpoint /
+#   Weights are documented upper bounds (not averages): 440 s for
+#   sound_construction (re-derived 2026-12-14: 385.55 s local after
+#   `unwind(70) -> unwind(45)` × the repo's documented 485/427 CI/local factor
+#   = 438 s, rounded up), 215/286/93 s for reaches_fixpoint /
 #   blocking_cyclic_chain_bounded / blocking_fallback_visited_budget_bounded,
 #   175/121/95 s for the three split both-branches harnesses; unlisted symbolic
 #   = 180 s (fast-tier ceiling), structural = 37 s (README ceiling). With 5
-#   shards the worst shard is 1717 s (shard 0) = 42.4 % of the 4050 s in-step
-#   budget at 1× and 84.8 % at 2× — provably under both limits. 4 shards gave
+#   shards the worst shard is 1707 s (shard 2) = 42.1 % of the 4050 s in-step
+#   budget at 1× and 84.3 % at 2× — provably under both limits. 4 shards gave
 #   2143 s (52.9 %) and failed the 50 % gate, hence 5. Per-shard counts
-#   25/25/26/25/27 = 128. Drift warning once (shard 0) vs the tracked
-#   `.github/kani/full.txt` snapshot; 600 s per-harness deadline (justified by
-#   the CI-observed 485 s proof, not by an unmeasured slowdown factor). Each
+#   25/26/26/25/26 = 128 (the harness list is unchanged — no split, no ignore;
+#   only the unwind bound was tightened). Drift warning once (shard 0) vs the
+#   tracked `.github/kani/full.txt` snapshot; 600 s per-harness deadline
+#   (justified by the 440 s re-derived upper bound, 1.36× headroom, not by an
+#   unmeasured slowdown factor). Each
 #   shard is capped at 90 min (4050 s in-step). Any counterexample, timeout or
 #   budget exhaustion fails its shard — both tiers are strictly fail-closed.
 #
@@ -362,12 +366,15 @@ jobs:
 
           # Shard arithmetic — PROVABLE, from documented UPPER BOUNDS (not
           # averages) and a cost-aware greedy partition. Weights (seconds):
-          #   485 sound_construction (CI-OBSERVED figure, src/proofs/README.md)
+          #   440 sound_construction (re-derived upper bound, src/proofs/README.md:
+          #       385.55 s measured 2026-12-14 at unwind(45) × 485/427 CI/local
+          #       factor = 438 s, rounded up; the old 485 s CI figure belonged to
+          #       unwind(70) and now times out at 600 s)
           #   215 reaches_fixpoint + 286 cyclic_chain_bounded + 93 fallback
           #   (documented), 175/121/95 the three both-branches harnesses
           #   (measured maxima of two runs); every other symbolic harness 180 s
           #   (fast-tier per-harness ceiling), every structural harness 37 s
-          #   (README structural ceiling). Total documented weight = 8521 s,
+          #   (README structural ceiling). Total documented weight = 8476 s,
           #   128 harnesses = 103 structural + 25 symbolic.
           #   Deterministic assignment: sort by descending weight then name,
           #   place into the least-loaded shard (ties → lowest index). Every
@@ -376,14 +383,14 @@ jobs:
           #   edit to this file or full.txt.
           #   4 shards: loads 2108/2143/2133/2137 → worst shard 1 = 2143 s =
           #   52.9 % of 4050 s → FAILS the <=50 % gate. Hence FIVE shards:
-          #   loads 1717/1687/1707/1696/1714, counts 25/25/26/25/27 = 128
-          #   (symbolic 4/5/5/6/5, structural 21/20/21/19/22). The worst shard
-          #   is shard 0 at **1717 s** = 42.4 % of 4050 s at 1x and 84.8 % at
-          #   2x — both provably within the limits (1336 s and 616 s headroom).
+          #   loads 1698/1698/1707/1696/1677, counts 25/26/26/25/26 = 128
+          #   (symbolic 4/5/5/6/5, structural 21/21/21/19/21). The worst shard
+          #   is shard 2 at **1707 s** = 42.1 % of 4050 s at 1x and 84.3 % at
+          #   2x — both provably within the limits (2343 s and 636 s headroom).
           #   4050 s stays the in-step budget (legacy 16200/4) and 90 min the
-          #   job cap. Per-harness 600 s deadline is justified by the CI-OBSERVED
-          #   485 s sound_construction proof (1.24x headroom); NO unmeasured
-          #   slowdown factor is used as a budget basis. Fail-closed throughout.
+          #   job cap. Per-harness 600 s deadline is justified by the re-derived
+          #   440 s sound_construction upper bound (1.36x headroom); NO
+          #   unmeasured slowdown factor is used as a budget basis. Fail-closed.
 
           # Runtime discovery in every shard: verify what the tree actually
           # contains, so a newly added harness is never silently skipped and
@@ -420,7 +427,7 @@ jobs:
           awk -v n="$SHARDS" -v s="$SHARD" '
             BEGIN {
               expr = "^proofs::(abstract_el|abstract_alc|blocking)::"
-              w["proofs::abstract_alc::alc_tableau_sound_construction"] = 485
+              w["proofs::abstract_alc::alc_tableau_sound_construction"] = 440
               w["proofs::abstract_alc::alc_tableau_reaches_fixpoint"] = 215
               w["proofs::blocking::blocking_cyclic_chain_bounded"] = 286
               w["proofs::blocking::blocking_fallback_visited_budget_bounded"] = 93
