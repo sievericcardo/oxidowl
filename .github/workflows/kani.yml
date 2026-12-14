@@ -23,7 +23,7 @@
 #   = 180 s (fast-tier ceiling), structural = 37 s (README ceiling). With 5
 #   shards the worst shard is 1707 s (shard 2) = 42.1 % of the 4050 s in-step
 #   budget at 1× and 84.3 % at 2× — provably under both limits. 4 shards gave
-#   2143 s (52.9 %) and failed the 50 % gate, hence 5. Per-shard counts
+#   2133 s (52.7 %) and failed the 50 % gate, hence 5. Per-shard counts
 #   25/26/26/25/26 = 128 (the harness list is unchanged — no split, no ignore;
 #   only the unwind bound was tightened). Drift warning once (shard 0) vs the
 #   tracked `.github/kani/full.txt` snapshot; 600 s per-harness deadline
@@ -381,8 +381,8 @@ jobs:
           #   shard recomputes the SAME partition from runtime `cargo kani
           #   list` — no generator/artifact; a new harness is picked up with no
           #   edit to this file or full.txt.
-          #   4 shards: loads 2108/2143/2133/2137 → worst shard 1 = 2143 s =
-          #   52.9 % of 4050 s → FAILS the <=50 % gate. Hence FIVE shards:
+          #   4 shards: loads 2117/2126/2133/2100 → worst shard 2 = 2133 s =
+          #   52.7 % of 4050 s → FAILS the <=50 % gate. Hence FIVE shards:
           #   loads 1698/1698/1707/1696/1677, counts 25/26/26/25/26 = 128
           #   (symbolic 4/5/5/6/5, structural 21/21/21/19/21). The worst shard
           #   is shard 2 at **1707 s** = 42.1 % of 4050 s at 1x and 84.3 % at

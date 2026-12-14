@@ -615,9 +615,10 @@ impl Ontology {
     /// Return the current version stamp.
     ///
     /// This counter starts at `1` and is incremented by every call to
-    /// [`add_axiom`](Self::add_axiom) or [`remove_axiom`](Self::remove_axiom).
-    /// Cache layers record the version at which they computed a result and
-    /// treat their entry as stale whenever the ontology version has advanced.
+    /// [`add_axiom`](Self::add_axiom), [`remove_axiom`](Self::remove_axiom) or
+    /// [`set_axioms`](Self::set_axioms). Cache layers record the version at
+    /// which they computed a result and treat their entry as stale whenever
+    /// the ontology version has advanced.
     #[must_use]
     pub fn version(&self) -> u64 {
         self.version
@@ -742,7 +743,9 @@ impl Ontology {
     }
 
     /// Replace the whole axiom set (snapshot restore, bulk loaders) and keep
-    /// the incremental [`axiom_index`](Self::axiom_index) in sync.
+    /// the incremental [`axiom_index`](Self::axiom_index) in sync. Also bumps
+    /// the ontology version, so version-stamped caches are invalidated even
+    /// when the replacement has the same number of axioms as the old set.
     ///
     /// Direct mutations of the public `axioms` field bypass the index and
     /// would make index-backed queries (e.g. `is_subclass_of`) silently
@@ -750,6 +753,7 @@ impl Ontology {
     pub fn set_axioms(&mut self, axioms: Vec<axioms::Axiom>) {
         self.axioms = axioms;
         self.index = indexes::AxiomIndex::build(&self.axioms);
+        self.bump_version();
     }
 
     /// Access the incrementally-maintained axiom index.

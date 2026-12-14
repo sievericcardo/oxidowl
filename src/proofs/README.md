@@ -78,8 +78,8 @@ CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
   other symbolic harness 180 s (the fast-tier ceiling), structural 37 s (the
   documented ceiling). Total 8476 s over 128 harnesses → loads
   1698/1698/1707/1696/1677 s, counts 25/26/26/25/26; worst shard **2** at
-  1707 s = 42.1 % of 4050 s at 1× and 84.3 % at 2× (4 shards gave 2143 s =
-  52.9 %, so they failed the 50 % gate). No harness is skipped, every shard
+  1707 s = 42.1 % of 4050 s at 1× and 84.3 % at 2× (4 shards gave 2133 s =
+  52.7 %, so they failed the 50 % gate). No harness is skipped, every shard
   fails closed, and a failure names its shard in the job name. Per-shard
   limits: 600 s deadline/harness (justified by the 440 s re-derived upper
   bound, 1.36× headroom),

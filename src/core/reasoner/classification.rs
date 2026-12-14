@@ -1103,6 +1103,18 @@ impl ToldTypeIndex {
                         Self::named_conjuncts_into(&ax.domain, &mut index.complexly_defined);
                     }
                 }
+                // `DisjointUnion(A, [B, C])` makes B ⊑ A and C ⊑ A: a union
+                // member's membership in A is an alternative route to the
+                // told domain/range decision (strategy 2 of the generic
+                // checker, step 2 of realise's BFS). Mark the named union
+                // class as complexly defined so `domain_range_only` declines
+                // it and the generic checker stays authoritative — exactly
+                // the verdict path used before the told-index fast path.
+                crate::ontology::axioms::Axiom::DisjointUnion(ax) => {
+                    if let ClassExpression::Class(union) = &ax.class {
+                        index.complexly_defined.insert(union.iri.clone());
+                    }
+                }
                 // Every other source of a type candidate carries a complex
                 // definition: its named heads must keep using the generic
                 // structural checker, never the domain/range fast path.
@@ -1373,9 +1385,21 @@ impl ClassificationService {
         self.absorption_enabled = enabled;
     }
 
-    /// Invalidate the cached classification result (ontology changed).
+    /// Invalidate the cached classification result and the told-ABox index
+    /// (ontology changed).
     pub fn invalidate_classification_cache(&mut self) {
         self.classification_cache = None;
+        // The told index is a pure derivation of the ontology axioms, but two
+        // distinct ontologies can share the `(version, axiom count)` stamp —
+        // a fresh Ontology starts at version 1 and `load_ontology` replaces
+        // it wholesale. Drop it explicitly on every ontology change so a
+        // replacement can never reuse another ontology's told tables. A
+        // poisoned mutex is recovered just like in `with_told_index`.
+        let mut slot = self
+            .told_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
     }
 
     /// Store a classification result produced outside this service (e.g. the

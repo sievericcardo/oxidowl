@@ -645,8 +645,8 @@ cargo kani --harness proofs::core::dep_set_new_is_empty  # one harness
 - **Full — `kani-full`** (nightly `17 3 * * *` UTC + manual dispatch):
   re-discovers every harness via `cargo kani list` (snapshot in
   `.github/kani/full.txt`, **128**) and runs them in **5 cost-aware shards**
-  (documented upper-bound weights, greedy least-loaded; worst shard 1717 s =
-  42.4 % of the 4050 s in-step budget at 1×, 84.8 % at 2×), each with a 600 s
+  (documented upper-bound weights, greedy least-loaded; worst shard 1707 s =
+  42.1 % of the 4050 s in-step budget at 1×, 84.3 % at 2×), each with a 600 s
   deadline and a 90 min job cap. On expiry the whole process group is
   terminated (no orphan `cargo-kani`/`kani-compiler`/`cbmc` can starve the
   runner) and each harness has a 12 GiB virtual-memory cap; both tiers are
