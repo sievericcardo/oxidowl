@@ -55,18 +55,19 @@ timeout 1200 cargo kani \
   --harness proofs::abstract_el::el_rule_and_elim_sound
 ```
 
-## CI policy — nightly/manual, plus a curated rule-soundness slice in fast
+## CI policy — manual dispatch only, plus a curated rule-soundness slice in fast
 
 CBMC cost makes the *heavy* symbolic harnesses unsuitable for per-PR CI
 (`README.md` Kani section):
 
-- **`.github/kani/fast.txt` (per-PR `kani-fast`)** carries the **rule-soundness
-  set** only — the 12 cheap `el_rule_*`/`alc_rule_*` harnesses (batch timings
-  well inside the tier's 180 s/harness budget). Every other symbolic harness
-  stays out of the fast tier.
-- **`.github/kani/full.txt` (nightly `kani-full`)** carries **all 128** of them
-  (the snapshot is regenerated with `cargo kani list`); the
-  nightly re-discovers at runtime anyway. The nightly job is a **5-way matrix**
+- **`.github/kani/fast.txt` (dispatch-only `kani-fast`/`kani-full`)** carries
+  the **rule-soundness set** only — the 12 cheap `el_rule_*`/`alc_rule_*`
+  harnesses (batch timings well inside the tier's 180 s/harness budget). Every
+  other symbolic harness stays out of the fast tier.
+- **`.github/kani/full.txt` (manual-dispatch-only `kani-full`)** carries **all
+  128** of them (the snapshot is regenerated with `cargo kani list`); the
+  full job re-discovers at runtime anyway. There is no scheduled/nightly
+  trigger; the full job is a **5-way matrix**
   (`shard` 0..4): every shard re-discovers the sorted list and recomputes the
   SAME **cost-aware deterministic partition** — sort by descending documented
   upper-bound weight (then name), place into the least-loaded shard (ties →

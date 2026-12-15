@@ -40,9 +40,10 @@ No `scripts/` dependency; the failure messages name F-2 and the DocType extent.
 
 ## `ci.yml` — continuous integration (two tiers)
 
-Runs on pushes to `main`/`master`/`dev`/`develop`, on pull requests, on manual
-dispatch, and nightly (`schedule`, `43 2 * * *` UTC). Never runs on tags
-(releases own tags).
+Runs on pushes to `main`/`master`/`dev`/`develop`, on pull requests, and on
+manual dispatch. There is no scheduled/nightly trigger — the full-depth tier
+runs only once per explicit `workflow_dispatch`. Never runs on tags (releases
+own tags).
 
 **PR tier — policy: ≤ 30 minutes wall-clock, minimum billed action-minutes.**
 Every PR job is still capped at 30 minutes of *soft* work; `quality-and-test`
@@ -57,17 +58,17 @@ build/check/test/doc commands pass `--locked`.
 | `supply-chain`    | ubuntu-latest  | **(1)** inline F14 mutable-ref guard: every `uses:` in `.github/workflows/**` must be a 40-hex commit SHA with a trailing version comment (fails on `@v4`, `@v4.2`, `@main`, `@master`, `@latest`, moving branches, a pin without a comment; sole exception `dtolnay/rust-toolchain@<toolchain>`) — no `scripts/` dependency, runs on the fresh checkout; **(2)** inline F-2 DocType tripwire: `cargo metadata --locked` + `python3` asserts `oxrdfxml` and the `quick-xml-037` alias share the one `quick-xml 0.37.5` build; **(3)** `cargo deny check advisories bans licenses sources` (cargo-deny pinned 0.20.2; metadata only, no compilation) |
 | `windows-check`   | windows-latest | `cargo check --locked --workspace` (best-effort, `continue-on-error`, RocksDB/MSVC) |
 
-**Nightly depth — `schedule` / `workflow_dispatch` only, never on a PR**
-(gated with `if: github.event_name == 'schedule' || … == 'workflow_dispatch'`):
+**Full depth — `workflow_dispatch` only (one-shot, never scheduled), never on
+a PR** (gated with `if: github.event_name == 'workflow_dispatch'`):
 
 | Job                    | Runner                          | What it does                                                                 |
 | ---------------------- | ------------------------------- | ---------------------------------------------------------------------------- |
-| `nightly-macos-test`   | macos-latest                    | `timeout 1500 cargo test --locked --workspace --no-fail-fast` (macOS bills 10x) |
-| `nightly-feature-matrix` | ubuntu-latest                 | `cargo check --locked` for server,sparql / ml / profiling / all-features **+** E24 `cargo test --locked --release --lib core::tableau::hyper::trail`; same **1800 s soft budget**, hard cap 45 min |
-| `nightly-perf-smoke`   | ubuntu-latest, macos-15, windows-latest | `cargo test --locked --release --test platform_perf_smoke_tests -- --include-ignored --test-threads=1` (60-min cap, three-OS release build) |
+| `full-macos-test`      | macos-latest                    | `timeout 1500 cargo test --locked --workspace --no-fail-fast` (macOS bills 10x) |
+| `full-feature-matrix`  | ubuntu-latest                   | `cargo check --locked` for server,sparql / ml / profiling / all-features **+** E24 `cargo test --locked --release --lib core::tableau::hyper::trail`; same **1800 s soft budget**, hard cap 45 min |
+| `full-perf-smoke`      | ubuntu-latest, macos-15, windows-latest | `cargo test --locked --release --test platform_perf_smoke_tests -- --include-ignored --test-threads=1` (60-min cap, three-OS release build) |
 
 **Time budgets (soft vs hard).** `quality-and-test` and
-`nightly-feature-matrix` compute a 30-minute (1800 s) plan once in a prelude
+`full-feature-matrix` compute a 30-minute (1800 s) plan once in a prelude
 step from `date +%s`, then EVERY budgeted step carries the same inline
 clamp/classify block (byte-identical across all 14 steps, apart from its step
 label and command): `remaining = min(max(start + 1800 - now, 1), 1800)` and
@@ -75,9 +76,9 @@ label and command): `remaining = min(max(start + 1800 - now, 1), 1800)` and
 helper file, NO sentinel, NO skip path and NO aggregate summary: each step
 always runs its command and self-reports "completed" or "budget exhausted"
 into `$GITHUB_STEP_SUMMARY`. The advisory decision is a **rendered literal**
-(`${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}`)
+(`${{ github.event_name == 'workflow_dispatch' }}`)
 inside each step's own script, so `$GITHUB_ENV` cannot override it. Advisory =
-`schedule` AND `workflow_dispatch` for both jobs: exit **124 only** emits
+`workflow_dispatch` only for both jobs: exit **124 only** emits
 `::warning::` and ends that step green (incomplete, not failed);
 `quality-and-test` is fail-closed on `push`/`pull_request` (exit 1). **137/143
 and every other nonzero are named real failures on ALL events.** GNU timeout
@@ -86,12 +87,13 @@ sleep 60'` → **137** after 31 s; without the TERM trap → **124** after 1 s. 
 clamp makes `timeout 0`/-N impossible (max 1800 s, min 1 s). **Accepted
 residual:** a forged `CI_BUDGET_START` is clamped to 1–1800 s, so it can
 lengthen a late step but can never skip a gate, hide a failure, or flip the
-advisory decision (which is a rendered literal). A green advisory nightly can
-be truncated at the 30-minute soft budget; the run page's warning annotations
-and the job summary are the authoritative record — a green check alone does not
-mean every step completed. Both jobs have hard `timeout-minutes: 45`
-(1800 s soft + 900 s = 15 min margin). `msrv`, `supply-chain`,
-`windows-check`, `nightly-macos-test` (30 min) and `nightly-perf-smoke` (60 min)
+advisory decision (which is a rendered literal). A green advisory manual run
+can be truncated at the 30-minute soft budget; the run page's warning
+annotations and the job summary are the authoritative record — a green check
+alone does not mean every step completed. Both jobs have hard
+`timeout-minutes: 45` (1800 s soft + 900 s = 15 min margin). `msrv`,
+`supply-chain`, `windows-check`, `full-macos-test` (30 min) and
+`full-perf-smoke` (60 min)
 budgets are unchanged; the only `continue-on-error` remains `windows-check`.
 
 The former `conformance` job was folded into `quality-and-test`: its suites
@@ -133,7 +135,7 @@ workflows are untouched. Full documentation, exact bounds and limitations:
 | Job         | Trigger             | What it does |
 | ----------- | ------------------- | ------------ |
 | `kani-fast` | `workflow_dispatch` only (manual smoke — **no Kani on PRs**: the cold verification build cannot fit the 30-min PR tier, accepted per the 2026-12-06 CI audit) | Smoke tier: installs pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`) and executes only the **5 harnesses in `.github/kani/smoke.txt`** (2 EL rules + 1 ALC rule + 1 blocking + 1 structural), one 180 s deadline per harness, in-step budget 15 min, **job cap 30 min**; `cargo kani list` still compile-checks **all 128 harnesses (103 structural + 25 symbolic)** and the job fail-closes if any `smoke.txt` **or** `fast.txt` (**53** = 41 structural + 12 bounded-symbolic) entry disappeared |
-| `kani-full` | nightly `17 3 * * *` UTC, `workflow_dispatch` | Re-discovers every harness with `cargo kani list` (warns once, shard 0, on drift vs `.github/kani/full.txt`, **128 entries = 103 structural + 25 symbolic**), then **5 shards** via a cost-aware deterministic greedy assignment from documented upper-bound weights (440/215/286/93/175/121/95 s for the named heavy proofs — `sound_construction` re-derived 2026-12-14 from 385.55 s local at `unwind(45)`; other symbolic 180 s, structural 37 s): loads 1698/1698/1707/1696/1677 s, counts 25/26/26/25/26 = 128; worst shard 2 = 1707 s = 42.1 % of the 4050 s in-step budget at 1×, 84.3 % at 2× (4 shards failed the 50 % gate at 52.7 %). Each harness runs with a 600 s deadline (justified by the re-derived 440 s upper bound, 1.36× headroom), **4050 s in-step budget, 90 min job cap** — this tier is where `fast.txt` (53) is *executed* |
+| `kani-full` | `workflow_dispatch` only (one-shot, never scheduled) | Re-discovers every harness with `cargo kani list` (warns once, shard 0, on drift vs `.github/kani/full.txt`, **128 entries = 103 structural + 25 symbolic**), then **5 shards** via a cost-aware deterministic greedy assignment from documented upper-bound weights (440/215/286/93/175/121/95 s for the named heavy proofs — `sound_construction` re-derived 2026-12-14 from 385.55 s local at `unwind(45)`; other symbolic 180 s, structural 37 s): loads 1698/1698/1707/1696/1677 s, counts 25/26/26/25/26 = 128; worst shard 2 = 1707 s = 42.1 % of the 4050 s in-step budget at 1×, 84.3 % at 2× (4 shards failed the 50 % gate at 52.7 %). Each harness runs with a 600 s deadline (justified by the re-derived 440 s upper bound, 1.36× headroom), **4050 s in-step budget, 90 min job cap** — this tier is where `fast.txt` (53) is *executed* |
 
 Both tiers additionally run every harness in its own session/process group:
 on expiry the watchdog `kill -TERM -- -PGID` then `kill -KILL`s the whole tree

@@ -1,4 +1,4 @@
-# Kani PR smoke tier — 5 harnesses executed on every push/PR (.github/workflows/kani.yml).
+# Kani smoke tier — 5 harnesses executed on manual dispatch (.github/workflows/kani.yml).
 #
 # Policy (docs/CI-READINESS.md, <=30 min PR tier): a PR must not pay for the
 # 53-harness curated set. This file is a strict subset of the discovered
@@ -11,7 +11,7 @@
 # `kani-fast` still runs `cargo kani list` (compile check of ALL harness
 # modules) and fail-closes if any entry here — or in fast.txt (53) — vanished;
 # only these 5 are executed. The full curated set (fast.txt) and the complete
-# suite (full.txt, 128) run in the nightly `kani-full` job.
+# suite (full.txt, 128) run in the manual-dispatch-only `kani-full` job.
 #
 # One harness per line; '#' comments and blank lines are skipped by the runner.
 proofs::abstract_el::el_rule_and_intro_sound
