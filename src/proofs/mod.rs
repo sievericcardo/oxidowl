@@ -37,7 +37,7 @@
 //! (`∀ inputs within the stated bounds`): a PASS at bound `B` says nothing
 //! about `B+1`, and none of this is an all-`n`/Lean-grade proof. See
 //! [`src/proofs/README.md`](README.md) for the exact bounds and the
-//! manual/nightly run commands.
+//! manual-dispatch and local run commands.
 
 pub mod abstract_alc;
 pub mod abstract_el;

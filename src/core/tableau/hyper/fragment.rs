@@ -97,7 +97,7 @@ enum Position {
 /// O(axioms × expression size); no engine, no clause generation, no tableau.
 #[must_use]
 pub(crate) fn unsupported_ontology(ontology: &Ontology) -> Option<String> {
-    for axiom in &ontology.axioms {
+    for axiom in ontology.axioms() {
         if let Some(reason) = unsupported_axiom(axiom) {
             return Some(reason);
         }
@@ -126,7 +126,7 @@ fn unsupported_axiom_interaction(ontology: &Ontology) -> Option<String> {
     let mut sub_property = false;
     let mut universal_over_restriction = false;
 
-    for axiom in &ontology.axioms {
+    for axiom in ontology.axioms() {
         match axiom {
             Axiom::TransitiveObjectProperty(_) => transitive = true,
             Axiom::SubObjectPropertyOf(_) => sub_property = true,

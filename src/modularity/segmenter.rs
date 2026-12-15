@@ -48,7 +48,7 @@ impl OntologySegmenter {
         let mut manager = self.manager.write().map_err(|e| crate::Error::Internal {
             message: format!("{e}"),
         })?;
-        let onto_ref = manager.create_ontology_with_axioms(iri, module.axioms.clone());
+        let onto_ref = manager.create_ontology_with_axioms(iri, module.axioms().to_vec());
         Ok(onto_ref)
     }
 

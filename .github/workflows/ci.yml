@@ -14,13 +14,14 @@
 #       windows-check     best-effort `cargo check` (continue-on-error)
 #     macOS full test, feature-matrix expansion, perf-smoke and the E24
 #     release-trail test are NOT in the PR tier (macOS bills 10x) — they run
-#     from `schedule`/`workflow_dispatch` only, below.
+#     from `workflow_dispatch` only (one-shot, never scheduled), below.
 #
-#   * Nightly depth (schedule / manual) — the heavy jobs, gated with `if:` so
-#     a PR run never pays for them.
+#   * Full depth (manual dispatch only) — the heavy jobs, gated with `if:` so
+#     a PR/push run never pays for them.
 #
-# Runs on pushes to main/master/dev/develop, on pull requests, on manual
-# dispatch, and nightly. Tag pushes are intentionally excluded — releases are
+# Runs on pushes to main/master/dev/develop, on pull requests, and on manual
+# dispatch. There is no scheduled trigger — the heavy tier runs only once per
+# explicit dispatch. Tag pushes are intentionally excluded — releases are
 # handled by release.yml.
 #
 # All jobs are read-only (contents: read) and need no secrets: only the
@@ -41,7 +42,7 @@
 # build to lock). `cargo kani` (kani.yml) exposes no `--locked` flag.
 #
 # Soft time budget (2026-12-12, hardened): `quality-and-test` and
-# `nightly-feature-matrix` compute a 30-minute (1800 s) plan ONCE in a prelude
+# `full-feature-matrix` compute a 30-minute (1800 s) plan ONCE in a prelude
 # step (`date +%s` → `$GITHUB_ENV`). Every later budgeted step carries the SAME
 # inline logic: it reads that start as UNTRUSTED input, computes
 # `remaining = start + 1800 - now`, clamps to `min(max(remaining,1),1800)`
@@ -51,20 +52,21 @@
 # NO skip path: every budgeted step ALWAYS runs its command and self-reports
 # completion/exhaustion directly to `$GITHUB_STEP_SUMMARY`; there is no final
 # aggregate summary. The advisory flag is a RENDERED LITERAL
-# (`${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}`)
+# (`${{ github.event_name == 'workflow_dispatch' }}`)
 # inside each step's own `run:` — earlier job code cannot override it through
-# `$GITHUB_ENV`. ADVISORY = schedule AND workflow_dispatch for both jobs: exit
-# 124 emits `::warning::` and ends that step GREEN (incomplete, not failed).
-# `quality-and-test` is FAIL-CLOSED on push/pull_request: 124 emits `::error::`
-# and exits 1. ONLY 124 is budget exhaustion: GNU timeout 9.4 returns 124 when
-# TERM worked, 137 (128+9) when it had to KILL a TERM-ignoring child; 137/143
-# and every other nonzero are named real failures on ALL events.
+# `$GITHUB_ENV`. ADVISORY = workflow_dispatch (manual dispatch only) for both
+# jobs: exit 124 emits `::warning::` and ends that step GREEN (incomplete, not
+# failed). `quality-and-test` is FAIL-CLOSED on push/pull_request: 124 emits
+# `::error::` and exits 1. ONLY 124 is budget exhaustion: GNU timeout 9.4
+# returns 124 when TERM worked, 137 (128+9) when it had to KILL a
+# TERM-ignoring child; 137/143 and every other nonzero are named real
+# failures on ALL events.
 # ACCEPTED RESIDUAL: a forged `CI_BUDGET_START` can only SHORTEN a step's
-# timeout (red on push/PR, disclosed incomplete-but-green on schedule/dispatch)
+# timeout (red on push/PR, disclosed incomplete-but-green on dispatch)
 # — never skip a step, never silently pass a gate. Job hard cap 45 min =
 # 1800 s soft + 900 s (15 min) margin so GitHub cannot pre-empt the soft path.
-# Other jobs (msrv, supply-chain, windows-check, nightly-macos-test,
-# nightly-perf-smoke) are unchanged: hard 30 / 60 min as before.
+# Other jobs (msrv, supply-chain, windows-check, full-macos-test,
+# full-perf-smoke) are unchanged: hard 30 / 60 min as before.
 
 name: CI
 
@@ -73,17 +75,14 @@ on:
     branches: [main, master, dev, develop]
   pull_request:
   workflow_dispatch:
-  schedule:
-    # Nightly depth (UTC), off the :00 mark to avoid the scheduler stampede.
-    - cron: "43 2 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel a scheduled nightly depth run because of an unrelated push.
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  # Cancel superseded runs on the same ref.
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -99,7 +98,7 @@ jobs:
     # Every budgeted step carries its own RENDERED advisory literal and inline
     # clamp/classify; no helper file, no sentinel, no skip path. Forged shared
     # state can only shorten a timeout: red on push/PR, disclosed incomplete-
-    # not-failed on schedule/dispatch — never a silent pass. REAL failures are
+    # not-failed on dispatch — never a silent pass. REAL failures are
     # red on every event; only timeout exit 124 is budget exhaustion.
     timeout-minutes: 45
     steps:
@@ -109,7 +108,7 @@ jobs:
           set -uo pipefail
           # Start computed ONCE; treated as UNTRUSTED by every later step.
           # A forged value can only SHORTEN a step timeout (red on PR/push,
-          # disclosed incomplete-green on schedule/dispatch) — never skip a
+          # disclosed incomplete-green on dispatch) — never skip a
           # step or silently pass a gate. Advisory is NOT published here.
           echo "CI_BUDGET_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -121,7 +120,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='Install native dependencies (RocksDB/oxigraph build-from-source)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -159,7 +158,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='cargo fmt --check'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -193,7 +192,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='clippy (lib + bins, warnings are errors)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -227,7 +226,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='clippy (release profile)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -261,7 +260,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='clippy (test targets, correctness lints)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -295,7 +294,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='cargo check + lib tests (--no-default-features)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -331,7 +330,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='Run workspace tests (soft-budget guard, 8 threads)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -365,7 +364,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='rustdoc'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -412,7 +411,7 @@ jobs:
       - name: cargo check (server + sparql) on MSRV
         run: cargo +1.88 check --locked --workspace --features server,sparql
       # Feature probes that DO fit the 1.88 budget (the full matrix, incl.
-      # ml/all-features which need a newer toolchain, is nightly-only).
+      # ml/all-features which need a newer toolchain, is dispatch-only).
       - name: cargo check (profiling) on MSRV
         run: cargo +1.88 check --locked --workspace --features profiling
 
@@ -689,14 +688,14 @@ jobs:
       - name: cargo check (workspace)
         run: cargo check --locked --workspace
 
-  # --------------------------------------------------- nightly depth only
-  # Everything below is gated to schedule/manual dispatch so a PR run never
+  # ---------------------------------------- full depth (manual dispatch only)
+  # Everything below is gated to manual dispatch so a PR/push run never
   # pays for it (macOS bills 10x the Linux rate; perf-smoke builds release
   # binaries for three OSes; the feature matrix needs five cold feature sets).
 
-  nightly-macos-test:
-    name: nightly test (macos)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  full-macos-test:
+    name: full test (macos)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -711,12 +710,12 @@ jobs:
           RUST_BACKTRACE: "1"
         run: gtimeout 1500 cargo test --locked --workspace --no-fail-fast
 
-  nightly-feature-matrix:
-    name: nightly feature matrix + E24 trail
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  full-feature-matrix:
+    name: full feature matrix + E24 trail
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Same design as quality-and-test: 1800 s soft plan, 45 min hard cap
-    # (1800 + 900 s margin); both schedule and dispatch are advisory via the
+    # (1800 + 900 s margin); manual dispatch is advisory via the
     # inlined literal, real failures red everywhere; no skip, no sentinel.
     timeout-minutes: 45
     steps:
@@ -726,7 +725,7 @@ jobs:
           set -uo pipefail
           # Start computed ONCE; treated as UNTRUSTED by every later step.
           # A forged value can only SHORTEN a step timeout (red on PR/push,
-          # disclosed incomplete-green on schedule/dispatch) — never skip a
+          # disclosed incomplete-green on dispatch) — never skip a
           # step or silently pass a gate. Advisory is NOT published here.
           echo "CI_BUDGET_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -738,7 +737,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='Install native dependencies (RocksDB/oxigraph build-from-source)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -774,7 +773,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='check (server + sparql)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -808,7 +807,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='check (ml)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -842,7 +841,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='check (profiling)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -876,7 +875,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='check (all features)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -912,7 +911,7 @@ jobs:
           # script at generation time. No $GITHUB_ENV value can override it.
           # No helper file, no sentinel, no skip: this step ALWAYS runs.
           step='E24 trail tests (release)'
-          advisory='${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}'
+          advisory='${{ github.event_name == 'workflow_dispatch' }}'
           sig_name() { case "$1" in 143) echo "SIGTERM (128+15)";; 137) echo "SIGKILL (128+9)";; 130) echo "SIGINT (128+2)";; *) echo "signal/unknown";; esac; }
           case "${CI_BUDGET_START:-}" in ''|*[!0-9]*) echo "::error::CI_BUDGET_START missing/non-numeric — budget prelude failed or was tampered"; exit 1 ;; esac
           remaining=$(( CI_BUDGET_START + 1800 - $(date +%s) ))
@@ -939,7 +938,7 @@ jobs:
           fi
           echo "- \`$step\` completed." >> "$GITHUB_STEP_SUMMARY"
 
-  nightly-perf-smoke:
+  full-perf-smoke:
     # Cross-platform performance parity gate: the same deterministic workloads
     # must finish under the generous release ceilings of
     # tests/platform_perf_smoke_tests.rs on macOS, Linux AND Windows, with the
@@ -949,11 +948,11 @@ jobs:
     # memory APIs per OS, no platform-specific subprocess — see the v3.0.0
     # profiling pass). Single-threaded so timings do not race the
     # parallel test runner; rust-cache keeps the release build modest.
-    name: nightly perf-smoke (${{ matrix.os }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: full perf-smoke (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     # Release build includes RocksDB (oxigraph) cold; 60 min + headroom for
-    # the Windows MSVC release build. Nightly-only, so it does not count
+    # the Windows MSVC release build. Dispatch-only, so it does not count
     # against the PR-tier 30-minute policy.
     timeout-minutes: 60
     strategy:

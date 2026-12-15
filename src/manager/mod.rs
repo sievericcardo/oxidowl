@@ -566,7 +566,7 @@ impl OntologyManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(Snapshot {
-            axioms: guard.axioms.clone(),
+            axioms: guard.axioms().to_vec(),
             annotations: guard.annotations.clone(),
             imports: guard.imports.clone(),
             iri: guard.get_iri().cloned(),
@@ -948,7 +948,7 @@ impl OntologyManager {
         // incremental axiom index is built — `is_subclass_of` and
         // `get_types(direct)` answer from `axiom_index()` (CR-011 M1), so a
         // stale/empty index would silently under-answer (re-review NR-1).
-        new_ont.set_axioms(source_guard.axioms.clone());
+        new_ont.set_axioms(source_guard.axioms().to_vec());
         new_ont.annotations.clone_from(&source_guard.annotations);
         new_ont.imports.clone_from(&source_guard.imports);
 

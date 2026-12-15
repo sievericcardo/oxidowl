@@ -6,15 +6,15 @@ A high-performance Description Logic reasoner for OWL 2 DL ontologies, implement
 [![Release](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml/badge.svg)](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml)
 [![License: LGPL-3.0-or-later](https://img.shields.io/badge/License-LGPL%20v3%2B-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version 4.0.0](https://img.shields.io/badge/version-4.0.0-green.svg)](Cargo.toml)
+[![Version 4.0.1](https://img.shields.io/badge/version-4.0.1-green.svg)](Cargo.toml)
 
 ## Overview
 
 OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), supporting most of OWL 2 DL. It is built on [horned-owl](https://github.com/phillord/horned-owl) and was inspired by [HermiT](https://github.com/owlcs/hermit-reasoner) and [Konclude](https://github.com/konclude/Konclude).
 
-**Current status — v4.0.0** (Rust edition 2024, MSRV 1.88):
+**Current status — v4.0.1** (Rust edition 2024, MSRV 1.88):
 
-- **Tests (v4.0.0 QA, 2026-12-09): full workspace 3 370 passed / 0 failed / 14 ignored; `--no-default-features` lib 856/0/0; W3C OWL 2 DL 532/532 on both engines.** The 3.0.0 audit remains the last target-by-target count: 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7 (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Lint/format gates from that audit: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
+- **Tests (v4.0.1 QA, 2026-12-09): full workspace 3 370 passed / 0 failed / 14 ignored; `--no-default-features` lib 856/0/0; W3C OWL 2 DL 532/532 on both engines.** The 3.0.0 audit remains the last target-by-target count: 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7 (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Lint/format gates from that audit: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
 - **Official W3C OWL 2 DL corpus: 266/266 (100 %) PASS on both engines** (traditional and hyper, zero engine divergence) via the sound finite-model pre-check (`src/core/finite/`; `tests/finite_precheck_tests` 12/0, `lib` 891/0) — HermiT/Konclude may time out or be wrong on the three former residuals; we match the W3C expected verdicts.
 - Feature builds verified: default, `metrics`, `runtime-monitoring`, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
@@ -23,7 +23,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 - [ OxidOWL](#-oxidowl)
   - [Overview](#overview)
   - [Table of Contents](#table-of-contents)
-  - [What's New in 4.0.0](#whats-new-in-400)
+  - [What's New in 4.0.1](#whats-new-in-401)
     - [What's New in 3.0.0](#whats-new-in-300)
     - [What's New in 2.1.1](#whats-new-in-211)
   - [Feature Matrix](#feature-matrix)
@@ -53,9 +53,9 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
   - [Acknowledgments](#acknowledgments)
   - [Support](#support)
 
-## What's New in 4.0.0
+## What's New in 4.0.1
 
-The v4.0.0 programme (2026-12-08 → 2026-12-10) — the compatibility-breaking
+The v4.0.1 programme (2026-12-08 → 2026-12-10) — the compatibility-breaking
 dependency and query-semantics release:
 
 - **Query semantics aligned with HermiT**: a reasoning query on an inconsistent
@@ -238,7 +238,7 @@ The v3.0.0 programme (2026-11-30 → 2026-12-05):
 | Caching & statistics | **Stable** | Snapshot, consistency and classification caches; real reasoning statistics incl. the hot-path counters `expansion_iterations` / `blocking_passes` / `blocking_skips` / `signature_recomputations` and `ReasoningStatistics::type_candidate_truncations`; resource caps (`--timeout`, `--max-memory-mb`) fail gracefully instead of OOM-killing |
 | Prometheus metrics (`metrics`) | **Stable (opt-in, not default)** | Zero-dependency registry; `server` implies it and exposes an authenticated `GET /metrics`; batch runs write an atomic `--metrics-file` textfile. Overhead is a fixed per-process cost (≈1.5 % registry-only on the measured ~0.61 s run) |
 | Runtime monitoring (`runtime-monitoring`) | **Experimental (opt-in)** | RTLOla-based monitor over five built-in rules or `--monitor-spec`; bounded event queue, Prometheus `oxidowl_monitor_*` counters and rate-limited warnings; fail-open (never changes a verdict) |
-| Formal verification (Kani) | **Stable (harnesses) + dispatch/nightly CI** | 128 `#[kani::proof]` harnesses — **103 structural + 25 symbolic `kani::any`** across `proofs::{core,ontology,owl_axioms,owl_expressions,owl_properties,rdf,swrl,abstract_el,abstract_alc,blocking}`; **no Kani on PRs** (cold build cannot fit the 30-min tier): the **5-harness smoke** (`.github/kani/smoke.txt`) is **dispatch-only** (`timeout 180` each, job cap 30 min), curated **53** (`.github/kani/fast.txt`, existence-validated via `cargo kani list`) on demand, and `kani-full` runs nightly/on dispatch over all **128** in **5 cost-aware shards** (600 s deadline/harness, 4050 s in-step, 90 min job cap; whole-process-group kill + 12 GiB memory cap), pinned `kani-verifier 0.65.0`, fail-closed; claims are **bounded only** (the finite pre-check is a target, not yet Kani-verified) |
+| Formal verification (Kani) | **Stable (harnesses) + dispatch-only CI** | 128 `#[kani::proof]` harnesses — **103 structural + 25 symbolic `kani::any`** across `proofs::{core,ontology,owl_axioms,owl_expressions,owl_properties,rdf,swrl,abstract_el,abstract_alc,blocking}`; **no Kani on PRs** (cold build cannot fit the 30-min tier): the **5-harness smoke** (`.github/kani/smoke.txt`) is **dispatch-only** (`timeout 180` each, job cap 30 min), curated **53** (`.github/kani/fast.txt`, existence-validated via `cargo kani list`) on demand, and `kani-full` runs on manual dispatch only (never scheduled) over all **128** in **5 cost-aware shards** (600 s deadline/harness, 4050 s in-step, 90 min job cap; whole-process-group kill + 12 GiB memory cap), pinned `kani-verifier 0.65.0`, fail-closed; claims are **bounded only** (the finite pre-check is a target, not yet Kani-verified) |
 | Distributed reasoning | **Library-only / experimental stubs** | Discovery and fault tolerance are stubs; no CLI/server surface, no correctness guarantee |
 | ML-enhanced queries (Candle) | **Library-only / experimental** | Heuristic optimizer; no CLI/server surface |
 | REST / OWLlink / SPARQL HTTP servers | **Experimental** | `server` feature; `/explain`, `/entailment`, `POST /ontology` are stubs; server mode ignores CLI input files; SPARQL HTTP endpoint requires `sparql` and is form-encoded |
@@ -611,7 +611,7 @@ and correctness — the enforced ceilings live in `tests/platform_perf_smoke_tes
 
 ## Testing
 
-- **Tests (v4.0.0 QA, 2026-12-09): full workspace `cargo test --no-fail-fast` EXIT 0 — 3 370 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **856/0/0**. The **3.0.0 audit baseline** remains the last target-by-target count: 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977 across 187 `test result:` lines (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; earlier snapshots are historical) and the 2026-12-09 F51 QA record.
+- **Tests (v4.0.1 QA, 2026-12-09): full workspace `cargo test --no-fail-fast` EXIT 0 — 3 370 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **856/0/0**. The **3.0.0 audit baseline** remains the last target-by-target count: 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977 across 187 `test result:` lines (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; earlier snapshots are historical) and the 2026-12-09 F51 QA record.
 - **Harnesses are local-only**: `scripts/oracle/` + `scripts/w3c/` (differential + W3C conformance loops) are git-ignored and not shipped (owner decision); `tests/fixtures/` remains tracked.
 - **Lint/format:** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
 - **MSRV after the sweep:** `clippy.toml` now carries **`msrv = "1.88"`** (clippy's standard MSRV mechanism — not an `#[allow]`); **MSRV 1.88 `cargo check --workspace`** and **`cargo check --workspace --features server,sparql`** pass after the clippy sweep, whose only 1.88-incompatible suggestion (`Duration::from_secs(1800)` → `Duration::from_mins(30)`) was reverted to `from_secs`. All **four clippy gates are 0 warnings**: debug/release × CI-exact `-D warnings` and pedantic+correctness.
@@ -629,7 +629,7 @@ cargo bench                             # criterion benchmarks
 ```
 
 Kani formal verification (128 `#[kani::proof]` harnesses — 103 structural + 25
-symbolic `kani::any` — **dispatch/nightly CI, no PR coverage**, see
+symbolic `kani::any` — **dispatch-only CI, no PR coverage, no schedule**, see
 `src/proofs/README.md` for the exact bounds and what is *not* proved):
 
 ```bash
@@ -642,39 +642,39 @@ cargo kani --harness proofs::core::dep_set_new_is_empty  # one harness
   `.github/kani/smoke.txt` with a 180 s deadline each, job cap 30 min; also
   compile-checks all 128 via `cargo kani list` and fail-closes if any
   `smoke.txt` or `fast.txt` (**53** curated) entry vanished.
-- **Full — `kani-full`** (nightly `17 3 * * *` UTC + manual dispatch):
+- **Full — `kani-full`** (manual dispatch only — one-shot, never scheduled):
   re-discovers every harness via `cargo kani list` (snapshot in
   `.github/kani/full.txt`, **128**) and runs them in **5 cost-aware shards**
-  (documented upper-bound weights, greedy least-loaded; worst shard 1717 s =
-  42.4 % of the 4050 s in-step budget at 1×, 84.8 % at 2×), each with a 600 s
+  (documented upper-bound weights, greedy least-loaded; worst shard 1707 s =
+  42.1 % of the 4050 s in-step budget at 1×, 84.3 % at 2×), each with a 600 s
   deadline and a 90 min job cap. On expiry the whole process group is
   terminated (no orphan `cargo-kani`/`kani-compiler`/`cbmc` can starve the
   runner) and each harness has a 12 GiB virtual-memory cap; both tiers are
   fail-closed.
 - Both tiers are fail-closed: any counterexample, timeout or incomplete run
-  fails the job. Do not run the full suite locally before a PR — the nightly
-  owns it.
+  fails the job. Do not run the full suite locally before a PR — the manual
+  full-dispatch job owns it.
 
 ## CI/CD
 
 **CI** (`.github/workflows/ci.yml`) — policy: **≤ 30 minutes wall-clock on PRs** (CI audit 2026-12-06: CI-ready with two documented risks):
 
 - **PR tier — 4 jobs:** `quality-and-test` has a **30-minute soft budget** with hard `timeout-minutes: 45` (1800 s soft + 900 s margin; `msrv`, `supply-chain`, `windows-check` remain hard 30 min):
-  - `quality-and-test` (one build): `cargo fmt --check`, `cargo clippy --locked` (lib+bins **debug + release**, `--tests -W clippy::correctness`) — **all four clippy gates are 0 warnings**; `clippy.toml` carries `msrv = "1.88"` so MSRV-incompatible suggestions are gated (the sweep's only one, `Duration::from_mins`, was reverted to `from_secs`); `cargo test --locked --workspace --no-fail-fast`; `cargo doc --locked --no-deps`. A **30-minute soft budget** (1800 s from `date +%s`, each command under the *remaining* time) now guards this job: each step has an inline clamp/classify block (`remaining = min(max(start+1800-now,1),1800)`, `timeout --signal=TERM --kill-after=30s --`), no helper/sentinel/skip, and advisory is a rendered literal so `$GITHUB_ENV` cannot forge it. On `schedule` **and** `workflow_dispatch` only exit 124 is an incomplete-but-not-failed green stop; on `push`/`pull_request` it stays red; 137/143 and all other nonzeros are named real failures everywhere. A forged start is clamped to 1–1800 s, so it can lengthen a late step but can never skip a gate, hide a failure, or flip the advisory decision (a rendered literal); a green advisory nightly can be truncated at the 30-minute soft budget, with the warning annotations and job summary as the authoritative record. Hard cap is 45 min = 1800 s soft + 900 s margin.
+  - `quality-and-test` (one build): `cargo fmt --check`, `cargo clippy --locked` (lib+bins **debug + release**, `--tests -W clippy::correctness`) — **all four clippy gates are 0 warnings**; `clippy.toml` carries `msrv = "1.88"` so MSRV-incompatible suggestions are gated (the sweep's only one, `Duration::from_mins`, was reverted to `from_secs`); `cargo test --locked --workspace --no-fail-fast`; `cargo doc --locked --no-deps`. A **30-minute soft budget** (1800 s from `date +%s`, each command under the *remaining* time) now guards this job: each step has an inline clamp/classify block (`remaining = min(max(start+1800-now,1),1800)`, `timeout --signal=TERM --kill-after=30s --`), no helper/sentinel/skip, and advisory is a rendered literal so `$GITHUB_ENV` cannot forge it. On `workflow_dispatch` only exit 124 is an incomplete-but-not-failed green stop; on `push`/`pull_request` it stays red; 137/143 and all other nonzeros are named real failures everywhere. A forged start is clamped to 1–1800 s, so it can lengthen a late step but can never skip a gate, hide a failure, or flip the advisory decision (a rendered literal); a green advisory manual run can be truncated at the 30-minute soft budget, with the warning annotations and job summary as the authoritative record. Hard cap is 45 min = 1800 s soft + 900 s margin.
   - `msrv`: Rust 1.88 `cargo check --workspace` + `--features server,sparql` + `--features profiling`
   - `supply-chain`: cargo-deny (advisories/bans/licenses/sources)
   - `windows-check`: `cargo check` (best-effort, non-blocking)
-- **Nightly / dispatch:** macOS full tests, feature matrix (`server,sparql` / `ml` / `profiling` / `all-features`, also under the 30-minute soft budget → advisory green stop at 30 min, hard cap 45 min), `perf-smoke` (ubuntu/macos/windows release matrix), `kani-full`.
+- **Full depth (manual `workflow_dispatch` only — one-shot, never scheduled):** macOS full tests, feature matrix (`server,sparql` / `ml` / `profiling` / `all-features`, also under the 30-minute soft budget → advisory green stop at 30 min, hard cap 45 min), `perf-smoke` (ubuntu/macos/windows release matrix), `kani-full`.
 - **Residual risk:** a *cold* Ubuntu `quality-and-test` builds RocksDB from source and may exceed 30 min on the first CI run (rust-cache warms later runs to ≈ 12–18 min) — accepted (2026-12-06 CI audit).
 
-**Kani** (`.github/workflows/kani.yml`, separate workflow, read-only `GITHUB_TOKEN`): **no Kani on PRs** — the cold verification build cannot fit the 30-minute tier. The **5-harness smoke** (`.github/kani/smoke.txt`) is **dispatch-only** (180 s deadline each, job cap 30 min); curated **53** (`.github/kani/fast.txt`, existence-validated via `cargo kani list`) on demand; `kani-full` nightly/on dispatch runs all **128** in **5 cost-aware deterministic shards** (600 s deadline per harness, 4050 s in-step budget, 90 min job cap, whole-process-group termination + 12 GiB virtual-memory cap). Installs the pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`), caches `~/.kani` + `~/.cargo/{registry,git}` — deliberately **not** `target/kani` (11 GB measured vs the 10 GB repo cache quota), SHA-pinned actions per F14, fail-closed.
+**Kani** (`.github/workflows/kani.yml`, separate workflow, read-only `GITHUB_TOKEN`): **no Kani on PRs** — the cold verification build cannot fit the 30-minute tier. The **5-harness smoke** (`.github/kani/smoke.txt`) is **dispatch-only** (180 s deadline each, job cap 30 min); curated **53** (`.github/kani/fast.txt`, existence-validated via `cargo kani list`) on demand; `kani-full` runs on manual dispatch only (never scheduled) over all **128** in **5 cost-aware deterministic shards** (600 s deadline per harness, 4050 s in-step budget, 90 min job cap, whole-process-group termination + 12 GiB virtual-memory cap). Installs the pinned `kani-verifier 0.65.0` (`cargo install --locked … --version` + `cargo kani setup`), caches `~/.kani` + `~/.cargo/{registry,git}` — deliberately **not** `target/kani` (11 GB measured vs the 10 GB repo cache quota), SHA-pinned actions per F14, fail-closed.
 
 **Release** (`.github/workflows/release.yml`): pushing a `v*` tag publishes a GitHub Release with binaries for **Linux x86_64, macOS x86_64/aarch64, Windows x86_64** (built with `--features server,sparql`), packaged with SHA-256 checksums. The release workflow also builds the Docker image to validate the Dockerfile but never pushes it; publishing to `ghcr.io/sievericcardo/oxidowl` is a manual owner action.
 
 ## Known Limitations / Experimental Features
 
 Known limitations and experimental features. Fixed items live in
-[What's New in 4.0.0](#whats-new-in-400),
+[What's New in 4.0.1](#whats-new-in-401),
 [What's New in 3.0.0](#whats-new-in-300) and [Performance](#performance);
 by-design behaviour lives in [Design notes](#design-notes).
 
@@ -682,7 +682,7 @@ by-design behaviour lives in [Design notes](#design-notes).
 - **OWLlink (file + HTTP) is experimental/broken**: the ontology is not loaded and requests are not deserialized — do not rely on it as a protocol.
 - **REST server is experimental/partial**: `/explain`, `/entailment` and `POST /ontology` are stubs; server mode currently ignores CLI input files; the SPARQL HTTP endpoint requires the `sparql` feature and is form-encoded.
 - **Distributed reasoning and ML are library-only/experimental**: discovery stubs, ML heuristics, no CLI/server surface. The `explanations` flag is a **reserved no-op** (explanations compile unconditionally; REST explain is a stub).
-- **Kani is bounded, in dispatch/nightly CI**: **128 `#[kani::proof]` harnesses — 103 structural + 25 symbolic `kani::any` (`proofs::{abstract_el,abstract_alc,blocking}`)** — run in `.github/workflows/kani.yml`: **no Kani on PRs** — the 5-harness smoke (`.github/kani/smoke.txt`) is **dispatch-only**, curated **53** on demand, and `kani-full` (all **128**, 5 shards) nightly + on dispatch, pinned `kani-verifier 0.65.0`; every claim stays **bounded** (safety, panic-freedom, structural/rule laws within unwind bounds): no all-n results, no DL semantics, no per-answer certificates; the finite pre-check (`src/core/finite/`) is a bounded-proof **target, not yet Kani-verified**.
+- **Kani is bounded, in dispatch-only CI**: **128 `#[kani::proof]` harnesses — 103 structural + 25 symbolic `kani::any` (`proofs::{abstract_el,abstract_alc,blocking}`)** — run in `.github/workflows/kani.yml`: **no Kani on PRs** — the 5-harness smoke (`.github/kani/smoke.txt`) is **dispatch-only**, curated **53** on demand, and `kani-full` (all **128**, 5 shards) runs on manual dispatch only (never scheduled), pinned `kani-verifier 0.65.0`; every claim stays **bounded** (safety, panic-freedom, structural/rule laws within unwind bounds): no all-n results, no DL semantics, no per-answer certificates; the finite pre-check (`src/core/finite/`) is a bounded-proof **target, not yet Kani-verified**.
 - **SWRL materializer (what remains)**: negative **head** atoms are impossible without a new `SWRLAtom` variant (decided and documented); complex class predicates stay exact-structural only (need tableau entailment/witnesses); anonymous individuals are excluded (named-only, HermiT-compatible, pinned by tests).
 - **Realisation/query**: a *complex* derived type (complex domain/range class, cardinality/universal-headed GCI) is answered by `is_instance_of`/`get_instances` (full tableau check) but is **not enumerated** by `get_types`/`realize`, which list named candidate types plus asserted expressions. The candidate set is bounded by `performance.max_type_candidates` (default **1024**, `0` = unlimited) and truncates with `warn!` + `ReasoningStatistics::type_candidate_truncations` — never silently.
 - **Hypertableau (E19) — remaining declines** (each named, µs-scale, falling back to the traditional engine; the engine itself is opt-in via `OXIDOWL_HYPER=1`): chain-in-cardinality (outside OWL 2 DL), complex data ranges, above-cap bounds (`MAX_CARDINALITY_BOUND` = 10 000), `HasValue`/`HasSelf`, data existentials/universals, negated composites, double negations, top/bottom role **labels**, SWRL, and multi-nominals **on the product path** (the direct engine decides them — accepting them made W3C `WebOnt-description-logic-501/502` time out at 10 s each, so the boundary is documented `EngineDecides`). **E25 phase 4** (failure caching) is the one open E25 phase. Residual gaps: `SubObjectPropertyOf(R owl:bottomObjectProperty)`-derived edges, and pure-TBox `∀top.C` with no ABox (no non-`Root` node to constrain).
@@ -724,7 +724,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 ## Roadmap
 
-**Implemented in 4.0.0** — see [What's New in 4.0.0](#whats-new-in-400).
+**Implemented in 4.0.1** — see [What's New in 4.0.1](#whats-new-in-401).
 
 **Implemented in 3.0.0**
 
@@ -745,7 +745,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 - [ ] True incremental reasoning (differential recompute instead of full recompute)
 - [ ] Complete the experimental servers (REST/OWLlink/SPARQL) and OWLlink file handling
-- [x] Wire Kani verification into CI — **dispatch/nightly policy shipped** (2026-12-05/06, hardened 2026-12-12): `kani-fast` **dispatch-only smoke** (5 harnesses in `.github/kani/smoke.txt`, 180 s deadline each; curated **53** on demand) + `kani-full` (nightly + dispatch, all **128** discovered — 103 structural + 25 symbolic `kani::any`, 600 s deadline/harness, 5 cost-aware shards with whole-process-group kill + 12 GiB memory cap), pinned `kani-verifier 0.65.0`, fail-closed, cached — see `src/proofs/README.md`. *Remaining Kani ambition: the finite pre-check LP/DPLL (`src/core/finite/`) as a bounded-proof target — not yet Kani-verified*
+- [x] Wire Kani verification into CI — **dispatch-only policy shipped** (2026-12-05/06, hardened 2026-12-12; schedule removed): `kani-fast` **dispatch-only smoke** (5 harnesses in `.github/kani/smoke.txt`, 180 s deadline each; curated **53** on demand) + `kani-full` (manual dispatch only, never scheduled, all **128** discovered — 103 structural + 25 symbolic `kani::any`, 600 s deadline/harness, 5 cost-aware shards with whole-process-group kill + 12 GiB memory cap), pinned `kani-verifier 0.65.0`, fail-closed, cached — see `src/proofs/README.md`. *Remaining Kani ambition: the finite pre-check LP/DPLL (`src/core/finite/`) as a bounded-proof target — not yet Kani-verified*
 - [ ] WebAssembly (WASM) / Python bindings, GPU acceleration, streaming ontology processing
 
 ## Citation

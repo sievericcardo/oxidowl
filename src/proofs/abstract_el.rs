@@ -513,7 +513,7 @@ fn el_rule_and_elim_sound() {
 /// verified in 425 s because its negation is a plain counterexample *search*).
 /// The function body below is kept so the attempt is reproducible; the
 /// `#[kani::proof]` attribute is removed so no unverified claim is carried by
-/// `cargo kani`/the nightly job. Re-enable (and re-time) only after a cheaper
+/// `cargo kani`/the full dispatch job. Re-enable (and re-time) only after a cheaper
 /// encoding of the closure or a smaller closure.
 ///
 /// What *is* verified of the equality: only the direction

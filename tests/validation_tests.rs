@@ -32,7 +32,7 @@ fn test_basic_ontology_creation() {
     let test_iri = IRI::new("http://example.org/test");
     ontology.set_iri(test_iri);
 
-    assert!(ontology.axioms.is_empty());
+    assert!(ontology.axioms().is_empty());
     assert!(ontology.id.ontology_iri.is_some());
 }
 

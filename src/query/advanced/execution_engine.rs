@@ -1453,7 +1453,7 @@ impl QueryResultCache {
 
         // Use ontology's axiom count as a version indicator
         // This will change whenever axioms are added/removed
-        let ontology_version = ontology.axioms.len() as u64;
+        let ontology_version = ontology.axioms().len() as u64;
 
         QueryHash {
             structure_hash,
@@ -1514,7 +1514,7 @@ impl QueryResultCache {
                 invalidation_triggers: vec![
                     InvalidationTrigger::TimeExpiry(now + ttl),
                     InvalidationTrigger::OntologyChange {
-                        version: ontology.axioms.len() as u64,
+                        version: ontology.axioms().len() as u64,
                     },
                 ],
                 priority: CachePriority::Normal,

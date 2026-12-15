@@ -941,6 +941,332 @@ pub(crate) fn prove_top_equivalent_classes(
     Ok(tops)
 }
 
+/// Ontology-derived indices shared by the told-ABox instance checks that run
+/// once per (individual, type-candidate) pair in realisation.
+///
+/// Before this cache, `told_property_domain_range_type` re-scanned the full
+/// axiom set, re-walked the named-superclass BFS for every domain/range axiom
+/// and rebuilt the QL role-inclusion closures on **every** call. With domain /
+/// range type candidates (`Reasoner::derived_type_candidates`) that turns one
+/// `realize()` into millions of such calls; measured > 40 min CPU-bound on a
+/// 10 k-individual / 5 k-axiom fixture. Everything here is a pure function of
+/// the ontology axioms and is rebuilt only when the version stamp advances.
+#[derive(Debug, Default)]
+struct ToldTypeIndex {
+    /// `(ontology version, axiom count)` the index was built for. The count
+    /// also detects direct `Ontology::axioms` edits that do not bump version.
+    stamp: (u64, usize),
+    /// Transitive closure of the named `SubClassOf` / `DisjointUnion` edges
+    /// walked by `is_subclass_of_iri` (reflexivity is handled by the caller).
+    named_super: HashMap<IRI, HashSet<IRI>>,
+    /// Role/data inclusion closures. `None` means the ontology contains a
+    /// shape `inclusion_closures` declines — the told domain/range rule then
+    /// returns `false`, exactly as it did when the build failed per call.
+    closures: Option<crate::profiles::ql_reasoner::InclusionClosures>,
+    /// Domain/range role nodes keyed by the class they contribute a type to.
+    /// A property `P` with `domain(P) = D` contributes to `D` and to every
+    /// named superclass of `D`, so the lookup is O(1) per queried class.
+    object_domains: HashMap<IRI, Vec<(String, bool)>>,
+    object_ranges: HashMap<IRI, Vec<(String, bool)>>,
+    data_domains: HashMap<IRI, Vec<String>>,
+    /// Told property assertions grouped by endpoint, with the role node
+    /// pre-converted (property chains are skipped, as before).
+    op_by_source: HashMap<Individual, Vec<((String, bool), Individual)>>,
+    op_by_target: HashMap<Individual, Vec<((String, bool), Individual)>>,
+    dp_by_individual: HashMap<Individual, Vec<String>>,
+    /// Named classes that are domain / range heads (the only source of their
+    /// candidacy is an `ObjectPropertyDomain` / `Range` / `DataPropertyDomain`
+    /// axiom). Membership for these is fully decided by `domain_range_type`
+    /// *unless* the class also has a complex definition (next field).
+    domain_range_heads: HashSet<IRI>,
+    /// Named classes that occur as a head/operand of a complex definition —
+    /// complex equivalent-class operands, complex-subclass (GCI) heads, top-
+    /// role universal fillers and complex domain/range classes. For these the
+    /// generic structural checker remains authoritative.
+    complexly_defined: HashSet<IRI>,
+}
+
+impl ToldTypeIndex {
+    fn named_conjuncts_into(expr: &ClassExpression, out: &mut HashSet<IRI>) {
+        let mut names = Vec::new();
+        Reasoner::named_conjuncts(expr, &mut names);
+        out.extend(names);
+    }
+
+    fn build(ontology: &Ontology) -> Self {
+        let mut index = Self {
+            stamp: (ontology.version(), ontology.axioms().len()),
+            ..Self::default()
+        };
+
+        // (1) Named-class edge closure — exactly the edges the former
+        //     `is_subclass_of_iri` BFS walked.
+        let mut adjacency: HashMap<IRI, Vec<IRI>> = HashMap::new();
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::axioms::Axiom::SubClassOf(ax) => {
+                    if let (ClassExpression::Class(sub), ClassExpression::Class(sup)) =
+                        (&ax.subclass, &ax.superclass)
+                    {
+                        adjacency
+                            .entry(sub.iri.clone())
+                            .or_default()
+                            .push(sup.iri.clone());
+                    }
+                }
+                crate::ontology::axioms::Axiom::DisjointUnion(ax) => {
+                    if let ClassExpression::Class(union) = &ax.class {
+                        for member in &ax.disjoint_classes {
+                            if let ClassExpression::Class(member) = member {
+                                adjacency
+                                    .entry(member.iri.clone())
+                                    .or_default()
+                                    .push(union.iri.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for start in adjacency.keys() {
+            let mut reached: HashSet<IRI> = HashSet::new();
+            let mut stack: Vec<IRI> = adjacency[start].clone();
+            while let Some(current) = stack.pop() {
+                if reached.insert(current.clone())
+                    && let Some(next) = adjacency.get(&current)
+                {
+                    stack.extend(next.iter().cloned());
+                }
+            }
+            index.named_super.insert(start.clone(), reached);
+        }
+
+        // (2) Domain/range axiom tables. `below(D, C)` is `D == C || D ⊑ C`;
+        //     the closure already answers the second half in O(1).
+        let below_targets = |class_iri: &IRI| -> Vec<IRI> {
+            let mut targets = vec![class_iri.clone()];
+            if let Some(supers) = index.named_super.get(class_iri) {
+                targets.extend(supers.iter().cloned());
+            }
+            targets
+        };
+        for axiom in ontology.axioms() {
+            match axiom {
+                crate::ontology::axioms::Axiom::ObjectPropertyDomain(ax) => {
+                    if let ClassExpression::Class(cls) = &ax.domain {
+                        index.domain_range_heads.insert(cls.iri.clone());
+                        if let Ok(node) =
+                            crate::profiles::ql_reasoner::query_role_node(&ax.property)
+                        {
+                            for target in below_targets(&cls.iri) {
+                                index
+                                    .object_domains
+                                    .entry(target)
+                                    .or_default()
+                                    .push(node.clone());
+                            }
+                        }
+                    } else {
+                        Self::named_conjuncts_into(&ax.domain, &mut index.complexly_defined);
+                    }
+                }
+                crate::ontology::axioms::Axiom::ObjectPropertyRange(ax) => {
+                    if let ClassExpression::Class(cls) = &ax.range {
+                        index.domain_range_heads.insert(cls.iri.clone());
+                        if let Ok(node) =
+                            crate::profiles::ql_reasoner::query_role_node(&ax.property)
+                        {
+                            for target in below_targets(&cls.iri) {
+                                index
+                                    .object_ranges
+                                    .entry(target)
+                                    .or_default()
+                                    .push(node.clone());
+                            }
+                        }
+                    } else {
+                        Self::named_conjuncts_into(&ax.range, &mut index.complexly_defined);
+                    }
+                }
+                crate::ontology::axioms::Axiom::DataPropertyDomain(ax) => {
+                    if let ClassExpression::Class(cls) = &ax.domain {
+                        index.domain_range_heads.insert(cls.iri.clone());
+                        for target in below_targets(&cls.iri) {
+                            index
+                                .data_domains
+                                .entry(target)
+                                .or_default()
+                                .push(ax.property.to_string());
+                        }
+                    } else {
+                        Self::named_conjuncts_into(&ax.domain, &mut index.complexly_defined);
+                    }
+                }
+                // `DisjointUnion(A, [B, C])` makes B ⊑ A and C ⊑ A: a union
+                // member's membership in A is an alternative route to the
+                // told domain/range decision (strategy 2 of the generic
+                // checker, step 2 of realise's BFS). Mark the named union
+                // class as complexly defined so `domain_range_only` declines
+                // it and the generic checker stays authoritative — exactly
+                // the verdict path used before the told-index fast path.
+                crate::ontology::axioms::Axiom::DisjointUnion(ax) => {
+                    if let ClassExpression::Class(union) = &ax.class {
+                        index.complexly_defined.insert(union.iri.clone());
+                    }
+                }
+                // Every other source of a type candidate carries a complex
+                // definition: its named heads must keep using the generic
+                // structural checker, never the domain/range fast path.
+                crate::ontology::axioms::Axiom::EquivalentClasses(ax)
+                    if ax
+                        .classes
+                        .iter()
+                        .any(|c| !matches!(c, ClassExpression::Class(_))) =>
+                {
+                    for operand in &ax.classes {
+                        Self::named_conjuncts_into(operand, &mut index.complexly_defined);
+                    }
+                }
+                crate::ontology::axioms::Axiom::SubClassOf(ax)
+                    if !matches!(ax.subclass, ClassExpression::Class(_)) =>
+                {
+                    Self::named_conjuncts_into(&ax.superclass, &mut index.complexly_defined);
+                }
+                crate::ontology::axioms::Axiom::SubClassOf(ax)
+                    if matches!(
+                        &ax.superclass,
+                        ClassExpression::ObjectAllValuesFrom { property, .. }
+                            if crate::core::tableau::executor::TableauExecutor::is_top_object_property(property)
+                    ) =>
+                {
+                    if let ClassExpression::ObjectAllValuesFrom { filler, .. } = &ax.superclass {
+                        Self::named_conjuncts_into(filler, &mut index.complexly_defined);
+                    }
+                }
+                crate::ontology::axioms::Axiom::ObjectPropertyAssertion(ax) => {
+                    if let Ok(node) = crate::profiles::ql_reasoner::query_role_node(&ax.property) {
+                        index
+                            .op_by_source
+                            .entry(ax.source.clone())
+                            .or_default()
+                            .push((node.clone(), ax.target.clone()));
+                        index
+                            .op_by_target
+                            .entry(ax.target.clone())
+                            .or_default()
+                            .push((node, ax.source.clone()));
+                    }
+                }
+                crate::ontology::axioms::Axiom::DataPropertyAssertion(ax) => {
+                    index
+                        .dp_by_individual
+                        .entry(ax.individual.clone())
+                        .or_default()
+                        .push(ax.property.to_string());
+                }
+                _ => {}
+            }
+        }
+
+        index.closures = crate::profiles::ql_reasoner::inclusion_closures(ontology).ok();
+        index
+    }
+
+    fn named_subsumes(&self, sub: &IRI, sup: &IRI) -> bool {
+        sub == sup
+            || self
+                .named_super
+                .get(sub)
+                .is_some_and(|supers| supers.contains(sup))
+    }
+
+    /// A named class that is a type candidate *only* because it is a domain /
+    /// range head, with no complex definition that could contribute another
+    /// membership route. For such classes `domain_range_type` is a complete
+    /// membership decision, so the expensive generic structural checker can
+    /// be skipped (the asserted-type closure is handled by realise's BFS).
+    fn domain_range_only(&self, expr: &ClassExpression) -> Option<IRI> {
+        if let ClassExpression::Class(cls) = expr
+            && self.domain_range_heads.contains(&cls.iri)
+            && !self.complexly_defined.contains(&cls.iri)
+        {
+            Some(cls.iri.clone())
+        } else {
+            None
+        }
+    }
+
+    /// The exact verdict of `told_property_domain_range_type` for one
+    /// (individual, class) pair, using only the precomputed tables.
+    fn domain_range_type(&self, individual: &Individual, class_iri: &IRI) -> bool {
+        type RoleNode = (String, bool);
+        fn flip(node: &RoleNode) -> RoleNode {
+            (node.0.clone(), !node.1)
+        }
+        fn reaches(
+            closures: &std::collections::HashMap<RoleNode, HashSet<RoleNode>>,
+            from: &RoleNode,
+            to: &RoleNode,
+        ) -> bool {
+            from == to
+                || closures
+                    .get(from)
+                    .is_some_and(|reached| reached.contains(to))
+        }
+
+        let empty_roles: Vec<(String, bool)> = Vec::new();
+        let empty_data: Vec<String> = Vec::new();
+        let object_domains = self.object_domains.get(class_iri).unwrap_or(&empty_roles);
+        let object_ranges = self.object_ranges.get(class_iri).unwrap_or(&empty_roles);
+        let data_domains = self.data_domains.get(class_iri).unwrap_or(&empty_data);
+        if object_domains.is_empty() && object_ranges.is_empty() && data_domains.is_empty() {
+            return false;
+        }
+        let Some(closures) = self.closures.as_ref() else {
+            return false; // inclusion_closures declined — the per-call path
+        };
+        // same path declined too
+
+        for (node, _partner) in self.op_by_source.get(individual).into_iter().flatten() {
+            for domain in object_domains {
+                if reaches(&closures.roles, node, domain) {
+                    return true; // (source, partner) satisfies domain(P)
+                }
+            }
+            for range in object_ranges {
+                if reaches(&closures.roles, &flip(node), range) {
+                    return true; // (partner, source) satisfies range(P)
+                }
+            }
+        }
+        for (node, _partner) in self.op_by_target.get(individual).into_iter().flatten() {
+            for domain in object_domains {
+                if reaches(&closures.roles, &flip(node), domain) {
+                    return true; // (individual, partner) is the flipped pair
+                }
+            }
+            for range in object_ranges {
+                if reaches(&closures.roles, node, range) {
+                    return true; // partner is the source of the asserted pair
+                }
+            }
+        }
+        for property in self.dp_by_individual.get(individual).into_iter().flatten() {
+            if data_domains.iter().any(|domain| {
+                property == domain
+                    || closures
+                        .data
+                        .get(property)
+                        .is_some_and(|reached| reached.contains(domain))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Service for complex reasoning operations like classification and realisation
 #[derive(Debug)]
 pub struct ClassificationService {
@@ -963,6 +1289,10 @@ pub struct ClassificationService {
     /// the F-32 sweep (`performance.max_real_tableau_time_ms`, `0` =
     /// unlimited).
     max_real_tableau_time: std::time::Duration,
+    /// Version-stamped told-ABox index shared by `is_subclass_of_iri` and the
+    /// Strategy-7 domain/range check. See [`ToldTypeIndex`] for why this is
+    /// built once per ontology version instead of once per instance check.
+    told_index: std::sync::Mutex<Option<ToldTypeIndex>>,
 }
 
 impl ClassificationService {
@@ -982,6 +1312,7 @@ impl ClassificationService {
             max_memory_mb: None,
             max_real_tableau_checks,
             max_real_tableau_time,
+            told_index: std::sync::Mutex::new(None),
         }
     }
 
@@ -1004,6 +1335,7 @@ impl ClassificationService {
             max_memory_mb: None,
             max_real_tableau_checks,
             max_real_tableau_time,
+            told_index: std::sync::Mutex::new(None),
         }
     }
 
@@ -1053,9 +1385,21 @@ impl ClassificationService {
         self.absorption_enabled = enabled;
     }
 
-    /// Invalidate the cached classification result (ontology changed).
+    /// Invalidate the cached classification result and the told-ABox index
+    /// (ontology changed).
     pub fn invalidate_classification_cache(&mut self) {
         self.classification_cache = None;
+        // The told index is a pure derivation of the ontology axioms, but two
+        // distinct ontologies can share the `(version, axiom count)` stamp —
+        // a fresh Ontology starts at version 1 and `load_ontology` replaces
+        // it wholesale. Drop it explicitly on every ontology change so a
+        // replacement can never reuse another ontology's told tables. A
+        // poisoned mutex is recovered just like in `with_told_index`.
+        let mut slot = self
+            .told_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
     }
 
     /// Store a classification result produced outside this service (e.g. the
@@ -3025,11 +3369,25 @@ impl ClassificationService {
                 if instance_classes.contains(candidate) {
                     continue;
                 }
-                if let Ok(true) = self.check_instance_with_datatype_reasoning(
-                    individual,
-                    candidate,
-                    &ontology_guard,
-                ) {
+                // Domain/range head candidates with no complex definition are
+                // decided entirely by the indexed told-ABox rule; the generic
+                // checker would rebuild all of its axiom indices for every
+                // (individual, candidate) pair. See `ToldTypeIndex`.
+                let domain_range_iri = self
+                    .with_told_index(&ontology_guard, |index| index.domain_range_only(candidate));
+                let member = if let Some(iri) = domain_range_iri {
+                    self.with_told_index(&ontology_guard, |index| {
+                        index.domain_range_type(individual, &iri)
+                    })
+                } else {
+                    self.check_instance_with_datatype_reasoning(
+                        individual,
+                        candidate,
+                        &ontology_guard,
+                    )
+                    .unwrap_or(false)
+                };
+                if member {
                     instance_classes.insert(candidate.clone());
                     if let ClassExpression::Class(cls) = candidate
                         && visited_iri.insert(cls.iri.clone())
@@ -4692,189 +5050,45 @@ impl ClassificationService {
         class_iri: &IRI,
         ontology: &Ontology,
     ) -> Result<bool> {
-        use crate::profiles::ql_reasoner::{inclusion_closures, query_role_node};
-
-        type RoleNode = (String, bool);
-        fn flip(node: &RoleNode) -> RoleNode {
-            (node.0.clone(), !node.1)
-        }
-        fn reaches(
-            closure: &std::collections::HashMap<RoleNode, HashSet<RoleNode>>,
-            from: &RoleNode,
-            to: &RoleNode,
-        ) -> bool {
-            from == to
-                || closure
-                    .get(from)
-                    .is_some_and(|reached| reached.contains(to))
-        }
-
-        // (1) Collect the domain/range axioms whose class is `cls` itself or
-        // lies below it (`D ⊑ cls` makes a `D`-consequence a `cls`-type).
-        fn below(
-            expr: &ClassExpression,
-            class_iri: &IRI,
-            ontology: &Ontology,
-            this: &ClassificationService,
-        ) -> bool {
-            match expr {
-                ClassExpression::Class(cls) => this
-                    .is_subclass_of_iri(&cls.iri, class_iri, ontology)
-                    .unwrap_or(false),
-                _ => false,
-            }
-        }
-        let mut object_domains: Vec<ObjectPropertyExpression> = Vec::new();
-        let mut object_ranges: Vec<ObjectPropertyExpression> = Vec::new();
-        let mut data_domains: Vec<DataPropertyExpression> = Vec::new();
-        for axiom in ontology.axioms() {
-            match axiom {
-                crate::ontology::axioms::Axiom::ObjectPropertyDomain(ax)
-                    if below(&ax.domain, class_iri, ontology, self) =>
-                {
-                    object_domains.push(ax.property.clone());
-                }
-                crate::ontology::axioms::Axiom::ObjectPropertyRange(ax)
-                    if below(&ax.range, class_iri, ontology, self) =>
-                {
-                    object_ranges.push(ax.property.clone());
-                }
-                crate::ontology::axioms::Axiom::DataPropertyDomain(ax)
-                    if below(&ax.domain, class_iri, ontology, self) =>
-                {
-                    data_domains.push(ax.property.clone());
-                }
-                _ => {}
-            }
-        }
-        if object_domains.is_empty() && object_ranges.is_empty() && data_domains.is_empty() {
-            return Ok(false);
-        }
-
-        let Ok(closures) = inclusion_closures(ontology) else {
-            // A chain in an exotic position makes the closure builder fail;
-            // decline (the tableau remains the caller's fallback).
-            return Ok(false);
-        };
-
-        // (2) Told object assertions with `individual` as an endpoint.
-        for axiom in ontology.axioms() {
-            if let crate::ontology::axioms::Axiom::ObjectPropertyAssertion(assertion) = axiom
-                && (assertion.source == *individual || assertion.target == *individual)
-                && let Ok(node) = query_role_node(&assertion.property)
-            {
-                for property in &object_domains {
-                    let Ok(query) = query_role_node(property) else {
-                        continue;
-                    };
-                    // Written pair `(source, target)` satisfies `query` when
-                    // the node is below it; the flipped pair satisfies it
-                    // when the node is below `flip(query)`.
-                    if (reaches(&closures.roles, &node, &query) && assertion.source == *individual)
-                        || (reaches(&closures.roles, &node, &flip(&query))
-                            && assertion.target == *individual)
-                    {
-                        return Ok(true);
-                    }
-                }
-                for property in &object_ranges {
-                    let Ok(query) = query_role_node(property) else {
-                        continue;
-                    };
-                    if (reaches(&closures.roles, &node, &query) && assertion.target == *individual)
-                        || (reaches(&closures.roles, &node, &flip(&query))
-                            && assertion.source == *individual)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-
-        // (3) Told data assertions below a data-domain property: the data
-        // value lives in the domain class (no inverse exists for data
-        // properties, and a `DataPropertyRange` constrains a *value*, never
-        // an individual, so it contributes no class membership).
-        if !data_domains.is_empty() {
-            for axiom in ontology.axioms() {
-                if let crate::ontology::axioms::Axiom::DataPropertyAssertion(assertion) = axiom
-                    && assertion.individual == *individual
-                {
-                    let reached = closures.data.get(&assertion.property.to_string());
-                    for property in &data_domains {
-                        if assertion.property == *property
-                            || reached.is_some_and(|r| r.contains(&property.to_string()))
-                        {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(false)
+        // All three passes of the per-call implementation (domain/range axiom
+        // collection, role-inclusion closure construction, told assertion
+        // lookup) are now precomputed once per ontology version in
+        // `ToldTypeIndex`. The decision itself is unchanged — see the index's
+        // `domain_range_type` for the duality-closed reachability checks.
+        Ok(self.with_told_index(ontology, |index| {
+            index.domain_range_type(individual, class_iri)
+        }))
     }
 
-    /// Check if one class (by IRI) is a subclass of another class (by IRI)
-    /// This includes transitive subclass relationships and `DisjointUnion`-derived
-    /// subsumptions (`DisjointUnion(A, [B, C])` makes each member a subclass of A).
+    /// Borrow the version-stamped told-ABox index, rebuilding it when the
+    /// ontology changes. A poisoned mutex is recovered (the index is a pure
+    /// derivation, never a synchronisation invariant).
+    fn with_told_index<T>(&self, ontology: &Ontology, f: impl FnOnce(&ToldTypeIndex) -> T) -> T {
+        let stamp = (ontology.version(), ontology.axioms().len());
+        let mut slot = self
+            .told_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_none_or(|index| index.stamp != stamp) {
+            *slot = Some(ToldTypeIndex::build(ontology));
+        }
+        f(slot.as_ref().expect("told index just built"))
+    }
+
+    /// Check if one class (by IRI) is a subclass of another class (by IRI).
+    /// Transitive `SubClassOf` and `DisjointUnion`-derived subsumptions
+    /// (`DisjointUnion(A, [B, C])` makes each member a subclass of A) are
+    /// answered from the cached named-class closure — the exact edge set the
+    /// former per-call BFS walked.
     fn is_subclass_of_iri(
         &self,
         subclass_iri: &IRI,
         superclass_iri: &IRI,
         ontology: &Ontology,
     ) -> Result<bool> {
-        // Direct equality
-        if subclass_iri == superclass_iri {
-            return Ok(true);
-        }
-
-        // Iterative BFS through the superclass hierarchy to avoid stack overflow
-        // on deep or cyclic class graphs.
-        let mut worklist: std::collections::VecDeque<IRI> = std::collections::VecDeque::new();
-        let mut visited: std::collections::HashSet<IRI> = std::collections::HashSet::new();
-        worklist.push_back(subclass_iri.clone());
-        visited.insert(subclass_iri.clone());
-
-        while let Some(current) = worklist.pop_front() {
-            // DisjointUnion(A, [B, C]): every member is a subclass of the union class.
-            for axiom in ontology.axioms() {
-                if let crate::ontology::axioms::Axiom::DisjointUnion(disjoint_union) = axiom {
-                    let member_match = disjoint_union.disjoint_classes.iter().any(
-                        |member| matches!(member, ClassExpression::Class(m) if m.iri == current),
-                    );
-                    if member_match {
-                        let union_iri = &disjoint_union.class;
-                        if let ClassExpression::Class(uc) = union_iri {
-                            if uc.iri == *superclass_iri {
-                                return Ok(true);
-                            }
-                            if !visited.contains(&uc.iri) {
-                                visited.insert(uc.iri.clone());
-                                worklist.push_back(uc.iri.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            for axiom in ontology.axioms() {
-                if let crate::ontology::axioms::Axiom::SubClassOf(subclass_axiom) = axiom
-                    && let ClassExpression::Class(sub) = &subclass_axiom.subclass
-                    && let ClassExpression::Class(sup) = &subclass_axiom.superclass
-                    && sub.iri == current
-                {
-                    if sup.iri == *superclass_iri {
-                        return Ok(true);
-                    }
-                    if !visited.contains(&sup.iri) {
-                        visited.insert(sup.iri.clone());
-                        worklist.push_back(sup.iri.clone());
-                    }
-                }
-            }
-        }
-
-        Ok(false)
+        Ok(self.with_told_index(ontology, |index| {
+            index.named_subsumes(subclass_iri, superclass_iri)
+        }))
     }
 }
 

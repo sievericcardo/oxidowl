@@ -80,7 +80,7 @@ impl OWLOntologyMerger {
         }
 
         let ont_ref =
-            manager.create_ontology_with_axioms(self.target_iri.clone(), merged.axioms.clone());
+            manager.create_ontology_with_axioms(self.target_iri.clone(), merged.axioms().to_vec());
         Ok(ont_ref)
     }
 }

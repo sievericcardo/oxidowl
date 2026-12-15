@@ -93,8 +93,8 @@ async fn test_greenhouse_reasoning_service() {
     let reasoning_service = ReasoningService::new(ontology.clone(), config);
     
     // Debug: Check if ontology has axioms
-    println!("Ontology has {} axioms", ontology.axioms.len());
-    for (i, axiom) in ontology.axioms.iter().take(5).enumerate() {
+    println!("Ontology has {} axioms", ontology.axioms().len());
+    for (i, axiom) in ontology.axioms().iter().take(5).enumerate() {
         println!("Axiom {}: {:?}", i, axiom);
     }
     
