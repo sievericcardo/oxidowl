@@ -340,7 +340,7 @@ impl DependencyGraph {
         let mut graph = Self::new();
 
         // Analyze axioms to build dependencies
-        for axiom in &ontology.axioms {
+        for axiom in ontology.axioms() {
             graph.analyze_axiom_dependencies(axiom)?;
         }
 

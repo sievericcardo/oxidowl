@@ -1705,7 +1705,7 @@ impl ImportManager {
     /// is merged exactly once.
     fn merge_ontology(&self, target: &mut Ontology, source: &Ontology) -> Result<(), OxidowlError> {
         // Merge axioms from source into target, skipping content duplicates.
-        let mut seen: HashSet<String> = HashSet::with_capacity(target.axioms.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(target.axioms().len());
         for axiom in target.axioms() {
             seen.insert(axiom.content_key());
         }
@@ -1727,7 +1727,7 @@ impl ImportManager {
         let mut used_namespaces = std::collections::HashSet::new();
 
         // Extract namespaces from axioms
-        for axiom in &source.axioms {
+        for axiom in source.axioms() {
             collect_namespaces_from_axiom(axiom, &mut used_namespaces);
         }
 

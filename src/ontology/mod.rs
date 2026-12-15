@@ -559,11 +559,18 @@ impl Default for OntologyID {
     }
 }
 
-/// Main ontology structure containing all axioms and metadata
+/// Main ontology structure containing all axioms and metadata.
+///
+/// The axiom vector is encapsulated: it is private and can only be changed
+/// through [`add_axiom`](Self::add_axiom), [`remove_axiom`](Self::remove_axiom)
+/// or [`set_axioms`](Self::set_axioms). Every one of those APIs bumps the
+/// [`version`](Self::version) and keeps the [`axiom_index`](Self::axiom_index)
+/// in sync, so version-stamped caches cannot be bypassed by an in-place edit.
 #[derive(Debug, Clone)]
 pub struct Ontology {
-    /// All axioms
-    pub axioms: Vec<axioms::Axiom>,
+    /// All axioms. Private so that no module can mutate them without going
+    /// through the version-bumping APIs; read through [`axioms`](Self::axioms).
+    axioms: Vec<axioms::Axiom>,
     /// Ontology annotations
     pub annotations: Vec<Annotation>,
     /// Ontology identity
@@ -575,13 +582,13 @@ pub struct Ontology {
     /// Next axiom ID
     next_id: u64,
     /// Monotonically increasing version counter.
-    /// Bumped on every mutation (`add_axiom`, `remove_axiom`).
-    /// Cache layers compare their recorded version against this value
-    /// to detect staleness instantly — no TTL wait required.
+    /// Bumped on every axiom mutation (`add_axiom`, `remove_axiom`,
+    /// `set_axioms`). Cache layers compare their recorded version against this
+    /// value to detect staleness instantly — no TTL wait required.
     version: u64,
-    /// Incremental axiom index, kept in sync with `add_axiom` / `remove_axiom`.
-    /// Rebuild from scratch with [`build_index`](Self::build_index) if the
-    /// axioms vector is mutated directly.
+    /// Incremental axiom index, kept in sync by every axiom mutation API.
+    /// The axiom vector is private, so the index cannot drift out of sync;
+    /// [`build_index`](Self::build_index) only creates a detached snapshot.
     index: AxiomIndex,
     /// RDF graph for RDF-star and RDF 1.2 support
     /// Contains triples that may include quoted triples (RDF-star) or RDF 1.2 features
@@ -616,15 +623,20 @@ impl Ontology {
     ///
     /// This counter starts at `1` and is incremented by every call to
     /// [`add_axiom`](Self::add_axiom), [`remove_axiom`](Self::remove_axiom) or
-    /// [`set_axioms`](Self::set_axioms). Cache layers record the version at
-    /// which they computed a result and treat their entry as stale whenever
-    /// the ontology version has advanced.
+    /// [`set_axioms`](Self::set_axioms). Because the axiom vector is private,
+    /// there is no way to change the axioms without advancing this stamp.
+    /// Cache layers record the version at which they computed a result and
+    /// treat their entry as stale whenever the ontology version has advanced.
     #[must_use]
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    /// Bump the version counter — call after **any** mutation.
+    /// Bump the version counter — call after a mutation that is not one of the
+    /// axiom APIs. The axiom APIs ([`add_axiom`](Self::add_axiom),
+    /// [`remove_axiom`](Self::remove_axiom), [`set_axioms`](Self::set_axioms))
+    /// call this themselves; the private axiom field cannot be mutated
+    /// directly and bypass them.
     ///
     /// Using saturating arithmetic prevents overflow: after `u64::MAX` mutations
     /// the counter stays at `u64::MAX`, which will cause all caches to remain
@@ -736,7 +748,12 @@ impl Ontology {
         self.bump_version();
     }
 
-    /// Get all axioms
+    /// Get all axioms as an immutable slice.
+    ///
+    /// There is no mutable accessor: to change the axiom set use
+    /// [`add_axiom`](Self::add_axiom), [`remove_axiom`](Self::remove_axiom) or
+    /// [`set_axioms`](Self::set_axioms), each of which bumps the
+    /// [`version`](Self::version) and keeps the index in sync.
     #[must_use]
     pub fn axioms(&self) -> &[axioms::Axiom] {
         &self.axioms
@@ -747,9 +764,10 @@ impl Ontology {
     /// the ontology version, so version-stamped caches are invalidated even
     /// when the replacement has the same number of axioms as the old set.
     ///
-    /// Direct mutations of the public `axioms` field bypass the index and
-    /// would make index-backed queries (e.g. `is_subclass_of`) silently
-    /// stale — always go through here instead (CR-011 M1).
+    /// The axiom vector is private, so this is the only bulk-replacement path:
+    /// an in-place edit that preserves the axiom count cannot bypass the
+    /// version bump or leave index-backed queries (e.g. `is_subclass_of`)
+    /// silently stale (CR-011 M1).
     pub fn set_axioms(&mut self, axioms: Vec<axioms::Axiom>) {
         self.axioms = axioms;
         self.index = indexes::AxiomIndex::build(&self.axioms);
@@ -758,9 +776,10 @@ impl Ontology {
 
     /// Access the incrementally-maintained axiom index.
     ///
-    /// The index is updated on every `add_axiom` / `remove_axiom` call. If the
-    /// `axioms` vector was mutated directly, call [`build_index`](Self::build_index)
-    /// to rebuild a fresh snapshot instead.
+    /// The index is updated on every `add_axiom`, `remove_axiom` and
+    /// `set_axioms` call. Since the axiom vector is private, it is always in
+    /// sync with the axioms; [`build_index`](Self::build_index) is only needed
+    /// for a detached snapshot that must outlive later mutations.
     #[must_use]
     pub fn axiom_index(&self) -> &indexes::AxiomIndex {
         &self.index
@@ -769,7 +788,9 @@ impl Ontology {
     /// Build a bidirectional axiom index from the current axiom set.
     ///
     /// The caller should build the index once and reuse it across multiple
-    /// queries rather than rebuilding it on every call.
+    /// queries rather than rebuilding it on every call. This returns a
+    /// detached snapshot: later mutations of the ontology do not update it,
+    /// so re-build it after the [`version`](Self::version) advances.
     #[must_use]
     pub fn build_index(&self) -> indexes::AxiomIndex {
         indexes::AxiomIndex::build(&self.axioms)

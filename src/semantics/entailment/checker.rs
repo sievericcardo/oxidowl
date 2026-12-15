@@ -297,7 +297,7 @@ impl EntailmentChecker {
             }
         }
 
-        if ont.axioms.is_empty() {
+        if ont.axioms().is_empty() {
             return Err(crate::Error::reasoning("No axioms extracted from premises"));
         }
 

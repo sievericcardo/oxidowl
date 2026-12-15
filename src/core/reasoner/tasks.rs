@@ -466,7 +466,7 @@ impl ReasoningTaskService {
         // Fast path: an axiom literally present in the ontology is entailed. This
         // is never the *sole* test — the semantic checks below run for every
         // axiom type even when the axiom is absent.
-        if ontology_guard.axioms.contains(axiom) {
+        if ontology_guard.axioms().contains(axiom) {
             return Ok(true);
         }
         // Content fast path (ids are parser-minted from a process-wide
@@ -487,7 +487,7 @@ impl ReasoningTaskService {
         ) {
             let want = axiom.content_key();
             if ontology_guard
-                .axioms
+                .axioms()
                 .iter()
                 .any(|a| a.content_key() == want)
             {
@@ -794,7 +794,7 @@ impl ReasoningTaskService {
                 let guard =
                     read_lock(ontology, "tasks: reading ontology for declaration presence")?;
                 let want = axiom.content_key();
-                Ok(guard.axioms.iter().any(|a| a.content_key() == want))
+                Ok(guard.axioms().iter().any(|a| a.content_key() == want))
             }
             // Annotation axioms are *vacuously* entailed: OWL 2 gives
             // annotations no formal semantics, so every interpretation of `O`
@@ -814,7 +814,7 @@ impl ReasoningTaskService {
             Axiom::Rule(_) => {
                 let guard = read_lock(ontology, "tasks: reading ontology for rule presence")?;
                 let want = axiom.content_key();
-                Ok(guard.axioms.iter().any(|a| a.content_key() == want))
+                Ok(guard.axioms().iter().any(|a| a.content_key() == want))
             }
             // F-11: a DatatypeDefinition is entailed iff the identical
             // defining range is already present; a *stronger* definition
@@ -826,7 +826,7 @@ impl ReasoningTaskService {
                     "tasks: reading ontology for DatatypeDefinition entailment",
                 )?;
                 let want = axiom.content_key();
-                let present = guard.axioms.iter().any(|a| a.content_key() == want);
+                let present = guard.axioms().iter().any(|a| a.content_key() == want);
                 if !present {
                     debug!(
                         "DatatypeDefinition not entailed: only identical defining ranges \

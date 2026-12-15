@@ -322,7 +322,7 @@ impl ELReasoner {
         } else {
             ELNormalizer::new()
         };
-        self.normalized_axioms = normalizer.normalize_axioms(&ontology.axioms)?;
+        self.normalized_axioms = normalizer.normalize_axioms(ontology.axioms())?;
         Ok(())
     }
 

@@ -11,7 +11,7 @@ const ORE_TEST_DIR: &str = "ontologies-test";
 fn load_ore_file(name: &str) -> usize {
     let path = format!("{ORE_TEST_DIR}/{name}");
     match parse_file_auto(&path) {
-        Ok(onto) => onto.axioms.len(),
+        Ok(onto) => onto.axioms().len(),
         Err(e) => panic!("Failed to load {name}: {e}"),
     }
 }
@@ -75,7 +75,7 @@ fn test_ore_batch_loading() {
         match parse_file_auto(path_str) {
             Ok(onto) => {
                 assert!(
-                    !onto.axioms.is_empty(),
+                    !onto.axioms().is_empty(),
                     "{} loaded but has 0 axioms",
                     path.file_name().unwrap().to_str().unwrap()
                 );

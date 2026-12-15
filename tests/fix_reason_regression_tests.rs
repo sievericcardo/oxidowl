@@ -9,7 +9,11 @@
 //!   after a new ontology is installed on the same `Reasoner`, even when the
 //!   two ontologies share `(version, axiom count)`.
 //!
-//! Both tests are deterministic and use the shared `DF` axiom builder.
+//! Two further guards cover the encapsulation of `Ontology::axioms`: every
+//! mutation API advances the version, and the same `Reasoner` revalidates its
+//! told-ABox index after an in-place `add_axiom` mutation (R7).
+//!
+//! All tests are deterministic and use the shared `DF` axiom builder.
 
 mod helpers;
 
@@ -217,4 +221,102 @@ fn set_axioms_advances_ontology_version_even_at_same_axiom_count() {
         "set_axioms must bump the ontology version (before {before}, after {})",
         ontology.version()
     );
+}
+
+// ── R7: every axiom mutation API advances the version ───────────────────────
+
+/// The `axioms` field is private, so `add_axiom`, `remove_axiom` and
+/// `set_axioms` are the only ways to change the axiom set. Each must advance
+/// the version stamp — including the same-axiom-count replacement case that
+/// makes a count-only cache key unsafe.
+#[test]
+fn all_axiom_mutation_apis_advance_version() {
+    let df = DF::new();
+    let a = df.class_assertion(df.class_ce(format!("{EX}A")), df.named(format!("{EX}i")));
+    let b = df.class_assertion(df.class_ce(format!("{EX}B")), df.named(format!("{EX}i")));
+    let mut ontology = df.build_ontology(vec![a.clone()]);
+
+    let before_add = ontology.version();
+    ontology.add_axiom(b.clone());
+    assert!(
+        ontology.version() > before_add,
+        "add_axiom must bump the version (before {before_add}, after {})",
+        ontology.version()
+    );
+    assert_eq!(ontology.axioms().len(), 2, "add_axiom must add the axiom");
+
+    let before_remove = ontology.version();
+    ontology.remove_axiom(&b);
+    assert!(
+        ontology.version() > before_remove,
+        "remove_axiom must bump the version (before {before_remove}, after {})",
+        ontology.version()
+    );
+    assert!(
+        !ontology.axioms().contains(&b),
+        "remove_axiom must drop the axiom"
+    );
+
+    let before_set = ontology.version();
+    ontology.set_axioms(vec![b.clone()]);
+    assert_eq!(ontology.axioms().len(), 1, "axiom count is unchanged");
+    assert!(
+        ontology.version() > before_set,
+        "set_axioms must bump the version even at unchanged count \
+         (before {before_set}, after {})",
+        ontology.version()
+    );
+}
+
+/// A `ToldTypeIndex` cached on a `Reasoner` is stamped with the ontology
+/// version and axiom count. Mutating the loaded ontology through `add_axiom`
+/// advances the version, so the next `realize()` must rebuild the index and
+/// see the new domain/range type instead of returning the stale answer.
+#[test]
+fn same_reasoner_revalidates_told_index_after_add_axiom() -> Result<()> {
+    let df = DF::new();
+    let ontology = df.build_ontology(vec![
+        df.object_property_domain(
+            df.obj_prop(format!("{EX}p")),
+            df.class_ce(format!("{EX}D1")),
+        ),
+        df.object_property_assertion(
+            df.obj_prop(format!("{EX}p")),
+            df.named(format!("{EX}x")),
+            df.named(format!("{EX}y")),
+        ),
+    ]);
+    let mut reasoner = mk(ontology);
+
+    let first = realised_types(&mut reasoner, &df.named(format!("{EX}x")));
+    assert!(
+        first.contains(&format!("{EX}D1")) && !first.contains(&format!("{EX}D2")),
+        "before mutation: realize(x) must contain D1 only; got {first:?}"
+    );
+
+    // The field is private; this is the supported in-place mutation path.
+    let ontology_ref = reasoner.get_ontology().expect("loaded ontology").clone();
+    {
+        let mut guard = ontology_ref.write().expect("ontology write lock");
+        guard.add_axiom(df.object_property_domain(
+            df.obj_prop(format!("{EX}q")),
+            df.class_ce(format!("{EX}D2")),
+        ));
+        guard.add_axiom(df.object_property_assertion(
+            df.obj_prop(format!("{EX}q")),
+            df.named(format!("{EX}x")),
+            df.named(format!("{EX}z")),
+        ));
+    }
+
+    let second = realised_types(&mut reasoner, &df.named(format!("{EX}x")));
+    assert!(
+        second.contains(&format!("{EX}D2")),
+        "after add_axiom: realize(x) must contain the new D2; got {second:?}"
+    );
+    assert!(
+        second.contains(&format!("{EX}D1")),
+        "after add_axiom: the original D1 must remain; got {second:?}"
+    );
+    Ok(())
 }

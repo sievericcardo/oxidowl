@@ -419,7 +419,7 @@ impl SparqlStore {
         let mut store_wrapper = Self::new()?;
 
         // Insert axiom-derived triples
-        for axiom in &ontology.axioms {
+        for axiom in ontology.axioms() {
             let triples = axiom_to_oxtriples(axiom)?;
             for triple in triples {
                 store_wrapper.insert_oxtriple(triple)?;
