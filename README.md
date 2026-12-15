@@ -6,15 +6,15 @@ A high-performance Description Logic reasoner for OWL 2 DL ontologies, implement
 [![Release](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml/badge.svg)](https://github.com/sievericcardo/oxidowl/actions/workflows/release.yml)
 [![License: LGPL-3.0-or-later](https://img.shields.io/badge/License-LGPL%20v3%2B-blue.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
-[![Version 4.0.0](https://img.shields.io/badge/version-4.0.0-green.svg)](Cargo.toml)
+[![Version 4.0.1](https://img.shields.io/badge/version-4.0.1-green.svg)](Cargo.toml)
 
 ## Overview
 
 OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), supporting most of OWL 2 DL. It is built on [horned-owl](https://github.com/phillord/horned-owl) and was inspired by [HermiT](https://github.com/owlcs/hermit-reasoner) and [Konclude](https://github.com/konclude/Konclude).
 
-**Current status — v4.0.0** (Rust edition 2024, MSRV 1.88):
+**Current status — v4.0.1** (Rust edition 2024, MSRV 1.88):
 
-- **Tests (v4.0.0 QA, 2026-12-09): full workspace 3 370 passed / 0 failed / 14 ignored; `--no-default-features` lib 856/0/0; W3C OWL 2 DL 532/532 on both engines.** The 3.0.0 audit remains the last target-by-target count: 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7 (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Lint/format gates from that audit: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
+- **Tests (v4.0.1 QA, 2026-12-09): full workspace 3 370 passed / 0 failed / 14 ignored; `--no-default-features` lib 856/0/0; W3C OWL 2 DL 532/532 on both engines.** The 3.0.0 audit remains the last target-by-target count: 128 test targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw **3033 passed / 0 failed / 13 ignored**, unique **2977** across **187 `test result:` lines** (the extra lines are self-spawn child re-executions); doctests 8 / 0 / 7 (artifact `target/qa/workspace-ci-final.log`; audit recorded in the 2026-12-06 CI wave). The full suite includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12 fixture/control). Lint/format gates from that audit: `cargo fmt --all -- --check`; `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) with pedantic+correctness warnings **22 → 0** (debug + release); CI-exact `-D warnings` exits 0; no blanket allows added.
 - **Official W3C OWL 2 DL corpus: 266/266 (100 %) PASS on both engines** (traditional and hyper, zero engine divergence) via the sound finite-model pre-check (`src/core/finite/`; `tests/finite_precheck_tests` 12/0, `lib` 891/0) — HermiT/Konclude may time out or be wrong on the three former residuals; we match the W3C expected verdicts.
 - Feature builds verified: default, `metrics`, `runtime-monitoring`, `server`, `server,sparql`, `ml`, `profiling`, `all-features`, and `cargo doc --no-deps`. Honest scope: reasoning core and CLI are stable; servers, OWLlink, distributed reasoning and ML are experimental — see [Known Limitations](#known-limitations--experimental-features).
 
@@ -23,7 +23,7 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
 - [ OxidOWL](#-oxidowl)
   - [Overview](#overview)
   - [Table of Contents](#table-of-contents)
-  - [What's New in 4.0.0](#whats-new-in-400)
+  - [What's New in 4.0.1](#whats-new-in-401)
     - [What's New in 3.0.0](#whats-new-in-300)
     - [What's New in 2.1.1](#whats-new-in-211)
   - [Feature Matrix](#feature-matrix)
@@ -53,9 +53,9 @@ OxidOWL is a tableau-based reasoner for the Description Logic SROIQV(D), support
   - [Acknowledgments](#acknowledgments)
   - [Support](#support)
 
-## What's New in 4.0.0
+## What's New in 4.0.1
 
-The v4.0.0 programme (2026-12-08 → 2026-12-10) — the compatibility-breaking
+The v4.0.1 programme (2026-12-08 → 2026-12-10) — the compatibility-breaking
 dependency and query-semantics release:
 
 - **Query semantics aligned with HermiT**: a reasoning query on an inconsistent
@@ -611,7 +611,7 @@ and correctness — the enforced ceilings live in `tests/platform_perf_smoke_tes
 
 ## Testing
 
-- **Tests (v4.0.0 QA, 2026-12-09): full workspace `cargo test --no-fail-fast` EXIT 0 — 3 370 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **856/0/0**. The **3.0.0 audit baseline** remains the last target-by-target count: 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977 across 187 `test result:` lines (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; earlier snapshots are historical) and the 2026-12-09 F51 QA record.
+- **Tests (v4.0.1 QA, 2026-12-09): full workspace `cargo test --no-fail-fast` EXIT 0 — 3 370 passed / 0 failed / 14 ignored**, W3C `--engine both` **532/532 PASS**; `--no-default-features` lib suite **856/0/0**. The **3.0.0 audit baseline** remains the last target-by-target count: 128 targets (125 `tests/*.rs` + lib + main + `performance_tests`) — raw 3033 passed / 0 failed / 13 ignored, unique 2977 across 187 `test result:` lines (self-spawn children counted once more than targets); doctests 8 / 0 / 7; includes the finite pre-check (`core::finite` lib 22 + `tests/finite_precheck_tests` 12). Evidence: `target/qa/workspace-ci-final.log` (2026-12-06 CI audit; earlier snapshots are historical) and the 2026-12-09 F51 QA record.
 - **Harnesses are local-only**: `scripts/oracle/` + `scripts/w3c/` (differential + W3C conformance loops) are git-ignored and not shipped (owner decision); `tests/fixtures/` remains tracked.
 - **Lint/format:** `cargo clippy --allow-dirty --fix -- -Wclippy::pedantic -Wclippy::correctness` applied (**32 files / ~113 fixes**) plus a manual close-out — pedantic+correctness warnings **22 → 0** (debug + release); `cargo fmt --all -- --check` clean; CI-exact `cargo clippy --lib --bins -- -D warnings` exits 0; **no blanket allows added**.
 - **MSRV after the sweep:** `clippy.toml` now carries **`msrv = "1.88"`** (clippy's standard MSRV mechanism — not an `#[allow]`); **MSRV 1.88 `cargo check --workspace`** and **`cargo check --workspace --features server,sparql`** pass after the clippy sweep, whose only 1.88-incompatible suggestion (`Duration::from_secs(1800)` → `Duration::from_mins(30)`) was reverted to `from_secs`. All **four clippy gates are 0 warnings**: debug/release × CI-exact `-D warnings` and pedantic+correctness.
@@ -674,7 +674,7 @@ cargo kani --harness proofs::core::dep_set_new_is_empty  # one harness
 ## Known Limitations / Experimental Features
 
 Known limitations and experimental features. Fixed items live in
-[What's New in 4.0.0](#whats-new-in-400),
+[What's New in 4.0.1](#whats-new-in-401),
 [What's New in 3.0.0](#whats-new-in-300) and [Performance](#performance);
 by-design behaviour lives in [Design notes](#design-notes).
 
@@ -724,7 +724,7 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md): fork th
 
 ## Roadmap
 
-**Implemented in 4.0.0** — see [What's New in 4.0.0](#whats-new-in-400).
+**Implemented in 4.0.1** — see [What's New in 4.0.1](#whats-new-in-401).
 
 **Implemented in 3.0.0**
 
